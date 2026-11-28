@@ -19211,7 +19211,8 @@ inline void Test_Horizon120_CpuHardware_Gdt_Tss64_Msr_And_Ring3_Transition_Engin
 
     const auto& tss = engine.getTss();
     TEST_ASSERT(tss.rsp0 == dummyKernelStackTop, "TSS.rsp0 must match kernel stack top");
-    TEST_ASSERT(tss.ist1 == dummyKernelStackTop, "TSS.ist1 must match kernel stack top");
+    TEST_ASSERT(tss.ist1 != 0 && tss.ist1 != dummyKernelStackTop && (tss.ist1 & 0xFULL) == 0,
+                "TSS.ist1 must point to dedicated 16B-aligned #DF stack disjoint from RSP0");
     TEST_ASSERT(tss.ioMapBase == sizeof(micant::cpu::TaskStateSegment64), "TSS.ioMapBase must point past end of TSS");
 
     // 5. Verify Fast System Call MSR Calculation

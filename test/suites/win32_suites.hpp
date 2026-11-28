@@ -437,10 +437,11 @@ void Test_Cpu_GdtTssAndRing3HardwareTransitions() {
     TEST_ASSERT(gdt.userCode.access == 0xFA, "User Code access byte must be 0xFA (Ring 3, Exec/Read)");
     TEST_ASSERT(gdt.tssDesc.access == 0x89, "TSS descriptor access byte must be 0x89 (Available 64-bit TSS)");
 
-    // Validate TSS64 RSP0
+    // Validate TSS64 RSP0 & dedicated #DF IST1 stack
     const auto& tss = cpuEngine.getTss();
     TEST_ASSERT(tss.rsp0 == dummyStackTop, "TSS RSP0 must point to kernel interrupt/syscall stack top");
-    TEST_ASSERT(tss.ist1 == dummyStackTop, "TSS IST1 must point to interrupt stack table");
+    TEST_ASSERT(tss.ist1 != 0 && tss.ist1 != dummyStackTop && (tss.ist1 & 0xFULL) == 0,
+                "TSS IST1 must point to dedicated 16B-aligned #DF stack disjoint from RSP0");
 
     // 3. Validate MSR Configuration for KiSystemCall64
     TEST_ASSERT(cpuEngine.getMsrLstar() == dummySyscallAddr, "MSR_LSTAR must hold KiSystemCall64 entry address");
