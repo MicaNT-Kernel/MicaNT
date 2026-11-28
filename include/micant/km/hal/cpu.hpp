@@ -275,4 +275,27 @@ public:
     [[nodiscard]] uint64_t getMsrEfer() const noexcept { return m_msrEfer; }
 };
 
+/**
+ * @brief Query CPUID Leaf 7.0 EBX[7] (SMEP) and enable CR4.SMEP (bit 20) on physical silicon.
+ *        Prevents Ring 0 from executing instructions residing on User (U/S=1) pages.
+ */
+inline bool enableSmepIfSupported() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint32_t maxLeaf = 0, b0 = 0, c0 = 0, d0 = 0;
+    __asm__ __volatile__("cpuid" : "=a"(maxLeaf), "=b"(b0), "=c"(c0), "=d"(d0) : "a"(0));
+    if (maxLeaf < 7) return false;
+    uint32_t eax = 7, ebx = 0, ecx = 0, edx = 0;
+    __asm__ __volatile__("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
+    if ((ebx & (1u << 7)) == 0) return false;
+    uint64_t cr4 = 0;
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    cr4 |= (1ULL << 20);
+    __asm__ __volatile__("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    return (cr4 & (1ULL << 20)) != 0;
+#else
+    return false;
+#endif
+}
+
 } // namespace micant::cpu

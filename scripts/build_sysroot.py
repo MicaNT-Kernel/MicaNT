@@ -193,36 +193,50 @@ def main():
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
 
-    # 5. Build Kernel Drivers (.sys)
+    # 5. Build Kernel Drivers (.sys) with real ntoskrnl.exe PE32+ Import Library (libntoskrnl.a)
     print(f"{YELLOW}[4/6] Compiling Kernel Drivers (.sys) into System32\\drivers...{RESET}")
+    ntos_def = repo_root / "tools" / "drivers" / "ntoskrnl.def"
+    ntos_implib = repo_root / "build" / "libntoskrnl.a"
+    dlltool = Path(cxx).parent / ("llvm-dlltool.exe" if sys.platform == "win32" else "llvm-dlltool")
+    if ntos_def.exists() and dlltool.exists():
+        run_command([str(dlltool), "-m", "i386:x86-64", "-d", str(ntos_def), "-l", str(ntos_implib)], "libntoskrnl.a")
+        print(f"      {GREEN}Generated libntoskrnl.a import library for native .sys drivers{RESET}")
+
     driver_list = [
-        ("tools/drivers/driver_template.cpp", "ahci.sys"),
-        ("tools/drivers/driver_template.cpp", "i210.sys"),
-        ("tools/drivers/driver_template.cpp", "tcpip.sys"),
-        ("tools/drivers/driver_template.cpp", "fltmgr.sys"),
-        ("tools/drivers/driver_template.cpp", "xhci.sys"),
-        ("tools/drivers/driver_template.cpp", "usbhub.sys"),
-        ("tools/drivers/driver_template.cpp", "extfs.sys"),
-        ("tools/drivers/driver_template.cpp", "null.sys"),
-        ("tools/drivers/driver_template.cpp", "beep.sys"),
-        ("tools/drivers/ntfs_driver.cpp", "ntfs.sys"),
-        ("tools/drivers/exfat_driver.cpp", "exfat.sys"),
-        ("tools/drivers/cdfs_driver.cpp", "cdfs.sys"),
-        ("tools/drivers/udfs_driver.cpp", "udfs.sys"),
-        ("tools/drivers/refs_driver.cpp", "refs.sys"),
-        ("tools/drivers/zfs_driver.cpp", "zfs.sys"),
+        ("tools/drivers/driver_template.cpp", "ahci.sys",     False),
+        ("tools/drivers/driver_template.cpp", "i210.sys",     False),
+        ("tools/drivers/driver_template.cpp", "tcpip.sys",    False),
+        ("tools/drivers/driver_template.cpp", "fltmgr.sys",   False),
+        ("tools/drivers/driver_template.cpp", "xhci.sys",     False),
+        ("tools/drivers/driver_template.cpp", "usbhub.sys",   False),
+        ("tools/drivers/driver_template.cpp", "extfs.sys",    False),
+        ("tools/drivers/null_driver.cpp",     "null.sys",     True),
+        ("tools/drivers/beep_driver.cpp",     "beep.sys",     True),
+        ("tools/drivers/micadiag_driver.cpp", "micadiag.sys", True),
+        ("tools/drivers/ntfs_driver.cpp",     "ntfs.sys",     False),
+        ("tools/drivers/exfat_driver.cpp",    "exfat.sys",    False),
+        ("tools/drivers/cdfs_driver.cpp",     "cdfs.sys",     False),
+        ("tools/drivers/udfs_driver.cpp",     "udfs.sys",     False),
+        ("tools/drivers/refs_driver.cpp",     "refs.sys",     False),
+        ("tools/drivers/zfs_driver.cpp",      "zfs.sys",      False),
     ]
-    for rel_src, name in driver_list:
+    for rel_src, name, link_ntos in driver_list:
         src_path = repo_root / rel_src
         out_path = drivers_dir / name
         if src_path.exists():
             cmd = [
-                cxx, "-target", "x86_64-w64-mingw32", "-nostdlib",
-                "-Wl,-e,DriverEntry", "-Wl,--subsystem,native", "-O2",
-                f"-I{include_dir}", str(src_path), "-o", str(out_path)
+                cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-ffreestanding",
+                "-fno-exceptions", "-fno-rtti", "-fno-stack-protector", "-mno-red-zone",
+                "-mno-stack-arg-probe", "-nostdlib",
+                "-Wl,-e,DriverEntry", "-Wl,--subsystem,native", "-Wl,--dynamicbase", "-O2",
+                f"-I{include_dir}", str(src_path),
             ]
+            if link_ntos and ntos_implib.exists():
+                cmd.append(str(ntos_implib))
+            cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
-            print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
+            tag = " (dynamic ntoskrnl.exe IAT)" if (link_ntos and ntos_implib.exists()) else ""
+            print(f"      {GREEN if tag else GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes{tag}){RESET}")
 
     # 6. Build Core System Services & Shell Tools
     print(f"{YELLOW}[5/6] Compiling System Services and Shell Tools...{RESET}")
@@ -262,6 +276,7 @@ def main():
         ("tools/tasklist_app.cpp",      "tasklist.exe"),
         ("tools/taskkill_app.cpp",      "taskkill.exe"),
         ("tools/cksum_app.cpp",         "cksum.exe"),
+        ("tools/driverquery_app.cpp",   "driverquery.exe"),
         ("tools/win32_ntfs_probe.cpp",  "win32_ntfs_probe.exe"),
         ("tools/win32_proc_a.cpp",      "win32_proc_a.exe"),
         ("tools/win32_proc_b.cpp",      "win32_proc_b.exe"),

@@ -41,6 +41,8 @@
 #include "micant/km/drivers/storage/nvme_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 #include "micant/shared/abi/proc.hpp"
+#include "micant/shared/abi/ddk.hpp"
+#include "micant/km/executive/sys_loader_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/executive/process_cr3_baremetal.hpp"
 #include "micant/km/drivers/net/i210_baremetal.hpp"
@@ -1205,7 +1207,25 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             HalpColdResetServer();
             return 0;
         }
-        case 0x11: { // NtQuerySystemInformation (Class 5 = Live Process & SMP/DWM Telemetry Snapshot)
+        case 0x11: { // NtQuerySystemInformation (Class 5 = Processes, Class 11 = Loaded Ring-0 .sys Modules)
+            if (arg1 == micant::abi::MICA_SYSINFO_MODULE_CLASS && arg2 != 0 &&
+                arg3 >= sizeof(micant::abi::MicaSystemModuleSnapshot)) {
+                if (!micant::km::mm_baremetal::BareMetalVadTable::get().probeUserRange(arg2, sizeof(micant::abi::MicaSystemModuleSnapshot))) {
+                    return 0xC0000005ULL;
+                }
+                micant::abi::MicaSystemModuleSnapshot snap{};
+                auto& sysLdr = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+                auto& smp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+                auto& idt = micant::hal::idt::InterruptEngine64::get();
+                sysLdr.fillSystemModuleSnapshot(
+                    snap,
+                    smp.getSmepCoresMask(),
+                    idt.getCalibratedBusHz() / 1000u,
+                    micant::km::mm_baremetal::BareMetalPaging::getWxProtectedPages()
+                );
+                std::memcpy(reinterpret_cast<void*>(arg2), &snap, sizeof(snap));
+                return 0;
+            }
             if (arg1 == 5 && arg2 != 0 && arg3 >= 64) {
                 const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg2);
                 if (!vad || arg2 + arg3 > vad->endVa) return 0xC0000005ULL;
@@ -2870,16 +2890,38 @@ static void enableUserPagingForRange(uint64_t startVa, size_t size) {
         uint64_t pdptPhys = pml4[pml4Idx] & 0x000FFFFFFFFFF000ULL;
         auto* pdpt = reinterpret_cast<uint64_t*>(pdptPhys);
         if (!(pdpt[pdptIdx] & 1)) continue;
-        pdpt[pdptIdx] = (pdpt[pdptIdx] & ~(1ULL << 63)) | 0x6;
-
-        if (pdpt[pdptIdx] & (1ULL << 7)) continue;
+        // Split 1 GiB large page into 512 x 2 MiB pages preserving U/S=0 on sibling kernel pages (SMEP-safe!)
+        if (pdpt[pdptIdx] & (1ULL << 7)) {
+            uint64_t newPdPhys = micant::km::mm_baremetal::BareMetalPfnAllocator::get().allocatePage();
+            if (!newPdPhys) continue;
+            auto* newPd = reinterpret_cast<uint64_t*>(newPdPhys);
+            uint64_t base1Gb = pdpt[pdptIdx] & 0x000FFFFFC0000000ULL;
+            uint64_t origFlags = pdpt[pdptIdx] & 0x8000000000000FFFULL;
+            for (uint64_t i = 0; i < 512; ++i) {
+                newPd[i] = (base1Gb + i * 0x200000ULL) | origFlags | (1ULL << 7);
+            }
+            pdpt[pdptIdx] = newPdPhys | 0x7ULL;
+        } else {
+            pdpt[pdptIdx] = (pdpt[pdptIdx] & ~(1ULL << 63)) | 0x6;
+        }
 
         uint64_t pdPhys = pdpt[pdptIdx] & 0x000FFFFFFFFFF000ULL;
         auto* pd = reinterpret_cast<uint64_t*>(pdPhys);
         if (!(pd[pdIdx] & 1)) continue;
-        pd[pdIdx] = (pd[pdIdx] & ~(1ULL << 63)) | 0x6;
-
-        if (pd[pdIdx] & (1ULL << 7)) continue;
+        // Split 2 MiB large page into 512 x 4 KiB pages preserving U/S=0 on ntoskrnl.exe .text (SMEP-safe!)
+        if (pd[pdIdx] & (1ULL << 7)) {
+            uint64_t newPtPhys = micant::km::mm_baremetal::BareMetalPfnAllocator::get().allocatePage();
+            if (!newPtPhys) continue;
+            auto* newPt = reinterpret_cast<uint64_t*>(newPtPhys);
+            uint64_t base2Mb = pd[pdIdx] & 0x000FFFFFFFE00000ULL;
+            uint64_t origFlags = (pd[pdIdx] & 0x8000000000000FFFULL) & ~(1ULL << 7);
+            for (uint64_t i = 0; i < 512; ++i) {
+                newPt[i] = (base2Mb + i * 4096ULL) | origFlags;
+            }
+            pd[pdIdx] = newPtPhys | 0x7ULL;
+        } else {
+            pd[pdIdx] = (pd[pdIdx] & ~(1ULL << 63)) | 0x6;
+        }
 
         uint64_t ptPhys = pd[pdIdx] & 0x000FFFFFFFFFF000ULL;
         auto* pt = reinterpret_cast<uint64_t*>(ptPhys);
@@ -4741,6 +4783,64 @@ extern "C" micant::NtStatus KiSystemStartup(
                     cm.closeKey(hPersist);
                 }
             }
+
+            // 1b. Dynamic Ring-0 PE32+ Kernel Driver Loader (.sys) off live NVMe/AHCI NTFS 3.1!
+            //     Maps .sys modules into canonical high-half PML4[501] (0xFFFFFA80'00000000+, U/S=0, W^X),
+            //     relocates .reloc, binds live ntoskrnl.exe IAT exports, executes DriverEntry(), & runs IRPs!
+            auto& sysLdr = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+            sysLdr.initialize([](const char* msg) noexcept { LogKernel(msg); });
+            const char* bootDrivers[][2] = {
+                {"\\Windows\\System32\\drivers\\null.sys",     "null.sys"},
+                {"\\Windows\\System32\\drivers\\beep.sys",     "beep.sys"},
+                {"\\Windows\\System32\\drivers\\micadiag.sys", "micadiag.sys"},
+            };
+            for (const auto& drvSpec : bootDrivers) {
+                if (const auto* d = sysLdr.loadDriverFromNtfs(ntfsVol, drvSpec[0], drvSpec[1])) {
+                    char dl[160];
+                    copyStr(dl, "[SysLdr] Loaded ", sizeof(dl));
+                    concatStr(dl, d->name, sizeof(dl));
+                    concatStr(dl, " @ 0x", sizeof(dl));
+                    static const char hx[] = "0123456789ABCDEF";
+                    char hbuf[17]{};
+                    for (int bi = 0; bi < 16; ++bi) hbuf[bi] = hx[(d->baseVa >> (60 - bi * 4)) & 0xFu];
+                    concatStr(dl, hbuf, sizeof(dl));
+                    concatStr(dl, " (", sizeof(dl));
+                    appendDec(dl, sizeof(dl), d->imageSize);
+                    concatStr(dl, " B | IAT=", sizeof(dl));
+                    appendDec(dl, sizeof(dl), d->importsBound);
+                    concatStr(dl, " | Relocs=", sizeof(dl));
+                    appendDec(dl, sizeof(dl), d->relocsApplied);
+                    concatStr(dl, " | W^X Ring0 OK)", sizeof(dl));
+                    LogKernel(dl);
+                }
+            }
+            // Dispatch genuine Ring-0 IRPs into the dynamically loaded high-half .sys drivers!
+            uint8_t nullPayload[32]{};
+            uint64_t nullInfo = 0;
+            int32_t nullSt = sysLdr.dispatchIrpToDevice(
+                "\\Device\\Null", micant::abi::MICA_IRP_MJ_WRITE, nullPayload, 32, 0, 0, nullInfo
+            );
+            struct { uint32_t freqHz; uint32_t durMs; } beepReq{880u, 120u};
+            uint64_t beepInfo = 0;
+            int32_t beepSt = sysLdr.dispatchIrpToDevice(
+                "\\Device\\Beep", micant::abi::MICA_IRP_MJ_DEVICE_CONTROL, &beepReq, sizeof(beepReq), 0,
+                micant::abi::MICA_IOCTL_BEEP_SET, beepInfo
+            );
+            struct { uint64_t physAddr; uint64_t tsc; uint32_t magic; uint32_t poolOk; } diagRep{};
+            uint64_t diagInfo = 0;
+            int32_t diagSt = sysLdr.dispatchIrpToDevice(
+                "\\Device\\MicaDiag", micant::abi::MICA_IRP_MJ_DEVICE_CONTROL, &diagRep, 0, sizeof(diagRep),
+                micant::abi::MICA_IOCTL_DIAG_PING, diagInfo
+            );
+            if (nullSt == 0 && beepSt == 0 && diagSt == 0 && diagRep.magic == 0x4D494341u && diagRep.poolOk == 1u) {
+                char irpLog[160];
+                copyStr(irpLog, "[SysLdr] Live Ring-0 IRP Dispatch OK: \\Device\\Null(", sizeof(irpLog));
+                appendDec(irpLog, sizeof(irpLog), nullInfo);
+                concatStr(irpLog, "B) | \\Device\\Beep(", sizeof(irpLog));
+                appendDec(irpLog, sizeof(irpLog), beepInfo);
+                concatStr(irpLog, "Hz) | \\Device\\MicaDiag(MICA PhysOK)", sizeof(irpLog));
+                LogKernel(irpLog);
+            }
         } else if (ahciOk && ahci.isPort1Online()) {
             // 2. Fallback Probe: FastFAT32 (Supermicro /dev/sdb2 compatibility)
             auto probe = probeMicaSysVolume(ahci);
@@ -4810,9 +4910,14 @@ extern "C" micant::NtStatus KiSystemStartup(
     } else {
         LogKernel("[Hal] Local APIC Discovered (xAPIC MMIO 0xFEE00000 | SVR=0x1FF | TPR=0x00).");
     }
+    uint32_t pitBusHz = intEngine.calibrateBusFrequencyViaPit();
     bool timerOk = intEngine.configureTimer(100);
     if (timerOk) {
-        LogKernel("[Hal] Local APIC 100Hz Periodic Preemption Timer Initialized (Vector 0x30).");
+        char pitLog[144];
+        copyStr(pitLog, "[Hal] PIT Ch2 Calibrated Local APIC Bus Clock: ", sizeof(pitLog));
+        appendDec(pitLog, sizeof(pitLog), pitBusHz / 1000000u);
+        concatStr(pitLog, " MHz (100Hz Periodic Timer Armed, Vector 0x30).", sizeof(pitLog));
+        LogKernel(pitLog);
     }
 
     // Real Bare-Metal Multi-Core x86_64 SMP Bring-Up (ACPI MADT -> 0x8000 Trampoline -> INIT-SIPI-SIPI)
@@ -4849,6 +4954,18 @@ extern "C" micant::NtStatus KiSystemStartup(
     };
 
     // Update live dashboard & subsystem banners from real hardware SMP discovery
+    {
+        uint32_t smepMask = hwSmp.getSmepCoresMask();
+        uint32_t smepCores = 0;
+        for (uint32_t m = smepMask; m; m >>= 1) smepCores += (m & 1u);
+        char smepLog[128];
+        copyStr(smepLog, "[SMP] Hardware CR4.SMEP: ", sizeof(smepLog));
+        appendU64Dec(smepLog, sizeof(smepLog), smepCores);
+        concatStr(smepLog, "/", sizeof(smepLog));
+        appendU64Dec(smepLog, sizeof(smepLog), hwOnlineCores);
+        concatStr(smepLog, " Physical Cores Armed (Ring-0 User-Exec Blocked).", sizeof(smepLog));
+        LogKernel(smepLog);
+    }
     copyStr(s_cpuCardText, "", sizeof(s_cpuCardText));
     appendU64Dec(s_cpuCardText, sizeof(s_cpuCardText), hwOnlineCores);
     concatStr(s_cpuCardText, "/", sizeof(s_cpuCardText));

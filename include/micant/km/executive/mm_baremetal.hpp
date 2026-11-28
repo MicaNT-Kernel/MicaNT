@@ -661,6 +661,146 @@ public:
         return physAddr;
 #endif
     }
+
+    /**
+     * @brief Allocate PFN-backed 4 KiB pages into the canonical high-half Ring-0
+     *        Kernel Driver Image Aperture (PML4[501] @ 0xFFFFFA80'00000000, U/S=0).
+     *        Automatically inherited across every isolated per-process CR3 and SMEP-safe.
+     */
+    static uint64_t allocKernelModuleRegion(size_t sizeBytes) noexcept {
+        if (sizeBytes == 0) return 0;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        uint64_t cr3 = 0;
+        __asm__ __volatile__("mov %%cr3, %0" : "=r"(cr3));
+        uint64_t cr3Phys = cr3 & PTE_PHYS_MASK;
+        if (cr3Phys == 0) return 0;
+
+        static uint64_t s_nextModVa = 0xFFFFFA80'00000000ULL; // PML4[501] high-half .sys aperture
+        size_t alignedLen = (sizeBytes + PAGE_MASK_4KB) & ~PAGE_MASK_4KB;
+        uint64_t vaBase = s_nextModVa;
+        s_nextModVa += (static_cast<uint64_t>(alignedLen) + 0xFFFFULL) & ~0xFFFFULL;
+
+        uint64_t savedCr0 = 0;
+        __asm__ __volatile__("mov %%cr0, %0" : "=r"(savedCr0));
+        if (savedCr0 & (1ULL << 16)) {
+            uint64_t wpOff = savedCr0 & ~(1ULL << 16);
+            __asm__ __volatile__("mov %0, %%cr0" : : "r"(wpOff) : "memory");
+        }
+        struct Cr0WpRestore {
+            uint64_t orig;
+            ~Cr0WpRestore() noexcept {
+                if (orig & (1ULL << 16)) {
+                    __asm__ __volatile__("mov %0, %%cr0" : : "r"(orig) : "memory");
+                }
+            }
+        } wpRestore{savedCr0};
+
+        auto* pml4 = reinterpret_cast<uint64_t*>(cr3Phys);
+        for (size_t off = 0; off < alignedLen; off += PAGE_SIZE_4KB) {
+            uint64_t phys = BareMetalPfnAllocator::get().allocatePage();
+            if (!phys) return 0;
+            uint64_t va = vaBase + off;
+            uint64_t pml4Idx = (va >> 39) & 0x1FF;
+            uint64_t pdptIdx = (va >> 30) & 0x1FF;
+            uint64_t pdIdx   = (va >> 21) & 0x1FF;
+            uint64_t ptIdx   = (va >> 12) & 0x1FF;
+
+            if (!(pml4[pml4Idx] & PTE_PRESENT)) {
+                uint64_t newPdpt = BareMetalPfnAllocator::get().allocatePage();
+                if (!newPdpt) return 0;
+                pml4[pml4Idx] = newPdpt | PTE_PRESENT | PTE_WRITABLE; // Ring-0 only
+            }
+            auto* pdpt = reinterpret_cast<uint64_t*>(pml4[pml4Idx] & PTE_PHYS_MASK);
+            if (!(pdpt[pdptIdx] & PTE_PRESENT)) {
+                uint64_t newPd = BareMetalPfnAllocator::get().allocatePage();
+                if (!newPd) return 0;
+                pdpt[pdptIdx] = newPd | PTE_PRESENT | PTE_WRITABLE;
+            }
+            auto* pd = reinterpret_cast<uint64_t*>(pdpt[pdptIdx] & PTE_PHYS_MASK);
+            if (!(pd[pdIdx] & PTE_PRESENT)) {
+                uint64_t newPt = BareMetalPfnAllocator::get().allocatePage();
+                if (!newPt) return 0;
+                pd[pdIdx] = newPt | PTE_PRESENT | PTE_WRITABLE;
+            }
+            auto* pt = reinterpret_cast<uint64_t*>(pd[pdIdx] & PTE_PHYS_MASK);
+            pt[ptIdx] = phys | PTE_PRESENT | PTE_WRITABLE; // Writable during PE load; locked W^X after IAT bind
+            __asm__ __volatile__("invlpg (%0)" : : "r"(va) : "memory");
+        }
+        __asm__ __volatile__("mov %0, %%cr3" : : "r"(cr3) : "memory");
+        return vaBase;
+#else
+        (void)sizeBytes;
+        return 0;
+#endif
+    }
+
+    static inline uint32_t s_wxProtectedPages{0};
+
+    [[nodiscard]] static uint32_t getWxProtectedPages() noexcept {
+        return s_wxProtectedPages;
+    }
+
+    /**
+     * @brief Enforce hardware W^X page permissions (R-X / R-- / RW-, U/S, NX) across
+     *        an already-mapped 4 KiB page range in cr3Phys.
+     */
+    static uint32_t protectPageRange(
+        uint64_t cr3Phys,
+        uint64_t vaStart,
+        size_t sizeBytes,
+        uint64_t leafFlags
+    ) noexcept {
+        if (cr3Phys == 0 || sizeBytes == 0) return 0;
+        uint64_t alignedStart = vaStart & ~PAGE_MASK_4KB;
+        uint64_t alignedEnd   = (vaStart + sizeBytes + PAGE_MASK_4KB) & ~PAGE_MASK_4KB;
+        uint32_t updated = 0;
+
+        uint64_t savedCr0 = 0;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        __asm__ __volatile__("mov %%cr0, %0" : "=r"(savedCr0));
+        if (savedCr0 & (1ULL << 16)) {
+            uint64_t wpOff = savedCr0 & ~(1ULL << 16);
+            __asm__ __volatile__("mov %0, %%cr0" : : "r"(wpOff) : "memory");
+        }
+#endif
+        struct Cr0WpRestore {
+            uint64_t orig;
+            ~Cr0WpRestore() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+                if (orig & (1ULL << 16)) {
+                    __asm__ __volatile__("mov %0, %%cr0" : : "r"(orig) : "memory");
+                }
+#else
+                (void)orig;
+#endif
+            }
+        } wpRestore{savedCr0};
+
+        auto* pml4 = reinterpret_cast<uint64_t*>(cr3Phys & PTE_PHYS_MASK);
+        for (uint64_t va = alignedStart; va < alignedEnd; va += PAGE_SIZE_4KB) {
+            uint64_t pml4Idx = (va >> 39) & 0x1FF;
+            uint64_t pdptIdx = (va >> 30) & 0x1FF;
+            uint64_t pdIdx   = (va >> 21) & 0x1FF;
+            uint64_t ptIdx   = (va >> 12) & 0x1FF;
+
+            if (!(pml4[pml4Idx] & PTE_PRESENT)) continue;
+            auto* pdpt = reinterpret_cast<uint64_t*>(pml4[pml4Idx] & PTE_PHYS_MASK);
+            if (!(pdpt[pdptIdx] & PTE_PRESENT) || (pdpt[pdptIdx] & PTE_LARGE_PAGE)) continue;
+            auto* pd = reinterpret_cast<uint64_t*>(pdpt[pdptIdx] & PTE_PHYS_MASK);
+            if (!(pd[pdIdx] & PTE_PRESENT) || (pd[pdIdx] & PTE_LARGE_PAGE)) continue;
+            auto* pt = reinterpret_cast<uint64_t*>(pd[pdIdx] & PTE_PHYS_MASK);
+            if (!(pt[ptIdx] & PTE_PRESENT)) continue;
+
+            uint64_t phys = pt[ptIdx] & PTE_PHYS_MASK;
+            pt[ptIdx] = phys | leafFlags | PTE_PRESENT;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+            __asm__ __volatile__("invlpg (%0)" : : "r"(va) : "memory");
+#endif
+            updated++;
+        }
+        s_wxProtectedPages += updated;
+        return updated;
+    }
 };
 
 // ============================================================================

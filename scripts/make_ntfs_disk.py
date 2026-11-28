@@ -523,7 +523,7 @@ def main():
     for fname in [
         "ntoskrnl.exe", "ntdll.dll", "kernel32.dll", "kernelbase.dll",
         "user32.dll", "gdi32.dll", "advapi32.dll", "ws2_32.dll", "winmm.dll", "ucrtbase.dll",
-        "cmd.exe", "tasklist.exe", "taskkill.exe", "cksum.exe",
+        "cmd.exe", "tasklist.exe", "taskkill.exe", "cksum.exe", "driverquery.exe",
         "reg.exe", "ipconfig.exe", "ping.exe", "curl.exe", "nslookup.exe", "httpd.exe", "sndrec.exe",
         "win32_ntfs_probe.exe", "win32_proc_a.exe", "win32_proc_b.exe",
         "win32_nt_suite.exe", "win32_gui_app.exe", "win32_smp_threads.exe",
@@ -535,7 +535,7 @@ def main():
 
     win_drivers_children = []
     drv_dir = sys32_dir / "drivers"
-    for dname in ["ntfs.sys", "ahci.sys", "fltmgr.sys", "tcpip.sys"]:
+    for dname in ["ntfs.sys", "ahci.sys", "fltmgr.sys", "tcpip.sys", "null.sys", "beep.sys", "micadiag.sys"]:
         dpath = drv_dir / dname
         if dpath.exists():
             win_drivers_children.append(add_file(dir_win_drivers, dname, dpath.read_bytes()))

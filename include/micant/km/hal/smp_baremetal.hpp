@@ -218,6 +218,7 @@ private:
     uint64_t        m_lapicPhysBase{micant::hal::idt::LAPIC_DEFAULT_PHYSICAL_BASE};
     uint64_t        m_kernelCr3Phys{0};
     uint64_t        m_apSyscallEntryRip{0};
+    volatile uint32_t m_smepCoresMask{0};
     bool            m_isX2Apic{false};
     bool            m_madtParsed{false};
     bool            m_trampolineInstalled{false};
@@ -709,6 +710,10 @@ public:
         __asm__ __volatile__("movl %%gs:0x14, %0" : "=r"(gsApic));
 #endif
         bsp.verifiedGsApic = gsApic;
+        __atomic_store_n(&m_smepCoresMask, 0u, __ATOMIC_RELAXED);
+        if (micant::cpu::enableSmepIfSupported()) {
+            __atomic_fetch_or(&m_smepCoresMask, 1u, __ATOMIC_ACQ_REL);
+        }
         __atomic_store_n(&bsp.onlineFlag, 1u, __ATOMIC_RELEASE);
 
         uint64_t bspCr3 = 0;
@@ -1078,8 +1083,11 @@ public:
         kpcr.hardwareApicId = hwApic;
         kpcr.bootTsc = readTsc();
 
-        // 3. Arm private per-AP GDT64 (Ring 0 + Ring 3), TSS64, SYSCALL MSRs, and bind IA32_GS_BASE
+        // 3. Arm private per-AP GDT64 (Ring 0 + Ring 3), TSS64, SYSCALL MSRs, CR4.SMEP, and bind IA32_GS_BASE
         armApForRing3(kpcr);
+        if (micant::cpu::enableSmepIfSupported() && logicalCoreIdx < 32) {
+            __atomic_fetch_or(&m_smepCoresMask, (1u << static_cast<uint32_t>(logicalCoreIdx)), __ATOMIC_ACQ_REL);
+        }
         uint32_t gsReadBack = 0;
 #if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
         __asm__ __volatile__("movl %%gs:0x14, %0" : "=r"(gsReadBack));
@@ -1149,6 +1157,7 @@ public:
     [[nodiscard]] uint64_t getBenchExpectedTotal() const noexcept { return m_benchExpectedTotal; }
     [[nodiscard]] uint32_t getTotalApR3ThreadsDispatched() const noexcept { return m_totalApR3ThreadsDispatched; }
     [[nodiscard]] uint32_t getTotalApR3ThreadsCompleted() const noexcept { return m_totalApR3ThreadsCompleted; }
+    [[nodiscard]] uint32_t getSmepCoresMask() const noexcept { return __atomic_load_n(&m_smepCoresMask, __ATOMIC_ACQUIRE); }
     [[nodiscard]] const KpcrBareMetal64* getKpcr(uint32_t idx) const noexcept {
         return (idx < m_madtCoreCount) ? &m_kpcrs[idx] : nullptr;
     }

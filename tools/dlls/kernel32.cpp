@@ -250,6 +250,11 @@ __declspec(dllexport) int32_t QuerySystemProcessesMica(void* outBuf, uint32_t bu
     return NtSucceeded(NtQuerySystemInformation(5u, outBuf, bufLen, nullptr)) ? 1 : 0;
 }
 
+__declspec(dllexport) int32_t QuerySystemModulesMica(void* outBuf, uint32_t bufLen) noexcept {
+    if (!outBuf || bufLen < 24) return 0;
+    return NtSucceeded(NtQuerySystemInformation(11u, outBuf, bufLen, nullptr)) ? 1 : 0;
+}
+
 __declspec(dllexport) int32_t CreateProcessW(
     const wchar_t* lpApplicationName,
     wchar_t* lpCommandLine,

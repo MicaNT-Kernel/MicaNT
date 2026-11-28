@@ -170,6 +170,8 @@ private:
     Idtr64                 m_idtr{};
     SystemTimeAccounting64 m_time{};
     uint64_t               m_lapicVirtualBase{LAPIC_DEFAULT_PHYSICAL_BASE};
+    uint32_t               m_calibratedBusHz{100000000u};
+    bool                   m_pitCalibrated{false};
     bool                   m_idtLoaded{false};
     bool                   m_apicInitialized{false};
     bool                   m_timerActive{false};
@@ -188,6 +190,8 @@ public:
         m_idtr = Idtr64{};
         m_time = SystemTimeAccounting64{};
         m_lapicVirtualBase = LAPIC_DEFAULT_PHYSICAL_BASE;
+        m_calibratedBusHz = 100000000u;
+        m_pitCalibrated = false;
         m_idtLoaded = false;
         m_apicInitialized = false;
         m_timerActive = false;
@@ -291,8 +295,8 @@ public:
                 // DFR: Flat model (0xFFFFFFFF)
                 lapic[LAPIC_REG_DFR / 4] = 0xFFFFFFFF;
 
-                // LDR: All logical APICs set to cluster 1
-                lapic[LAPIC_REG_LDR / 4] = (lapic[LAPIC_REG_LDR / 4] & 0x00FFFFFF) | 1;
+                // LDR: Logical Destination ID in bits [31:24] (Cluster/Flat ID = 1)
+                lapic[LAPIC_REG_LDR / 4] = (lapic[LAPIC_REG_LDR / 4] & 0x00FFFFFFu) | (1u << 24);
             }
         }
 
@@ -301,14 +305,89 @@ public:
     }
 
     /**
+     * @brief Calibrate the Local APIC bus clock frequency against the hardware 8254 PIT Channel 2
+     *        crystal (1,193,182 Hz) over a 10 ms gate (11,932 ticks).
+     */
+    uint32_t calibrateBusFrequencyViaPit() noexcept {
+        if (!m_apicInitialized) return m_calibratedBusHz;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        auto inb = [](uint16_t port) noexcept -> uint8_t {
+            uint8_t v = 0;
+            __asm__ __volatile__("inb %1, %0" : "=a"(v) : "Nd"(port));
+            return v;
+        };
+        auto outb = [](uint16_t port, uint8_t val) noexcept {
+            __asm__ __volatile__("outb %0, %1" : : "a"(val), "Nd"(port));
+        };
+
+        // 10 ms gate on 8254 PIT Channel 2 (1,193,182 Hz / 100 = 11,932 ticks)
+        constexpr uint16_t pitTicks10ms = 11932u;
+        uint8_t p61 = inb(0x61);
+        outb(0x61, static_cast<uint8_t>((p61 & 0xFDu) | 0x01u)); // Speaker off, Ch2 gate on
+        outb(0x43, 0xB0u); // Channel 2, lobyte/hibyte, Mode 0 (interrupt on terminal count)
+        outb(0x42, static_cast<uint8_t>(pitTicks10ms & 0xFFu));
+        outb(0x42, static_cast<uint8_t>((pitTicks10ms >> 8) & 0xFFu));
+
+        // Reset Ch2 gate pulse to start clean countdown
+        uint8_t gateOff = static_cast<uint8_t>(inb(0x61) & 0xFCu);
+        outb(0x61, gateOff);
+        outb(0x61, static_cast<uint8_t>(gateOff | 0x01u));
+
+        // Start LAPIC Timer one-shot masked, Divide by 16 (0x03), Initial Count = 0xFFFFFFFF
+        if (m_isX2Apic) {
+            micant::cpu::cpuWrmsr(micant::cpu::MSR_X2APIC_TDCR, 0x03);
+            micant::cpu::cpuWrmsr(micant::cpu::MSR_X2APIC_LVT_TIMER, (1U << 16) | VECTOR_CLOCK_TIMER);
+            micant::cpu::cpuWrmsr(micant::cpu::MSR_X2APIC_TICR, 0xFFFFFFFFu);
+        } else {
+            auto* lapic = reinterpret_cast<volatile uint32_t*>(m_lapicVirtualBase);
+            if (!lapic) return m_calibratedBusHz;
+            lapic[LAPIC_REG_TDCR / 4] = 0x03;
+            lapic[LAPIC_REG_LVT_TIMER / 4] = (1U << 16) | VECTOR_CLOCK_TIMER;
+            lapic[LAPIC_REG_TICR / 4] = 0xFFFFFFFFu;
+        }
+
+        // Wait for PIT Channel 2 OUT bit (Port 0x61 bit 5) to rise after 10 ms
+        bool pitDone = false;
+        for (uint32_t spin = 0; spin < 50000000u; ++spin) {
+            if (inb(0x61) & 0x20u) {
+                pitDone = true;
+                break;
+            }
+            __asm__ __volatile__("pause");
+        }
+
+        uint32_t rem = 0xFFFFFFFFu;
+        if (m_isX2Apic) {
+            rem = static_cast<uint32_t>(micant::cpu::cpuRdmsr(micant::cpu::MSR_X2APIC_TCCR));
+            micant::cpu::cpuWrmsr(micant::cpu::MSR_X2APIC_TICR, 0);
+        } else {
+            auto* lapic = reinterpret_cast<volatile uint32_t*>(m_lapicVirtualBase);
+            rem = lapic[LAPIC_REG_TCCR / 4];
+            lapic[LAPIC_REG_TICR / 4] = 0;
+        }
+
+        if (pitDone && rem < 0xFFFFFFFFu) {
+            uint64_t elapsed = 0xFFFFFFFFULL - static_cast<uint64_t>(rem);
+            uint64_t measuredHz = elapsed * 16ULL * 100ULL;
+            if (measuredHz >= 10000000ULL && measuredHz <= 4000000000ULL) {
+                m_calibratedBusHz = static_cast<uint32_t>(measuredHz);
+                m_pitCalibrated = true;
+            }
+        }
+#endif
+        return m_calibratedBusHz;
+    }
+
+    /**
      * @brief Configures the Local APIC Timer for periodic clock interrupts.
      * @param targetHz Target frequency (e.g. 100 Hz for 10ms quantum ticks).
-     * @param busFrequencyHz Bus clock frequency (default 100MHz on modern Xeon/Core).
+     * @param busFrequencyHz Bus clock frequency (0 = use PIT-calibrated bus clock, default 100MHz).
      */
-    bool configureTimer(uint32_t targetHz = 100, uint32_t busFrequencyHz = 100000000) noexcept {
+    bool configureTimer(uint32_t targetHz = 100, uint32_t busFrequencyHz = 0) noexcept {
         if (!m_apicInitialized || targetHz == 0) return false;
-
-        uint32_t timerCount = (busFrequencyHz / 16) / targetHz;
+        uint32_t effBusHz = (busFrequencyHz != 0) ? busFrequencyHz : m_calibratedBusHz;
+        uint32_t timerCount = (effBusHz / 16) / targetHz;
+        if (timerCount == 0) timerCount = 1;
 
         if (m_isX2Apic) {
             // TDCR: Divide by 16 (0x03)
@@ -410,6 +489,8 @@ public:
     [[nodiscard]] bool isApicInitialized() const noexcept { return m_apicInitialized; }
     [[nodiscard]] bool isTimerActive() const noexcept { return m_timerActive; }
     [[nodiscard]] bool isX2Apic() const noexcept { return m_isX2Apic; }
+    [[nodiscard]] bool isPitCalibrated() const noexcept { return m_pitCalibrated; }
+    [[nodiscard]] uint32_t getCalibratedBusHz() const noexcept { return m_calibratedBusHz; }
     [[nodiscard]] uint64_t getLapicBase() const noexcept { return m_lapicVirtualBase; }
 };
 

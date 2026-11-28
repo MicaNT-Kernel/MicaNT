@@ -218,6 +218,48 @@ private:
         dst[i] = '\0';
     }
 
+    static void applyPeSectionWxProtection(uint64_t procCr3, const pe_baremetal::LoadedPeModule& mod) noexcept {
+        if (procCr3 == 0 || !mod.inUse || !mod.mappedBase || mod.sizeOfImage == 0) return;
+        const auto* dos = reinterpret_cast<const pe_baremetal::DosHeader*>(mod.mappedBase);
+        if (dos->e_magic != 0x5A4D || dos->e_lfanew < 0) return;
+        const auto* nt = reinterpret_cast<const pe_baremetal::NtHeaders64*>(mod.mappedBase + dos->e_lfanew);
+
+        // Lock PE headers read-only + NX (User R--)
+        uint32_t hdrSize = nt->optionalHeader.sizeOfHeaders;
+        if (hdrSize == 0 || hdrSize > mod.sizeOfImage) hdrSize = 4096;
+        mm_baremetal::BareMetalPaging::protectPageRange(
+            procCr3, mod.baseVa, hdrSize,
+            mm_baremetal::PTE_PRESENT | mm_baremetal::PTE_USER | mm_baremetal::PTE_NO_EXECUTE
+        );
+
+        size_t secTableOff = static_cast<size_t>(dos->e_lfanew) + 4 + sizeof(pe_baremetal::FileHeader) +
+                             nt->fileHeader.sizeOfOptionalHeader;
+        uint16_t numSec = nt->fileHeader.numberOfSections;
+        const auto* sections = reinterpret_cast<const pe_baremetal::SectionHeader*>(mod.mappedBase + secTableOff);
+        for (uint16_t s = 0; s < numSec; ++s) {
+            const auto& sec = sections[s];
+            uint32_t vSize = sec.virtualSize ? sec.virtualSize : sec.sizeOfRawData;
+            if (vSize == 0 || sec.virtualAddress >= mod.sizeOfImage) continue;
+            if (sec.virtualAddress + vSize > mod.sizeOfImage) vSize = mod.sizeOfImage - sec.virtualAddress;
+
+            bool isExec  = (sec.characteristics & 0x20000000u) != 0;
+            bool isWrite = (sec.characteristics & 0x80000000u) != 0;
+            uint64_t flags = mm_baremetal::PTE_PRESENT | mm_baremetal::PTE_USER;
+            if (isExec && !isWrite) {
+                // Pure R-X code section (NX=0, RW=0)
+            } else if (isWrite && !isExec) {
+                // Pure RW- data/.bss section (NX=1, RW=1)
+                flags |= mm_baremetal::PTE_WRITABLE | mm_baremetal::PTE_NO_EXECUTE;
+            } else if (isWrite && isExec) {
+                flags |= mm_baremetal::PTE_WRITABLE;
+            } else {
+                // Pure R-- read-only data & RELRO-locked IAT (NX=1, RW=0)
+                flags |= mm_baremetal::PTE_NO_EXECUTE;
+            }
+            mm_baremetal::BareMetalPaging::protectPageRange(procCr3, mod.baseVa + sec.virtualAddress, vSize, flags);
+        }
+    }
+
     int findNextReadySlot(size_t afterIdx) const noexcept {
         for (size_t step = 1; step <= MAX_PROCS; ++step) {
             size_t idx = (afterIdx + step) % MAX_PROCS;
@@ -406,6 +448,19 @@ public:
             cmdA[ci] = '\0';
             cmdW[ci] = 0;
         }
+
+        // 5b. Enforce Per-Section Hardware W^X PTEs on EXE, all loaded DLLs, Stack (NX), & TEB/PEB (NX)!
+        applyPeSectionWxProtection(procCr3, exeMod);
+        for (size_t d = 0; d < slot.peLoader.getLoadedModuleCount(); ++d) {
+            const auto* mod = slot.peLoader.getModule(d);
+            if (mod && mod->inUse) {
+                applyPeSectionWxProtection(procCr3, *mod);
+            }
+        }
+        const uint64_t rwNxUser = mm_baremetal::PTE_PRESENT | mm_baremetal::PTE_WRITABLE |
+                                  mm_baremetal::PTE_USER | mm_baremetal::PTE_NO_EXECUTE;
+        mm_baremetal::BareMetalPaging::protectPageRange(procCr3, PROC_VA_STACK_BASE, PROC_STACK_SIZE, rwNxUser);
+        mm_baremetal::BareMetalPaging::protectPageRange(procCr3, PROC_VA_TEB_BASE,   PROC_TEB_SIZE,   rwNxUser);
 
         // Restore caller CR3 immediately
         writeCr3(savedCr3);
