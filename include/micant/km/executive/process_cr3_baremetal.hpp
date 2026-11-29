@@ -33,6 +33,7 @@
 #include <cstddef>
 #include <cstring>
 #include "micant/km/hal/cpu.hpp"
+#include "micant/km/hal/smap_uaccess.hpp"
 #include "micant/km/executive/mm_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
@@ -393,77 +394,86 @@ public:
         auto& slot = m_procs[freeSlot];
         slot = Cr3ProcessSlot{};
 
-        // 4. Switch CR3 temporarily into the new process's address space to map PE32+ + DLLs
+        // 4. Switch CR3 temporarily into the new process's address space to map PE32+ + DLLs (SMAP STAC/CLAC guarded!)
         uint64_t savedCr3 = readCr3();
         writeCr3(procCr3);
-
-        slot.peLoader.initialize(reinterpret_cast<uint8_t*>(PROC_VA_DLL_BASE), PROC_DLL_SIZE);
-
-        pe_baremetal::LoadedPeModule exeMod{};
-        bool mapped = slot.peLoader.mapAndRelocateImage(
-            s_mpExeRawBuf, exeBytes,
-            reinterpret_cast<uint8_t*>(PROC_VA_IMAGE_BASE), PROC_IMAGE_SIZE,
-            ntfsExePath, exeMod
-        );
-        bool importsOk = mapped && slot.peLoader.bindImportsFromNtfs(ntfs, exeMod);
-
+        bool mapped = false;
+        bool importsOk = false;
         bool allDllsOk = true;
-        uint32_t dllCount = static_cast<uint32_t>(slot.peLoader.getLoadedModuleCount());
+        uint32_t dllCount = 0;
         uint32_t dllImports = 0;
-        for (size_t d = 0; d < slot.peLoader.getLoadedModuleCount(); ++d) {
-            const auto* mod = slot.peLoader.getModule(d);
-            if (mod && mod->inUse) {
-                dllImports += mod->importsBound;
-                if (mod->importsUnresolved != 0) allDllsOk = false;
+        uint32_t pid = 0;
+        uint32_t tid = 0;
+        pe_baremetal::LoadedPeModule exeMod{};
+        {
+            micant::km::smap::SmapUserAccessGuard uac;
+
+            slot.peLoader.initialize(reinterpret_cast<uint8_t*>(PROC_VA_DLL_BASE), PROC_DLL_SIZE);
+
+            mapped = slot.peLoader.mapAndRelocateImage(
+                s_mpExeRawBuf, exeBytes,
+                reinterpret_cast<uint8_t*>(PROC_VA_IMAGE_BASE), PROC_IMAGE_SIZE,
+                ntfsExePath, exeMod
+            );
+            importsOk = mapped && slot.peLoader.bindImportsFromNtfs(ntfs, exeMod);
+
+            dllCount = static_cast<uint32_t>(slot.peLoader.getLoadedModuleCount());
+            for (size_t d = 0; d < slot.peLoader.getLoadedModuleCount(); ++d) {
+                const auto* mod = slot.peLoader.getModule(d);
+                if (mod && mod->inUse) {
+                    dllImports += mod->importsBound;
+                    if (mod->importsUnresolved != 0) allDllsOk = false;
+                }
+            }
+
+            if (mapped && importsOk && allDllsOk && exeMod.entryPointVa != 0) {
+                // 5. Populate canonical Windows x64 TEB (+0x30 Self, +0x40 PID, +0x48 TID, +0x60 PEB)
+                //    and ProcessParameters CommandLine at PEB+0x1000 (ASCII) & PEB+0x1400 (UTF-16LE)
+                pid = m_nextPid++;
+                tid = pid + 100;
+                std::memset(reinterpret_cast<void*>(PROC_VA_TEB_BASE), 0, PROC_TEB_SIZE);
+                *reinterpret_cast<uint64_t*>(PROC_VA_TEB + 0x30) = PROC_VA_TEB;
+                *reinterpret_cast<uint32_t*>(PROC_VA_TEB + 0x40) = pid;
+                *reinterpret_cast<uint32_t*>(PROC_VA_TEB + 0x48) = tid;
+                *reinterpret_cast<uint64_t*>(PROC_VA_TEB + 0x60) = PROC_VA_PEB;
+
+                const char* effectiveCmd = (cmdLineAscii && cmdLineAscii[0]) ? cmdLineAscii : ntfsExePath;
+                if (effectiveCmd) {
+                    auto* cmdA = reinterpret_cast<char*>(PROC_VA_PEB + 0x1000ULL);
+                    auto* cmdW = reinterpret_cast<uint16_t*>(PROC_VA_PEB + 0x1400ULL);
+                    size_t ci = 0;
+                    while (effectiveCmd[ci] && ci < 250) {
+                        cmdA[ci] = effectiveCmd[ci];
+                        cmdW[ci] = static_cast<uint16_t>(static_cast<unsigned char>(effectiveCmd[ci]));
+                        ++ci;
+                    }
+                    cmdA[ci] = '\0';
+                    cmdW[ci] = 0;
+                }
+
+                // 5b. Enforce Per-Section Hardware W^X PTEs on EXE, all loaded DLLs, Stack (NX), & TEB/PEB (NX)!
+                applyPeSectionWxProtection(procCr3, exeMod);
+                for (size_t d = 0; d < slot.peLoader.getLoadedModuleCount(); ++d) {
+                    const auto* mod = slot.peLoader.getModule(d);
+                    if (mod && mod->inUse) {
+                        applyPeSectionWxProtection(procCr3, *mod);
+                    }
+                }
+                const uint64_t rwNxUser = mm_baremetal::PTE_PRESENT | mm_baremetal::PTE_WRITABLE |
+                                          mm_baremetal::PTE_USER | mm_baremetal::PTE_NO_EXECUTE;
+                mm_baremetal::BareMetalPaging::protectPageRange(procCr3, PROC_VA_STACK_BASE, PROC_STACK_SIZE, rwNxUser);
+                mm_baremetal::BareMetalPaging::protectPageRange(procCr3, PROC_VA_TEB_BASE,   PROC_TEB_SIZE,   rwNxUser);
             }
         }
 
+        // Restore caller CR3 immediately (CLAC already executed by uac destructor!)
+        writeCr3(savedCr3);
+
         if (!mapped || !importsOk || !allDllsOk || exeMod.entryPointVa == 0) {
-            writeCr3(savedCr3);
             mm_baremetal::BareMetalPaging::destroyProcessPml4(procCr3);
             slot = Cr3ProcessSlot{};
             return -1;
         }
-
-        // 5. Populate canonical Windows x64 TEB (+0x30 Self, +0x40 PID, +0x48 TID, +0x60 PEB)
-        //    and ProcessParameters CommandLine at PEB+0x1000 (ASCII) & PEB+0x1400 (UTF-16LE)
-        uint32_t pid = m_nextPid++;
-        uint32_t tid = pid + 100;
-        std::memset(reinterpret_cast<void*>(PROC_VA_TEB_BASE), 0, PROC_TEB_SIZE);
-        *reinterpret_cast<uint64_t*>(PROC_VA_TEB + 0x30) = PROC_VA_TEB;
-        *reinterpret_cast<uint32_t*>(PROC_VA_TEB + 0x40) = pid;
-        *reinterpret_cast<uint32_t*>(PROC_VA_TEB + 0x48) = tid;
-        *reinterpret_cast<uint64_t*>(PROC_VA_TEB + 0x60) = PROC_VA_PEB;
-
-        const char* effectiveCmd = (cmdLineAscii && cmdLineAscii[0]) ? cmdLineAscii : ntfsExePath;
-        if (effectiveCmd) {
-            auto* cmdA = reinterpret_cast<char*>(PROC_VA_PEB + 0x1000ULL);
-            auto* cmdW = reinterpret_cast<uint16_t*>(PROC_VA_PEB + 0x1400ULL);
-            size_t ci = 0;
-            while (effectiveCmd[ci] && ci < 250) {
-                cmdA[ci] = effectiveCmd[ci];
-                cmdW[ci] = static_cast<uint16_t>(static_cast<unsigned char>(effectiveCmd[ci]));
-                ++ci;
-            }
-            cmdA[ci] = '\0';
-            cmdW[ci] = 0;
-        }
-
-        // 5b. Enforce Per-Section Hardware W^X PTEs on EXE, all loaded DLLs, Stack (NX), & TEB/PEB (NX)!
-        applyPeSectionWxProtection(procCr3, exeMod);
-        for (size_t d = 0; d < slot.peLoader.getLoadedModuleCount(); ++d) {
-            const auto* mod = slot.peLoader.getModule(d);
-            if (mod && mod->inUse) {
-                applyPeSectionWxProtection(procCr3, *mod);
-            }
-        }
-        const uint64_t rwNxUser = mm_baremetal::PTE_PRESENT | mm_baremetal::PTE_WRITABLE |
-                                  mm_baremetal::PTE_USER | mm_baremetal::PTE_NO_EXECUTE;
-        mm_baremetal::BareMetalPaging::protectPageRange(procCr3, PROC_VA_STACK_BASE, PROC_STACK_SIZE, rwNxUser);
-        mm_baremetal::BareMetalPaging::protectPageRange(procCr3, PROC_VA_TEB_BASE,   PROC_TEB_SIZE,   rwNxUser);
-
-        // Restore caller CR3 immediately
-        writeCr3(savedCr3);
 
         // 6. Initialize Cr3ProcessSlot, private VAD Table (PFN-backed heap at 0x80'00400000), & TrapFrame64
         slot.inUse = true;
@@ -515,8 +525,10 @@ public:
         if (!loadIfMissing) {
             return cur->peLoader.findModule(dllName);
         }
+        micant::km::smap::SmapUserAccessGuard uac;
         const auto* mod = cur->peLoader.loadSystemDllFromNtfs(ntfs, dllName);
         if (mod) {
+            applyPeSectionWxProtection(cur->cr3Phys, *mod);
             cur->dllCount = static_cast<uint32_t>(cur->peLoader.getLoadedModuleCount());
         }
         return mod;

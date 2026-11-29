@@ -125,9 +125,11 @@ extern "C" void WinMainEntry() noexcept {
     emitDec(snap.moduleCount);
     emit(" | IRPs=");
     emitDec(snap.totalDriverIrps);
-    emit(" | CR4.SMEP=");
+    emit(" | SMEP=");
     emitDec(popcount32(snap.smepCoresMask));
-    emit(" Cores | LAPIC=");
+    emit(" | SMAP=");
+    emitDec(popcount32(snap.smapCoresMask));
+    emit(" | LAPIC=");
     emitDec(snap.lapicBusKhz / 1000u);
     emit("MHz | W^X=");
     emitDec(snap.wxProtectedPages);

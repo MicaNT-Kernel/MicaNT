@@ -1,202 +1,252 @@
 /**
  * @file sc_app.cpp
- * @brief Sovereign Ring 3 Service Control Manager Utility for MicaNT System32.
+ * @brief Sovereign Dynamic Ring-3 Service Control & Live Kernel Driver I/O Tool
+ *        (C:\Windows\System32\sc.exe).
  *
- * Clean-Room ISO C++23. Freestanding. Zero CRT dependencies.
- * Executed in User-Mode Ring 3 (CPL=3).
+ * ZERO direct `syscall` instructions! Imports ONLY KERNEL32.dll
+ * (LoadDriverMica, DeviceIoControlMica, QuerySystemModulesMica -> NTDLL.dll -> Ring 0).
  *
- * Implements authentic Windows Service Controller (sc.exe) behavior:
- * - Commands: query, queryex, qc, start, stop, pause, continue, delete
- * - Exact Win32 exit codes (0 = Success, 1 = Invalid Parameter, 1060 = Service does not exist)
+ * Usage:
+ *   sc.exe load <\Windows\System32\drivers\foo.sys>
+ *   sc.exe ioctl \Device\MicaDiag
+ *   sc.exe ioctl \Device\MicaCrypto <message>
+ *   sc.exe query
  */
 
-#include "cli_common.hpp"
+#include <cstdint>
+#include <cstddef>
+#include "micant/shared/abi/ddk.hpp"
+
+extern "C" {
+
+void* memset(void* dst, int c, size_t n) noexcept {
+    auto* d = static_cast<unsigned char*>(dst);
+    while (n--) *d++ = static_cast<unsigned char>(c);
+    return dst;
+}
+
+__declspec(dllimport) void*       GetStdHandle(uint32_t nStdHandle) noexcept;
+__declspec(dllimport) int32_t     WriteFile(void* hFile, const void* buf, uint32_t len, uint32_t* written, void* ov) noexcept;
+__declspec(dllimport) const char* GetCommandLineA() noexcept;
+__declspec(dllimport) int32_t     LoadDriverMica(const char* ntfsPath, const char* shortName) noexcept;
+__declspec(dllimport) int32_t     DeviceIoControlMica(void* reqStruct) noexcept;
+__declspec(dllimport) int32_t     QuerySystemModulesMica(void* outBuf, uint32_t bufLen) noexcept;
+__declspec(dllimport) void        ExitProcess(uint32_t uExitCode) noexcept;
+
+} // extern "C"
 
 namespace {
 
-using namespace micant_cli;
+void*  g_hOut = nullptr;
+char   g_line[256]{};
+size_t g_pos = 0;
 
-struct ServiceInfo {
-    const char* serviceName;
-    const char* displayName;
-    uint32_t type;            // 1 = KERNEL_DRIVER, 0x20 = WIN32_SHARE_PROCESS, 0x10 = WIN32_OWN_PROCESS
-    uint32_t state;           // 1 = STOPPED, 4 = RUNNING, 7 = PAUSED
-    const char* stateText;
-    const char* binPath;
-};
-
-constexpr ServiceInfo SERVICES[] = {
-    {"RpcSs",       "Remote Procedure Call (RPC)",                 0x20, 4, "4  RUNNING", "C:\\MicaNT\\System32\\svchost.exe -k rpcss"},
-    {"EventLog",    "Windows Event Log",                           0x20, 4, "4  RUNNING", "C:\\MicaNT\\System32\\svchost.exe -k LocalServiceNetworkRestricted"},
-    {"Dhcp",        "DHCP Client",                                 0x20, 4, "4  RUNNING", "C:\\MicaNT\\System32\\svchost.exe -k LocalServiceNetworkRestricted"},
-    {"Dnscache",    "DNS Client",                                  0x20, 4, "4  RUNNING", "C:\\MicaNT\\System32\\svchost.exe -k NetworkService"},
-    {"LanmanServer","Server",                                      0x20, 4, "4  RUNNING", "C:\\MicaNT\\System32\\svchost.exe -k netsvcs"},
-    {"LanmanWorkstation", "Workstation",                           0x20, 4, "4  RUNNING", "C:\\MicaNT\\System32\\svchost.exe -k NetworkService"},
-    {"TermService", "Remote Desktop Services",                     0x20, 4, "4  RUNNING", "C:\\MicaNT\\System32\\svchost.exe -k termsvcs"},
-    {"Netman",      "Network Connections",                         0x20, 4, "4  RUNNING", "C:\\MicaNT\\System32\\svchost.exe -k LocalSystemNetworkRestricted"},
-    {"PlugPlay",    "Plug and Play",                               0x20, 4, "4  RUNNING", "C:\\MicaNT\\System32\\svchost.exe -k DcomLaunch"},
-    {"Schedule",    "Task Scheduler",                              0x20, 4, "4  RUNNING", "C:\\MicaNT\\System32\\svchost.exe -k netsvcs"},
-    {"Spooler",     "Print Spooler",                               0x10, 1, "1  STOPPED", "C:\\MicaNT\\System32\\spoolsv.exe"},
-    {"ahci",        "AHCI SATA Controller Driver",                 0x01, 4, "4  RUNNING", "C:\\MicaNT\\System32\\drivers\\ahci.sys"},
-    {"i210",        "Intel I210 Gigabit Ethernet Driver",          0x01, 4, "4  RUNNING", "C:\\MicaNT\\System32\\drivers\\i210.sys"},
-};
-
-constexpr size_t SERVICE_COUNT = sizeof(SERVICES) / sizeof(SERVICES[0]);
-
-void ShowHelp() noexcept {
-    PrintLine("DESCRIPTION:");
-    PrintLine("        SC is a command line program used for communicating with the");
-    PrintLine("        Service Control Manager and services.");
-    PrintLine("USAGE:");
-    PrintLine("        sc <server> [command] [service name] <option1> <option2>...");
-    PrintLine("");
-    PrintLine("        The option <server> has the form \"\\\\ServerName\"");
-    PrintLine("        Further help on commands can be obtained by typing: \"sc [command]\"");
-    PrintLine("        Commands:");
-    PrintLine("          query           : Queries the status for a service, or");
-    PrintLine("                            enumerates the status for types of services.");
-    PrintLine("          queryex         : Queries the extended status for a service, or");
-    PrintLine("                            enumerates the status for types of services.");
-    PrintLine("          start           : Starts a service.");
-    PrintLine("          pause           : Sends a PAUSE control request to a service.");
-    PrintLine("          interrogate     : Sends an INTERROGATE control request to a service.");
-    PrintLine("          continue        : Sends a CONTINUE control request to a service.");
-    PrintLine("          stop            : Sends a STOP request to a service.");
-    PrintLine("          config          : Changes the configuration of a service (persistent).");
-    PrintLine("          description     : Changes the description of a service.");
-    PrintLine("          failure         : Changes the actions taken by a service upon failure.");
-    PrintLine("          qc              : Queries the configuration information for a service.");
-    PrintLine("          qdescription    : Queries the description for a service.");
-    PrintLine("          delete          : Deletes a service (from the registry).");
-    PrintLine("          create          : Creates a service (adds it to the registry).");
+void flushLine() noexcept {
+    if (g_pos == 0) return;
+    uint32_t w = 0;
+    WriteFile(g_hOut, g_line, static_cast<uint32_t>(g_pos), &w, nullptr);
+    g_pos = 0;
 }
 
-void PrintServiceBlock(const ServiceInfo& svc) noexcept {
-    PrintLine("");
-    Print("SERVICE_NAME: "); PrintLine(svc.serviceName);
-    Print("DISPLAY_NAME: "); PrintLine(svc.displayName);
-    if (svc.type == 1) {
-        PrintLine("        TYPE               : 1  KERNEL_DRIVER");
-    } else if (svc.type == 0x10) {
-        PrintLine("        TYPE               : 10  WIN32_OWN_PROCESS");
-    } else {
-        PrintLine("        TYPE               : 20  WIN32_SHARE_PROCESS");
+void emit(const char* s) noexcept {
+    if (!s) return;
+    while (*s) {
+        if (g_pos + 1 >= sizeof(g_line)) flushLine();
+        g_line[g_pos++] = *s;
+        if (*s == '\n') flushLine();
+        ++s;
     }
-    Print("        STATE              : "); PrintLine(svc.stateText);
-    PrintLine("                                (STOPPABLE, NOT_PAUSABLE, ACCEPTS_SHUTDOWN)");
-    PrintLine("        WIN32_EXIT_CODE    : 0  (0x0)");
-    PrintLine("        SERVICE_EXIT_CODE  : 0  (0x0)");
-    PrintLine("        CHECKPOINT         : 0x0");
-    PrintLine("        WAIT_HINT          : 0x0");
 }
 
-void PrintQcBlock(const ServiceInfo& svc) noexcept {
-    PrintLine("[SC] QueryServiceConfig SUCCESS");
-    PrintLine("");
-    Print("SERVICE_NAME: "); PrintLine(svc.serviceName);
-    if (svc.type == 1) {
-        PrintLine("        TYPE               : 1  KERNEL_DRIVER");
-    } else if (svc.type == 0x10) {
-        PrintLine("        TYPE               : 10  WIN32_OWN_PROCESS");
-    } else {
-        PrintLine("        TYPE               : 20  WIN32_SHARE_PROCESS");
+void emitDec(uint64_t val) noexcept {
+    char buf[24]{};
+    int p = 0;
+    if (val == 0) { buf[p++] = '0'; }
+    else {
+        char rev[24]{};
+        int r = 0;
+        while (val > 0 && r < 22) { rev[r++] = static_cast<char>('0' + (val % 10)); val /= 10; }
+        while (r > 0) buf[p++] = rev[--r];
     }
-    PrintLine("        START_TYPE         : 2   AUTO_START");
-    PrintLine("        ERROR_CONTROL      : 1   NORMAL");
-    Print("        BINARY_PATH_NAME   : "); PrintLine(svc.binPath);
-    PrintLine("        LOAD_ORDER_GROUP   :");
-    PrintLine("        TAG                : 0");
-    Print("        DISPLAY_NAME       : "); PrintLine(svc.displayName);
-    PrintLine("        DEPENDENCIES       :");
-    PrintLine("        SERVICE_START_NAME : LocalSystem");
+    buf[p] = '\0';
+    emit(buf);
 }
 
-const ServiceInfo* FindService(const char* name) noexcept {
-    if (!name || !*name) return nullptr;
-    for (size_t i = 0; i < SERVICE_COUNT; ++i) {
-        if (StrCaseEqual(SERVICES[i].serviceName, name) || StrCaseEqual(SERVICES[i].displayName, name)) {
-            return &SERVICES[i];
-        }
+void emitHex64(uint64_t v) noexcept {
+    static const char* hex = "0123456789ABCDEF";
+    char buf[19];
+    buf[0] = '0'; buf[1] = 'x';
+    for (int i = 0; i < 16; ++i) buf[2 + i] = hex[(v >> (60 - i * 4)) & 0xFu];
+    buf[18] = '\0';
+    emit(buf);
+}
+
+void emitHex32(uint32_t v) noexcept {
+    static const char* hex = "0123456789ABCDEF";
+    char buf[11];
+    buf[0] = '0'; buf[1] = 'x';
+    for (int i = 0; i < 8; ++i) buf[2 + i] = hex[(v >> (28 - i * 4)) & 0xFu];
+    buf[10] = '\0';
+    emit(buf);
+}
+
+char toLowerAscii(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+bool eqIgnoreCase(const char* a, const char* b) noexcept {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (toLowerAscii(*a++) != toLowerAscii(*b++)) return false;
     }
-    return nullptr;
+    return *a == '\0' && *b == '\0';
+}
+
+size_t strLen(const char* s) noexcept {
+    size_t n = 0;
+    while (s && s[n]) ++n;
+    return n;
+}
+
+const char* skipSpaces(const char* p) noexcept {
+    while (p && (*p == ' ' || *p == '\t')) ++p;
+    return p;
+}
+
+const char* nextToken(const char* p, char* out, size_t cap) noexcept {
+    p = skipSpaces(p);
+    size_t i = 0;
+    while (p && *p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+        if (i + 1 < cap) out[i++] = *p;
+        ++p;
+    }
+    out[i] = '\0';
+    return p;
+}
+
+void copyStr(char* dst, const char* src, size_t cap) noexcept {
+    size_t i = 0;
+    if (src) {
+        while (src[i] && i + 1 < cap) { dst[i] = src[i]; ++i; }
+    }
+    dst[i] = '\0';
+}
+
+uint32_t popcount32(uint32_t m) noexcept {
+    uint32_t c = 0;
+    while (m) { c += (m & 1u); m >>= 1; }
+    return c;
 }
 
 } // namespace
 
-extern "C" void _start(const char* rawCmdLine = nullptr) {
-    VerifyRing3Cpl();
+extern "C" void WinMainEntry() noexcept {
+    g_hOut = GetStdHandle(0xFFFFFFF5u);
 
-    CommandLineParser parser(rawCmdLine, "sc.exe");
-
-    if (parser.HasSwitch("?") || parser.argc() <= 1) {
-        ShowHelp();
-        ExitProcess(0);
+    const char* cmd = GetCommandLineA();
+    char tok0[64]{}, subcmd[32]{}, arg1[128]{}, arg2[128]{};
+    const char* p = nextToken(cmd, tok0, sizeof(tok0));
+    p = nextToken(p, subcmd, sizeof(subcmd));
+    p = nextToken(p, arg1, sizeof(arg1));
+    p = skipSpaces(p);
+    copyStr(arg2, p, sizeof(arg2));
+    // Trim trailing CR/LF/spaces on arg2
+    size_t a2len = strLen(arg2);
+    while (a2len > 0 && (arg2[a2len - 1] == '\r' || arg2[a2len - 1] == '\n' || arg2[a2len - 1] == ' ')) {
+        arg2[--a2len] = '\0';
     }
 
-    const char* cmd = parser.argv()[1];
-    const char* targetSvc = (parser.argc() > 2) ? parser.argv()[2] : nullptr;
-
-    if (StrCaseEqual(cmd, "query") || StrCaseEqual(cmd, "queryex")) {
-        if (targetSvc && *targetSvc) {
-            const auto* s = FindService(targetSvc);
-            if (s) {
-                PrintServiceBlock(*s);
-            } else {
-                Print("[SC] EnumQueryServicesStatus:OpenService FAILED 1060:\r\n\r\nThe specified service does not exist as an installed service.\r\n");
-                ExitProcess(1060);
-            }
-        } else {
-            for (size_t i = 0; i < SERVICE_COUNT; ++i) {
-                PrintServiceBlock(SERVICES[i]);
-            }
+    if (eqIgnoreCase(subcmd, "load") && arg1[0] != '\0') {
+        const char* base = arg1;
+        for (const char* q = arg1; *q; ++q) {
+            if (*q == '\\' || *q == '/') base = q + 1;
         }
-    } else if (StrCaseEqual(cmd, "qc")) {
-        if (!targetSvc || !*targetSvc) {
-            PrintLine("DESCRIPTION:");
-            PrintLine("        Queries the configuration information for a service.");
-            PrintLine("USAGE:");
-            PrintLine("        sc <server> qc [service name] <bufferSize>");
-            ExitProcess(1);
+        int32_t ok = LoadDriverMica(arg1, base);
+        if (ok) {
+            emit("[sc] NtLoadDriver(0x7A) OK -> Loaded '");
+            emit(base);
+            emit("' into Ring-0 High-Half PML4[501]!\r\n");
+            flushLine();
+            ExitProcess(0);
         }
-        const auto* s = FindService(targetSvc);
-        if (s) {
-            PrintQcBlock(*s);
-        } else {
-            Print("[SC] OpenService FAILED 1060:\r\n\r\nThe specified service does not exist as an installed service.\r\n");
-            ExitProcess(1060);
-        }
-    } else if (StrCaseEqual(cmd, "start")) {
-        if (!targetSvc || !*targetSvc) {
-            PrintLine("USAGE: sc start [service name]");
-            ExitProcess(1);
-        }
-        const auto* s = FindService(targetSvc);
-        if (s) {
-            PrintServiceBlock(*s);
-        } else {
-            Print("[SC] StartService FAILED 1060:\r\n\r\nThe specified service does not exist as an installed service.\r\n");
-            ExitProcess(1060);
-        }
-    } else if (StrCaseEqual(cmd, "stop")) {
-        if (!targetSvc || !*targetSvc) {
-            PrintLine("USAGE: sc stop [service name]");
-            ExitProcess(1);
-        }
-        const auto* s = FindService(targetSvc);
-        if (s) {
-            ServiceInfo stopped = *s;
-            stopped.state = 1;
-            stopped.stateText = "1  STOPPED";
-            PrintServiceBlock(stopped);
-        } else {
-            Print("[SC] ControlService FAILED 1060:\r\n\r\nThe specified service does not exist as an installed service.\r\n");
-            ExitProcess(1060);
-        }
-    } else {
-        PrintLine("ERROR: Unrecognized SC command.");
-        ShowHelp();
+        emit("[sc] ERROR: NtLoadDriver(0x7A) failed for '");
+        emit(arg1);
+        emit("'.\r\n");
+        flushLine();
         ExitProcess(1);
     }
 
-    ExitProcess(0);
+    if (eqIgnoreCase(subcmd, "ioctl") && arg1[0] != '\0') {
+        if (eqIgnoreCase(arg1, "\\Device\\MicaDiag")) {
+            micant::abi::MicaDiagPingReply rep{};
+            micant::abi::MicaDeviceIoControlReq req{};
+            copyStr(req.deviceName, "\\Device\\MicaDiag", sizeof(req.deviceName));
+            req.ioControlCode = micant::abi::MICA_IOCTL_DIAG_PING;
+            req.outputLength  = sizeof(rep);
+            req.outputPtr     = reinterpret_cast<uint64_t>(&rep);
+            if (!DeviceIoControlMica(&req)) {
+                emit("[sc] ERROR: NtDeviceIoControlFile(\\Device\\MicaDiag) failed.\r\n");
+                flushLine();
+                ExitProcess(1);
+            }
+            emit("[sc] IOCTL \\Device\\MicaDiag OK: Magic=");
+            emitHex32(rep.magic);
+            emit(" | Phys=");
+            emitHex64(rep.driverPhysAddr);
+            emit(" | PoolOK=");
+            emitDec(rep.poolOk);
+            emit(" | Ret=");
+            emitDec(req.outBytesReturned);
+            emit("B\r\n");
+            flushLine();
+            ExitProcess(0);
+        }
+
+        if (eqIgnoreCase(arg1, "\\Device\\MicaCrypto")) {
+            const char* msg = (arg2[0] != '\0') ? arg2 : "MicaNT-M20-SMAP";
+            micant::abi::MicaCryptoHashReply rep{};
+            micant::abi::MicaDeviceIoControlReq req{};
+            copyStr(req.deviceName, "\\Device\\MicaCrypto", sizeof(req.deviceName));
+            req.ioControlCode = micant::abi::MICA_IOCTL_CRYPTO_HASH;
+            req.inputLength   = static_cast<uint32_t>(strLen(msg));
+            req.inputPtr      = reinterpret_cast<uint64_t>(msg);
+            req.outputLength  = sizeof(rep);
+            req.outputPtr     = reinterpret_cast<uint64_t>(&rep);
+            if (!DeviceIoControlMica(&req)) {
+                emit("[sc] ERROR: NtDeviceIoControlFile(\\Device\\MicaCrypto) failed.\r\n");
+                flushLine();
+                ExitProcess(1);
+            }
+            emit("[sc] IOCTL \\Device\\MicaCrypto OK: CRC32=");
+            emitHex32(rep.crc32);
+            emit(" | FNV64=");
+            emitHex64(rep.fnv64);
+            emit(" | Len=");
+            emitDec(rep.inputLen);
+            emit("B\r\n");
+            flushLine();
+            ExitProcess(0);
+        }
+    }
+
+    micant::abi::MicaSystemModuleSnapshot snap{};
+    if (QuerySystemModulesMica(&snap, sizeof(snap))) {
+        emit("[sc] Services Online: ");
+        emitDec(snap.moduleCount);
+        emit(" .sys Drivers | IRPs=");
+        emitDec(snap.totalDriverIrps);
+        emit(" | CR4.SMEP=");
+        emitDec(popcount32(snap.smepCoresMask));
+        emit(" | CR4.SMAP=");
+        emitDec(popcount32(snap.smapCoresMask));
+        emit(" | SMAPCopies=");
+        emitDec(snap.smapUserCopies);
+        emit("\r\n");
+        flushLine();
+        ExitProcess(0);
+    }
+
+    emit("Usage: sc.exe <load <path> | ioctl <\\Device\\...> [msg] | query>\r\n");
+    flushLine();
+    ExitProcess(1);
 }

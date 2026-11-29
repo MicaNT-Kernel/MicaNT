@@ -260,6 +260,16 @@ public:
         for (size_t i = 0; i < MAX_SYS_DEVICES; ++i) m_devices[i] = micant::abi::MicaDeviceObject{};
     }
 
+    const LoadedSysDriver* findDriverByName(const char* name) const noexcept {
+        if (!name) return nullptr;
+        for (size_t i = 0; i < m_driverCount; ++i) {
+            if (m_drivers[i].inUse && equalIgnoreCase(m_drivers[i].name, name)) {
+                return &m_drivers[i];
+            }
+        }
+        return nullptr;
+    }
+
     /**
      * @brief Load a real PE32+ .sys kernel driver off live NTFS 3.1 into canonical
      *        high-half Ring-0 memory (PML4[501]), apply .reloc, bind ntoskrnl.exe IAT,
@@ -271,6 +281,9 @@ public:
         const char* shortName
     ) noexcept {
         if (!ntfs.isMounted() || !ntfsPath || m_driverCount >= MAX_SYS_DRIVERS) return nullptr;
+        if (shortName) {
+            if (const auto* existing = findDriverByName(shortName)) return existing;
+        }
 
         size_t rawSize = 0;
         if (!ntfs.readFile(ntfsPath, s_sysRawBuf, sizeof(s_sysRawBuf), rawSize) ||
@@ -441,15 +454,19 @@ public:
     void fillSystemModuleSnapshot(
         micant::abi::MicaSystemModuleSnapshot& snap,
         uint32_t smepCoresMask,
+        uint32_t smapCoresMask,
         uint32_t lapicBusKhz,
-        uint32_t wxProtectedPages
+        uint32_t wxProtectedPages,
+        uint32_t smapUserCopies
     ) const noexcept {
         std::memset(&snap, 0, sizeof(snap));
         snap.moduleCount      = static_cast<uint32_t>(m_driverCount);
         snap.smepCoresMask    = smepCoresMask;
+        snap.smapCoresMask    = smapCoresMask;
         snap.lapicBusKhz      = lapicBusKhz;
         snap.wxProtectedPages = wxProtectedPages;
         snap.totalDriverIrps  = m_totalIrps;
+        snap.smapUserCopies   = smapUserCopies;
         for (size_t i = 0; i < m_driverCount && i < 16; ++i) {
             const auto& d = m_drivers[i];
             auto& e = snap.modules[i];

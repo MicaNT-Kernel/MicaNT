@@ -28,6 +28,7 @@
 #include <cstring>
 #include "micant/km/hal/cpu.hpp"
 #include "micant/km/hal/idt.hpp"
+#include "micant/km/hal/smap_uaccess.hpp"
 #include "micant/km/executive/mm_baremetal.hpp"
 
 namespace micant::km::smp_baremetal {
@@ -219,6 +220,7 @@ private:
     uint64_t        m_kernelCr3Phys{0};
     uint64_t        m_apSyscallEntryRip{0};
     volatile uint32_t m_smepCoresMask{0};
+    volatile uint32_t m_smapCoresMask{0};
     bool            m_isX2Apic{false};
     bool            m_madtParsed{false};
     bool            m_trampolineInstalled{false};
@@ -390,7 +392,7 @@ private:
                         (static_cast<uint64_t>(micant::cpu::KGDT64_R0_CODE) << 32);
         micant::cpu::cpuWrmsr(micant::cpu::MSR_STAR, star);
         micant::cpu::cpuWrmsr(micant::cpu::MSR_LSTAR, m_apSyscallEntryRip ? m_apSyscallEntryRip : reinterpret_cast<uint64_t>(&KiApSystemCall64Entry));
-        micant::cpu::cpuWrmsr(micant::cpu::MSR_SFMASK, micant::cpu::SFMASK_DEFAULT);
+        micant::cpu::cpuWrmsr(micant::cpu::MSR_SFMASK, micant::cpu::SFMASK_DEFAULT | 0x40000ULL); // Clear RFLAGS.AC on SYSCALL for SMAP!
         __atomic_store_n(&kpcr.r3Armed, static_cast<uint8_t>(1), __ATOMIC_RELEASE);
     }
 
@@ -711,8 +713,12 @@ public:
 #endif
         bsp.verifiedGsApic = gsApic;
         __atomic_store_n(&m_smepCoresMask, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&m_smapCoresMask, 0u, __ATOMIC_RELAXED);
         if (micant::cpu::enableSmepIfSupported()) {
             __atomic_fetch_or(&m_smepCoresMask, 1u, __ATOMIC_ACQ_REL);
+        }
+        if (micant::km::smap::enableSmapIfSupported()) {
+            __atomic_fetch_or(&m_smapCoresMask, 1u, __ATOMIC_ACQ_REL);
         }
         __atomic_store_n(&bsp.onlineFlag, 1u, __ATOMIC_RELEASE);
 
@@ -1083,10 +1089,13 @@ public:
         kpcr.hardwareApicId = hwApic;
         kpcr.bootTsc = readTsc();
 
-        // 3. Arm private per-AP GDT64 (Ring 0 + Ring 3), TSS64, SYSCALL MSRs, CR4.SMEP, and bind IA32_GS_BASE
+        // 3. Arm private per-AP GDT64 (Ring 0 + Ring 3), TSS64, SYSCALL MSRs, CR4.SMEP/SMAP, and bind IA32_GS_BASE
         armApForRing3(kpcr);
         if (micant::cpu::enableSmepIfSupported() && logicalCoreIdx < 32) {
             __atomic_fetch_or(&m_smepCoresMask, (1u << static_cast<uint32_t>(logicalCoreIdx)), __ATOMIC_ACQ_REL);
+        }
+        if (micant::km::smap::enableSmapIfSupported() && logicalCoreIdx < 32) {
+            __atomic_fetch_or(&m_smapCoresMask, (1u << static_cast<uint32_t>(logicalCoreIdx)), __ATOMIC_ACQ_REL);
         }
         uint32_t gsReadBack = 0;
 #if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
@@ -1133,6 +1142,7 @@ public:
      * @brief Invoked by KiApIpiStub when Vector 0x3E hardware IPI arrives on an AP core.
      */
     void onApIpiInterrupt() noexcept {
+        micant::km::smap::clacIfSmap();
         uint64_t kpcrPtr = 0;
 #if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
         __asm__ __volatile__("movq %%gs:0x00, %0" : "=r"(kpcrPtr));
@@ -1158,6 +1168,7 @@ public:
     [[nodiscard]] uint32_t getTotalApR3ThreadsDispatched() const noexcept { return m_totalApR3ThreadsDispatched; }
     [[nodiscard]] uint32_t getTotalApR3ThreadsCompleted() const noexcept { return m_totalApR3ThreadsCompleted; }
     [[nodiscard]] uint32_t getSmepCoresMask() const noexcept { return __atomic_load_n(&m_smepCoresMask, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getSmapCoresMask() const noexcept { return __atomic_load_n(&m_smapCoresMask, __ATOMIC_ACQUIRE); }
     [[nodiscard]] const KpcrBareMetal64* getKpcr(uint32_t idx) const noexcept {
         return (idx < m_madtCoreCount) ? &m_kpcrs[idx] : nullptr;
     }

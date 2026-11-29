@@ -42,6 +42,7 @@
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 #include "micant/shared/abi/proc.hpp"
 #include "micant/shared/abi/ddk.hpp"
+#include "micant/km/hal/smap_uaccess.hpp"
 #include "micant/km/executive/sys_loader_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/executive/process_cr3_baremetal.hpp"
@@ -670,7 +671,10 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
     s_ring3Telemetry.lastSyscallArg2 = arg2;
 
     auto& pm = micant::um::UserProcessManager64::get();
-    pm.dispatchSyscall(ssn, arg1, arg2, arg3, 0, s_ring3Telemetry.verifiedCpl, s_ring3Telemetry.verifiedUserCs);
+    {
+        micant::km::smap::SmapUserAccessGuard pmUac;
+        pm.dispatchSyscall(ssn, arg1, arg2, arg3, 0, s_ring3Telemetry.verifiedCpl, s_ring3Telemetry.verifiedUserCs);
+    }
 
     UartSerial::print("[KiSystemCall64] Fast Syscall #");
     UartSerial::printDec(static_cast<uint32_t>(s_ring3Telemetry.syscallDispatchCount));
@@ -679,6 +683,95 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
     UartSerial::print(" | Arg1=0x");
     UartSerial::printHex64(arg1);
     UartSerial::print("\r\n");
+
+    // --- Strict Narrow-STAC/CLAC Hardened Syscalls (CR4.SMAP LOCKED during all Ring-0 driver execution!) ---
+    if (ssn == 0x7A) { // NtLoadDriver: Runtime PE32+ .sys Load off live NVMe/AHCI NTFS into PML4[501]
+        char kPath[128]{}, kShort[48]{};
+        if (!micant::km::smap::copyUserAsciiString(kPath, sizeof(kPath), arg1)) {
+            return 0xC0000005ULL;
+        }
+        if (arg2 != 0) {
+            micant::km::smap::copyUserAsciiString(kShort, sizeof(kShort), arg2);
+        }
+        const char* nameArg = (kShort[0] != '\0') ? kShort : kPath;
+        auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
+        auto& sysLdr = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+        // RFLAGS.AC == 0 (SMAP LOCKED) throughout .sys load, IAT bind, W^X lock, & DriverEntry()!
+        const auto* drv = sysLdr.loadDriverFromNtfs(ntfs, kPath, nameArg);
+        if (!drv || drv->initStatus != 0) {
+            return 0xC0000001ULL;
+        }
+        UartSerial::print("  -> NtLoadDriver (0x7A): Loaded '");
+        UartSerial::print(drv->name);
+        UartSerial::print("' @ 0x");
+        UartSerial::printHex64(drv->baseVa);
+        UartSerial::print(" (IAT=");
+        UartSerial::printDec(drv->importsBound);
+        UartSerial::print(" | W^X Ring0 | SMAP Locked) -> STATUS_SUCCESS\r\n");
+        LogKernel("[SysLdr] NtLoadDriver (0x7A): Runtime .sys Driver Loaded into PML4[501]!");
+        return 0;
+    }
+    if (ssn == 0x7B) { // NtDeviceIoControlFile: Live Ring-3 -> Ring-0 IRP Dispatch into Loaded .sys Drivers!
+        micant::abi::MicaDeviceIoControlReq kReq{};
+        if (!micant::km::smap::copyFromUser(&kReq, arg1, sizeof(kReq))) {
+            return 0xC0000005ULL;
+        }
+        kReq.deviceName[sizeof(kReq.deviceName) - 1] = '\0';
+        alignas(16) uint8_t ioBuf[512]{};
+        uint32_t inLen  = (kReq.inputLength <= sizeof(ioBuf)) ? kReq.inputLength : static_cast<uint32_t>(sizeof(ioBuf));
+        uint32_t outLen = (kReq.outputLength <= sizeof(ioBuf)) ? kReq.outputLength : static_cast<uint32_t>(sizeof(ioBuf));
+        if (inLen > 0 && kReq.inputPtr != 0) {
+            if (!micant::km::smap::copyFromUser(ioBuf, kReq.inputPtr, inLen)) {
+                return 0xC0000005ULL;
+            }
+        }
+        // RFLAGS.AC == 0 (SMAP LOCKED) while invoking the high-half .sys kernel driver IRP handler!
+        uint64_t outInfo = 0;
+        int32_t st = micant::km::sys_loader::BareMetalSysDriverLoader::get().dispatchIrpToDevice(
+            kReq.deviceName, micant::abi::MICA_IRP_MJ_DEVICE_CONTROL,
+            ioBuf, inLen, outLen, kReq.ioControlCode, outInfo
+        );
+        if (st != 0) {
+            return static_cast<uint64_t>(static_cast<uint32_t>(st));
+        }
+        uint32_t copyBack = (outInfo <= outLen) ? static_cast<uint32_t>(outInfo) : outLen;
+        if (copyBack > 0 && kReq.outputPtr != 0) {
+            if (!micant::km::smap::copyToUser(kReq.outputPtr, ioBuf, copyBack)) {
+                return 0xC0000005ULL;
+            }
+        }
+        kReq.outBytesReturned = copyBack;
+        if (!micant::km::smap::copyToUser(arg1, &kReq, sizeof(kReq))) {
+            return 0xC0000005ULL;
+        }
+        UartSerial::print("  -> NtDeviceIoControlFile (0x7B): ");
+        UartSerial::print(kReq.deviceName);
+        UartSerial::print(" IOCTL=0x");
+        UartSerial::printHex64(kReq.ioControlCode);
+        UartSerial::print(" -> Returned ");
+        UartSerial::printDec(copyBack);
+        UartSerial::print(" B (SMAP Locked IRP) -> STATUS_SUCCESS\r\n");
+        return 0;
+    }
+    if (ssn == 0x11 && arg1 == micant::abi::MICA_SYSINFO_MODULE_CLASS &&
+        arg2 != 0 && arg3 >= sizeof(micant::abi::MicaSystemModuleSnapshot)) {
+        micant::abi::MicaSystemModuleSnapshot snap{};
+        auto& sysLdr = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+        auto& smp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+        auto& idt = micant::hal::idt::InterruptEngine64::get();
+        sysLdr.fillSystemModuleSnapshot(
+            snap,
+            smp.getSmepCoresMask(),
+            smp.getSmapCoresMask(),
+            idt.getCalibratedBusHz() / 1000u,
+            micant::km::mm_baremetal::BareMetalPaging::getWxProtectedPages(),
+            micant::km::smap::getSmapCopyCount()
+        );
+        return micant::km::smap::copyToUser(arg2, &snap, sizeof(snap)) ? 0ULL : 0xC0000005ULL;
+    }
+
+    // Scoped STAC/CLAC guard for legacy user-buffer syscalls; CLAC automatically executes on return!
+    micant::km::smap::SmapUserAccessGuard legacyUac;
 
     switch (ssn) {
         case 0x52: { // NtCreateFile (Live NTFS 3.1 File Open from Ring 3 UTF-16LE Path)
@@ -1207,25 +1300,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             HalpColdResetServer();
             return 0;
         }
-        case 0x11: { // NtQuerySystemInformation (Class 5 = Processes, Class 11 = Loaded Ring-0 .sys Modules)
-            if (arg1 == micant::abi::MICA_SYSINFO_MODULE_CLASS && arg2 != 0 &&
-                arg3 >= sizeof(micant::abi::MicaSystemModuleSnapshot)) {
-                if (!micant::km::mm_baremetal::BareMetalVadTable::get().probeUserRange(arg2, sizeof(micant::abi::MicaSystemModuleSnapshot))) {
-                    return 0xC0000005ULL;
-                }
-                micant::abi::MicaSystemModuleSnapshot snap{};
-                auto& sysLdr = micant::km::sys_loader::BareMetalSysDriverLoader::get();
-                auto& smp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
-                auto& idt = micant::hal::idt::InterruptEngine64::get();
-                sysLdr.fillSystemModuleSnapshot(
-                    snap,
-                    smp.getSmepCoresMask(),
-                    idt.getCalibratedBusHz() / 1000u,
-                    micant::km::mm_baremetal::BareMetalPaging::getWxProtectedPages()
-                );
-                std::memcpy(reinterpret_cast<void*>(arg2), &snap, sizeof(snap));
-                return 0;
-            }
+        case 0x11: { // NtQuerySystemInformation (Class 5 = Live Process & SMP/DWM Telemetry Snapshot)
             if (arg1 == 5 && arg2 != 0 && arg3 >= 64) {
                 const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg2);
                 if (!vad || arg2 + arg3 > vad->endVa) return 0xC0000005ULL;
@@ -2602,6 +2677,7 @@ extern "C" __attribute__((naked)) void KiPageFaultStub() {
 }
 
 extern "C" void KiClockPreemptHandler(micant::km::ps_baremetal::TrapFrame64* frame, uint8_t* fxBuf) {
+    micant::km::smap::clacIfSmap();
     auto& intEngine = micant::hal::idt::InterruptEngine64::get();
     bool quantumExpired = intEngine.updateSystemTime();
     intEngine.sendEoi();
@@ -2758,7 +2834,11 @@ extern "C" __attribute__((used)) uint64_t KiApSyscallDispatch(
         bool inOwnerVad = (ownerProc && ownerProc->vadTable.probeUserRange(arg1, len, false));
         if (arg1 != 0 && len > 0 && (inOwnerVad || inApStack)) {
             char localCopy[256];
-            std::memcpy(localCopy, reinterpret_cast<const void*>(arg1), len);
+            {
+                micant::km::smap::SmapUserAccessGuard apUac;
+                std::memcpy(localCopy, reinterpret_cast<const void*>(arg1), len);
+            }
+            __atomic_fetch_add(&micant::km::smap::g_smapCopyCount, 1u, __ATOMIC_RELAXED);
             s_apUartLock.lock();
             UartSerial::print("[AP Core ");
             UartSerial::printDec(kpcr->hardwareApicId);
@@ -3381,7 +3461,7 @@ static bool transitionToRing3(
                     (static_cast<uint64_t>(micant::cpu::KGDT64_R0_CODE) << 32);
     wrmsr(micant::cpu::MSR_STAR, star);
     wrmsr(micant::cpu::MSR_LSTAR, reinterpret_cast<uint64_t>(&KiSystemCall64Entry));
-    wrmsr(micant::cpu::MSR_SFMASK, micant::cpu::SFMASK_DEFAULT);
+    wrmsr(micant::cpu::MSR_SFMASK, micant::cpu::SFMASK_DEFAULT | 0x40000ULL); // Clear RFLAGS.AC on SYSCALL for CR4.SMAP!
     wrmsr(micant::cpu::MSR_GS_BASE, tebVa);
 
     s_ring3Telemetry.userlandExecutionCount++;
@@ -3451,18 +3531,22 @@ static bool executeWin32PeFromNtfs(const char* ntfsExePath) noexcept {
     }
 
     auto& loader = micant::km::pe_baremetal::BareMetalPeLoader::get();
-    loader.initialize(s_userDllArena, sizeof(s_userDllArena));
-
     micant::km::pe_baremetal::LoadedPeModule exeMod{};
-    if (!loader.mapAndRelocateImage(
-            s_diskAppBuffer, exeBytes,
-            s_userImageBuffer, sizeof(s_userImageBuffer),
-            ntfsExePath, exeMod)) {
-        UartSerial::print("[LdrBareMetal] ERROR: Invalid PE32+ headers or section mapping failed.\r\n");
-        return false;
-    }
+    bool importsOk = false;
+    {
+        micant::km::smap::SmapUserAccessGuard bootPeUac;
+        loader.initialize(s_userDllArena, sizeof(s_userDllArena));
 
-    bool importsOk = loader.bindImportsFromNtfs(ntfs, exeMod);
+        if (!loader.mapAndRelocateImage(
+                s_diskAppBuffer, exeBytes,
+                s_userImageBuffer, sizeof(s_userImageBuffer),
+                ntfsExePath, exeMod)) {
+            UartSerial::print("[LdrBareMetal] ERROR: Invalid PE32+ headers or section mapping failed.\r\n");
+            return false;
+        }
+
+        importsOk = loader.bindImportsFromNtfs(ntfs, exeMod);
+    }
 
     UartSerial::print("[LdrBareMetal] Mapped EXE @ 0x");
     UartSerial::printHex64(exeMod.baseVa);
@@ -3509,18 +3593,16 @@ static bool executeWin32PeFromNtfs(const char* ntfsExePath) noexcept {
     uint64_t userStackTop = reinterpret_cast<uint64_t>(s_userStack + sizeof(s_userStack) - 64);
     userStackTop = (userStackTop & ~0xFULL) - 8; // Microsoft x64 ABI entry stack alignment (RSP % 16 == 8)
 
-    std::memset(s_userPebTebPage, 0, sizeof(s_userPebTebPage));
     uint64_t pebVa = reinterpret_cast<uint64_t>(&s_userPebTebPage[0]);
     uint64_t tebVa = reinterpret_cast<uint64_t>(&s_userPebTebPage[512]);
-    // Authentic Windows x64 TEB offsets:
-    //   +0x30: NtTib.Self (linear address of TEB)
-    //   +0x40: ClientId.UniqueProcess (PID)
-    //   +0x48: ClientId.UniqueThread  (TID)
-    //   +0x60: ProcessEnvironmentBlock (PEB)
-    *reinterpret_cast<uint64_t*>(tebVa + 0x30) = tebVa;
-    *reinterpret_cast<uint32_t*>(tebVa + 0x40) = 1337;
-    *reinterpret_cast<uint32_t*>(tebVa + 0x48) = 1338;
-    *reinterpret_cast<uint64_t*>(tebVa + 0x60) = pebVa;
+    {
+        micant::km::smap::SmapUserAccessGuard tebUac;
+        std::memset(s_userPebTebPage, 0, sizeof(s_userPebTebPage));
+        *reinterpret_cast<uint64_t*>(tebVa + 0x30) = tebVa;
+        *reinterpret_cast<uint32_t*>(tebVa + 0x40) = 1337;
+        *reinterpret_cast<uint32_t*>(tebVa + 0x48) = 1338;
+        *reinterpret_cast<uint64_t*>(tebVa + 0x60) = pebVa;
+    }
 
     enableUserPagingForRange(reinterpret_cast<uint64_t>(s_userImageBuffer), sizeof(s_userImageBuffer));
     enableUserPagingForRange(reinterpret_cast<uint64_t>(s_userDllArena), sizeof(s_userDllArena));
@@ -4956,14 +5038,20 @@ extern "C" micant::NtStatus KiSystemStartup(
     // Update live dashboard & subsystem banners from real hardware SMP discovery
     {
         uint32_t smepMask = hwSmp.getSmepCoresMask();
-        uint32_t smepCores = 0;
+        uint32_t smapMask = hwSmp.getSmapCoresMask();
+        uint32_t smepCores = 0, smapCores = 0;
         for (uint32_t m = smepMask; m; m >>= 1) smepCores += (m & 1u);
-        char smepLog[128];
+        for (uint32_t m = smapMask; m; m >>= 1) smapCores += (m & 1u);
+        char smepLog[160];
         copyStr(smepLog, "[SMP] Hardware CR4.SMEP: ", sizeof(smepLog));
         appendU64Dec(smepLog, sizeof(smepLog), smepCores);
         concatStr(smepLog, "/", sizeof(smepLog));
         appendU64Dec(smepLog, sizeof(smepLog), hwOnlineCores);
-        concatStr(smepLog, " Physical Cores Armed (Ring-0 User-Exec Blocked).", sizeof(smepLog));
+        concatStr(smepLog, " | CR4.SMAP: ", sizeof(smepLog));
+        appendU64Dec(smepLog, sizeof(smepLog), smapCores);
+        concatStr(smepLog, "/", sizeof(smepLog));
+        appendU64Dec(smepLog, sizeof(smepLog), hwOnlineCores);
+        concatStr(smepLog, " Physical Cores Armed (STAC/CLAC Enforced).", sizeof(smepLog));
         LogKernel(smepLog);
     }
     copyStr(s_cpuCardText, "", sizeof(s_cpuCardText));

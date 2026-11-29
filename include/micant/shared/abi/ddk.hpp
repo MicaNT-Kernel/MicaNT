@@ -25,6 +25,7 @@ inline constexpr uint32_t MICA_FILE_DEVICE_UNKNOWN = 0x00000022u;
 
 inline constexpr uint32_t MICA_IOCTL_BEEP_SET      = 0x00010000u;
 inline constexpr uint32_t MICA_IOCTL_DIAG_PING     = 0x00220004u;
+inline constexpr uint32_t MICA_IOCTL_CRYPTO_HASH   = 0x00220008u;
 
 inline constexpr uint32_t MICA_SYSINFO_MODULE_CLASS = 11u; // SystemModuleInformation
 
@@ -103,12 +104,38 @@ struct MicaLoadedModuleEntry {
     int32_t  initStatus;
 };
 
+struct MicaDeviceIoControlReq {
+    char     deviceName[48];
+    uint32_t ioControlCode;
+    uint32_t inputLength;
+    uint64_t inputPtr;
+    uint32_t outputLength;
+    uint32_t outBytesReturned;
+    uint64_t outputPtr;
+};
+
+struct MicaCryptoHashReply {
+    uint64_t fnv64;
+    uint32_t crc32;
+    uint32_t inputLen;
+    uint64_t timestampTsc;
+};
+
+struct MicaDiagPingReply {
+    uint64_t driverPhysAddr;
+    uint64_t timestampTsc;
+    uint32_t magic;
+    uint32_t poolOk;
+};
+
 struct MicaSystemModuleSnapshot {
     uint32_t              moduleCount;
     uint32_t              smepCoresMask;
+    uint32_t              smapCoresMask;
     uint32_t              lapicBusKhz;
     uint32_t              wxProtectedPages;
     uint32_t              totalDriverIrps;
+    uint32_t              smapUserCopies;
     uint32_t              reserved;
     MicaLoadedModuleEntry modules[16];
 };
@@ -116,6 +143,8 @@ struct MicaSystemModuleSnapshot {
 #pragma pack(pop)
 
 static_assert(sizeof(MicaLoadedModuleEntry) == 136, "MicaLoadedModuleEntry ABI mismatch");
-static_assert(sizeof(MicaSystemModuleSnapshot) == 24 + 16 * 136, "MicaSystemModuleSnapshot ABI mismatch");
+static_assert(sizeof(MicaDeviceIoControlReq) == 80, "MicaDeviceIoControlReq ABI mismatch");
+static_assert(sizeof(MicaCryptoHashReply) == 24, "MicaCryptoHashReply ABI mismatch");
+static_assert(sizeof(MicaSystemModuleSnapshot) == 32 + 16 * 136, "MicaSystemModuleSnapshot ABI mismatch");
 
 } // namespace micant::abi

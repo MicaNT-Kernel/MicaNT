@@ -113,6 +113,8 @@ __declspec(dllimport) uint64_t NtQueryInformationThread(
 __declspec(dllimport) uint64_t NtQuerySystemInformation(
     uint32_t infoClass, void* infoBuffer, uint32_t length, uint32_t* returnLength
 ) noexcept;
+__declspec(dllimport) uint64_t NtLoadDriver(const char* ntfsPath, const char* shortName) noexcept;
+__declspec(dllimport) uint64_t NtDeviceIoControlFile(void* reqStruct) noexcept;
 
 struct ProcessInformation {
     void*    hProcess;
@@ -251,8 +253,18 @@ __declspec(dllexport) int32_t QuerySystemProcessesMica(void* outBuf, uint32_t bu
 }
 
 __declspec(dllexport) int32_t QuerySystemModulesMica(void* outBuf, uint32_t bufLen) noexcept {
-    if (!outBuf || bufLen < 24) return 0;
+    if (!outBuf || bufLen < 32) return 0;
     return NtSucceeded(NtQuerySystemInformation(11u, outBuf, bufLen, nullptr)) ? 1 : 0;
+}
+
+__declspec(dllexport) int32_t LoadDriverMica(const char* ntfsPath, const char* shortName) noexcept {
+    if (!ntfsPath) return 0;
+    return NtSucceeded(NtLoadDriver(ntfsPath, shortName)) ? 1 : 0;
+}
+
+__declspec(dllexport) int32_t DeviceIoControlMica(void* reqStruct) noexcept {
+    if (!reqStruct) return 0;
+    return NtSucceeded(NtDeviceIoControlFile(reqStruct)) ? 1 : 0;
 }
 
 __declspec(dllexport) int32_t CreateProcessW(

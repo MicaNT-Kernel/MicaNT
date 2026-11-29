@@ -1033,4 +1033,18 @@ __declspec(dllexport) uint64_t LdrGetProcedureAddress(
     return NT_STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
+// ============================================================================
+// 4. Runtime Kernel Driver Loading & Device I/O (SSNs 0x7A, 0x7B)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtLoadDriver(const char* ntfsPath, const char* shortName) noexcept {
+    if (!ntfsPath) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x7A, reinterpret_cast<uint64_t>(ntfsPath), reinterpret_cast<uint64_t>(shortName), 0);
+}
+
+__declspec(dllexport) uint64_t NtDeviceIoControlFile(void* reqStruct) noexcept {
+    if (!reqStruct) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x7B, reinterpret_cast<uint64_t>(reqStruct), 0, 0);
+}
+
 } // extern "C"
