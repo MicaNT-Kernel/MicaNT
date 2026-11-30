@@ -734,6 +734,71 @@ public:
 #endif
     }
 
+    /**
+     * @brief Unmap a canonical high-half Ring-0 kernel driver image (PML4[501])
+     *        and return every backing physical 4 KiB PFN to BareMetalPfnAllocator.
+     */
+    static size_t freeKernelModuleRegion(uint64_t vaBase, size_t sizeBytes) noexcept {
+        if (vaBase == 0 || sizeBytes == 0) return 0;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        uint64_t cr3 = 0;
+        __asm__ __volatile__("mov %%cr3, %0" : "=r"(cr3));
+        uint64_t cr3Phys = cr3 & PTE_PHYS_MASK;
+        if (cr3Phys == 0) return 0;
+
+        uint64_t startVa = vaBase & ~PAGE_MASK_4KB;
+        size_t alignedLen = (sizeBytes + PAGE_MASK_4KB) & ~PAGE_MASK_4KB;
+
+        uint64_t savedCr0 = 0;
+        __asm__ __volatile__("mov %%cr0, %0" : "=r"(savedCr0));
+        if (savedCr0 & (1ULL << 16)) {
+            uint64_t wpOff = savedCr0 & ~(1ULL << 16);
+            __asm__ __volatile__("mov %0, %%cr0" : : "r"(wpOff) : "memory");
+        }
+        struct Cr0WpRestore {
+            uint64_t orig;
+            ~Cr0WpRestore() noexcept {
+                if (orig & (1ULL << 16)) {
+                    __asm__ __volatile__("mov %0, %%cr0" : : "r"(orig) : "memory");
+                }
+            }
+        } wpRestore{savedCr0};
+
+        auto& pfn = BareMetalPfnAllocator::get();
+        auto* pml4 = reinterpret_cast<uint64_t*>(cr3Phys);
+        size_t freed = 0;
+        for (size_t off = 0; off < alignedLen; off += PAGE_SIZE_4KB) {
+            uint64_t va = startVa + off;
+            uint64_t pml4Idx = (va >> 39) & 0x1FF;
+            uint64_t pdptIdx = (va >> 30) & 0x1FF;
+            uint64_t pdIdx   = (va >> 21) & 0x1FF;
+            uint64_t ptIdx   = (va >> 12) & 0x1FF;
+
+            if (!(pml4[pml4Idx] & PTE_PRESENT)) continue;
+            auto* pdpt = reinterpret_cast<uint64_t*>(pml4[pml4Idx] & PTE_PHYS_MASK);
+            if (!(pdpt[pdptIdx] & PTE_PRESENT) || (pdpt[pdptIdx] & PTE_LARGE_PAGE)) continue;
+            auto* pd = reinterpret_cast<uint64_t*>(pdpt[pdptIdx] & PTE_PHYS_MASK);
+            if (!(pd[pdIdx] & PTE_PRESENT) || (pd[pdIdx] & PTE_LARGE_PAGE)) continue;
+            auto* pt = reinterpret_cast<uint64_t*>(pd[pdIdx] & PTE_PHYS_MASK);
+            if (!(pt[ptIdx] & PTE_PRESENT)) continue;
+
+            uint64_t leafPhys = pt[ptIdx] & PTE_PHYS_MASK;
+            pt[ptIdx] = 0;
+            if (leafPhys >= PFN_POOL_PHYS_BASE) {
+                pfn.freePage(leafPhys);
+                freed++;
+            }
+            __asm__ __volatile__("invlpg (%0)" : : "r"(va) : "memory");
+        }
+        __asm__ __volatile__("mov %0, %%cr3" : : "r"(cr3) : "memory");
+        return freed;
+#else
+        (void)vaBase;
+        (void)sizeBytes;
+        return 0;
+#endif
+    }
+
     static inline uint32_t s_wxProtectedPages{0};
 
     [[nodiscard]] static uint32_t getWxProtectedPages() noexcept {

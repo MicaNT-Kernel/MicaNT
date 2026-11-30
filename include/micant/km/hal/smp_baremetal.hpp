@@ -221,6 +221,7 @@ private:
     uint64_t        m_apSyscallEntryRip{0};
     volatile uint32_t m_smepCoresMask{0};
     volatile uint32_t m_smapCoresMask{0};
+    volatile uint32_t m_tlbShootdownCount{0};
     bool            m_isX2Apic{false};
     bool            m_madtParsed{false};
     bool            m_trampolineInstalled{false};
@@ -828,6 +829,15 @@ public:
     }
 
     /**
+     * @brief Broadcast a cross-core IPI TLB shootdown across all online APs
+     *        after unmapping high-half kernel pages (e.g. NtUnloadDriver).
+     */
+    uint32_t broadcastTlbShootdownToAps() noexcept {
+        __atomic_fetch_add(&m_tlbShootdownCount, 1u, __ATOMIC_ACQ_REL);
+        return broadcastIpiToAps();
+    }
+
+    /**
      * @brief Allocate a Ring-3 stack + private TEB inside the parent process's private CR3,
      *        assign an idle physical AP core (1..N-1), and fire a real Vector 0x3E IPI to launch
      *        the thread into Ring 3 (CPL=3) in true parallel execution alongside BSP!
@@ -1146,6 +1156,9 @@ public:
         uint64_t kpcrPtr = 0;
 #if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
         __asm__ __volatile__("movq %%gs:0x00, %0" : "=r"(kpcrPtr));
+        // Flush this AP's local TLB on cross-core shootdown IPIs
+        uint64_t cr3Cur = 0;
+        __asm__ __volatile__("mov %%cr3, %0; mov %0, %%cr3" : "=&r"(cr3Cur) :: "memory");
 #endif
         if (kpcrPtr != 0) {
             auto* kpcr = reinterpret_cast<KpcrBareMetal64*>(kpcrPtr);
@@ -1169,6 +1182,7 @@ public:
     [[nodiscard]] uint32_t getTotalApR3ThreadsCompleted() const noexcept { return m_totalApR3ThreadsCompleted; }
     [[nodiscard]] uint32_t getSmepCoresMask() const noexcept { return __atomic_load_n(&m_smepCoresMask, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getSmapCoresMask() const noexcept { return __atomic_load_n(&m_smapCoresMask, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getTotalTlbShootdowns() const noexcept { return __atomic_load_n(&m_tlbShootdownCount, __ATOMIC_ACQUIRE); }
     [[nodiscard]] const KpcrBareMetal64* getKpcr(uint32_t idx) const noexcept {
         return (idx < m_madtCoreCount) ? &m_kpcrs[idx] : nullptr;
     }

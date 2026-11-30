@@ -31,6 +31,7 @@
 #include <cstddef>
 #include <cstring>
 #include "micant/km/hal/bootvid.hpp"
+#include "micant/shared/prismx_rt.hpp"
 
 namespace micant::km::win32k_baremetal {
 
@@ -906,14 +907,30 @@ public:
             }
         }
 
-        // 4. MicaNT Fluent Taskbar at Bottom (44px)
+        // 4. MicaNT Fluent Taskbar at Bottom (44px) powered by PrismX freestanding prismx_rt.hpp!
         int32_t tbY = static_cast<int32_t>(m_screenH) - DWM_TASKBAR_H;
-        fillRectBack(0, tbY, static_cast<int32_t>(m_screenW), DWM_TASKBAR_H, packColor(14, 21, 34));
-        fillRectBack(0, tbY, static_cast<int32_t>(m_screenW), 1, packColor(0, 185, 235));
-
-        // Start Pill
-        fillRectBack(12, tbY + 7, 122, 30, packColor(22, 42, 72));
-        drawBorderBack(12, tbY + 7, 122, 30, packColor(0, 229, 255));
+        if (m_pixelFormat != 0) {
+            static uint32_t s_dwmBlurScratch[1920];
+            prismx::rt::Surface32 dwmSurf{ m_backBuf, m_screenW, m_screenH, m_screenW };
+            prismx::rt::MicaBackdropParams tbMica{};
+            tbMica.blurRadius = 3u;
+            tbMica.blurPasses = 1u;
+            tbMica.tintBGRA = 0xCC0E1522u;
+            tbMica.luminosityOpacity = 32u;
+            prismx::rt::applyMicaBackdropBlur(
+                dwmSurf,
+                prismx::rt::RectI{ 0, tbY, static_cast<int32_t>(m_screenW), DWM_TASKBAR_H },
+                tbMica, s_dwmBlurScratch, 1920u
+            );
+            fillRectBack(0, tbY, static_cast<int32_t>(m_screenW), 1, packColor(0, 185, 235));
+            // Analytic SDF Anti-Aliased Rounded Start Pill via PrismX RT
+            prismx::rt::drawRoundedRect(dwmSurf, 12, tbY + 7, 122, 30, 8.0f, 0xE6162A48u, 0xFF00E5FFu, 1.25f);
+        } else {
+            fillRectBack(0, tbY, static_cast<int32_t>(m_screenW), DWM_TASKBAR_H, packColor(14, 21, 34));
+            fillRectBack(0, tbY, static_cast<int32_t>(m_screenW), 1, packColor(0, 185, 235));
+            fillRectBack(12, tbY + 7, 122, 30, packColor(22, 42, 72));
+            drawBorderBack(12, tbY + 7, 122, 30, packColor(0, 229, 255));
+        }
         fillRectBack(22, tbY + 14, 7, 7, packColor(0, 229, 255));
         fillRectBack(31, tbY + 14, 7, 7, packColor(100, 240, 160));
         fillRectBack(22, tbY + 23, 7, 7, packColor(255, 215, 0));

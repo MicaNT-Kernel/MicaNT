@@ -72,6 +72,7 @@ static inline void pciWrite32(uint8_t bus, uint8_t dev, uint8_t func, uint8_t re
 inline constexpr uint32_t NVME_REG_CAP   = 0x00; // Controller Capabilities (64-bit)
 inline constexpr uint32_t NVME_REG_VS    = 0x08; // Version (32-bit)
 inline constexpr uint32_t NVME_REG_INTMS = 0x0C; // Interrupt Mask Set
+inline constexpr uint32_t NVME_REG_INTMC = 0x10; // Interrupt Mask Clear
 inline constexpr uint32_t NVME_REG_CC    = 0x14; // Controller Configuration
 inline constexpr uint32_t NVME_REG_CSTS  = 0x1C; // Controller Status
 inline constexpr uint32_t NVME_REG_AQA   = 0x24; // Admin Queue Attributes
@@ -157,6 +158,10 @@ private:
     uint64_t m_ioWriteCmds{0};
     uint64_t m_sectorsRead{0};
     uint64_t m_sectorsWritten{0};
+    bool     m_msiEnabled{false};
+    bool     m_msiIsMsix{false};
+    uint8_t  m_msiVector{0};
+    volatile uint64_t m_msiIrqCount{0};
     volatile uint32_t m_lock{0};
 
     char     m_model[48]{};
@@ -412,12 +417,13 @@ public:
         }
         if (m_totalSectors == 0) return false;
 
-        // 9. Admin Command: Create I/O Completion Queue (QID=1, PC=1, IEN=0)
+        // 9. Admin Command: Create I/O Completion Queue (QID=1, PC=1, IEN=1, IV=0)
+        //    Interrupts remain masked via NVME_REG_INTMS=0xFFFFFFFF until IDT/LAPIC + MSI/MSI-X are armed.
         NvmeSqe createCq{};
         createCq.opcode = NVME_ADMIN_CREATE_IOCQ;
         createCq.prp1 = reinterpret_cast<uint64_t>(s_nvmeIoCq);
         createCq.cdw10 = (static_cast<uint32_t>(NVME_QUEUE_DEPTH - 1u) << 16) | 1u;
-        createCq.cdw11 = 0x0001u; // PC=1 (Physically Contiguous)
+        createCq.cdw11 = 0x0003u; // IEN=1 (Interrupts Enabled) | PC=1 (Physically Contiguous) | IV=0
         if (!submitAdmin(createCq)) return false;
 
         // 10. Admin Command: Create I/O Submission Queue (QID=1, CQID=1, PC=1)
@@ -431,6 +437,90 @@ public:
         m_initialized = true;
         m_online = true;
         return true;
+    }
+
+    /**
+     * @brief Arm genuine hardware PCIe MSI-X (CapID 0x11) or MSI (CapID 0x05)
+     *        targeting BSP Local APIC (0xFEE00000) with IDT Vector `vector` (e.g. 0x42).
+     *        Must be called AFTER the 64-bit IDT gate & Local APIC are initialized!
+     */
+    bool enableMsiInterrupts(uint8_t vector = 0x42, uint8_t targetApicId = 0) noexcept {
+        if (!m_online || m_mmioBase == 0) return false;
+
+        uint32_t cmdStatus = pciRead32(m_pciBus, m_pciDev, m_pciFunc, 0x04);
+        if ((cmdStatus & (1u << 20)) == 0) return false; // No PCI Capabilities List
+
+        uint8_t capPtr = static_cast<uint8_t>(pciRead32(m_pciBus, m_pciDev, m_pciFunc, 0x34) & 0xFCu);
+        uint8_t msixCap = 0;
+        uint8_t msiCap  = 0;
+        for (int hops = 0; hops < 48 && capPtr >= 0x40; ++hops) {
+            uint32_t hdr = pciRead32(m_pciBus, m_pciDev, m_pciFunc, capPtr);
+            uint8_t capId = static_cast<uint8_t>(hdr & 0xFFu);
+            if (capId == 0x11u && msixCap == 0) msixCap = capPtr;
+            if (capId == 0x05u && msiCap == 0)  msiCap  = capPtr;
+            capPtr = static_cast<uint8_t>((hdr >> 8) & 0xFCu);
+        }
+
+        const uint32_t lapicMsgAddr = 0xFEE00000u | (static_cast<uint32_t>(targetApicId) << 12);
+        const uint32_t lapicMsgData = static_cast<uint32_t>(vector); // Fixed delivery, Edge triggered
+
+        if (msixCap != 0) {
+            uint32_t tblInfo  = pciRead32(m_pciBus, m_pciDev, m_pciFunc, static_cast<uint8_t>(msixCap + 4u));
+            uint8_t  bir      = static_cast<uint8_t>(tblInfo & 0x7u);
+            uint32_t tableOff = tblInfo & ~0x7u;
+            if (bir == 0 && tableOff + 32u <= 65536u) {
+                // Program MSI-X Table Entry 0 (Admin/IO IV=0) and Entry 1 (IO IV=1) inside BAR0 MMIO
+                for (uint32_t e = 0; e < 2u; ++e) {
+                    uint32_t base = tableOff + e * 16u;
+                    wr32(base + 0x00u, lapicMsgAddr);
+                    wr32(base + 0x04u, 0u);
+                    wr32(base + 0x08u, lapicMsgData);
+                    wr32(base + 0x0Cu, 0u); // Unmask entry (bit 0 = 0)
+                }
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                // Enable MSI-X (bit 31 = Enable, bit 30 = 0 Function Unmasked)
+                uint32_t capDw0 = pciRead32(m_pciBus, m_pciDev, m_pciFunc, msixCap);
+                capDw0 = (capDw0 & ~0x40000000u) | 0x80000000u;
+                pciWrite32(m_pciBus, m_pciDev, m_pciFunc, msixCap, capDw0);
+
+                // Keep legacy INTx disabled (bit 10) while Bus-Master + Memory Space remain active
+                pciWrite32(m_pciBus, m_pciDev, m_pciFunc, 0x04, (cmdStatus & 0xFFFFu) | 0x0406u);
+                // Clear NVMe interrupt mask register so CQ completions fire MSI-X!
+                wr32(NVME_REG_INTMC, 0xFFFFFFFFu);
+
+                m_msiEnabled = true;
+                m_msiIsMsix  = true;
+                m_msiVector  = vector;
+                return true;
+            }
+        }
+
+        if (msiCap != 0) {
+            uint32_t capDw0 = pciRead32(m_pciBus, m_pciDev, m_pciFunc, msiCap);
+            bool is64 = (capDw0 & (1u << 23)) != 0;
+            pciWrite32(m_pciBus, m_pciDev, m_pciFunc, static_cast<uint8_t>(msiCap + 4u), lapicMsgAddr);
+            if (is64) {
+                pciWrite32(m_pciBus, m_pciDev, m_pciFunc, static_cast<uint8_t>(msiCap + 8u), 0u);
+                pciWrite32(m_pciBus, m_pciDev, m_pciFunc, static_cast<uint8_t>(msiCap + 12u), lapicMsgData);
+            } else {
+                pciWrite32(m_pciBus, m_pciDev, m_pciFunc, static_cast<uint8_t>(msiCap + 8u), lapicMsgData);
+            }
+            // Enable 1-vector MSI (MsgCtrl bits [6:4]=0, bit 0=1 -> DW0 bit 16)
+            capDw0 = (capDw0 & ~(0x7u << 20)) | (1u << 16);
+            pciWrite32(m_pciBus, m_pciDev, m_pciFunc, msiCap, capDw0);
+            pciWrite32(m_pciBus, m_pciDev, m_pciFunc, 0x04, (cmdStatus & 0xFFFFu) | 0x0406u);
+            wr32(NVME_REG_INTMC, 0xFFFFFFFFu);
+
+            m_msiEnabled = true;
+            m_msiIsMsix  = false;
+            m_msiVector  = vector;
+            return true;
+        }
+        return false;
+    }
+
+    void onMsiInterrupt() noexcept {
+        __atomic_fetch_add(&m_msiIrqCount, 1ULL, __ATOMIC_ACQ_REL);
     }
 
     bool readSectors(uint64_t startLba, uint16_t count, void* dst) noexcept {
@@ -524,6 +614,10 @@ public:
     [[nodiscard]] const char* getModel() const noexcept { return m_model; }
     [[nodiscard]] const char* getSerial() const noexcept { return m_serial; }
     [[nodiscard]] const char* getFirmware() const noexcept { return m_firmware; }
+    [[nodiscard]] bool        isMsiEnabled() const noexcept { return m_msiEnabled; }
+    [[nodiscard]] bool        isMsixMode() const noexcept { return m_msiIsMsix; }
+    [[nodiscard]] uint8_t     getMsiVector() const noexcept { return m_msiVector; }
+    [[nodiscard]] uint64_t    getMsiIrqCount() const noexcept { return __atomic_load_n(&m_msiIrqCount, __ATOMIC_ACQUIRE); }
 };
 
 } // namespace micant::km::nvme_baremetal

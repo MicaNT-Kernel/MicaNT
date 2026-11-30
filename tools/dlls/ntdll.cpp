@@ -1047,4 +1047,9 @@ __declspec(dllexport) uint64_t NtDeviceIoControlFile(void* reqStruct) noexcept {
     return NtSyscall3(0x7B, reinterpret_cast<uint64_t>(reqStruct), 0, 0);
 }
 
+__declspec(dllexport) uint64_t NtUnloadDriver(const char* driverName) noexcept {
+    if (!driverName) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x7C, reinterpret_cast<uint64_t>(driverName), 0, 0);
+}
+
 } // extern "C"

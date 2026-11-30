@@ -65,6 +65,8 @@ private:
     size_t                        m_deviceCount{0};
     size_t                        m_poolCursor{0};
     uint32_t                      m_totalIrps{0};
+    uint32_t                      m_totalUnloads{0};
+    uint32_t                      m_reclaimedDriverPages{0};
     DbgPrintSinkFn                m_dbgSink{nullptr};
 
     static inline char toLowerAscii(char c) noexcept {
@@ -118,9 +120,18 @@ private:
     ) noexcept {
         if (!drv || !outDev) return static_cast<int32_t>(0xC000000Du);
         auto& self = get();
-        if (self.m_deviceCount >= MAX_SYS_DEVICES) return static_cast<int32_t>(0xC000009Au);
+        // Find a free device slot (supports reuse after NtUnloadDriver!)
+        size_t freeDevIdx = MAX_SYS_DEVICES;
+        for (size_t i = 0; i < MAX_SYS_DEVICES; ++i) {
+            if (self.m_devices[i].driverObject == nullptr) {
+                freeDevIdx = i;
+                break;
+            }
+        }
+        if (freeDevIdx >= MAX_SYS_DEVICES) return static_cast<int32_t>(0xC000009Au);
 
-        auto& dev = self.m_devices[self.m_deviceCount++];
+        auto& dev = self.m_devices[freeDevIdx];
+        if (freeDevIdx >= self.m_deviceCount) self.m_deviceCount = freeDevIdx + 1;
         dev = micant::abi::MicaDeviceObject{};
         dev.type = 3;
         dev.size = sizeof(micant::abi::MicaDeviceObject);
@@ -135,8 +146,8 @@ private:
         drv->deviceObject = &dev;
         *outDev = &dev;
 
-        for (size_t i = 0; i < self.m_driverCount; ++i) {
-            if (&self.m_drivers[i].driverObj == drv) {
+        for (size_t i = 0; i < MAX_SYS_DRIVERS; ++i) {
+            if (self.m_drivers[i].inUse && &self.m_drivers[i].driverObj == drv) {
                 self.m_drivers[i].devicesCreated++;
                 break;
             }
@@ -255,6 +266,8 @@ public:
         m_deviceCount = 0;
         m_poolCursor = 0;
         m_totalIrps = 0;
+        m_totalUnloads = 0;
+        m_reclaimedDriverPages = 0;
         m_dbgSink = dbgSink;
         for (size_t i = 0; i < MAX_SYS_DRIVERS; ++i) m_drivers[i] = LoadedSysDriver{};
         for (size_t i = 0; i < MAX_SYS_DEVICES; ++i) m_devices[i] = micant::abi::MicaDeviceObject{};
@@ -262,7 +275,7 @@ public:
 
     const LoadedSysDriver* findDriverByName(const char* name) const noexcept {
         if (!name) return nullptr;
-        for (size_t i = 0; i < m_driverCount; ++i) {
+        for (size_t i = 0; i < MAX_SYS_DRIVERS; ++i) {
             if (m_drivers[i].inUse && equalIgnoreCase(m_drivers[i].name, name)) {
                 return &m_drivers[i];
             }
@@ -280,10 +293,15 @@ public:
         const char* ntfsPath,
         const char* shortName
     ) noexcept {
-        if (!ntfs.isMounted() || !ntfsPath || m_driverCount >= MAX_SYS_DRIVERS) return nullptr;
+        if (!ntfs.isMounted() || !ntfsPath) return nullptr;
         if (shortName) {
             if (const auto* existing = findDriverByName(shortName)) return existing;
         }
+        size_t freeSlot = MAX_SYS_DRIVERS;
+        for (size_t i = 0; i < MAX_SYS_DRIVERS; ++i) {
+            if (!m_drivers[i].inUse) { freeSlot = i; break; }
+        }
+        if (freeSlot >= MAX_SYS_DRIVERS) return nullptr;
 
         size_t rawSize = 0;
         if (!ntfs.readFile(ntfsPath, s_sysRawBuf, sizeof(s_sysRawBuf), rawSize) ||
@@ -369,10 +387,11 @@ public:
         applyDriverWxProtections(cr3 & mm_baremetal::PTE_PHYS_MASK, mappedBase, imgSize);
 #endif
 
-        // 5. Register LoadedSysDriver & invoke genuine DriverEntry() in Ring 0!
-        auto& slot = m_drivers[m_driverCount++];
+        // 5. Register LoadedSysDriver in freeSlot & invoke genuine DriverEntry() in Ring 0!
+        auto& slot = m_drivers[freeSlot];
         slot = LoadedSysDriver{};
         slot.inUse = true;
+        m_driverCount++;
         copyStr(slot.name, shortName ? shortName : ntfsPath, sizeof(slot.name));
         slot.baseVa = baseVa;
         slot.entryVa = peMod.entryPointVa;
@@ -418,9 +437,9 @@ public:
         if (!deviceName || majorFn >= micant::abi::MICA_IRP_MJ_MAXIMUM) {
             return static_cast<int32_t>(0xC000000Du);
         }
-        for (size_t i = 0; i < m_deviceCount; ++i) {
+        for (size_t i = 0; i < MAX_SYS_DEVICES; ++i) {
             auto& dev = m_devices[i];
-            if (equalIgnoreCase(dev.deviceName, deviceName) && dev.driverObject) {
+            if (dev.driverObject && equalIgnoreCase(dev.deviceName, deviceName)) {
                 auto fn = dev.driverObject->majorFunction[majorFn];
                 if (!fn) return static_cast<int32_t>(0xC0000010u); // STATUS_INVALID_DEVICE_REQUEST
                 micant::abi::MicaIrp irp{};
@@ -432,8 +451,8 @@ public:
                 int32_t st = fn(&dev, &irp);
                 dev.irpsProcessed++;
                 m_totalIrps++;
-                for (size_t d = 0; d < m_driverCount; ++d) {
-                    if (&m_drivers[d].driverObj == dev.driverObject) {
+                for (size_t d = 0; d < MAX_SYS_DRIVERS; ++d) {
+                    if (m_drivers[d].inUse && &m_drivers[d].driverObj == dev.driverObject) {
                         m_drivers[d].irpsHandled++;
                         break;
                     }
@@ -445,10 +464,49 @@ public:
         return static_cast<int32_t>(0xC0000034u); // STATUS_OBJECT_NAME_NOT_FOUND
     }
 
+    /**
+     * @brief Dynamically unload a Ring-0 .sys driver: invoke DriverUnload(), detach all
+     *        MicaDeviceObjects, unmap high-half PML4[501] PTEs, and reclaim physical PFNs!
+     */
+    int32_t unloadDriverByName(const char* name, size_t& outReclaimedPages) noexcept {
+        outReclaimedPages = 0;
+        if (!name || name[0] == '\0') return static_cast<int32_t>(0xC000000Du);
+        for (size_t i = 0; i < MAX_SYS_DRIVERS; ++i) {
+            auto& slot = m_drivers[i];
+            if (!slot.inUse || !equalIgnoreCase(slot.name, name)) continue;
+
+            // 1. Invoke driver's real Ring-0 DriverUnload() callback while image is still mapped
+            if (slot.driverObj.driverUnload) {
+                slot.driverObj.driverUnload(&slot.driverObj);
+            }
+
+            // 2. Detach & clear all DeviceObjects owned by this driver
+            for (size_t d = 0; d < MAX_SYS_DEVICES; ++d) {
+                if (m_devices[d].driverObject == &slot.driverObj) {
+                    m_devices[d] = micant::abi::MicaDeviceObject{};
+                }
+            }
+            slot.driverObj.deviceObject = nullptr;
+
+            // 3. Unmap canonical high-half PML4[501] PTEs & return physical PFNs to PFN allocator
+            outReclaimedPages = mm_baremetal::BareMetalPaging::freeKernelModuleRegion(slot.baseVa, slot.imageSize);
+            m_reclaimedDriverPages += static_cast<uint32_t>(outReclaimedPages);
+            m_totalUnloads++;
+
+            // 4. Release slot for clean reload
+            slot = LoadedSysDriver{};
+            if (m_driverCount > 0) m_driverCount--;
+            return 0; // STATUS_SUCCESS
+        }
+        return static_cast<int32_t>(0xC0000034u); // STATUS_OBJECT_NAME_NOT_FOUND
+    }
+
     [[nodiscard]] size_t getDriverCount() const noexcept { return m_driverCount; }
     [[nodiscard]] uint32_t getTotalIrps() const noexcept { return m_totalIrps; }
+    [[nodiscard]] uint32_t getTotalUnloads() const noexcept { return m_totalUnloads; }
+    [[nodiscard]] uint32_t getReclaimedDriverPages() const noexcept { return m_reclaimedDriverPages; }
     [[nodiscard]] const LoadedSysDriver* getDriver(size_t idx) const noexcept {
-        return (idx < m_driverCount) ? &m_drivers[idx] : nullptr;
+        return (idx < MAX_SYS_DRIVERS && m_drivers[idx].inUse) ? &m_drivers[idx] : nullptr;
     }
 
     void fillSystemModuleSnapshot(
@@ -457,19 +515,28 @@ public:
         uint32_t smapCoresMask,
         uint32_t lapicBusKhz,
         uint32_t wxProtectedPages,
-        uint32_t smapUserCopies
+        uint32_t smapUserCopies,
+        uint32_t nvmeMsiIrqs = 0,
+        uint32_t tlbShootdowns = 0,
+        uint32_t nvmeMsiVector = 0
     ) const noexcept {
         std::memset(&snap, 0, sizeof(snap));
-        snap.moduleCount      = static_cast<uint32_t>(m_driverCount);
-        snap.smepCoresMask    = smepCoresMask;
-        snap.smapCoresMask    = smapCoresMask;
-        snap.lapicBusKhz      = lapicBusKhz;
-        snap.wxProtectedPages = wxProtectedPages;
-        snap.totalDriverIrps  = m_totalIrps;
-        snap.smapUserCopies   = smapUserCopies;
-        for (size_t i = 0; i < m_driverCount && i < 16; ++i) {
+        snap.smepCoresMask        = smepCoresMask;
+        snap.smapCoresMask        = smapCoresMask;
+        snap.lapicBusKhz          = lapicBusKhz;
+        snap.wxProtectedPages     = wxProtectedPages;
+        snap.totalDriverIrps      = m_totalIrps;
+        snap.smapUserCopies       = smapUserCopies;
+        snap.nvmeMsiIrqs          = nvmeMsiIrqs;
+        snap.unloadedDrivers      = m_totalUnloads;
+        snap.reclaimedDriverPages = m_reclaimedDriverPages;
+        snap.tlbShootdowns        = tlbShootdowns;
+        snap.nvmeMsiVector        = nvmeMsiVector;
+        uint32_t outIdx = 0;
+        for (size_t i = 0; i < MAX_SYS_DRIVERS && outIdx < 16; ++i) {
+            if (!m_drivers[i].inUse) continue;
             const auto& d = m_drivers[i];
-            auto& e = snap.modules[i];
+            auto& e = snap.modules[outIdx++];
             copyStr(e.name, d.name, sizeof(e.name));
             if (d.driverObj.deviceObject) {
                 copyStr(e.deviceName, d.driverObj.deviceObject->deviceName, sizeof(e.deviceName));
@@ -485,6 +552,7 @@ public:
             e.irpsHandled    = d.irpsHandled;
             e.initStatus     = d.initStatus;
         }
+        snap.moduleCount = outIdx;
     }
 };
 

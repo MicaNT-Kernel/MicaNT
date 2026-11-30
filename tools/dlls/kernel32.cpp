@@ -115,6 +115,7 @@ __declspec(dllimport) uint64_t NtQuerySystemInformation(
 ) noexcept;
 __declspec(dllimport) uint64_t NtLoadDriver(const char* ntfsPath, const char* shortName) noexcept;
 __declspec(dllimport) uint64_t NtDeviceIoControlFile(void* reqStruct) noexcept;
+__declspec(dllimport) uint64_t NtUnloadDriver(const char* driverName) noexcept;
 
 struct ProcessInformation {
     void*    hProcess;
@@ -265,6 +266,11 @@ __declspec(dllexport) int32_t LoadDriverMica(const char* ntfsPath, const char* s
 __declspec(dllexport) int32_t DeviceIoControlMica(void* reqStruct) noexcept {
     if (!reqStruct) return 0;
     return NtSucceeded(NtDeviceIoControlFile(reqStruct)) ? 1 : 0;
+}
+
+__declspec(dllexport) int32_t UnloadDriverMica(const char* driverName) noexcept {
+    if (!driverName) return 0;
+    return NtSucceeded(NtUnloadDriver(driverName)) ? 1 : 0;
 }
 
 __declspec(dllexport) int32_t CreateProcessW(

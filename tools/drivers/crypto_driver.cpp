@@ -74,6 +74,10 @@ int32_t CryptoDeviceControl(micant::abi::MicaDeviceObject* /*dev*/, micant::abi:
     return irp->ioStatus.status;
 }
 
+void CryptoDriverUnload(micant::abi::MicaDriverObject* /*drv*/) noexcept {
+    DbgPrint("[micacrypto.sys] DriverUnload OK -> Releasing \\Device\\MicaCrypto!");
+}
+
 } // namespace
 
 extern "C" int32_t DriverEntry(micant::abi::MicaDriverObject* drv, const char* /*regPath*/) noexcept {
@@ -82,6 +86,7 @@ extern "C" int32_t DriverEntry(micant::abi::MicaDriverObject* drv, const char* /
     int32_t st = IoCreateDevice(drv, 0, "\\Device\\MicaCrypto", micant::abi::MICA_FILE_DEVICE_UNKNOWN, &dev);
     if (st != 0) return st;
 
+    drv->driverUnload = &CryptoDriverUnload;
     drv->majorFunction[micant::abi::MICA_IRP_MJ_DEVICE_CONTROL] = &CryptoDeviceControl;
     DbgPrint("[micacrypto.sys] Runtime DriverEntry OK -> Registered \\Device\\MicaCrypto (IOCTL_CRYPTO_HASH)!");
     return 0;

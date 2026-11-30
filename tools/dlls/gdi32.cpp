@@ -400,6 +400,33 @@ __declspec(dllexport) bool TextOutW(void* hdc, int x, int y, const wchar_t* lpSt
     return GdiTextOutScaledA(hdc, x, y, buf, n, 1);
 }
 
+__declspec(dllexport) bool GdiBlitBgra32(
+    void* hdc,
+    int dstX,
+    int dstY,
+    int w,
+    int h,
+    const uint32_t* srcPixels,
+    int srcPitchPixels
+) noexcept {
+    auto* dc = lookupDc(hdc);
+    if (!dc || !dc->pixels || !srcPixels || w <= 0 || h <= 0) return false;
+    int pitch = (srcPitchPixels >= w) ? srcPitchPixels : w;
+    for (int row = 0; row < h; ++row) {
+        int dy = dstY + row;
+        if (dy < 0 || static_cast<uint32_t>(dy) >= dc->height) continue;
+        uint32_t* dstRow = dc->pixels + static_cast<size_t>(dy) * dc->width;
+        const uint32_t* srcRow = srcPixels + static_cast<size_t>(row) * static_cast<size_t>(pitch);
+        for (int col = 0; col < w; ++col) {
+            int dx = dstX + col;
+            if (dx >= 0 && static_cast<uint32_t>(dx) < dc->width) {
+                dstRow[dx] = srcRow[col] | 0xFF000000u;
+            }
+        }
+    }
+    return true;
+}
+
 // Present Ring-3 DC surface directly to physical UEFI GOP VRAM via ntdll!NtGdiPresentSurface (SSN 0x81)
 __declspec(dllexport) bool BitBlt(
     void* /*hdcDest*/,

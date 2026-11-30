@@ -644,7 +644,8 @@ public:
         uint32_t targetPid,
         uint32_t& outCallerPid,
         uint32_t& outSwitchedPid,
-        uint64_t& outNextCr3
+        uint64_t& outNextCr3,
+        uint8_t* fxBuf = nullptr
     ) noexcept {
         outCallerPid = outSwitchedPid = 0;
         outNextCr3 = 0;
@@ -669,7 +670,12 @@ public:
         }
 
         cur.trapFrame = *frame;
-        saveFxState(cur);
+        if (fxBuf) {
+            std::memcpy(cur.fxState, fxBuf, 512);
+            cur.fxValid = true;
+        } else {
+            saveFxState(cur);
+        }
         cur.state = Cr3ProcState::Waiting;
         cur.waitTargetPid = targetPid;
         cur.waitCount++;
@@ -682,7 +688,13 @@ public:
         outNextCr3 = nxt.cr3Phys;
 
         *frame = nxt.trapFrame;
-        restoreFxState(nxt);
+        if (fxBuf) {
+            if (nxt.fxValid) {
+                std::memcpy(fxBuf, nxt.fxState, 512);
+            }
+        } else {
+            restoreFxState(nxt);
+        }
         mm_baremetal::BareMetalVadTable::setActiveTable(&nxt.vadTable);
         writeCr3(nxt.cr3Phys);
         writeGsBase(nxt.tebVa);
@@ -692,7 +704,7 @@ public:
     /**
      * @brief Voluntary context switch on NtYieldExecution (SSN 0x46).
      */
-    bool onYieldSyscall(TrapFrame64* frame, uint32_t& outOldPid, uint32_t& outNewPid) noexcept {
+    bool onYieldSyscall(TrapFrame64* frame, uint32_t& outOldPid, uint32_t& outNewPid, uint8_t* fxBuf = nullptr) noexcept {
         outOldPid = outNewPid = 0;
         if (!m_active || !frame) return false;
         frame->rax = 0;
@@ -709,7 +721,12 @@ public:
         outNewPid = nxt.pid;
 
         cur.trapFrame = *frame;
-        saveFxState(cur);
+        if (fxBuf) {
+            std::memcpy(cur.fxState, fxBuf, 512);
+            cur.fxValid = true;
+        } else {
+            saveFxState(cur);
+        }
         cur.state = Cr3ProcState::Ready;
 
         m_currentIdx = static_cast<size_t>(nextIdx);
@@ -717,7 +734,13 @@ public:
         m_totalVoluntaryYields++;
 
         *frame = nxt.trapFrame;
-        restoreFxState(nxt);
+        if (fxBuf) {
+            if (nxt.fxValid) {
+                std::memcpy(fxBuf, nxt.fxState, 512);
+            }
+        } else {
+            restoreFxState(nxt);
+        }
         mm_baremetal::BareMetalVadTable::setActiveTable(&nxt.vadTable);
         writeCr3(nxt.cr3Phys);
         writeGsBase(nxt.tebVa);
@@ -764,7 +787,8 @@ public:
         uint32_t& outExitedPid,
         uint32_t& outNextPid,
         uint64_t& outNextCr3,
-        uint32_t& outWokenPid
+        uint32_t& outWokenPid,
+        uint8_t* fxBuf = nullptr
     ) noexcept {
         outExitedPid = outNextPid = outWokenPid = 0;
         outNextCr3 = 0;
@@ -804,7 +828,13 @@ public:
             outNextCr3 = nxt.cr3Phys;
 
             *frame = nxt.trapFrame;
-            restoreFxState(nxt);
+            if (fxBuf) {
+                if (nxt.fxValid) {
+                    std::memcpy(fxBuf, nxt.fxState, 512);
+                }
+            } else {
+                restoreFxState(nxt);
+            }
             mm_baremetal::BareMetalVadTable::setActiveTable(&nxt.vadTable);
             writeCr3(nxt.cr3Phys);
             writeGsBase(nxt.tebVa);

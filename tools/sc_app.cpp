@@ -30,6 +30,7 @@ __declspec(dllimport) int32_t     WriteFile(void* hFile, const void* buf, uint32
 __declspec(dllimport) const char* GetCommandLineA() noexcept;
 __declspec(dllimport) int32_t     LoadDriverMica(const char* ntfsPath, const char* shortName) noexcept;
 __declspec(dllimport) int32_t     DeviceIoControlMica(void* reqStruct) noexcept;
+__declspec(dllimport) int32_t     UnloadDriverMica(const char* driverName) noexcept;
 __declspec(dllimport) int32_t     QuerySystemModulesMica(void* outBuf, uint32_t bufLen) noexcept;
 __declspec(dllimport) void        ExitProcess(uint32_t uExitCode) noexcept;
 
@@ -176,6 +177,22 @@ extern "C" void WinMainEntry() noexcept {
         ExitProcess(1);
     }
 
+    if (eqIgnoreCase(subcmd, "unload") && arg1[0] != '\0') {
+        int32_t ok = UnloadDriverMica(arg1);
+        if (ok) {
+            emit("[sc] NtUnloadDriver(0x7C) OK -> Unloaded '");
+            emit(arg1);
+            emit("' & Reclaimed High-Half PML4[501] PFNs!\r\n");
+            flushLine();
+            ExitProcess(0);
+        }
+        emit("[sc] ERROR: NtUnloadDriver(0x7C) failed for '");
+        emit(arg1);
+        emit("'.\r\n");
+        flushLine();
+        ExitProcess(1);
+    }
+
     if (eqIgnoreCase(subcmd, "ioctl") && arg1[0] != '\0') {
         if (eqIgnoreCase(arg1, "\\Device\\MicaDiag")) {
             micant::abi::MicaDiagPingReply rep{};
@@ -227,26 +244,58 @@ extern "C" void WinMainEntry() noexcept {
             flushLine();
             ExitProcess(0);
         }
+
+        if (eqIgnoreCase(arg1, "\\Device\\PrismX")) {
+            micant::abi::MicaPrismXRenderReply rep{};
+            micant::abi::MicaDeviceIoControlReq req{};
+            copyStr(req.deviceName, "\\Device\\PrismX", sizeof(req.deviceName));
+            req.ioControlCode = micant::abi::MICA_IOCTL_PRISMX_RENDER3D;
+            req.outputLength  = sizeof(rep);
+            req.outputPtr     = reinterpret_cast<uint64_t>(&rep);
+            if (!DeviceIoControlMica(&req)) {
+                emit("[sc] ERROR: NtDeviceIoControlFile(\\Device\\PrismX) failed (not loaded).\r\n");
+                flushLine();
+                ExitProcess(1);
+            }
+            emit("[sc] IOCTL \\Device\\PrismX OK: ");
+            emitDec(rep.width); emit("x"); emitDec(rep.height);
+            emit(" | Tris="); emitDec(rep.trianglesRasterized); emit("/"); emitDec(rep.trianglesSubmitted);
+            emit(" | Pix="); emitDec(rep.pixelsShaded);
+            emit(" | CRC32="); emitHex32(rep.framebufferCrc32);
+            emit("\r\n");
+            flushLine();
+            ExitProcess(0);
+        }
     }
 
     micant::abi::MicaSystemModuleSnapshot snap{};
     if (QuerySystemModulesMica(&snap, sizeof(snap))) {
-        emit("[sc] Services Online: ");
+        emit("[sc] Online=");
         emitDec(snap.moduleCount);
-        emit(" .sys Drivers | IRPs=");
+        emit(" | IRPs=");
         emitDec(snap.totalDriverIrps);
-        emit(" | CR4.SMEP=");
+        emit(" | SMEP=");
         emitDec(popcount32(snap.smepCoresMask));
-        emit(" | CR4.SMAP=");
+        emit(" | SMAP=");
         emitDec(popcount32(snap.smapCoresMask));
-        emit(" | SMAPCopies=");
-        emitDec(snap.smapUserCopies);
+        emit(" | NVMeMSI=");
+        emitDec(snap.nvmeMsiIrqs);
+        emit("(0x");
+        static const char* hx = "0123456789ABCDEF";
+        char vbuf[3] = { hx[(snap.nvmeMsiVector >> 4) & 0xFu], hx[snap.nvmeMsiVector & 0xFu], '\0' };
+        emit(vbuf);
+        emit(") | Unload=");
+        emitDec(snap.unloadedDrivers);
+        emit(" | PFN=");
+        emitDec(snap.reclaimedDriverPages);
+        emit(" | TLB=");
+        emitDec(snap.tlbShootdowns);
         emit("\r\n");
         flushLine();
         ExitProcess(0);
     }
 
-    emit("Usage: sc.exe <load <path> | ioctl <\\Device\\...> [msg] | query>\r\n");
+    emit("Usage: sc.exe <load <path> | unload <name.sys> | ioctl <\\Device\\...> [msg] | query>\r\n");
     flushLine();
     ExitProcess(1);
 }

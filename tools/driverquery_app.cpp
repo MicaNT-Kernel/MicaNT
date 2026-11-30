@@ -129,6 +129,8 @@ extern "C" void WinMainEntry() noexcept {
     emitDec(popcount32(snap.smepCoresMask));
     emit(" | SMAP=");
     emitDec(popcount32(snap.smapCoresMask));
+    emit(" | MSI=");
+    emitDec(snap.nvmeMsiIrqs);
     emit(" | LAPIC=");
     emitDec(snap.lapicBusKhz / 1000u);
     emit("MHz | W^X=");

@@ -554,6 +554,7 @@ static uint32_t s_shellGopH = 0;
 static uint32_t s_shellGopAvailW = 0;
 static char s_ring3ActivePrompt[64] = "[R3 cmd] C:\\> ";
 static bool s_guiWindowDirtyOnGop = false;
+static uint32_t s_gdiRightPaneMinX = 0;
 static char s_cpuCardText[64] = "SMP Initializing...";
 static char s_smpSubsysText[64] = "[R0] SMP: Probing ACPI MADT...";
 static char s_shellStatusLine[128] = "STATUS: ntoskrnl.exe Active | SMP Live | LAPIC 100Hz | TAB: Toggle SurShell";
@@ -573,8 +574,11 @@ static void RepaintRing3ConsoleGop(const char* livePrompt, const char* liveInput
 
     uint32_t outBoxY = s_shellGopY + 78;
     uint32_t outBoxH = (s_shellGopH > 86) ? (s_shellGopH - 86) : 64;
-    s_globalVideoDriver->fillRectangle(20, outBoxY, s_shellGopAvailW - 40, outBoxH, micant::bootvid::Color{10, 14, 22});
-    s_globalVideoDriver->drawRectangle(20, outBoxY, s_shellGopAvailW - 40, outBoxH, micant::bootvid::Color{36, 52, 78});
+    uint32_t outBoxW = (s_gdiRightPaneMinX >= 960 && s_gdiRightPaneMinX < s_shellGopAvailW)
+        ? (s_gdiRightPaneMinX - 32u)
+        : (s_shellGopAvailW - 40u);
+    s_globalVideoDriver->fillRectangle(20, outBoxY, outBoxW, outBoxH, micant::bootvid::Color{10, 14, 22});
+    s_globalVideoDriver->drawRectangle(20, outBoxY, outBoxW, outBoxH, micant::bootvid::Color{36, 52, 78});
     s_globalVideoDriver->drawString(28, outBoxY + 5, "[RING-3 WIN32 CONSOLE OUTPUT]", micant::bootvid::Color{255, 215, 0}, micant::bootvid::Color{10, 14, 22}, 1);
 
     for (size_t i = 0; i < s_shellOutputCount; ++i) {
@@ -753,19 +757,45 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         UartSerial::print(" B (SMAP Locked IRP) -> STATUS_SUCCESS\r\n");
         return 0;
     }
+    if (ssn == 0x7C) { // NtUnloadDriver: Runtime .sys Unload + High-Half PML4[501] PFN Reclamation + 4-Core IPI TLB Shootdown!
+        char kName[48]{};
+        if (!micant::km::smap::copyUserAsciiString(kName, sizeof(kName), arg1) || kName[0] == '\0') {
+            return 0xC0000005ULL;
+        }
+        size_t reclaimedPages = 0;
+        // RFLAGS.AC == 0 (SMAP LOCKED) throughout DriverUnload() + high-half PML4[501] teardown!
+        int32_t st = micant::km::sys_loader::BareMetalSysDriverLoader::get().unloadDriverByName(kName, reclaimedPages);
+        if (st != 0) {
+            return static_cast<uint64_t>(static_cast<uint32_t>(st));
+        }
+        uint32_t tlbAcked = micant::km::smp_baremetal::BareMetalSmpEngine::get().broadcastTlbShootdownToAps();
+        UartSerial::print("  -> NtUnloadDriver (0x7C): Unloaded '");
+        UartSerial::print(kName);
+        UartSerial::print("' (Reclaimed ");
+        UartSerial::printDec(static_cast<uint32_t>(reclaimedPages));
+        UartSerial::print(" High-Half PFNs | AP TLB Shootdowns=");
+        UartSerial::printDec(tlbAcked);
+        UartSerial::print(") -> STATUS_SUCCESS\r\n");
+        LogKernel("[SysLdr] NtUnloadDriver (0x7C): Runtime .sys Driver Unloaded & High-Half PFNs Reclaimed!");
+        return 0;
+    }
     if (ssn == 0x11 && arg1 == micant::abi::MICA_SYSINFO_MODULE_CLASS &&
         arg2 != 0 && arg3 >= sizeof(micant::abi::MicaSystemModuleSnapshot)) {
         micant::abi::MicaSystemModuleSnapshot snap{};
         auto& sysLdr = micant::km::sys_loader::BareMetalSysDriverLoader::get();
         auto& smp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
         auto& idt = micant::hal::idt::InterruptEngine64::get();
+        auto& nvme = micant::km::nvme_baremetal::BareMetalNvmeController::get();
         sysLdr.fillSystemModuleSnapshot(
             snap,
             smp.getSmepCoresMask(),
             smp.getSmapCoresMask(),
             idt.getCalibratedBusHz() / 1000u,
             micant::km::mm_baremetal::BareMetalPaging::getWxProtectedPages(),
-            micant::km::smap::getSmapCopyCount()
+            micant::km::smap::getSmapCopyCount(),
+            static_cast<uint32_t>(nvme.getMsiIrqCount()),
+            smp.getTotalTlbShootdowns(),
+            static_cast<uint32_t>(nvme.getMsiVector())
         );
         return micant::km::smap::copyToUser(arg2, &snap, sizeof(snap)) ? 0ULL : 0xC0000005ULL;
     }
@@ -1987,6 +2017,9 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 UartSerial::print(", ");
                 UartSerial::printDec(p->dstY);
                 UartSerial::print(")");
+                if (p->reserved == 0 && p->dstX >= 1000 && p->dstY >= 400) {
+                    s_gdiRightPaneMinX = p->dstX;
+                }
             }
             s_guiWindowDirtyOnGop = true;
             s_ring3Telemetry.totalFramesPresented = pm.getTotalFramesPresented();
@@ -2081,7 +2114,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
     }
 }
 
-extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFrame64* frame) {
+extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFrame64* frame, uint8_t* fxBuf) {
     if (!frame) return 1;
     uint64_t ssn  = frame->rax;
     uint64_t arg1 = frame->rdx;
@@ -2092,14 +2125,12 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
     if (mp.isActive()) {
         if (auto* cur = mp.getCurrentProcess()) cur->syscallCount++;
 
-        // Fast-path Ring-0 Win32k DWM Compositor & Live Process Telemetry (Zero COM1 flood!)
+        // Fast-path Ring-0 Win32k DWM Compositor & Live Process Telemetry (Zero COM1 flood, Strict SMAP UAccess!)
         if (ssn == 0x83) { // NtUserCreateWindow
             auto& dwm = micant::km::win32k_baremetal::BareMetalWin32kCompositor::get();
             uint64_t hwnd = 0;
-            if (micant::km::mm_baremetal::BareMetalVadTable::get().probeUserRange(
-                    arg1, sizeof(micant::km::win32k_baremetal::NtCreateWindowReq), false)) {
-                micant::km::win32k_baremetal::NtCreateWindowReq req{};
-                std::memcpy(&req, reinterpret_cast<const void*>(arg1), sizeof(req));
+            micant::km::win32k_baremetal::NtCreateWindowReq req{};
+            if (micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) {
                 req.title[sizeof(req.title) - 1] = '\0';
                 uint32_t pid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 0;
                 hwnd = dwm.createWindow(pid, req);
@@ -2146,16 +2177,17 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
             micant::km::win32k_baremetal::DwmMsg msg{};
             bool got = dwm.peekMessage(arg2, pid, msg, (arg3 & 1u) != 0);
             if (got) {
-                std::memcpy(reinterpret_cast<void*>(arg1), &msg, sizeof(msg));
+                if (!micant::km::smap::copyToUser(arg1, &msg, sizeof(msg))) {
+                    got = false;
+                }
             }
             frame->rax = got ? 1ULL : 0ULL;
             return 0;
         }
         if (ssn == 0x81) { // Fast-path NtGdiPresentSurface for DWM Composited Windows (params->reserved >= 0x10001)
             auto& vadTbl = micant::km::mm_baremetal::BareMetalVadTable::get();
-            if (vadTbl.probeUserRange(arg1, sizeof(micant::um::UserPresentSurfaceParams64), false)) {
-                micant::um::UserPresentSurfaceParams64 p{};
-                std::memcpy(&p, reinterpret_cast<const void*>(arg1), sizeof(p));
+            micant::um::UserPresentSurfaceParams64 p{};
+            if (micant::km::smap::copyFromUser(&p, arg1, sizeof(p))) {
                 if (p.reserved >= micant::km::win32k_baremetal::DWM_HWND_BASE) {
                     uint32_t cw = (p.width <= 1024u) ? p.width : 1024u;
                     uint32_t ch = (p.height <= 900u) ? p.height : 900u;
@@ -2164,14 +2196,18 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
                     if (bytesNeeded > 0 && vadTbl.probeUserRange(p.surfaceBufferVa, bytesNeeded, false)) {
                         auto& dwm = micant::km::win32k_baremetal::BareMetalWin32kCompositor::get();
                         uint32_t pid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 0;
-                        bool ok = dwm.updateWindowSurface(
-                            p.reserved,
-                            reinterpret_cast<const uint32_t*>(p.surfaceBufferVa),
-                            cw,
-                            ch,
-                            sp,
-                            pid
-                        );
+                        bool ok = false;
+                        {
+                            micant::km::smap::SmapUserAccessGuard surfUac;
+                            ok = dwm.updateWindowSurface(
+                                p.reserved,
+                                reinterpret_cast<const uint32_t*>(p.surfaceBufferVa),
+                                cw,
+                                ch,
+                                sp,
+                                pid
+                            );
+                        }
                         s_guiWindowDirtyOnGop = true;
                         frame->rax = ok ? 0ULL : 1ULL;
                         return 0;
@@ -2188,19 +2224,21 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
         }
         if (ssn == 0x9C) { // Fast-path NtNetSocketAccept (Zero COM1 flood while waiting for inbound TCP SYN!)
             struct NtNetAccK { uint64_t hListen; uint64_t outClient; uint32_t peerIp; uint16_t peerPort; uint16_t res; };
-            if (!micant::km::mm_baremetal::BareMetalVadTable::get().probeUserRange(arg1, sizeof(NtNetAccK), true)) {
+            NtNetAccK req{};
+            if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) {
                 frame->rax = 0xC0000005ULL;
                 return 0;
             }
-            NtNetAccK req{};
-            std::memcpy(&req, reinterpret_cast<const void*>(arg1), sizeof(req));
             uint32_t pip = 0; uint16_t pport = 0;
             uint64_t hc = micant::km::e1000_baremetal::BareMetalE1000Engine::get().tcpAcceptNonBlocking(req.hListen, pip, pport);
             if (hc != 0) {
                 req.outClient = hc;
                 req.peerIp = pip;
                 req.peerPort = pport;
-                std::memcpy(reinterpret_cast<void*>(arg1), &req, sizeof(req));
+                if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) {
+                    frame->rax = 0xC0000005ULL;
+                    return 0;
+                }
                 UartSerial::print("  -> NtNetSocketAccept (0x9C e1000 Server TCP): ACCEPTED ");
                 UartSerial::printDec(pip & 0xFFu); UartSerial::putChar('.');
                 UartSerial::printDec((pip >> 8) & 0xFFu); UartSerial::putChar('.');
@@ -2212,20 +2250,17 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
                 frame->rax = 0;
             } else {
                 req.outClient = 0;
-                std::memcpy(reinterpret_cast<void*>(arg1), &req, sizeof(req));
+                (void)micant::km::smap::copyToUser(arg1, &req, sizeof(req));
                 frame->rax = 0x00000103ULL; // STATUS_PENDING
             }
             return 0;
         }
         if (ssn == 0x90 && micant::km::win32k_baremetal::BareMetalWin32kCompositor::get().isDesktopActive()) {
             // Fast-path quiet NIC telemetry query for taskmgr.exe inside DWM desktop
-            if (arg2 >= sizeof(micant::km::e1000_baremetal::NetAdapterInfo) &&
-                micant::km::mm_baremetal::BareMetalVadTable::get().probeUserRange(
-                    arg1, sizeof(micant::km::e1000_baremetal::NetAdapterInfo), true)) {
+            if (arg2 >= sizeof(micant::km::e1000_baremetal::NetAdapterInfo)) {
                 micant::km::e1000_baremetal::NetAdapterInfo info{};
                 micant::km::e1000_baremetal::BareMetalE1000Engine::get().queryAdapterInfo(info);
-                std::memcpy(reinterpret_cast<void*>(arg1), &info, sizeof(info));
-                frame->rax = 0;
+                frame->rax = micant::km::smap::copyToUser(arg1, &info, sizeof(info)) ? 0ULL : 0xC0000005ULL;
             } else {
                 frame->rax = 0xC0000005ULL;
             }
@@ -2266,7 +2301,7 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
             }
             uint32_t exitedPid = 0, nextPid = 0, wokenPid = 0;
             uint64_t nextCr3 = 0;
-            bool allDone = mp.onTerminateSyscall(frame, static_cast<uint32_t>(arg2), exitedPid, nextPid, nextCr3, wokenPid);
+            bool allDone = mp.onTerminateSyscall(frame, static_cast<uint32_t>(arg2), exitedPid, nextPid, nextCr3, wokenPid, fxBuf);
             UartSerial::print("[Ps] NtTerminateProcess (Multi-CR3): PID=");
             UartSerial::printDec(exitedPid);
             UartSerial::print(" ExitCode=");
@@ -2353,7 +2388,7 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
             }
             uint32_t callerPid = 0, switchedPid = 0;
             uint64_t nextCr3 = 0;
-            if (mp.onWaitForProcessSyscall(frame, static_cast<uint32_t>(arg1), callerPid, switchedPid, nextCr3)) {
+            if (mp.onWaitForProcessSyscall(frame, static_cast<uint32_t>(arg1), callerPid, switchedPid, nextCr3, fxBuf)) {
                 UartSerial::print("[Ps] NtWaitForSingleObject (0x04): PID=");
                 UartSerial::printDec(callerPid);
                 UartSerial::print(" BLOCKED waiting on PID=");
@@ -2378,7 +2413,7 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
                 dwm.pumpHardwareInput();
             }
             uint32_t oldPid = 0, newPid = 0;
-            if (mp.onYieldSyscall(frame, oldPid, newPid)) {
+            if (mp.onYieldSyscall(frame, oldPid, newPid, fxBuf)) {
                 if (!dwm.isDesktopActive()) {
                     UartSerial::print("[Ps] NtYieldExecution (0x46): PID ");
                     UartSerial::printDec(oldPid);
@@ -2424,12 +2459,19 @@ extern "C" __attribute__((naked)) void KiSystemCall64Entry() {
         "pushq %r13\n\t"
         "pushq %r14\n\t"
         "pushq %r15\n\t"
-        "movq %rsp, %rcx\n\t"
+        "movq %rsp, %rbx\n\t"
+        "andq $-16, %rsp\n\t"
+        "subq $512, %rsp\n\t"
+        "fxsave64 (%rsp)\n\t"
+        "movq %rbx, %rcx\n\t"
+        "movq %rsp, %rdx\n\t"
         "subq $32, %rsp\n\t"
         "callq KiSystemCall64TrapHandler\n\t"
         "addq $32, %rsp\n\t"
         "testq %rax, %rax\n\t"
         "jnz 2f\n\t"
+        "fxrstor64 (%rsp)\n\t"
+        "movq %rbx, %rsp\n\t"
         "popq %r15\n\t"
         "popq %r14\n\t"
         "popq %r13\n\t"
@@ -2752,6 +2794,45 @@ extern "C" __attribute__((naked)) void KiClockInterruptStub() {
         "popq %rdx\n\t"
         "popq %rcx\n\t"
         "popq %rbx\n\t"
+        "popq %rax\n\t"
+        "iretq\n\t"
+    );
+#endif
+}
+
+extern "C" void KiNvmeMsiHandler() {
+    micant::km::smap::clacIfSmap();
+    micant::km::nvme_baremetal::BareMetalNvmeController::get().onMsiInterrupt();
+    micant::hal::idt::InterruptEngine64::get().sendEoi();
+}
+
+extern "C" __attribute__((naked)) void KiNvmeMsiInterruptStub() {
+#if defined(__x86_64__)
+    __asm__ __volatile__(
+        "pushq %rax\n\t"
+        "pushq %rcx\n\t"
+        "pushq %rdx\n\t"
+        "pushq %r8\n\t"
+        "pushq %r9\n\t"
+        "pushq %r10\n\t"
+        "pushq %r11\n\t"
+        "pushq %rbx\n\t"
+        "movq %rsp, %rbx\n\t"
+        "andq $-16, %rsp\n\t"
+        "subq $512, %rsp\n\t"
+        "fxsave64 (%rsp)\n\t"
+        "subq $32, %rsp\n\t"
+        "callq KiNvmeMsiHandler\n\t"
+        "addq $32, %rsp\n\t"
+        "fxrstor64 (%rsp)\n\t"
+        "movq %rbx, %rsp\n\t"
+        "popq %rbx\n\t"
+        "popq %r11\n\t"
+        "popq %r10\n\t"
+        "popq %r9\n\t"
+        "popq %r8\n\t"
+        "popq %rdx\n\t"
+        "popq %rcx\n\t"
         "popq %rax\n\t"
         "iretq\n\t"
     );
@@ -4984,13 +5065,24 @@ extern "C" micant::NtStatus KiSystemStartup(
     intEngine.setGate(micant::hal::idt::VECTOR_PAGE_FAULT, reinterpret_cast<uint64_t>(&KiPageFaultStub), micant::cpu::SELECTOR_KCODE64, 0, 0, false);
     intEngine.setGate(micant::hal::idt::VECTOR_CLOCK_TIMER, reinterpret_cast<uint64_t>(&KiClockInterruptStub), micant::cpu::SELECTOR_KCODE64, 0, 0, false);
     intEngine.setGate(micant::km::smp_baremetal::VECTOR_SMP_IPI, reinterpret_cast<uint64_t>(&KiApIpiStub), micant::cpu::SELECTOR_KCODE64, 0, 0, false);
+    intEngine.setGate(micant::hal::idt::VECTOR_NVME_MSI, reinterpret_cast<uint64_t>(&KiNvmeMsiInterruptStub), micant::cpu::SELECTOR_KCODE64, 0, 0, false);
     intEngine.loadIdtr();
-    LogKernel("[Hal] 64-bit IDT Prepared (256 vectors configured, Clock 0x30 + SMP IPI 0x3E Armed).");
+    LogKernel("[Hal] 64-bit IDT Prepared (256 vectors configured, Clock 0x30 + SMP IPI 0x3E + NVMe MSI 0x42 Armed).");
     intEngine.initializeLocalApic(micant::hal::idt::LAPIC_DEFAULT_PHYSICAL_BASE);
     if (intEngine.isX2Apic()) {
         LogKernel("[Hal] Local APIC Discovered (x2APIC Active | MSR 0x80F SVR=0x1FF | MSR 0x808 TPR=0x00).");
     } else {
         LogKernel("[Hal] Local APIC Discovered (xAPIC MMIO 0xFEE00000 | SVR=0x1FF | TPR=0x00).");
+    }
+    {
+        auto& nvmeMsi = micant::km::nvme_baremetal::BareMetalNvmeController::get();
+        if (nvmeMsi.isOnline() && nvmeMsi.enableMsiInterrupts(micant::hal::idt::VECTOR_NVME_MSI, 0)) {
+            char msiLog[144];
+            copyStr(msiLog, "[Io] NVMe PCIe ", sizeof(msiLog));
+            concatStr(msiLog, nvmeMsi.isMsixMode() ? "MSI-X" : "MSI", sizeof(msiLog));
+            concatStr(msiLog, " Hardware Interrupt Armed: Vector 0x42 -> BSP LAPIC 0xFEE00000!", sizeof(msiLog));
+            LogKernel(msiLog);
+        }
     }
     uint32_t pitBusHz = intEngine.calibrateBusFrequencyViaPit();
     bool timerOk = intEngine.configureTimer(100);
