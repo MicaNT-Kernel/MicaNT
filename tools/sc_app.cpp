@@ -362,6 +362,11 @@ extern "C" void WinMainEntry() noexcept {
         static const char* hx = "0123456789ABCDEF";
         char vbuf[3] = { hx[(snap.nvmeMsiVector >> 4) & 0xFu], hx[snap.nvmeMsiVector & 0xFu], '\0' };
         emit(vbuf);
+        emit(") | NicMSI=");
+        emitDec(snap.nicMsiIrqs);
+        emit("(0x");
+        char nvbuf[3] = { hx[(snap.nicMsiVector >> 4) & 0xFu], hx[snap.nicMsiVector & 0xFu], '\0' };
+        emit(nvbuf);
         emit(") | Unload=");
         emitDec(snap.unloadedDrivers);
         emit(" | PFN=");

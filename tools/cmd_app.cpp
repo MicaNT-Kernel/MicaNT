@@ -323,7 +323,7 @@ static void cmdEcho(void* hOut, const char* cwd, const char* arg) noexcept {
         appendDec(msg, mp, sizeof(msg), nw);
         appendStr(msg, mp, sizeof(msg), " B -> ");
         appendStr(msg, mp, sizeof(msg), target);
-        appendStr(msg, mp, sizeof(msg), " (NTFS 3.1 DMA OK)");
+        appendStr(msg, mp, sizeof(msg), " (VFS DMA OK)");
         writeLine(hOut, msg);
     } else {
         writeLine(hOut, "ERROR: WriteFile failed.");

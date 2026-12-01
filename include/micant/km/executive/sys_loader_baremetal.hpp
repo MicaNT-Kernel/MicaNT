@@ -56,9 +56,10 @@ public:
     static constexpr size_t MAX_SYS_DRIVERS = 16;
     static constexpr size_t MAX_SYS_DEVICES = 16;
 
-    using DbgPrintSinkFn = void (*)(const char* msg) noexcept;
-    using DiskReadSinkFn = bool (*)(uint32_t diskId, uint64_t startLba, uint32_t sectorCount, void* dst) noexcept;
-    using DiskGeomSinkFn = bool (*)(uint32_t diskId, uint64_t* outTotalSectors, uint32_t* outSectorSize) noexcept;
+    using DbgPrintSinkFn  = void (*)(const char* msg) noexcept;
+    using DiskReadSinkFn  = bool (*)(uint32_t diskId, uint64_t startLba, uint32_t sectorCount, void* dst) noexcept;
+    using DiskWriteSinkFn = bool (*)(uint32_t diskId, uint64_t startLba, uint32_t sectorCount, const void* src) noexcept;
+    using DiskGeomSinkFn  = bool (*)(uint32_t diskId, uint64_t* outTotalSectors, uint32_t* outSectorSize) noexcept;
 
 private:
     LoadedSysDriver               m_drivers[MAX_SYS_DRIVERS]{};
@@ -71,6 +72,7 @@ private:
     uint32_t                      m_reclaimedDriverPages{0};
     DbgPrintSinkFn                m_dbgSink{nullptr};
     DiskReadSinkFn                m_diskReadSink{nullptr};
+    DiskWriteSinkFn               m_diskWriteSink{nullptr};
     DiskGeomSinkFn                m_diskGeomSink{nullptr};
 
     static inline char toLowerAscii(char c) noexcept {
@@ -207,6 +209,12 @@ private:
         return self.m_diskReadSink(diskId, startLba, sectorCount, dst) ? 0 : static_cast<int32_t>(0xC0000185u);
     }
 
+    static int32_t kIoWriteDiskSectors(uint32_t diskId, uint64_t startLba, uint32_t sectorCount, const void* src) noexcept {
+        auto& self = get();
+        if (!self.m_diskWriteSink || !src || sectorCount == 0) return static_cast<int32_t>(0xC000000Du);
+        return self.m_diskWriteSink(diskId, startLba, sectorCount, src) ? 0 : static_cast<int32_t>(0xC0000185u);
+    }
+
     static int32_t kIoGetDiskGeometry(uint32_t diskId, uint64_t* outTotalSectors, uint32_t* outSectorSize) noexcept {
         auto& self = get();
         if (!self.m_diskGeomSink || !outTotalSectors || !outSectorSize) return static_cast<int32_t>(0xC000000Du);
@@ -223,6 +231,7 @@ private:
         if (equalExact(funcName, "KeQuerySystemTime"))    return reinterpret_cast<uint64_t>(&kKeQuerySystemTime);
         if (equalExact(funcName, "MmGetPhysicalAddress")) return reinterpret_cast<uint64_t>(&kMmGetPhysicalAddress);
         if (equalExact(funcName, "IoReadDiskSectors"))    return reinterpret_cast<uint64_t>(&kIoReadDiskSectors);
+        if (equalExact(funcName, "IoWriteDiskSectors"))   return reinterpret_cast<uint64_t>(&kIoWriteDiskSectors);
         if (equalExact(funcName, "IoGetDiskGeometry"))    return reinterpret_cast<uint64_t>(&kIoGetDiskGeometry);
         return 0;
     }
@@ -291,9 +300,10 @@ public:
         for (size_t i = 0; i < MAX_SYS_DEVICES; ++i) m_devices[i] = micant::abi::MicaDeviceObject{};
     }
 
-    void setBlockDeviceSinks(DiskReadSinkFn readSink, DiskGeomSinkFn geomSink) noexcept {
-        m_diskReadSink = readSink;
-        m_diskGeomSink = geomSink;
+    void setBlockDeviceSinks(DiskReadSinkFn readSink, DiskGeomSinkFn geomSink, DiskWriteSinkFn writeSink = nullptr) noexcept {
+        m_diskReadSink  = readSink;
+        m_diskGeomSink  = geomSink;
+        m_diskWriteSink = writeSink;
     }
 
     const LoadedSysDriver* findDriverByName(const char* name) const noexcept {
@@ -541,7 +551,9 @@ public:
         uint32_t smapUserCopies,
         uint32_t nvmeMsiIrqs = 0,
         uint32_t tlbShootdowns = 0,
-        uint32_t nvmeMsiVector = 0
+        uint32_t nvmeMsiVector = 0,
+        uint32_t nicMsiIrqs = 0,
+        uint32_t nicMsiVector = 0
     ) const noexcept {
         std::memset(&snap, 0, sizeof(snap));
         snap.smepCoresMask        = smepCoresMask;
@@ -555,6 +567,8 @@ public:
         snap.reclaimedDriverPages = m_reclaimedDriverPages;
         snap.tlbShootdowns        = tlbShootdowns;
         snap.nvmeMsiVector        = nvmeMsiVector;
+        snap.nicMsiIrqs           = nicMsiIrqs;
+        snap.nicMsiVector         = nicMsiVector;
         uint32_t outIdx = 0;
         for (size_t i = 0; i < MAX_SYS_DRIVERS && outIdx < 16; ++i) {
             if (!m_drivers[i].inUse) continue;

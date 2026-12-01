@@ -590,18 +590,61 @@ static void RepaintRing3ConsoleGop(const char* livePrompt, const char* liveInput
     }
 }
 
-// Bare-Metal Ring 0 Kernel File & Directory Handle Table (backed by live NTFS 3.1 volume)
+// Bare-Metal Ring 0 Kernel File & Directory Handle Table (backed by live NTFS 3.1 + dynamic Ext4 E:\ VFS)
 struct BareMetalFileHandleEntry {
     bool     inUse{false};
     bool     isDirectory{false};
     bool     writable{false};
+    bool     isExt4{false};
     uint32_t ownerPid{0};
+    uint32_t ext4Inode{0};
     char     path[128]{};
     uint64_t mftRecordNumber{0};
     uint64_t fileSize{0};
     uint64_t cursor{0};
     uint32_t dirEnumCursor{0};
 };
+
+static bool extractExt4RelativePath(const char* asciiPath, char* outRel, size_t cap) noexcept {
+    if (!asciiPath || !outRel || cap < 2) return false;
+    const char* p = nullptr;
+    if ((asciiPath[0] == 'E' || asciiPath[0] == 'e') && asciiPath[1] == ':') {
+        p = asciiPath + 2;
+    } else if (asciiPath[0] == '\\' && (asciiPath[1] == 'D' || asciiPath[1] == 'd')) {
+        const char* prefix = "\\DosDevices\\E:";
+        size_t i = 0;
+        bool match = true;
+        while (prefix[i]) {
+            char a = asciiPath[i];
+            char b = prefix[i];
+            if (a >= 'A' && a <= 'Z') a = static_cast<char>(a + 32);
+            if (b >= 'A' && b <= 'Z') b = static_cast<char>(b + 32);
+            if (a != b) { match = false; break; }
+            ++i;
+        }
+        if (match) p = asciiPath + i;
+    }
+    if (!p) return false;
+    while (*p == '\\' || *p == '/') ++p;
+    size_t n = 0;
+    while (p[n] && n + 1 < cap) {
+        outRel[n] = (p[n] == '\\') ? '/' : p[n];
+        ++n;
+    }
+    outRel[n] = '\0';
+    return true;
+}
+
+static int32_t dispatchExt4VfsIoctlLocked(uint32_t ioctlCode, void* sysBuf, uint32_t bufLen, uint64_t& outInfo) noexcept {
+    // Always lock hardware CR4.SMAP (RFLAGS.AC = 0) before invoking dynamically-loaded Ring-0 ext4fs.sys!
+    micant::km::smap::clacIfSmap();
+    int32_t st = micant::km::sys_loader::BareMetalSysDriverLoader::get().dispatchIrpToDevice(
+        "\\Device\\Ext4Vol", micant::abi::MICA_IRP_MJ_DEVICE_CONTROL,
+        sysBuf, bufLen, bufLen, ioctlCode, outInfo
+    );
+    micant::km::smap::stacIfSmap();
+    return st;
+}
 
 struct NtDirEntryInfo {
     uint64_t fileSize;
@@ -649,11 +692,60 @@ static uint64_t openNtfsKernelHandle(const char* asciiPath, uint32_t desiredAcce
             s_kernelFileHandles[i].inUse = true;
             s_kernelFileHandles[i].isDirectory = entry.isDirectory;
             s_kernelFileHandles[i].writable = (!entry.isDirectory) && ((desiredAccess & 0x40000000u) != 0 || creationDisposition != 3);
+            s_kernelFileHandles[i].isExt4 = false;
+            s_kernelFileHandles[i].ext4Inode = 0;
             auto* curProc = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().getCurrentProcess();
             s_kernelFileHandles[i].ownerPid = curProc ? curProc->pid : 0u;
             copyStr(s_kernelFileHandles[i].path, asciiPath, sizeof(s_kernelFileHandles[i].path));
             s_kernelFileHandles[i].mftRecordNumber = entry.mftRecordNumber;
             s_kernelFileHandles[i].fileSize = entry.fileSize;
+            s_kernelFileHandles[i].cursor = 0;
+            s_kernelFileHandles[i].dirEnumCursor = 0;
+            return 0x100ULL + static_cast<uint64_t>(i * 4);
+        }
+    }
+    return 0;
+}
+
+static uint64_t openExt4KernelHandle(const char* relName, uint32_t desiredAccess = 0, uint32_t creationDisposition = 3) noexcept {
+    if (!relName) return 0;
+    uint32_t disp = creationDisposition & 0xFFFFu;
+    bool wantsCreate = (disp == 1u || disp == 2u || disp == 4u || disp == 5u);
+
+    micant::abi::MicaExt4FileInfoReq infoReq{};
+    copyStr(infoReq.name, relName, sizeof(infoReq.name));
+    infoReq.createIfMissing = wantsCreate ? 1u : 0u;
+
+    uint64_t outInfo = 0;
+    int32_t st = dispatchExt4VfsIoctlLocked(
+        micant::abi::MICA_IOCTL_EXT4_OPEN_STAT, &infoReq, sizeof(infoReq), outInfo
+    );
+    if (st != 0) return 0;
+
+    // Truncate existing file on CREATE_ALWAYS (2) or TRUNCATE_EXISTING (5)
+    if (!infoReq.isDirectory && (disp == 2u || disp == 5u) && infoReq.fileSize > 0) {
+        micant::abi::MicaExt4WriteFileReq truncReq{};
+        copyStr(truncReq.name, relName, sizeof(truncReq.name));
+        truncReq.length = 0;
+        truncReq.srcKernelPtr = 0;
+        uint64_t tInfo = 0;
+        if (dispatchExt4VfsIoctlLocked(micant::abi::MICA_IOCTL_EXT4_WRITE_FILE, &truncReq, sizeof(truncReq), tInfo) == 0) {
+            infoReq.fileSize = 0;
+        }
+    }
+
+    for (size_t i = 0; i < MAX_KERNEL_FILE_HANDLES; ++i) {
+        if (!s_kernelFileHandles[i].inUse) {
+            s_kernelFileHandles[i].inUse = true;
+            s_kernelFileHandles[i].isDirectory = (infoReq.isDirectory != 0);
+            s_kernelFileHandles[i].writable = (!infoReq.isDirectory) && ((desiredAccess & 0x40000000u) != 0 || wantsCreate);
+            s_kernelFileHandles[i].isExt4 = true;
+            s_kernelFileHandles[i].ext4Inode = infoReq.inodeNum;
+            auto* curProc = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().getCurrentProcess();
+            s_kernelFileHandles[i].ownerPid = curProc ? curProc->pid : 0u;
+            copyStr(s_kernelFileHandles[i].path, relName, sizeof(s_kernelFileHandles[i].path));
+            s_kernelFileHandles[i].mftRecordNumber = 0;
+            s_kernelFileHandles[i].fileSize = infoReq.fileSize;
             s_kernelFileHandles[i].cursor = 0;
             s_kernelFileHandles[i].dirEnumCursor = 0;
             return 0x100ULL + static_cast<uint64_t>(i * 4);
@@ -723,6 +815,11 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             return 0xC0000005ULL;
         }
         kReq.deviceName[sizeof(kReq.deviceName) - 1] = '\0';
+        // Block kernel-internal VFS pointer IOCTLs from untrusted Ring-3 callers!
+        if (kReq.ioControlCode == micant::abi::MICA_IOCTL_EXT4_READ_RANGE ||
+            kReq.ioControlCode == micant::abi::MICA_IOCTL_EXT4_WRITE_FILE) {
+            return 0xC0000022ULL; // STATUS_ACCESS_DENIED
+        }
         alignas(16) uint8_t ioBuf[1024]{};
         uint32_t inLen  = (kReq.inputLength <= sizeof(ioBuf)) ? kReq.inputLength : static_cast<uint32_t>(sizeof(ioBuf));
         uint32_t outLen = (kReq.outputLength <= sizeof(ioBuf)) ? kReq.outputLength : static_cast<uint32_t>(sizeof(ioBuf));
@@ -788,6 +885,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         auto& smp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
         auto& idt = micant::hal::idt::InterruptEngine64::get();
         auto& nvme = micant::km::nvme_baremetal::BareMetalNvmeController::get();
+        auto& e1k  = micant::km::e1000_baremetal::BareMetalE1000Engine::get();
         sysLdr.fillSystemModuleSnapshot(
             snap,
             smp.getSmepCoresMask(),
@@ -797,7 +895,9 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             micant::km::smap::getSmapCopyCount(),
             static_cast<uint32_t>(nvme.getMsiIrqCount()),
             smp.getTotalTlbShootdowns(),
-            static_cast<uint32_t>(nvme.getMsiVector())
+            static_cast<uint32_t>(nvme.getMsiVector()),
+            static_cast<uint32_t>(e1k.getMsiIrqCount()),
+            static_cast<uint32_t>(e1k.getMsiVector())
         );
         return micant::km::smap::copyToUser(arg2, &snap, sizeof(snap)) ? 0ULL : 0xC0000005ULL;
     }
@@ -821,8 +921,12 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             }
             asciiPath[len] = '\0';
 
-            uint64_t handle = openNtfsKernelHandle(asciiPath, static_cast<uint32_t>(arg2), static_cast<uint32_t>(arg3 ? arg3 : 3));
-            UartSerial::print("  -> NtCreateFile (NTFS 3.1): Path='");
+            char ext4Rel[64]{};
+            bool isExt4Drive = extractExt4RelativePath(asciiPath, ext4Rel, sizeof(ext4Rel));
+            uint64_t handle = isExt4Drive
+                ? openExt4KernelHandle(ext4Rel, static_cast<uint32_t>(arg2), static_cast<uint32_t>(arg3 ? arg3 : 3))
+                : openNtfsKernelHandle(asciiPath, static_cast<uint32_t>(arg2), static_cast<uint32_t>(arg3 ? arg3 : 3));
+            UartSerial::print(isExt4Drive ? "  -> NtCreateFile (Ext4 E:\\ via ext4fs.sys): Path='" : "  -> NtCreateFile (NTFS 3.1): Path='");
             UartSerial::print(asciiPath);
             if (handle != 0) {
                 auto* he = lookupKernelFileHandle(handle);
@@ -907,8 +1011,31 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             if (!vad || arg2 == 0 || arg3 < sizeof(NtDirEntryInfo) || arg2 + sizeof(NtDirEntryInfo) > vad->endVa) {
                 return 0xC0000005ULL; // STATUS_ACCESS_VIOLATION
             }
-            auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
             NtDirEntryInfo outInfo{};
+            if (he->isExt4) {
+                micant::abi::MicaExt4ReadDirReq rdReq{};
+                rdReq.index = he->dirEnumCursor;
+                uint64_t rdInfo = 0;
+                int32_t rdSt = dispatchExt4VfsIoctlLocked(
+                    micant::abi::MICA_IOCTL_EXT4_READDIR_AT, &rdReq, sizeof(rdReq), rdInfo
+                );
+                if (rdSt != 0 || rdReq.found == 0) {
+                    return 0x80000006ULL; // STATUS_NO_MORE_FILES
+                }
+                outInfo.fileSize = rdReq.fileSize;
+                outInfo.fileAttributes = rdReq.isDirectory ? 0x00000010u : 0x00000020u;
+                size_t n = 0;
+                while (rdReq.name[n] && n + 1 < 128) {
+                    outInfo.fileName[n] = static_cast<uint16_t>(static_cast<unsigned char>(rdReq.name[n]));
+                    ++n;
+                }
+                outInfo.fileName[n] = 0;
+                outInfo.nameLengthChars = static_cast<uint32_t>(n);
+                he->dirEnumCursor++;
+                std::memcpy(reinterpret_cast<void*>(arg2), &outInfo, sizeof(outInfo));
+                return 0; // STATUS_SUCCESS
+            }
+            auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
             uint32_t targetIdx = he->dirEnumCursor;
             uint32_t curIdx = 0;
             bool found = false;
@@ -1548,13 +1675,45 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 if (he->cursor >= he->fileSize) {
                     return 0; // EOF
                 }
-                auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
                 uint64_t avail64 = he->fileSize - he->cursor;
                 size_t reqLen = static_cast<size_t>(arg3 ? arg3 : avail64);
                 size_t maxVad = static_cast<size_t>(vad->endVa - arg2);
                 size_t toRead = (avail64 < reqLen) ? static_cast<size_t>(avail64) : reqLen;
                 if (maxVad < toRead) toRead = maxVad;
                 if (toRead == 0) return 0;
+
+                if (he->isExt4) {
+                    if (toRead > sizeof(s_ntfsSyscallReadBuf)) toRead = sizeof(s_ntfsSyscallReadBuf);
+                    micant::abi::MicaExt4ReadRangeReq rr{};
+                    rr.inodeNum     = he->ext4Inode;
+                    rr.byteOffset   = static_cast<uint32_t>(he->cursor);
+                    rr.length       = static_cast<uint32_t>(toRead);
+                    rr.dstKernelPtr = reinterpret_cast<uint64_t>(s_ntfsSyscallReadBuf);
+                    uint64_t rrInfo = 0;
+                    int32_t rrSt = dispatchExt4VfsIoctlLocked(
+                        micant::abi::MICA_IOCTL_EXT4_READ_RANGE, &rr, sizeof(rr), rrInfo
+                    );
+                    if (rrSt != 0) {
+                        UartSerial::print("  -> NtReadFile (Ext4 E:\\): AHCI DMA range read failed\r\n");
+                        return static_cast<uint64_t>(-1);
+                    }
+                    if (rr.outBytesRead > 0) {
+                        std::memcpy(reinterpret_cast<void*>(arg2), s_ntfsSyscallReadBuf, rr.outBytesRead);
+                    }
+                    he->cursor += rr.outBytesRead;
+                    UartSerial::print("  -> NtReadFile (Ext4 E:\\ via ext4fs.sys): Handle=0x");
+                    UartSerial::printHex64(arg1);
+                    UartSerial::print(" -> Copied ");
+                    UartSerial::printDec(rr.outBytesRead);
+                    UartSerial::print(" B (Pos=");
+                    UartSerial::printDec(static_cast<uint32_t>(he->cursor));
+                    UartSerial::print("/");
+                    UartSerial::printDec(static_cast<uint32_t>(he->fileSize));
+                    UartSerial::print(") -> STATUS_SUCCESS\r\n");
+                    return static_cast<uint64_t>(rr.outBytesRead);
+                }
+
+                auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
 
                 size_t actualRead = 0;
                 if (!ntfs.readFileRange(he->mftRecordNumber, he->cursor, reinterpret_cast<void*>(arg2), toRead, actualRead)) {
@@ -1606,6 +1765,50 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 if (writeLen > maxVad) writeLen = maxVad;
                 if (he->cursor + writeLen > sizeof(s_ntfsSyscallWriteBuf)) {
                     writeLen = sizeof(s_ntfsSyscallWriteBuf) - static_cast<size_t>(he->cursor);
+                }
+                if (he->isExt4) {
+                    size_t existingLen = 0;
+                    if (he->cursor > 0 && he->fileSize > 0) {
+                        micant::abi::MicaExt4ReadRangeReq rr{};
+                        rr.inodeNum     = he->ext4Inode;
+                        rr.byteOffset   = 0;
+                        rr.length       = static_cast<uint32_t>((he->fileSize < sizeof(s_ntfsSyscallWriteBuf)) ? he->fileSize : sizeof(s_ntfsSyscallWriteBuf));
+                        rr.dstKernelPtr = reinterpret_cast<uint64_t>(s_ntfsSyscallWriteBuf);
+                        uint64_t rrInfo = 0;
+                        if (dispatchExt4VfsIoctlLocked(micant::abi::MICA_IOCTL_EXT4_READ_RANGE, &rr, sizeof(rr), rrInfo) == 0) {
+                            existingLen = rr.outBytesRead;
+                        }
+                    }
+                    std::memcpy(s_ntfsSyscallWriteBuf + he->cursor, reinterpret_cast<const void*>(arg1), writeLen);
+                    size_t newTotal = static_cast<size_t>(he->cursor) + writeLen;
+                    if (existingLen > newTotal) newTotal = existingLen;
+
+                    micant::abi::MicaExt4WriteFileReq wr{};
+                    copyStr(wr.name, he->path, sizeof(wr.name));
+                    wr.length       = static_cast<uint32_t>(newTotal);
+                    wr.srcKernelPtr = reinterpret_cast<uint64_t>(s_ntfsSyscallWriteBuf);
+                    uint64_t wrInfo = 0;
+                    int32_t wrSt = dispatchExt4VfsIoctlLocked(
+                        micant::abi::MICA_IOCTL_EXT4_WRITE_FILE, &wr, sizeof(wr), wrInfo
+                    );
+                    if (wrSt != 0) {
+                        UartSerial::print("  -> NtWriteFile (Ext4 E:\\): AHCI DMA commit FAILED\r\n");
+                        return static_cast<uint64_t>(-1);
+                    }
+                    he->ext4Inode = wr.outInodeNum;
+                    he->cursor   += writeLen;
+                    he->fileSize  = newTotal;
+                    UartSerial::print("  -> NtWriteFile (Ext4 E:\\ via ext4fs.sys): Handle=0x");
+                    UartSerial::printHex64(arg3);
+                    UartSerial::print(" -> Committed ");
+                    UartSerial::printDec(static_cast<uint32_t>(writeLen));
+                    UartSerial::print(" B to 'E:\\");
+                    UartSerial::print(he->path);
+                    UartSerial::print("' (Ino=");
+                    UartSerial::printDec(he->ext4Inode);
+                    UartSerial::print(" | AHCI DMA + CRC32C Sealed) -> STATUS_SUCCESS\r\n");
+                    LogKernel("[Syscall] NtWriteFile (0x25): Committed File to Ext4 E:\\ via ext4fs.sys!");
+                    return static_cast<uint64_t>(writeLen);
                 }
                 auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
                 size_t existingLen = 0;
@@ -2374,7 +2577,7 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
                             "[R0] PS: PID 0 Idle | PID 4 System",
                             "[R0] IO: NVMe 1.4 PCIe / AHCI SATA",
                             "[R0] NTFS: \\DosDevices\\C: (NTFS 3.1 DMA)",
-                            "[R0] EXTFS: \\DosDevices\\E: (Ext4 RO)",
+                            "[R0] EXTFS: \\DosDevices\\E: (Ext4 R/W)",
                             "[R0] SE: SRM Token (S-1-5-18)",
                             "[R0] PO: ACPI 2.0 S0 State Active",
                             "[R1] VFS / WIN32K / GDI32 Subsystems"
@@ -2835,6 +3038,45 @@ extern "C" void KiNvmeMsiHandler() {
     micant::km::smap::clacIfSmap();
     micant::km::nvme_baremetal::BareMetalNvmeController::get().onMsiInterrupt();
     micant::hal::idt::InterruptEngine64::get().sendEoi();
+}
+
+extern "C" void KiNicMsiHandler() {
+    micant::km::smap::clacIfSmap();
+    micant::km::e1000_baremetal::BareMetalE1000Engine::get().onMsiInterrupt();
+    micant::hal::idt::InterruptEngine64::get().sendEoi();
+}
+
+extern "C" __attribute__((naked)) void KiNicMsiInterruptStub() {
+#if defined(__x86_64__)
+    __asm__ __volatile__(
+        "pushq %rax\n\t"
+        "pushq %rcx\n\t"
+        "pushq %rdx\n\t"
+        "pushq %r8\n\t"
+        "pushq %r9\n\t"
+        "pushq %r10\n\t"
+        "pushq %r11\n\t"
+        "pushq %rbx\n\t"
+        "movq %rsp, %rbx\n\t"
+        "andq $-16, %rsp\n\t"
+        "subq $512, %rsp\n\t"
+        "fxsave64 (%rsp)\n\t"
+        "subq $32, %rsp\n\t"
+        "callq KiNicMsiHandler\n\t"
+        "addq $32, %rsp\n\t"
+        "fxrstor64 (%rsp)\n\t"
+        "movq %rbx, %rsp\n\t"
+        "popq %rbx\n\t"
+        "popq %r11\n\t"
+        "popq %r10\n\t"
+        "popq %r9\n\t"
+        "popq %r8\n\t"
+        "popq %rdx\n\t"
+        "popq %rcx\n\t"
+        "popq %rax\n\t"
+        "iretq\n\t"
+    );
+#endif
 }
 
 extern "C" __attribute__((naked)) void KiNvmeMsiInterruptStub() {
@@ -4705,7 +4947,7 @@ extern "C" micant::NtStatus KiSystemStartup(
         "[R0] PS: PID 0 Idle | PID 4 System",
         "[R0] IO: NVMe 1.4 PCIe / AHCI SATA",
         "[R0] FSRTL: \\DosDevices\\C: (FAT32)",
-        "[R0] EXTFS: \\DosDevices\\E: (Ext4 RO)",
+        "[R0] EXTFS: \\DosDevices\\E: (Ext4 R/W)",
         "[R0] SE: SRM Token (S-1-5-18)",
         "[R0] PO: ACPI 2.0 S0 State Active",
         "[R1] VFS / DXGK / AUDIO Subsystems",
@@ -5035,6 +5277,40 @@ extern "C" micant::NtStatus KiSystemStartup(
                         return true;
                     }
                     return false;
+                },
+                [](uint32_t diskId, uint64_t startLba, uint32_t sectorCount, const void* src) noexcept -> bool {
+                    if (!src || sectorCount == 0) return false;
+                    if (diskId == 0) {
+                        auto& nv = micant::km::nvme_baremetal::BareMetalNvmeController::get();
+                        if (!nv.isOnline()) return false;
+                        const auto* in = static_cast<const uint8_t*>(src);
+                        uint32_t rem = sectorCount;
+                        uint64_t lba = startLba;
+                        while (rem > 0) {
+                            uint16_t chunk = (rem > 128u) ? 128u : static_cast<uint16_t>(rem);
+                            if (!nv.writeSectors(lba, chunk, in)) return false;
+                            in += static_cast<size_t>(chunk) * nv.getSectorSize();
+                            lba += chunk;
+                            rem -= chunk;
+                        }
+                        return true;
+                    }
+                    if (diskId == 1) {
+                        auto& ah = micant::km::ahci_baremetal::BareMetalAhciController::get();
+                        if (!ah.isPort1Online()) return false;
+                        const auto* in = static_cast<const uint8_t*>(src);
+                        uint32_t rem = sectorCount;
+                        uint64_t lba = startLba;
+                        while (rem > 0) {
+                            uint16_t chunk = (rem > 128u) ? 128u : static_cast<uint16_t>(rem);
+                            if (!ah.writeSectors(lba, chunk, in)) return false;
+                            in += static_cast<size_t>(chunk) * 512u;
+                            lba += chunk;
+                            rem -= chunk;
+                        }
+                        return true;
+                    }
+                    return false;
                 }
             );
             const char* bootDrivers[][2] = {
@@ -5151,8 +5427,9 @@ extern "C" micant::NtStatus KiSystemStartup(
     intEngine.setGate(micant::hal::idt::VECTOR_CLOCK_TIMER, reinterpret_cast<uint64_t>(&KiClockInterruptStub), micant::cpu::SELECTOR_KCODE64, 0, 0, false);
     intEngine.setGate(micant::km::smp_baremetal::VECTOR_SMP_IPI, reinterpret_cast<uint64_t>(&KiApIpiStub), micant::cpu::SELECTOR_KCODE64, 0, 0, false);
     intEngine.setGate(micant::hal::idt::VECTOR_NVME_MSI, reinterpret_cast<uint64_t>(&KiNvmeMsiInterruptStub), micant::cpu::SELECTOR_KCODE64, 0, 0, false);
+    intEngine.setGate(micant::hal::idt::VECTOR_NIC_MSI, reinterpret_cast<uint64_t>(&KiNicMsiInterruptStub), micant::cpu::SELECTOR_KCODE64, 0, 0, false);
     intEngine.loadIdtr();
-    LogKernel("[Hal] 64-bit IDT Prepared (256 vectors configured, Clock 0x30 + SMP IPI 0x3E + NVMe MSI 0x42 Armed).");
+    LogKernel("[Hal] 64-bit IDT Prepared (256 vectors configured, Clock 0x30 + SMP IPI 0x3E + NVMe MSI 0x42 + NIC MSI 0x43 Armed).");
     intEngine.initializeLocalApic(micant::hal::idt::LAPIC_DEFAULT_PHYSICAL_BASE);
     if (intEngine.isX2Apic()) {
         LogKernel("[Hal] Local APIC Discovered (x2APIC Active | MSR 0x80F SVR=0x1FF | MSR 0x808 TPR=0x00).");
@@ -5601,8 +5878,11 @@ extern "C" micant::NtStatus KiSystemStartup(
     }
 
     auto& e1k = micant::km::e1000_baremetal::BareMetalE1000Engine::get();
-    bool e1kOk = e1k.initialize();
+    bool e1kOk = e1k.initialize(&micant::km::mm_baremetal::BareMetalPaging::mapKernelMmio);
     if (e1kOk) {
+        if (e1k.enableMsiInterrupts(micant::hal::idt::VECTOR_NIC_MSI, 0)) {
+            LogKernel("[NET] Intel PRO/1000 PCIe MSI Hardware Interrupt Armed: Vector 0x43 -> BSP LAPIC 0xFEE00000!");
+        }
         char netLog[160];
         static const char hx[] = "0123456789ABCDEF";
         copyStr(netLog, "[NET] Intel PRO/1000 (8086:", sizeof(netLog));

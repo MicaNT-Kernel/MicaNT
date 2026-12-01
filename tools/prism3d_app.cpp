@@ -369,7 +369,10 @@ void drawHudOverlay(void* hdc, const prismx::rt::RasterStats& heroStats,
                     const micant::abi::MicaSystemModuleSnapshot& snap,
                     const char* footerText) noexcept {
     SetTextColor(hdc, 0xFF00E5FFu);
-    TextOutA(hdc, 28, 27, "PRISMX RT v1.0  |  BARE-METAL 3D PHONG + MICA FROSTED GLASS", -1);
+    TextOutA(hdc, 28, 27,
+             PRISMX_RT_HAS_SSE2 ? "PRISMX RT v1.1 [SSE2 SIMD] | 3D PHONG + MICA FROSTED GLASS"
+                                : "PRISMX RT v1.1 [SCALAR]    | 3D PHONG + MICA FROSTED GLASS",
+             -1);
 
     char hud1[96]{};
     size_t p1 = 0;
@@ -387,11 +390,12 @@ void drawHudOverlay(void* hdc, const prismx::rt::RasterStats& heroStats,
     appendDec(hud2, p2, sizeof(hud2), popcount32(snap.smepCoresMask));
     appendStr(hud2, p2, sizeof(hud2), " | SMAP=");
     appendDec(hud2, p2, sizeof(hud2), popcount32(snap.smapCoresMask));
-    appendStr(hud2, p2, sizeof(hud2), " | NVMe MSI(0x42)=");
+    appendStr(hud2, p2, sizeof(hud2), " | NVMe(42)=");
     appendDec(hud2, p2, sizeof(hud2), snap.nvmeMsiIrqs);
+    appendStr(hud2, p2, sizeof(hud2), " | NIC(43)=");
+    appendDec(hud2, p2, sizeof(hud2), snap.nicMsiIrqs);
     appendStr(hud2, p2, sizeof(hud2), " | W^X=");
     appendDec(hud2, p2, sizeof(hud2), snap.wxProtectedPages);
-    appendStr(hud2, p2, sizeof(hud2), "pg");
     SetTextColor(hdc, 0xFFE6F2FFu);
     TextOutA(hdc, 28, static_cast<int>(HERO_H - 52), hud2, -1);
 
@@ -547,8 +551,10 @@ extern "C" void WinMainEntry() noexcept {
     emit("[prism3d] Hero 580x420 3D+Mica GOP Present: ");
     emit(hdc ? "OK (Pix=" : "FAIL (Pix=");
     emitDec(heroStats.pixelsShaded);
-    emit(" | NVMe MSI IRQs=");
+    emit(PRISMX_RT_HAS_SSE2 ? " | SIMD=SSE2 | NVMe MSI=" : " | SIMD=SCALAR | NVMe MSI=");
     emitDec(snap.nvmeMsiIrqs);
+    emit(" | NIC MSI=");
+    emitDec(snap.nicMsiIrqs);
     emit(")\r\n");
     flushLine();
 

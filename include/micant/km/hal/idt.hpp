@@ -51,6 +51,7 @@ inline constexpr uint8_t VECTOR_DISPATCH               = 0x2F; // DPC / Dispatch
 inline constexpr uint8_t VECTOR_CLOCK_TIMER            = 0x30; // Primary System Clock (100 Hz / 10ms)
 inline constexpr uint8_t VECTOR_KEYBOARD               = 0x31; // PS/2 Hardware Keyboard IRQ1
 inline constexpr uint8_t VECTOR_NVME_MSI               = 0x42; // PCIe NVMe 1.4 Hardware MSI/MSI-X IRQ
+inline constexpr uint8_t VECTOR_NIC_MSI                = 0x43; // PCIe Intel e1000e/I210 Hardware MSI IRQ
 inline constexpr uint8_t VECTOR_TLB_SHOOTDOWN          = 0xFD; // SMP TLB Shootdown
 inline constexpr uint8_t VECTOR_FREEZE                 = 0xFE; // Kernel Debugger Freeze
 inline constexpr uint8_t VECTOR_SPURIOUS               = 0xFF; // Local APIC Spurious Interrupt
