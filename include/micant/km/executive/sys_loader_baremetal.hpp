@@ -57,6 +57,8 @@ public:
     static constexpr size_t MAX_SYS_DEVICES = 16;
 
     using DbgPrintSinkFn = void (*)(const char* msg) noexcept;
+    using DiskReadSinkFn = bool (*)(uint32_t diskId, uint64_t startLba, uint32_t sectorCount, void* dst) noexcept;
+    using DiskGeomSinkFn = bool (*)(uint32_t diskId, uint64_t* outTotalSectors, uint32_t* outSectorSize) noexcept;
 
 private:
     LoadedSysDriver               m_drivers[MAX_SYS_DRIVERS]{};
@@ -68,6 +70,8 @@ private:
     uint32_t                      m_totalUnloads{0};
     uint32_t                      m_reclaimedDriverPages{0};
     DbgPrintSinkFn                m_dbgSink{nullptr};
+    DiskReadSinkFn                m_diskReadSink{nullptr};
+    DiskGeomSinkFn                m_diskGeomSink{nullptr};
 
     static inline char toLowerAscii(char c) noexcept {
         return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
@@ -197,6 +201,18 @@ private:
 #endif
     }
 
+    static int32_t kIoReadDiskSectors(uint32_t diskId, uint64_t startLba, uint32_t sectorCount, void* dst) noexcept {
+        auto& self = get();
+        if (!self.m_diskReadSink || !dst || sectorCount == 0) return static_cast<int32_t>(0xC000000Du);
+        return self.m_diskReadSink(diskId, startLba, sectorCount, dst) ? 0 : static_cast<int32_t>(0xC0000185u);
+    }
+
+    static int32_t kIoGetDiskGeometry(uint32_t diskId, uint64_t* outTotalSectors, uint32_t* outSectorSize) noexcept {
+        auto& self = get();
+        if (!self.m_diskGeomSink || !outTotalSectors || !outSectorSize) return static_cast<int32_t>(0xC000000Du);
+        return self.m_diskGeomSink(diskId, outTotalSectors, outSectorSize) ? 0 : static_cast<int32_t>(0xC000000Eu);
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))             return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -206,6 +222,8 @@ private:
         if (equalExact(funcName, "ExFreePool"))           return reinterpret_cast<uint64_t>(&kExFreePool);
         if (equalExact(funcName, "KeQuerySystemTime"))    return reinterpret_cast<uint64_t>(&kKeQuerySystemTime);
         if (equalExact(funcName, "MmGetPhysicalAddress")) return reinterpret_cast<uint64_t>(&kMmGetPhysicalAddress);
+        if (equalExact(funcName, "IoReadDiskSectors"))    return reinterpret_cast<uint64_t>(&kIoReadDiskSectors);
+        if (equalExact(funcName, "IoGetDiskGeometry"))    return reinterpret_cast<uint64_t>(&kIoGetDiskGeometry);
         return 0;
     }
 
@@ -271,6 +289,11 @@ public:
         m_dbgSink = dbgSink;
         for (size_t i = 0; i < MAX_SYS_DRIVERS; ++i) m_drivers[i] = LoadedSysDriver{};
         for (size_t i = 0; i < MAX_SYS_DEVICES; ++i) m_devices[i] = micant::abi::MicaDeviceObject{};
+    }
+
+    void setBlockDeviceSinks(DiskReadSinkFn readSink, DiskGeomSinkFn geomSink) noexcept {
+        m_diskReadSink = readSink;
+        m_diskGeomSink = geomSink;
     }
 
     const LoadedSysDriver* findDriverByName(const char* name) const noexcept {

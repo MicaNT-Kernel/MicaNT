@@ -555,7 +555,9 @@ static uint32_t s_shellGopAvailW = 0;
 static char s_ring3ActivePrompt[64] = "[R3 cmd] C:\\> ";
 static bool s_guiWindowDirtyOnGop = false;
 static uint32_t s_gdiRightPaneMinX = 0;
+static bool s_ntfsMounted = false;
 static char s_cpuCardText[64] = "SMP Initializing...";
+static char s_storageCardText[64] = "Storage Standby";
 static char s_smpSubsysText[64] = "[R0] SMP: Probing ACPI MADT...";
 static char s_shellStatusLine[128] = "STATUS: ntoskrnl.exe Active | SMP Live | LAPIC 100Hz | TAB: Toggle SurShell";
 
@@ -721,7 +723,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             return 0xC0000005ULL;
         }
         kReq.deviceName[sizeof(kReq.deviceName) - 1] = '\0';
-        alignas(16) uint8_t ioBuf[512]{};
+        alignas(16) uint8_t ioBuf[1024]{};
         uint32_t inLen  = (kReq.inputLength <= sizeof(ioBuf)) ? kReq.inputLength : static_cast<uint32_t>(sizeof(ioBuf));
         uint32_t outLen = (kReq.outputLength <= sizeof(ioBuf)) ? kReq.outputLength : static_cast<uint32_t>(sizeof(ioBuf));
         if (inLen > 0 && kReq.inputPtr != 0) {
@@ -2007,21 +2009,25 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         case 0x81: { // NtGdiPresentSurface (32-bpp BGRA Surface Burst Blit -> Physical UEFI GOP VRAM)
             UartSerial::print("  -> NtGdiPresentSurface (0x81): 32-bpp BGRA surface blitted to physical GOP VRAM: ");
             const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg1);
-            if (vad != nullptr && arg1 != 0) {
-                auto* p = reinterpret_cast<micant::um::UserPresentSurfaceParams64*>(arg1);
-                UartSerial::printDec(p->width);
+            bool splitRightPane = false;
+            micant::um::UserPresentSurfaceParams64 pCopy{};
+            if (vad != nullptr && arg1 != 0 && micant::km::smap::copyFromUser(&pCopy, arg1, sizeof(pCopy))) {
+                UartSerial::printDec(pCopy.width);
                 UartSerial::print("x");
-                UartSerial::printDec(p->height);
+                UartSerial::printDec(pCopy.height);
                 UartSerial::print(" @ (");
-                UartSerial::printDec(p->dstX);
+                UartSerial::printDec(pCopy.dstX);
                 UartSerial::print(", ");
-                UartSerial::printDec(p->dstY);
+                UartSerial::printDec(pCopy.dstY);
                 UartSerial::print(")");
-                if (p->reserved == 0 && p->dstX >= 1000 && p->dstY >= 400) {
-                    s_gdiRightPaneMinX = p->dstX;
+                if (pCopy.reserved == 0 && pCopy.dstX >= 1000 && pCopy.dstY >= 400) {
+                    s_gdiRightPaneMinX = pCopy.dstX;
+                    splitRightPane = true;
                 }
             }
-            s_guiWindowDirtyOnGop = true;
+            if (!splitRightPane) {
+                s_guiWindowDirtyOnGop = true;
+            }
             s_ring3Telemetry.totalFramesPresented = pm.getTotalFramesPresented();
             s_ring3Telemetry.totalPixelsBlitted = pm.getTotalPixelsBlitted();
             UartSerial::print(" [Total Frames: ");
@@ -2323,8 +2329,33 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
             if (!allDone) {
                 if (s_guiWindowDirtyOnGop && s_globalVideoDriver && s_shellGopH > 0) {
                     s_guiWindowDirtyOnGop = false;
-                    // Clear closed Ring-3 GUI window region & cleanly restore Executive Console chrome
-                    s_globalVideoDriver->fillRectangle(0, 86, s_globalVideoDriver->getWidth(), s_shellGopY - 86, micant::bootvid::Color{10, 14, 22});
+                    s_gdiRightPaneMinX = 0;
+                    const uint32_t scrW = s_globalVideoDriver->getWidth();
+                    const uint32_t scrH = s_globalVideoDriver->getHeight();
+                    // Full pixel-perfect Executive Dashboard & Shell restore after DWM GUI window teardown
+                    s_globalVideoDriver->fillRectangle(0, 0, scrW, scrH, micant::bootvid::Color{10, 14, 22});
+                    s_globalVideoDriver->fillRectangle(0, 0, scrW, 32, micant::bootvid::Color{18, 24, 38});
+                    s_globalVideoDriver->fillRectangle(0, 31, scrW, 1, micant::bootvid::Color{45, 65, 95});
+                    s_globalVideoDriver->drawString(16, 8, "MicaNT Kernel Executive (ntoskrnl.exe) [Ring 0 Bare-Metal Long Mode]",
+                                                    micant::bootvid::Color{0, 229, 255}, micant::bootvid::Color{18, 24, 38}, 1);
+                    s_globalVideoDriver->drawString(scrW - 320, 8, "Two-Stage Split Active | 91 Units",
+                                                    micant::bootvid::Color{100, 240, 160}, micant::bootvid::Color{18, 24, 38}, 1);
+                    {
+                        const uint32_t cardY = 36, cardH = 46, cardGap = 8;
+                        const uint32_t cardW = (s_shellGopAvailW - 3 * cardGap) / 4;
+                        auto drawCard = [&](uint32_t idx, const char* title, const char* val, micant::bootvid::Color col) noexcept {
+                            uint32_t cx = 16 + idx * (cardW + cardGap);
+                            s_globalVideoDriver->fillRectangle(cx, cardY, cardW, cardH, micant::bootvid::Color{16, 22, 34});
+                            s_globalVideoDriver->drawRectangle(cx, cardY, cardW, cardH, micant::bootvid::Color{36, 52, 78});
+                            s_globalVideoDriver->drawString(cx + 10, cardY + 6, title, micant::bootvid::Color{140, 160, 185}, micant::bootvid::Color{16, 22, 34}, 1);
+                            s_globalVideoDriver->drawString(cx + 10, cardY + 24, val, col, micant::bootvid::Color{16, 22, 34}, 1);
+                        };
+                        drawCard(0, "CPU & SMP SILICON", s_cpuCardText, micant::bootvid::Color{100, 240, 160});
+                        drawCard(1, "PHYSICAL MEMORY", "32,768 MB ECC RAM", micant::bootvid::Color{100, 240, 160});
+                        drawCard(2, "STORAGE & C: DRIVE", s_ntfsMounted ? s_storageCardText : "sdb2 FAT32 | 128GB C:",
+                                 s_ntfsMounted ? micant::bootvid::Color{100, 240, 160} : micant::bootvid::Color{0, 210, 255});
+                        drawCard(3, "EXECUTIVE STATE", s_ntfsMounted ? "4-Core SMP Ring-3 OK" : "SMP 8T | High-Half | APIC", micant::bootvid::Color{100, 240, 160});
+                    }
                     if (s_logRightX > 28 && s_logMidH > 0) {
                         uint32_t lw = s_logRightX - 28;
                         s_globalVideoDriver->fillRectangle(16, s_logMidY, lw, s_logMidH, micant::bootvid::Color{14, 18, 28});
@@ -2360,7 +2391,7 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
                         s_globalVideoDriver->fillRectangle(s_logRightX, s_logMidY, s_logRightW, 24, micant::bootvid::Color{20, 28, 42});
                         s_globalVideoDriver->drawString(s_logRightX + 10, s_logMidY + 5, "KERNEL EXECUTIVE EVENT STREAM & LIVE COM1 SINK", micant::bootvid::Color{255, 215, 0}, micant::bootvid::Color{20, 28, 42}, 1);
                     }
-                    s_globalVideoDriver->fillRectangle(16, s_shellGopY, s_shellGopAvailW, 48, micant::bootvid::Color{14, 18, 28});
+                    s_globalVideoDriver->fillRectangle(16, s_shellGopY, s_shellGopAvailW, s_shellGopH, micant::bootvid::Color{14, 18, 28});
                     s_globalVideoDriver->drawRectangle(16, s_shellGopY, s_shellGopAvailW, s_shellGopH, micant::bootvid::Color{0, 180, 220});
                     s_globalVideoDriver->fillRectangle(16, s_shellGopY, s_shellGopAvailW, 22, micant::bootvid::Color{20, 28, 44});
                     s_globalVideoDriver->drawString(24, s_shellGopY + 4, "MicaNT BARE-METAL EXECUTIVE SHELL (ntoskrnl.exe)", micant::bootvid::Color{0, 229, 255}, micant::bootvid::Color{20, 28, 44}, 1);
@@ -3983,7 +4014,7 @@ struct Fat32ProbeResult {
 };
 
 static char s_currentDrive = 'C';
-static bool s_ntfsMounted = false;
+// s_ntfsMounted declared at top-level telemetry block above
 
 static inline micant::km::ahci_baremetal::Fat32Volume& getTargetVolume(const char* path = nullptr) noexcept {
     if (path && (path[0] == 'D' || path[0] == 'd') && path[1] == ':') {
@@ -4716,7 +4747,7 @@ extern "C" micant::NtStatus KiSystemStartup(
 
     // Real Bare-Metal Storage Stack: Probe NVMe 1.4 PCIe DMA FIRST, then ICH9 AHCI SATA DMA!
     s_ntfsMounted = false;
-    static char s_storageCardText[64] = "Storage Standby";
+    copyStr(s_storageCardText, "Storage Standby", sizeof(s_storageCardText));
     auto appendDec = [](char* dst, size_t cap, uint64_t val) noexcept {
         char tmp[24]{};
         size_t n = 0;
@@ -4758,7 +4789,7 @@ extern "C" micant::NtStatus KiSystemStartup(
     }
 
     auto& ahci = micant::km::ahci_baremetal::BareMetalAhciController::get();
-    bool ahciOk = ahci.initialize();
+    bool ahciOk = ahci.initialize(&micant::km::mm_baremetal::BareMetalPaging::mapKernelMmio);
     if (ahciOk && ahci.isPort1Online()) {
         uint64_t diskMB = (ahci.getPort1TotalSectors() * 512ULL) / (1024ULL * 1024ULL);
         char diskLog[128];
@@ -4811,7 +4842,7 @@ extern "C" micant::NtStatus KiSystemStartup(
             subsystems[10] = mountedOnNvme
                 ? "[R0] NTFS: \\DosDevices\\C: (NTFS 3.1 NVMe DMA)"
                 : "[R0] NTFS: \\DosDevices\\C: (NTFS 3.1 AHCI DMA)";
-            copyStr(s_storageCardText, mountedOnNvme ? "NVMe NTFS 3.1 | " : "AHCI NTFS 3.1 | ", sizeof(s_storageCardText));
+            copyStr(s_storageCardText, mountedOnNvme ? (ahciOk && ahci.isPort1Online() ? "NVMe NTFS + AHCI SATA | " : "NVMe NTFS 3.1 | ") : "AHCI NTFS 3.1 | ", sizeof(s_storageCardText));
             concatStr(s_storageCardText, ntfsVol.getVolumeLabel(), sizeof(s_storageCardText));
             DrawCard(2, "STORAGE & C: DRIVE", s_storageCardText, micant::bootvid::Color{100, 240, 160});
 
@@ -4952,6 +4983,60 @@ extern "C" micant::NtStatus KiSystemStartup(
             //     relocates .reloc, binds live ntoskrnl.exe IAT exports, executes DriverEntry(), & runs IRPs!
             auto& sysLdr = micant::km::sys_loader::BareMetalSysDriverLoader::get();
             sysLdr.initialize([](const char* msg) noexcept { LogKernel(msg); });
+            sysLdr.setBlockDeviceSinks(
+                [](uint32_t diskId, uint64_t startLba, uint32_t sectorCount, void* dst) noexcept -> bool {
+                    if (!dst || sectorCount == 0) return false;
+                    if (diskId == 0) {
+                        auto& nv = micant::km::nvme_baremetal::BareMetalNvmeController::get();
+                        if (!nv.isOnline()) return false;
+                        auto* out = static_cast<uint8_t*>(dst);
+                        uint32_t rem = sectorCount;
+                        uint64_t lba = startLba;
+                        while (rem > 0) {
+                            uint16_t chunk = (rem > 128u) ? 128u : static_cast<uint16_t>(rem);
+                            if (!nv.readSectors(lba, chunk, out)) return false;
+                            out += static_cast<size_t>(chunk) * nv.getSectorSize();
+                            lba += chunk;
+                            rem -= chunk;
+                        }
+                        return true;
+                    }
+                    if (diskId == 1) {
+                        auto& ah = micant::km::ahci_baremetal::BareMetalAhciController::get();
+                        if (!ah.isPort1Online()) return false;
+                        auto* out = static_cast<uint8_t*>(dst);
+                        uint32_t rem = sectorCount;
+                        uint64_t lba = startLba;
+                        while (rem > 0) {
+                            uint16_t chunk = (rem > 128u) ? 128u : static_cast<uint16_t>(rem);
+                            if (!ah.readSectors(lba, chunk, out)) return false;
+                            out += static_cast<size_t>(chunk) * 512u;
+                            lba += chunk;
+                            rem -= chunk;
+                        }
+                        return true;
+                    }
+                    return false;
+                },
+                [](uint32_t diskId, uint64_t* outSectors, uint32_t* outSecSize) noexcept -> bool {
+                    if (!outSectors || !outSecSize) return false;
+                    if (diskId == 0) {
+                        auto& nv = micant::km::nvme_baremetal::BareMetalNvmeController::get();
+                        if (!nv.isOnline()) return false;
+                        *outSectors = nv.getTotalSectors();
+                        *outSecSize = nv.getSectorSize();
+                        return true;
+                    }
+                    if (diskId == 1) {
+                        auto& ah = micant::km::ahci_baremetal::BareMetalAhciController::get();
+                        if (!ah.isPort1Online()) return false;
+                        *outSectors = ah.getPort1TotalSectors();
+                        *outSecSize = 512u;
+                        return true;
+                    }
+                    return false;
+                }
+            );
             const char* bootDrivers[][2] = {
                 {"\\Windows\\System32\\drivers\\null.sys",     "null.sys"},
                 {"\\Windows\\System32\\drivers\\beep.sys",     "beep.sys"},

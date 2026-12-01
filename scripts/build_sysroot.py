@@ -215,6 +215,7 @@ def main():
         ("tools/drivers/micadiag_driver.cpp", "micadiag.sys",   True),
         ("tools/drivers/crypto_driver.cpp",   "micacrypto.sys", True),
         ("tools/drivers/prismx_driver.cpp",   "prismx.sys",     True),
+        ("tools/drivers/ext4fs_driver.cpp",   "ext4fs.sys",     True),
         ("tools/drivers/ntfs_driver.cpp",     "ntfs.sys",     False),
         ("tools/drivers/exfat_driver.cpp",    "exfat.sys",    False),
         ("tools/drivers/cdfs_driver.cpp",     "cdfs.sys",     False),
@@ -330,20 +331,20 @@ def main():
                 iat_tag = "KERNEL32+USER32+GDI32+WS2_32" if extra_ws2 else "KERNEL32+USER32+GDI32"
                 print(f"      {GREEN}Compiled {exe_name} ({gui_out.stat().st_size:,} bytes, dynamic {iat_tag} IAT){RESET}")
 
-    # Build authentic dynamic Ring-3 PrismX 3D + Mica Showcase (imports KERNEL32.dll + GDI32.dll -> NTDLL.dll)
+    # Build authentic dynamic Ring-3 PrismX 3D + Mica Showcase (imports KERNEL32.dll + USER32.dll + GDI32.dll -> NTDLL.dll)
     prism3d_src = repo_root / "tools" / "prism3d_app.cpp"
-    if kernel32_implib.exists() and gdi32_implib.exists() and prism3d_src.exists():
+    if kernel32_implib.exists() and user32_implib.exists() and gdi32_implib.exists() and prism3d_src.exists():
         prism3d_out = system32 / "prism3d.exe"
         cmd_p3d = [
             cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-ffreestanding",
             "-fno-exceptions", "-fno-rtti", "-fno-stack-protector", "-mno-red-zone",
             "-mno-stack-arg-probe", "-O2", f"-I{include_dir}",
             "-Wl,--subsystem,console", "-Wl,-e,WinMainEntry", "-Wl,--dynamicbase",
-            "-nostdlib", str(prism3d_src), str(kernel32_implib), str(gdi32_implib),
+            "-nostdlib", str(prism3d_src), str(kernel32_implib), str(user32_implib), str(gdi32_implib),
             "-o", str(prism3d_out)
         ]
         run_command(cmd_p3d, "prism3d.exe")
-        print(f"      {GREEN}Compiled prism3d.exe ({prism3d_out.stat().st_size:,} bytes, dynamic KERNEL32+GDI32 IAT){RESET}")
+        print(f"      {GREEN}Compiled prism3d.exe ({prism3d_out.stat().st_size:,} bytes, dynamic KERNEL32+USER32+GDI32 IAT){RESET}")
 
     # Build authentic dynamic Ring-3 reg.exe (imports KERNEL32.dll + ADVAPI32.dll -> NTDLL.dll)
     advapi32_implib = repo_root / "build" / "libadvapi32.a"

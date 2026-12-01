@@ -56,6 +56,43 @@ __declspec(dllimport) bool     TextOutA(void* hdc, int x, int y, const char* lpS
 __declspec(dllimport) bool     BitBlt(void* dst, int xD, int yD, int w, int h, void* src, int xS, int yS, uint32_t rop) noexcept;
 __declspec(dllimport) bool     DeleteDC(void* hdc) noexcept;
 
+// user32.dll (for interactive DWM window mode: `prism3d.exe --window`)
+using WndProcFn = int64_t (*)(void* hWnd, uint32_t msg, uint64_t wParam, int64_t lParam);
+
+#pragma pack(push, 1)
+struct Point { int32_t x; int32_t y; };
+struct Rect  { int32_t left; int32_t top; int32_t right; int32_t bottom; };
+struct Msg {
+    void* hwnd; uint32_t message; uint64_t wParam; int64_t lParam; uint32_t time; Point pt; uint32_t lPrivate;
+};
+#pragma pack(pop)
+
+struct WndClassExW {
+    uint32_t cbSize; uint32_t style; WndProcFn lpfnWndProc; int32_t cbClsExtra; int32_t cbWndExtra;
+    void* hInstance; void* hIcon; void* hCursor; void* hbrBackground;
+    const wchar_t* lpszMenuName; const wchar_t* lpszClassName; void* hIconSm;
+};
+
+struct PaintStruct {
+    void* hdc; int32_t fErase; Rect rcPaint; int32_t fRestore; int32_t fIncUpdate; uint8_t rgbReserved[32];
+};
+
+__declspec(dllimport) uint16_t RegisterClassExW(const WndClassExW* lpWndClass) noexcept;
+__declspec(dllimport) void*    CreateWindowExW(uint32_t dwExStyle, const wchar_t* lpClass, const wchar_t* lpTitle,
+                                               uint32_t dwStyle, int X, int Y, int nW, int nH,
+                                               void*, void*, void*, void*) noexcept;
+__declspec(dllimport) bool     ShowWindow(void* hWnd, int nCmdShow) noexcept;
+__declspec(dllimport) bool     UpdateWindow(void* hWnd) noexcept;
+__declspec(dllimport) bool     InvalidateRect(void* hWnd, const Rect* lpRect, bool bErase) noexcept;
+__declspec(dllimport) bool     DestroyWindow(void* hWnd) noexcept;
+__declspec(dllimport) void*    BeginPaint(void* hWnd, PaintStruct* lpPaint) noexcept;
+__declspec(dllimport) bool     EndPaint(void* hWnd, const PaintStruct* lpPaint) noexcept;
+__declspec(dllimport) bool     PeekMessageW(Msg* lpMsg, void* hWnd, uint32_t min, uint32_t max, uint32_t rm) noexcept;
+__declspec(dllimport) bool     TranslateMessage(const Msg* lpMsg) noexcept;
+__declspec(dllimport) int64_t  DispatchMessageW(const Msg* lpMsg) noexcept;
+__declspec(dllimport) int64_t  DefWindowProcW(void* hWnd, uint32_t msg, uint64_t wParam, int64_t lParam) noexcept;
+__declspec(dllimport) void     PostQuitMessage(int nExitCode) noexcept;
+
 } // extern "C"
 
 namespace {
@@ -213,7 +250,7 @@ prismx::rt::RasterStats renderBench64() noexcept {
     return st;
 }
 
-prismx::rt::RasterStats renderHeroShowcase() noexcept {
+prismx::rt::RasterStats renderHeroShowcase(float yawOffset = 0.0f, float pitchOffset = 0.0f) noexcept {
     using namespace prismx::rt;
     if (!g_heroColor || !g_heroDepth) return RasterStats{};
     Surface32 surf{ g_heroColor, HERO_W, HERO_H, HERO_W };
@@ -262,12 +299,12 @@ prismx::rt::RasterStats renderHeroShowcase() noexcept {
     rs.depthWrite = true;
 
     rs.model = Mat4f::translation(-0.62f, 0.10f, 0.0f) *
-               Mat4f::rotationY(0.68f) * Mat4f::rotationX(0.44f) * Mat4f::scale(0.95f);
+               Mat4f::rotationY(0.68f + yawOffset) * Mat4f::rotationX(0.44f + pitchOffset) * Mat4f::scale(0.95f);
     RasterStats st1 = drawMeshIndexed(surf, g_heroDepth, kCubeVerts, 24, kCubeIndices, 36, rs, HERO_W);
 
     // 3. Secondary Orbiting 3D PrismX Cube (Demonstrates True Float Z-Buffer Inter-Object Occlusion!)
     rs.model = Mat4f::translation(1.30f, -0.05f, 0.45f) *
-               Mat4f::rotationY(-0.92f) * Mat4f::rotationZ(0.55f) * Mat4f::scale(0.58f);
+               Mat4f::rotationY(-0.92f - yawOffset * 1.4f) * Mat4f::rotationZ(0.55f + pitchOffset) * Mat4f::scale(0.58f);
     RasterStats st2 = drawMeshIndexed(surf, g_heroDepth, kCubeVerts, 24, kCubeIndices, 36, rs, HERO_W);
 
     // 4. Authentic PrismX Frosted Mica Backdrop Blur on Top Title Ribbon & Bottom Telemetry Card!
@@ -292,6 +329,109 @@ prismx::rt::RasterStats renderHeroShowcase() noexcept {
     st1.trianglesRasterized += st2.trianglesRasterized;
     st1.pixelsShaded        += st2.pixelsShaded;
     return st1;
+}
+
+// --- Interactive DWM Window Mode (`prism3d.exe --window`) ---
+constexpr uint32_t WS_EX_COMPOSITED = 0x02000000u;
+constexpr uint32_t WM_PAINT         = 0x000Fu;
+constexpr uint32_t WM_CLOSE         = 0x0010u;
+constexpr uint32_t WM_QUIT          = 0x0012u;
+constexpr uint32_t WM_KEYDOWN       = 0x0100u;
+
+float    g_winYaw     = 0.0f;
+float    g_winPitch   = 0.0f;
+bool     g_winRunning = true;
+bool     g_winSpin    = true;
+uint32_t g_winFrames  = 0;
+uint32_t g_winR3Crc   = 0;
+bool     g_winParity  = false;
+micant::abi::MicaSystemModuleSnapshot g_winSnap{};
+
+bool hasFlag(const char* cmd, const char* flag) noexcept {
+    if (!cmd || !flag) return false;
+    for (size_t i = 0; cmd[i]; ++i) {
+        size_t j = 0;
+        while (flag[j] && cmd[i + j]) {
+            char a = cmd[i + j];
+            char b = flag[j];
+            if (a >= 'A' && a <= 'Z') a = static_cast<char>(a + 32);
+            if (b >= 'A' && b <= 'Z') b = static_cast<char>(b + 32);
+            if (a != b) break;
+            ++j;
+        }
+        if (flag[j] == '\0') return true;
+    }
+    return false;
+}
+
+void drawHudOverlay(void* hdc, const prismx::rt::RasterStats& heroStats,
+                    uint32_t r3Crc, bool parityOk,
+                    const micant::abi::MicaSystemModuleSnapshot& snap,
+                    const char* footerText) noexcept {
+    SetTextColor(hdc, 0xFF00E5FFu);
+    TextOutA(hdc, 28, 27, "PRISMX RT v1.0  |  BARE-METAL 3D PHONG + MICA FROSTED GLASS", -1);
+
+    char hud1[96]{};
+    size_t p1 = 0;
+    appendStr(hud1, p1, sizeof(hud1), "R0==R3 CRC32=");
+    appendHex32(hud1, p1, sizeof(hud1), r3Crc);
+    appendStr(hud1, p1, sizeof(hud1), parityOk ? " [EXACT MATCH]" : " [MISMATCH]");
+    appendStr(hud1, p1, sizeof(hud1), " | Pix=");
+    appendDec(hud1, p1, sizeof(hud1), heroStats.pixelsShaded);
+    SetTextColor(hdc, 0xFF64F0A0u);
+    TextOutA(hdc, 28, static_cast<int>(HERO_H - 74), hud1, -1);
+
+    char hud2[96]{};
+    size_t p2 = 0;
+    appendStr(hud2, p2, sizeof(hud2), "SMEP=");
+    appendDec(hud2, p2, sizeof(hud2), popcount32(snap.smepCoresMask));
+    appendStr(hud2, p2, sizeof(hud2), " | SMAP=");
+    appendDec(hud2, p2, sizeof(hud2), popcount32(snap.smapCoresMask));
+    appendStr(hud2, p2, sizeof(hud2), " | NVMe MSI(0x42)=");
+    appendDec(hud2, p2, sizeof(hud2), snap.nvmeMsiIrqs);
+    appendStr(hud2, p2, sizeof(hud2), " | W^X=");
+    appendDec(hud2, p2, sizeof(hud2), snap.wxProtectedPages);
+    appendStr(hud2, p2, sizeof(hud2), "pg");
+    SetTextColor(hdc, 0xFFE6F2FFu);
+    TextOutA(hdc, 28, static_cast<int>(HERO_H - 52), hud2, -1);
+
+    SetTextColor(hdc, 0xFF8FB8E8u);
+    TextOutA(hdc, 28, static_cast<int>(HERO_H - 30), footerText, -1);
+}
+
+int64_t Prism3DWndProc(void* hwnd, uint32_t msg, uint64_t wParam, int64_t lParam) noexcept {
+    switch (msg) {
+        case WM_PAINT: {
+            PaintStruct ps{};
+            void* hdc = BeginPaint(hwnd, &ps);
+            if (hdc && g_heroColor && g_heroDepth) {
+                auto st = renderHeroShowcase(g_winYaw, g_winPitch);
+                ++g_winFrames;
+                GdiBlitBgra32(hdc, 0, 0, static_cast<int>(HERO_W), static_cast<int>(HERO_H),
+                              g_heroColor, static_cast<int>(HERO_W));
+                drawHudOverlay(hdc, st, g_winR3Crc, g_winParity, g_winSnap,
+                               "DWM Window Mode | Arrows: Orbit | Space: Spin | Esc: Close");
+            }
+            if (hdc) EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_KEYDOWN: {
+            if (wParam == 0x1Bu /*VK_ESCAPE*/) { g_winRunning = false; PostQuitMessage(0); return 0; }
+            if (wParam == 0x20u /*VK_SPACE*/)  { g_winSpin = !g_winSpin; return 0; }
+            if (wParam == 0x25u /*VK_LEFT*/)   { g_winYaw   -= 0.18f; InvalidateRect(hwnd, nullptr, false); return 0; }
+            if (wParam == 0x27u /*VK_RIGHT*/)  { g_winYaw   += 0.18f; InvalidateRect(hwnd, nullptr, false); return 0; }
+            if (wParam == 0x26u /*VK_UP*/)     { g_winPitch -= 0.14f; InvalidateRect(hwnd, nullptr, false); return 0; }
+            if (wParam == 0x28u /*VK_DOWN*/)   { g_winPitch += 0.14f; InvalidateRect(hwnd, nullptr, false); return 0; }
+            return 0;
+        }
+        case WM_CLOSE:
+            g_winRunning = false;
+            DestroyWindow(hwnd);
+            PostQuitMessage(0);
+            return 0;
+        default:
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
 }
 
 } // namespace
@@ -323,41 +463,69 @@ extern "C" void WinMainEntry() noexcept {
     g_heroColor = static_cast<uint32_t*>(VirtualAlloc(nullptr, fbBytes, 0x3000u, 0x04u));
     g_heroDepth = static_cast<float*>(VirtualAlloc(nullptr, fbBytes, 0x3000u, 0x04u));
 
+    const char* cmdLine = GetCommandLineA();
+    const bool windowMode = hasFlag(cmdLine, "--window");
+    const bool oneshotWin = hasFlag(cmdLine, "--oneshot");
+
+    if (windowMode && g_heroColor && g_heroDepth) {
+        g_winR3Crc  = r3Crc;
+        g_winParity = parityOk;
+        g_winSnap   = snap;
+
+        WndClassExW wc{};
+        wc.cbSize        = sizeof(wc);
+        wc.lpfnWndProc   = Prism3DWndProc;
+        wc.lpszClassName = L"MicaPrism3DWindow";
+        RegisterClassExW(&wc);
+
+        void* hwnd = CreateWindowExW(
+            WS_EX_COMPOSITED, L"MicaPrism3DWindow",
+            L"PrismX 3D + Mica Frosted Glass (Interactive DWM)",
+            0x10CF0000u, 1280, 480, static_cast<int>(HERO_W), static_cast<int>(HERO_H),
+            nullptr, nullptr, nullptr, nullptr
+        );
+        if (hwnd) {
+            ShowWindow(hwnd, 5);
+            UpdateWindow(hwnd);
+            const uint32_t maxFrames = oneshotWin ? 3u : 600u;
+            uint32_t spins = 0;
+            while (g_winRunning && spins < maxFrames) {
+                Msg m{};
+                while (PeekMessageW(&m, hwnd, 0, 0, 1)) {
+                    if (m.message == WM_QUIT) { g_winRunning = false; break; }
+                    TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+                if (!g_winRunning) break;
+                if (g_winSpin) {
+                    g_winYaw += 0.08f;
+                    InvalidateRect(hwnd, nullptr, false);
+                }
+                Sleep(30);
+                ++spins;
+            }
+            DestroyWindow(hwnd);
+        }
+        emit("[prism3d] Interactive DWM Window Mode: ");
+        emit(hwnd ? "OK (Frames=" : "FAIL (Frames=");
+        emitDec(g_winFrames);
+        emit(" | R0==R3 CRC32="); emitHex32(r3Crc);
+        emit(parityOk ? " MATCH)\r\n" : " MISMATCH)\r\n");
+        flushLine();
+
+        VirtualFree(g_heroColor, 0, 0x8000u);
+        VirtualFree(g_heroDepth, 0, 0x8000u);
+        ExitProcess((parityOk && hwnd != nullptr) ? 0u : 1u);
+    }
+
     auto heroStats = renderHeroShowcase();
     void* hdc = (g_heroColor && g_heroDepth)
         ? GdiCreateSurfaceDC(1310, 525, static_cast<int>(HERO_W), static_cast<int>(HERO_H))
         : nullptr;
     if (hdc) {
         GdiBlitBgra32(hdc, 0, 0, static_cast<int>(HERO_W), static_cast<int>(HERO_H), g_heroColor, static_cast<int>(HERO_W));
-        SetTextColor(hdc, 0xFF00E5FFu);
-        TextOutA(hdc, 28, 27, "PRISMX RT v1.0  |  BARE-METAL 3D PHONG + MICA FROSTED GLASS", -1);
-
-        char hud1[96]{};
-        size_t p1 = 0;
-        appendStr(hud1, p1, sizeof(hud1), "R0==R3 CRC32=");
-        appendHex32(hud1, p1, sizeof(hud1), r3Crc);
-        appendStr(hud1, p1, sizeof(hud1), parityOk ? " [EXACT MATCH]" : " [MISMATCH]");
-        appendStr(hud1, p1, sizeof(hud1), " | Pix=");
-        appendDec(hud1, p1, sizeof(hud1), heroStats.pixelsShaded);
-        SetTextColor(hdc, 0xFF64F0A0u);
-        TextOutA(hdc, 28, static_cast<int>(HERO_H - 74), hud1, -1);
-
-        char hud2[96]{};
-        size_t p2 = 0;
-        appendStr(hud2, p2, sizeof(hud2), "SMEP=");
-        appendDec(hud2, p2, sizeof(hud2), popcount32(snap.smepCoresMask));
-        appendStr(hud2, p2, sizeof(hud2), " | SMAP=");
-        appendDec(hud2, p2, sizeof(hud2), popcount32(snap.smapCoresMask));
-        appendStr(hud2, p2, sizeof(hud2), " | NVMe MSI(0x42)=");
-        appendDec(hud2, p2, sizeof(hud2), snap.nvmeMsiIrqs);
-        appendStr(hud2, p2, sizeof(hud2), " | W^X=");
-        appendDec(hud2, p2, sizeof(hud2), snap.wxProtectedPages);
-        appendStr(hud2, p2, sizeof(hud2), "pg");
-        SetTextColor(hdc, 0xFFE6F2FFu);
-        TextOutA(hdc, 28, static_cast<int>(HERO_H - 52), hud2, -1);
-
-        SetTextColor(hdc, 0xFF8FB8E8u);
-        TextOutA(hdc, 28, static_cast<int>(HERO_H - 30), "0-Syscall Dynamic Ring-3 App (KERNEL32+GDI32 -> NTDLL -> GOP)", -1);
+        drawHudOverlay(hdc, heroStats, r3Crc, parityOk, snap,
+                       "0-Syscall Dynamic Ring-3 App (KERNEL32+USER32+GDI32 -> NTDLL)");
     }
 
     // 5. Emit verified stdout telemetry FIRST, then present the 3D+Mica showcase onto the right half of the 1080p GOP!

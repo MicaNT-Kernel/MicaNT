@@ -535,7 +535,7 @@ def main():
 
     win_drivers_children = []
     drv_dir = sys32_dir / "drivers"
-    for dname in ["ntfs.sys", "ahci.sys", "fltmgr.sys", "tcpip.sys", "null.sys", "beep.sys", "micadiag.sys", "micacrypto.sys", "prismx.sys"]:
+    for dname in ["ntfs.sys", "ahci.sys", "fltmgr.sys", "tcpip.sys", "null.sys", "beep.sys", "micadiag.sys", "micacrypto.sys", "prismx.sys", "ext4fs.sys"]:
         dpath = drv_dir / dname
         if dpath.exists():
             win_drivers_children.append(add_file(dir_win_drivers, dname, dpath.read_bytes()))

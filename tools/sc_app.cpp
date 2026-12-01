@@ -266,6 +266,84 @@ extern "C" void WinMainEntry() noexcept {
             flushLine();
             ExitProcess(0);
         }
+
+        if (eqIgnoreCase(arg1, "\\Device\\Ext4Vol")) {
+            char subOp[32]{}, fname[96]{};
+            const char* p2 = nextToken(arg2, subOp, sizeof(subOp));
+            nextToken(p2, fname, sizeof(fname));
+
+            if (subOp[0] == '\0' || eqIgnoreCase(subOp, "stat")) {
+                micant::abi::MicaExt4StatReply rep{};
+                micant::abi::MicaDeviceIoControlReq req{};
+                copyStr(req.deviceName, "\\Device\\Ext4Vol", sizeof(req.deviceName));
+                req.ioControlCode = micant::abi::MICA_IOCTL_EXT4_STAT;
+                req.outputLength  = sizeof(rep);
+                req.outputPtr     = reinterpret_cast<uint64_t>(&rep);
+                if (!DeviceIoControlMica(&req)) {
+                    emit("[sc] ERROR: \\Device\\Ext4Vol STAT failed (not mounted).\r\n");
+                    flushLine();
+                    ExitProcess(1);
+                }
+                emit("[sc] Ext4Vol '"); emit(rep.volumeName);
+                emit("' | Disk="); emitDec(rep.diskId);
+                emit(" | Blk="); emitDec(rep.blockSize);
+                emit("B | CRC32C="); emit(rep.crc32cValid ? "OK" : "BAD");
+                emit(" | Files="); emitDec(rep.dirEntryCount);
+                emit("\r\n");
+                flushLine();
+                ExitProcess(0);
+            }
+
+            if (eqIgnoreCase(subOp, "list")) {
+                char listBuf[512]{};
+                micant::abi::MicaDeviceIoControlReq req{};
+                copyStr(req.deviceName, "\\Device\\Ext4Vol", sizeof(req.deviceName));
+                req.ioControlCode = micant::abi::MICA_IOCTL_EXT4_LIST;
+                req.outputLength  = sizeof(listBuf) - 1;
+                req.outputPtr     = reinterpret_cast<uint64_t>(listBuf);
+                if (!DeviceIoControlMica(&req)) {
+                    emit("[sc] ERROR: \\Device\\Ext4Vol LIST failed.\r\n");
+                    flushLine();
+                    ExitProcess(1);
+                }
+                emit("[sc] Ext4Vol / -> "); emit(listBuf); emit("\r\n");
+                flushLine();
+                ExitProcess(0);
+            }
+
+            if (eqIgnoreCase(subOp, "cat") && fname[0] != '\0') {
+                micant::abi::MicaExt4ReadReply rep{};
+                micant::abi::MicaDeviceIoControlReq req{};
+                copyStr(req.deviceName, "\\Device\\Ext4Vol", sizeof(req.deviceName));
+                req.ioControlCode = micant::abi::MICA_IOCTL_EXT4_READ;
+                req.inputLength   = static_cast<uint32_t>(strLen(fname));
+                req.inputPtr      = reinterpret_cast<uint64_t>(fname);
+                req.outputLength  = sizeof(rep);
+                req.outputPtr     = reinterpret_cast<uint64_t>(&rep);
+                if (!DeviceIoControlMica(&req)) {
+                    emit("[sc] ERROR: \\Device\\Ext4Vol READ failed for '"); emit(fname); emit("'.\r\n");
+                    flushLine();
+                    ExitProcess(1);
+                }
+                emit("[sc] Ext4Vol /"); emit(fname);
+                emit(" | Ino="); emitDec(rep.inodeNum);
+                emit(" | Size="); emitDec(rep.fileSize);
+                emit("B | CRC32="); emitHex32(rep.crc32);
+                emit("\r\n");
+                if (rep.fileSize <= 384 && rep.bytesReturned > 0) {
+                    emit("[ext4] ");
+                    // Print first line cleanly
+                    for (uint32_t k = 0; k < rep.bytesReturned && k < 96; ++k) {
+                        if (rep.data[k] == '\r' || rep.data[k] == '\n') break;
+                        char ch[2] = { rep.data[k], '\0' };
+                        emit(ch);
+                    }
+                    emit("\r\n");
+                }
+                flushLine();
+                ExitProcess(0);
+            }
+        }
     }
 
     micant::abi::MicaSystemModuleSnapshot snap{};
