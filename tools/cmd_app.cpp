@@ -345,7 +345,7 @@ static void cmdMkdir(void* hOut, const char* cwd, const char* arg) noexcept {
         size_t mp = 0;
         appendStr(msg, mp, sizeof(msg), "[cmd.exe] Created directory: ");
         appendStr(msg, mp, sizeof(msg), target);
-        appendStr(msg, mp, sizeof(msg), " (NTFS 3.1 MFT+$I30 OK)");
+        appendStr(msg, mp, sizeof(msg), " (VFS Dir OK)");
         writeLine(hOut, msg);
     } else {
         writeLine(hOut, "ERROR: CreateDirectoryW failed (exists or invalid parent).");
@@ -367,7 +367,7 @@ static void cmdDel(void* hOut, const char* cwd, const char* arg) noexcept {
         size_t mp = 0;
         appendStr(msg, mp, sizeof(msg), "[cmd.exe] Deleted file: ");
         appendStr(msg, mp, sizeof(msg), target);
-        appendStr(msg, mp, sizeof(msg), " (MFT+Bitmap+$I30 reclaimed)");
+        appendStr(msg, mp, sizeof(msg), " (VFS reclaimed)");
         writeLine(hOut, msg);
     } else {
         writeLine(hOut, "ERROR: DeleteFileW failed (file not found).");

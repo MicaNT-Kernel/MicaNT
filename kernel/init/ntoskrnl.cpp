@@ -631,6 +631,7 @@ static bool extractExt4RelativePath(const char* asciiPath, char* outRel, size_t 
         outRel[n] = (p[n] == '\\') ? '/' : p[n];
         ++n;
     }
+    while (n > 0 && outRel[n - 1] == '/') --n;
     outRel[n] = '\0';
     return true;
 }
@@ -709,28 +710,46 @@ static uint64_t openNtfsKernelHandle(const char* asciiPath, uint32_t desiredAcce
 
 static uint64_t openExt4KernelHandle(const char* relName, uint32_t desiredAccess = 0, uint32_t creationDisposition = 3) noexcept {
     if (!relName) return 0;
+    bool isDirCreate = (creationDisposition & 0x10000u) != 0;
     uint32_t disp = creationDisposition & 0xFFFFu;
-    bool wantsCreate = (disp == 1u || disp == 2u || disp == 4u || disp == 5u);
+    bool wantsCreate = (!isDirCreate) && (disp == 1u || disp == 2u || disp == 4u || disp == 5u);
 
     micant::abi::MicaExt4FileInfoReq infoReq{};
     copyStr(infoReq.name, relName, sizeof(infoReq.name));
-    infoReq.createIfMissing = wantsCreate ? 1u : 0u;
-
     uint64_t outInfo = 0;
-    int32_t st = dispatchExt4VfsIoctlLocked(
-        micant::abi::MICA_IOCTL_EXT4_OPEN_STAT, &infoReq, sizeof(infoReq), outInfo
-    );
-    if (st != 0) return 0;
 
-    // Truncate existing file on CREATE_ALWAYS (2) or TRUNCATE_EXISTING (5)
-    if (!infoReq.isDirectory && (disp == 2u || disp == 5u) && infoReq.fileSize > 0) {
-        micant::abi::MicaExt4WriteFileReq truncReq{};
-        copyStr(truncReq.name, relName, sizeof(truncReq.name));
-        truncReq.length = 0;
-        truncReq.srcKernelPtr = 0;
-        uint64_t tInfo = 0;
-        if (dispatchExt4VfsIoctlLocked(micant::abi::MICA_IOCTL_EXT4_WRITE_FILE, &truncReq, sizeof(truncReq), tInfo) == 0) {
-            infoReq.fileSize = 0;
+    if (isDirCreate) {
+        int32_t mkSt = dispatchExt4VfsIoctlLocked(
+            micant::abi::MICA_IOCTL_EXT4_MKDIR, &infoReq, sizeof(infoReq), outInfo
+        );
+        if (mkSt != 0) return 0;
+    } else {
+        if (disp == 1u) {
+            // CREATE_NEW: fail if file/dir already exists
+            infoReq.createIfMissing = 0u;
+            if (dispatchExt4VfsIoctlLocked(
+                    micant::abi::MICA_IOCTL_EXT4_OPEN_STAT, &infoReq, sizeof(infoReq), outInfo) == 0) {
+                return 0;
+            }
+            copyStr(infoReq.name, relName, sizeof(infoReq.name));
+        }
+        infoReq.createIfMissing = wantsCreate ? 1u : 0u;
+        int32_t st = dispatchExt4VfsIoctlLocked(
+            micant::abi::MICA_IOCTL_EXT4_OPEN_STAT, &infoReq, sizeof(infoReq), outInfo
+        );
+        if (st != 0) return 0;
+        if ((disp == 2u || disp == 5u) && infoReq.isDirectory != 0) return 0;
+
+        // Truncate existing file on CREATE_ALWAYS (2) or TRUNCATE_EXISTING (5)
+        if (!infoReq.isDirectory && (disp == 2u || disp == 5u) && infoReq.fileSize > 0) {
+            micant::abi::MicaExt4WriteFileReq truncReq{};
+            copyStr(truncReq.name, relName, sizeof(truncReq.name));
+            truncReq.length = 0;
+            truncReq.srcKernelPtr = 0;
+            uint64_t tInfo = 0;
+            if (dispatchExt4VfsIoctlLocked(micant::abi::MICA_IOCTL_EXT4_WRITE_FILE, &truncReq, sizeof(truncReq), tInfo) == 0) {
+                infoReq.fileSize = 0;
+            }
         }
     }
 
@@ -901,6 +920,52 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         );
         return micant::km::smap::copyToUser(arg2, &snap, sizeof(snap)) ? 0ULL : 0xC0000005ULL;
     }
+    if (ssn == 0x26) { // NtIcmpSendEcho (SMAP-Locked, MSI Vector 0x43 IRQ-Driven RX Ring Delivery!)
+        uint32_t targetIp = static_cast<uint32_t>(arg1);
+        if (targetIp == 0) return 1;
+        auto& e1k = micant::km::e1000_baremetal::BareMetalE1000Engine::get();
+        if (e1k.isInitialized()) {
+            micant::km::e1000_baremetal::NetIcmpReplyInfo rep{};
+            uint64_t rxIrqBefore = e1k.getRxIrqPackets();
+            bool reenableIrq = e1k.isMsiEnabled();
+            uint64_t savedRflags = 0;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+            if (reenableIrq) {
+                __asm__ __volatile__("pushfq; popq %0; sti" : "=r"(savedRflags) : : "memory");
+            }
+#endif
+            bool ok = e1k.sendPingAndWaitReply(targetIp, rep);
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+            if (reenableIrq && (savedRflags & 0x200ULL) == 0) {
+                __asm__ __volatile__("cli" : : : "memory");
+            }
+#else
+            (void)savedRflags;
+#endif
+            if (ok && arg2 != 0 && arg3 >= sizeof(rep)) {
+                (void)micant::km::smap::copyToUser(arg2, &rep, sizeof(rep));
+            }
+            uint64_t rxIrqAfter = e1k.getRxIrqPackets();
+            UartSerial::print("  -> NtIcmpSendEcho (0x26 e1000 DMA): ");
+            UartSerial::print(ok ? "REAL WIRE ECHO REPLY RECEIVED (TTL=" : "TIMEOUT");
+            if (ok) {
+                UartSerial::printDec(rep.ttl);
+                UartSerial::print(", RTT=");
+                UartSerial::printDec(rep.rttUs);
+                UartSerial::print("us, RxIrqPkts=");
+                UartSerial::printDec(static_cast<uint32_t>(rxIrqAfter));
+                UartSerial::print(", DeltaIrq=");
+                UartSerial::printDec(static_cast<uint32_t>(rxIrqAfter - rxIrqBefore));
+                UartSerial::print(")\r\n");
+            } else {
+                UartSerial::print("\r\n");
+            }
+            return ok ? 0ULL : 1ULL;
+        }
+        auto& nic = micant::km::i210_baremetal::BareMetalI210Driver::get();
+        nic.sendPing(targetIp);
+        return 0;
+    }
 
     // Scoped STAC/CLAC guard for legacy user-buffer syscalls; CLAC automatically executes on return!
     micant::km::smap::SmapUserAccessGuard legacyUac;
@@ -1014,7 +1079,8 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             NtDirEntryInfo outInfo{};
             if (he->isExt4) {
                 micant::abi::MicaExt4ReadDirReq rdReq{};
-                rdReq.index = he->dirEnumCursor;
+                rdReq.dirInode = he->ext4Inode ? he->ext4Inode : 2u;
+                rdReq.index    = he->dirEnumCursor;
                 uint64_t rdInfo = 0;
                 int32_t rdSt = dispatchExt4VfsIoctlLocked(
                     micant::abi::MICA_IOCTL_EXT4_READDIR_AT, &rdReq, sizeof(rdReq), rdInfo
@@ -1074,6 +1140,27 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 ++len;
             }
             asciiPath[len] = '\0';
+            char ext4Rel[64]{};
+            if (extractExt4RelativePath(asciiPath, ext4Rel, sizeof(ext4Rel))) {
+                micant::abi::MicaExt4FileInfoReq delReq{};
+                copyStr(delReq.name, ext4Rel, sizeof(delReq.name));
+                uint64_t delInfo = 0;
+                int32_t delSt = dispatchExt4VfsIoctlLocked(
+                    micant::abi::MICA_IOCTL_EXT4_DELETE, &delReq, sizeof(delReq), delInfo
+                );
+                bool ok = (delSt == 0);
+                UartSerial::print("  -> NtDeleteFile (0x36 Ext4 E:\\ via ext4fs.sys): Path='");
+                UartSerial::print(asciiPath);
+                UartSerial::print(ok ? "' -> STATUS_SUCCESS (Ext4 Inode+Extent+Bitmap reclaimed & CRC32C sealed)\r\n" : "' -> STATUS_OBJECT_NAME_NOT_FOUND\r\n");
+                if (ok) {
+                    char logMsg[128];
+                    copyStr(logMsg, "[Syscall] NtDeleteFile (0x36): Deleted Ext4 ", sizeof(logMsg));
+                    concatStr(logMsg, asciiPath, sizeof(logMsg));
+                    LogKernel(logMsg);
+                    return 0; // STATUS_SUCCESS
+                }
+                return 0xC0000034ULL; // STATUS_OBJECT_NAME_NOT_FOUND
+            }
             auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
             bool ok = ntfs.isMounted() && ntfs.deleteFile(asciiPath);
             UartSerial::print("  -> NtDeleteFile (0x36 NTFS 3.1): Path='");
@@ -1935,35 +2022,6 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             char dispLog[64] = "[User Msg] ";
             concatStr(dispLog, idx > 0 ? msgBuf : "OK", sizeof(dispLog));
             LogKernel(dispLog);
-            return 0;
-        }
-        case 0x26: { // NtIcmpSendEcho (Real Hardware ICMP Echo Request/Reply via Intel e1000/I210 DMA!)
-            uint32_t targetIp = static_cast<uint32_t>(arg1);
-            if (targetIp == 0) return 1;
-            auto& e1k = micant::km::e1000_baremetal::BareMetalE1000Engine::get();
-            if (e1k.isInitialized()) {
-                micant::km::e1000_baremetal::NetIcmpReplyInfo rep{};
-                bool ok = e1k.sendPingAndWaitReply(targetIp, rep);
-                if (ok && arg2 != 0 && arg3 >= sizeof(rep)) {
-                    const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg2);
-                    if (vad && arg2 + sizeof(rep) <= vad->endVa) {
-                        std::memcpy(reinterpret_cast<void*>(arg2), &rep, sizeof(rep));
-                    }
-                }
-                UartSerial::print("  -> NtIcmpSendEcho (0x26 e1000 DMA): ");
-                UartSerial::print(ok ? "REAL WIRE ECHO REPLY RECEIVED (TTL=" : "TIMEOUT");
-                if (ok) {
-                    UartSerial::printDec(rep.ttl);
-                    UartSerial::print(", RTT=");
-                    UartSerial::printDec(rep.rttUs);
-                    UartSerial::print("us)\r\n");
-                } else {
-                    UartSerial::print("\r\n");
-                }
-                return ok ? 0ULL : 1ULL;
-            }
-            auto& nic = micant::km::i210_baremetal::BareMetalI210Driver::get();
-            nic.sendPing(targetIp);
             return 0;
         }
         case 0x90: { // NtNetQueryAdapterInfo
