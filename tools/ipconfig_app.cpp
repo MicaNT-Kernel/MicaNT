@@ -61,6 +61,10 @@ struct NetAdapterInfo {
     uint32_t dhcpRenewCount;
     uint64_t udpPackets;
     uint64_t dnsResolved;
+    uint64_t msiIrqs;
+    uint64_t rxIrqPackets;
+    uint32_t msiVector;
+    uint32_t msiEnabled;
 };
 #pragma pack(pop)
 
@@ -209,6 +213,15 @@ extern "C" void WinMainEntry() noexcept {
     AppendU64(line, sizeof(line), info.dnsResolved);
     AppendStr(line, sizeof(line), " TCP=");
     AppendU64(line, sizeof(line), info.tcpHandshakes);
+    PrintLine(hOut, line);
+
+    line[0] = '\0';
+    AppendStr(line, sizeof(line), "  PCIe MSI-RX. . . . : Vector=0x");
+    AppendHexByte(line, sizeof(line), static_cast<uint8_t>(info.msiVector & 0xFFu));
+    AppendStr(line, sizeof(line), info.msiEnabled ? " (ARMED) | MSI IRQs=" : " (OFF) | MSI IRQs=");
+    AppendU64(line, sizeof(line), info.msiIrqs);
+    AppendStr(line, sizeof(line), " | IRQ-RX Packets=");
+    AppendU64(line, sizeof(line), info.rxIrqPackets);
     PrintLine(hOut, line);
 
     ExitProcess(0);

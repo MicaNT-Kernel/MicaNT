@@ -89,6 +89,8 @@ __declspec(dllimport) uint64_t NtWriteFile(
 ) noexcept;
 __declspec(dllimport) uint64_t NtClose(void* handle) noexcept;
 __declspec(dllimport) uint64_t NtDeleteFile(ObjectAttributes* objectAttributes) noexcept;
+__declspec(dllimport) uint64_t NtRemoveDirectoryFile(ObjectAttributes* objectAttributes) noexcept;
+__declspec(dllimport) uint64_t NtRenameFile(ObjectAttributes* srcAttributes, ObjectAttributes* dstAttributes) noexcept;
 __declspec(dllimport) uint64_t NtCreateUserProcess(
     void** processHandle, void** threadHandle, ObjectAttributes* imagePathAttr, uint64_t* outPid
 ) noexcept;
@@ -511,6 +513,117 @@ __declspec(dllexport) int32_t DeleteFileA(const char* lpFileName) noexcept {
     }
     wideBuf[i] = L'\0';
     return DeleteFileW(wideBuf);
+}
+
+__declspec(dllexport) int32_t RemoveDirectoryW(const wchar_t* lpPathName) noexcept {
+    if (!lpPathName) return 0;
+    UnicodeString uPath{0, 0, nullptr};
+    RtlInitUnicodeString(&uPath, lpPathName);
+    ObjectAttributes oa{};
+    oa.length = sizeof(ObjectAttributes);
+    oa.objectName = &uPath;
+    oa.attributes = 0x00000040u;
+    return NtSucceeded(NtRemoveDirectoryFile(&oa)) ? 1 : 0;
+}
+
+__declspec(dllexport) int32_t RemoveDirectoryA(const char* lpPathName) noexcept {
+    if (!lpPathName) return 0;
+    wchar_t wideBuf[256];
+    size_t i = 0;
+    while (lpPathName[i] && i + 1 < 256) {
+        wideBuf[i] = static_cast<wchar_t>(static_cast<unsigned char>(lpPathName[i]));
+        ++i;
+    }
+    wideBuf[i] = L'\0';
+    return RemoveDirectoryW(wideBuf);
+}
+
+__declspec(dllexport) int32_t MoveFileW(const wchar_t* lpExistingFileName, const wchar_t* lpNewFileName) noexcept {
+    if (!lpExistingFileName || !lpNewFileName) return 0;
+    UnicodeString uSrc{0, 0, nullptr}, uDst{0, 0, nullptr};
+    RtlInitUnicodeString(&uSrc, lpExistingFileName);
+    RtlInitUnicodeString(&uDst, lpNewFileName);
+    ObjectAttributes srcOa{}, dstOa{};
+    srcOa.length = sizeof(ObjectAttributes);
+    srcOa.objectName = &uSrc;
+    srcOa.attributes = 0x00000040u;
+    dstOa.length = sizeof(ObjectAttributes);
+    dstOa.objectName = &uDst;
+    dstOa.attributes = 0x00000040u;
+    return NtSucceeded(NtRenameFile(&srcOa, &dstOa)) ? 1 : 0;
+}
+
+__declspec(dllexport) int32_t MoveFileA(const char* lpExistingFileName, const char* lpNewFileName) noexcept {
+    if (!lpExistingFileName || !lpNewFileName) return 0;
+    wchar_t wSrc[256], wDst[256];
+    size_t i = 0;
+    while (lpExistingFileName[i] && i + 1 < 256) {
+        wSrc[i] = static_cast<wchar_t>(static_cast<unsigned char>(lpExistingFileName[i]));
+        ++i;
+    }
+    wSrc[i] = L'\0';
+    i = 0;
+    while (lpNewFileName[i] && i + 1 < 256) {
+        wDst[i] = static_cast<wchar_t>(static_cast<unsigned char>(lpNewFileName[i]));
+        ++i;
+    }
+    wDst[i] = L'\0';
+    return MoveFileW(wSrc, wDst);
+}
+
+__declspec(dllexport) int32_t CopyFileW(
+    const wchar_t* lpExistingFileName,
+    const wchar_t* lpNewFileName,
+    int32_t bFailIfExists
+) noexcept {
+    if (!lpExistingFileName || !lpNewFileName) return 0;
+    void* hSrc = CreateFileW(lpExistingFileName, 0x80000000u, 1u, nullptr, 3u, 0x80u, nullptr);
+    if (hSrc == reinterpret_cast<void*>(-1) || hSrc == nullptr) return 0;
+    void* hDst = CreateFileW(lpNewFileName, 0x40000000u, 0u, nullptr, bFailIfExists ? 1u : 2u, 0x80u, nullptr);
+    if (hDst == reinterpret_cast<void*>(-1) || hDst == nullptr) {
+        CloseHandle(hSrc);
+        return 0;
+    }
+    void* buf = VirtualAlloc(nullptr, 32768u, 0x00003000u, 0x04u);
+    if (!buf) {
+        CloseHandle(hDst);
+        CloseHandle(hSrc);
+        return 0;
+    }
+    int32_t ok = 1;
+    while (true) {
+        uint32_t nr = 0;
+        if (!ReadFile(hSrc, buf, 32768u, &nr, nullptr)) { ok = 0; break; }
+        if (nr == 0) break;
+        uint32_t nw = 0;
+        if (!WriteFile(hDst, buf, nr, &nw, nullptr) || nw != nr) { ok = 0; break; }
+    }
+    VirtualFree(buf, 0, 0x00008000u);
+    CloseHandle(hDst);
+    CloseHandle(hSrc);
+    return ok;
+}
+
+__declspec(dllexport) int32_t CopyFileA(
+    const char* lpExistingFileName,
+    const char* lpNewFileName,
+    int32_t bFailIfExists
+) noexcept {
+    if (!lpExistingFileName || !lpNewFileName) return 0;
+    wchar_t wSrc[256], wDst[256];
+    size_t i = 0;
+    while (lpExistingFileName[i] && i + 1 < 256) {
+        wSrc[i] = static_cast<wchar_t>(static_cast<unsigned char>(lpExistingFileName[i]));
+        ++i;
+    }
+    wSrc[i] = L'\0';
+    i = 0;
+    while (lpNewFileName[i] && i + 1 < 256) {
+        wDst[i] = static_cast<wchar_t>(static_cast<unsigned char>(lpNewFileName[i]));
+        ++i;
+    }
+    wDst[i] = L'\0';
+    return CopyFileW(wSrc, wDst, bFailIfExists);
 }
 
 static void populateFindData(Win32FindDataW* dst, const NtDirEntryInfo& src) noexcept {

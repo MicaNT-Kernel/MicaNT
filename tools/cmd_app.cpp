@@ -50,6 +50,9 @@ __declspec(dllimport) int32_t  WriteFile(void* hFile, const void* lpBuffer, uint
 __declspec(dllimport) int32_t  CloseHandle(void* hObject);
 __declspec(dllimport) int32_t  CreateDirectoryW(const wchar_t* lpPathName, void* lpSecurityAttributes);
 __declspec(dllimport) int32_t  DeleteFileW(const wchar_t* lpFileName);
+__declspec(dllimport) int32_t  RemoveDirectoryW(const wchar_t* lpPathName);
+__declspec(dllimport) int32_t  MoveFileW(const wchar_t* lpExistingFileName, const wchar_t* lpNewFileName);
+__declspec(dllimport) int32_t  CopyFileW(const wchar_t* lpExistingFileName, const wchar_t* lpNewFileName, int32_t bFailIfExists);
 __declspec(dllimport) void*    FindFirstFileW(const wchar_t* lpFileName, Win32FindDataW* lpFindFileData);
 __declspec(dllimport) int32_t  FindNextFileW(void* hFindFile, Win32FindDataW* lpFindFileData);
 __declspec(dllimport) int32_t  FindClose(void* hFindFile);
@@ -374,6 +377,92 @@ static void cmdDel(void* hOut, const char* cwd, const char* arg) noexcept {
     }
 }
 
+static bool splitTwoArgs(const char* arg, char* first, size_t firstCap, char* second, size_t secondCap) noexcept {
+    if (!arg) return false;
+    while (*arg == ' ' || *arg == '\t') ++arg;
+    size_t i = 0;
+    while (*arg && *arg != ' ' && *arg != '\t' && i + 1 < firstCap) first[i++] = *arg++;
+    first[i] = '\0';
+    while (*arg == ' ' || *arg == '\t') ++arg;
+    size_t j = 0;
+    while (*arg && *arg != ' ' && *arg != '\t' && j + 1 < secondCap) second[j++] = *arg++;
+    second[j] = '\0';
+    return (i > 0 && j > 0);
+}
+
+static void cmdRmdir(void* hOut, const char* cwd, const char* arg) noexcept {
+    if (!arg || !*arg) {
+        writeLine(hOut, "Usage: rmdir <directory>");
+        return;
+    }
+    char target[160];
+    resolvePath(cwd, arg, target, sizeof(target));
+    wchar_t wPath[160];
+    asciiToWide(target, wPath, sizeof(wPath) / sizeof(wPath[0]));
+    if (RemoveDirectoryW(wPath)) {
+        char msg[160];
+        size_t mp = 0;
+        appendStr(msg, mp, sizeof(msg), "[cmd.exe] Removed directory: ");
+        appendStr(msg, mp, sizeof(msg), target);
+        appendStr(msg, mp, sizeof(msg), " (VFS reclaimed)");
+        writeLine(hOut, msg);
+    } else {
+        writeLine(hOut, "ERROR: RemoveDirectoryW failed (not empty or not found).");
+    }
+}
+
+static void cmdMove(void* hOut, const char* cwd, const char* arg) noexcept {
+    char a1[128], a2[128];
+    if (!splitTwoArgs(arg, a1, sizeof(a1), a2, sizeof(a2))) {
+        writeLine(hOut, "Usage: move <src> <dst>");
+        return;
+    }
+    char src[160], dst[160];
+    resolvePath(cwd, a1, src, sizeof(src));
+    resolvePath(cwd, a2, dst, sizeof(dst));
+    wchar_t wSrc[160], wDst[160];
+    asciiToWide(src, wSrc, sizeof(wSrc) / sizeof(wSrc[0]));
+    asciiToWide(dst, wDst, sizeof(wDst) / sizeof(wDst[0]));
+    if (MoveFileW(wSrc, wDst)) {
+        char msg[160];
+        size_t mp = 0;
+        appendStr(msg, mp, sizeof(msg), "[cmd.exe] Moved: ");
+        appendStr(msg, mp, sizeof(msg), src);
+        appendStr(msg, mp, sizeof(msg), " -> ");
+        appendStr(msg, mp, sizeof(msg), dst);
+        appendStr(msg, mp, sizeof(msg), " (VFS Rename OK)");
+        writeLine(hOut, msg);
+    } else {
+        writeLine(hOut, "ERROR: MoveFileW failed (check paths or target exists).");
+    }
+}
+
+static void cmdCopy(void* hOut, const char* cwd, const char* arg) noexcept {
+    char a1[128], a2[128];
+    if (!splitTwoArgs(arg, a1, sizeof(a1), a2, sizeof(a2))) {
+        writeLine(hOut, "Usage: copy <src> <dst>");
+        return;
+    }
+    char src[160], dst[160];
+    resolvePath(cwd, a1, src, sizeof(src));
+    resolvePath(cwd, a2, dst, sizeof(dst));
+    wchar_t wSrc[160], wDst[160];
+    asciiToWide(src, wSrc, sizeof(wSrc) / sizeof(wSrc[0]));
+    asciiToWide(dst, wDst, sizeof(wDst) / sizeof(wDst[0]));
+    if (CopyFileW(wSrc, wDst, 0)) {
+        char msg[160];
+        size_t mp = 0;
+        appendStr(msg, mp, sizeof(msg), "[cmd.exe] Copied: ");
+        appendStr(msg, mp, sizeof(msg), src);
+        appendStr(msg, mp, sizeof(msg), " -> ");
+        appendStr(msg, mp, sizeof(msg), dst);
+        appendStr(msg, mp, sizeof(msg), " (VFS Copy OK)");
+        writeLine(hOut, msg);
+    } else {
+        writeLine(hOut, "ERROR: CopyFileW failed.");
+    }
+}
+
 static void cmdCd(void* hOut, char* cwd, size_t cwdCap, const char* arg) noexcept {
     if (!arg || !*arg) {
         writeLine(hOut, cwd);
@@ -525,8 +614,14 @@ void WinMainEntry() {
             cmdEcho(hOut, cwd, skipWordAndSpaces(cmd));
         } else if (matchCmd(cmd, "mkdir") || matchCmd(cmd, "md")) {
             cmdMkdir(hOut, cwd, skipWordAndSpaces(cmd));
+        } else if (matchCmd(cmd, "rmdir") || matchCmd(cmd, "rd")) {
+            cmdRmdir(hOut, cwd, skipWordAndSpaces(cmd));
         } else if (matchCmd(cmd, "del")) {
             cmdDel(hOut, cwd, skipWordAndSpaces(cmd));
+        } else if (matchCmd(cmd, "ren") || matchCmd(cmd, "rename") || matchCmd(cmd, "move")) {
+            cmdMove(hOut, cwd, skipWordAndSpaces(cmd));
+        } else if (matchCmd(cmd, "copy")) {
+            cmdCopy(hOut, cwd, skipWordAndSpaces(cmd));
         } else if (matchCmd(cmd, "run")) {
             cmdSpawnExe(hOut, skipWordAndSpaces(cmd));
         } else {

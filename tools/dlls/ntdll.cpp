@@ -138,6 +138,26 @@ __declspec(dllexport) uint64_t NtDeleteFile(ObjectAttributes* objectAttributes) 
     return NtSyscall3(0x36, reinterpret_cast<uint64_t>(objectAttributes->objectName->buffer), 0, 0);
 }
 
+__declspec(dllexport) uint64_t NtRemoveDirectoryFile(ObjectAttributes* objectAttributes) noexcept {
+    if (!objectAttributes || !objectAttributes->objectName || !objectAttributes->objectName->buffer) {
+        return NT_STATUS_INVALID_PARAMETER;
+    }
+    return NtSyscall3(0x36, reinterpret_cast<uint64_t>(objectAttributes->objectName->buffer), 1, 0);
+}
+
+__declspec(dllexport) uint64_t NtRenameFile(ObjectAttributes* srcAttributes, ObjectAttributes* dstAttributes) noexcept {
+    if (!srcAttributes || !srcAttributes->objectName || !srcAttributes->objectName->buffer ||
+        !dstAttributes || !dstAttributes->objectName || !dstAttributes->objectName->buffer) {
+        return NT_STATUS_INVALID_PARAMETER;
+    }
+    return NtSyscall3(
+        0x37,
+        reinterpret_cast<uint64_t>(srcAttributes->objectName->buffer),
+        reinterpret_cast<uint64_t>(dstAttributes->objectName->buffer),
+        0
+    );
+}
+
 __declspec(dllexport) uint64_t NtQuerySystemInformation(
     uint32_t infoClass,
     void* infoBuffer,

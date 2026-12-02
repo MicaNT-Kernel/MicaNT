@@ -647,6 +647,30 @@ static int32_t dispatchExt4VfsIoctlLocked(uint32_t ioctlCode, void* sysBuf, uint
     return st;
 }
 
+struct ScopedSmapLockedMsiIrq {
+    bool reenabled{false};
+    uint64_t savedRflags{0};
+    explicit ScopedSmapLockedMsiIrq(bool enableMsiIrq) noexcept {
+        micant::km::smap::clacIfSmap();
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        if (enableMsiIrq) {
+            __asm__ __volatile__("pushfq; popq %0; sti" : "=r"(savedRflags) : : "memory");
+            reenabled = true;
+        }
+#else
+        (void)enableMsiIrq;
+#endif
+    }
+    ~ScopedSmapLockedMsiIrq() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        if (reenabled && (savedRflags & 0x200ULL) == 0) {
+            __asm__ __volatile__("cli" : : : "memory");
+        }
+#endif
+        micant::km::smap::stacIfSmap();
+    }
+};
+
 struct NtDirEntryInfo {
     uint64_t fileSize;
     uint32_t fileAttributes;
@@ -1127,7 +1151,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             std::memcpy(reinterpret_cast<void*>(arg2), &outInfo, sizeof(outInfo));
             return 0; // STATUS_SUCCESS
         }
-        case 0x36: { // NtDeleteFile (Live NTFS 3.1 File Delete + MFT/$Bitmap/$I30 Reclaim)
+        case 0x36: { // NtDeleteFile / NtRemoveDirectoryFile (arg2==0 file delete, arg2!=0 empty dir remove)
             const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg1);
             if (!vad || arg1 == 0) {
                 return 0xC0000005ULL; // STATUS_ACCESS_VIOLATION
@@ -1140,26 +1164,30 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 ++len;
             }
             asciiPath[len] = '\0';
+            bool isDirRemove = (arg2 != 0);
             char ext4Rel[64]{};
             if (extractExt4RelativePath(asciiPath, ext4Rel, sizeof(ext4Rel))) {
                 micant::abi::MicaExt4FileInfoReq delReq{};
                 copyStr(delReq.name, ext4Rel, sizeof(delReq.name));
                 uint64_t delInfo = 0;
                 int32_t delSt = dispatchExt4VfsIoctlLocked(
-                    micant::abi::MICA_IOCTL_EXT4_DELETE, &delReq, sizeof(delReq), delInfo
+                    isDirRemove ? micant::abi::MICA_IOCTL_EXT4_RMDIR : micant::abi::MICA_IOCTL_EXT4_DELETE,
+                    &delReq, sizeof(delReq), delInfo
                 );
                 bool ok = (delSt == 0);
-                UartSerial::print("  -> NtDeleteFile (0x36 Ext4 E:\\ via ext4fs.sys): Path='");
+                UartSerial::print(isDirRemove
+                    ? "  -> NtRemoveDirectoryFile (0x36 Ext4 E:\\ via ext4fs.sys): Path='"
+                    : "  -> NtDeleteFile (0x36 Ext4 E:\\ via ext4fs.sys): Path='");
                 UartSerial::print(asciiPath);
-                UartSerial::print(ok ? "' -> STATUS_SUCCESS (Ext4 Inode+Extent+Bitmap reclaimed & CRC32C sealed)\r\n" : "' -> STATUS_OBJECT_NAME_NOT_FOUND\r\n");
+                UartSerial::print(ok ? "' -> STATUS_SUCCESS (Ext4 Inode+Extent+Bitmap reclaimed & CRC32C sealed)\r\n" : "' -> FAILED\r\n");
                 if (ok) {
                     char logMsg[128];
-                    copyStr(logMsg, "[Syscall] NtDeleteFile (0x36): Deleted Ext4 ", sizeof(logMsg));
+                    copyStr(logMsg, isDirRemove ? "[Syscall] NtRemoveDirectoryFile (0x36): Removed Ext4 " : "[Syscall] NtDeleteFile (0x36): Deleted Ext4 ", sizeof(logMsg));
                     concatStr(logMsg, asciiPath, sizeof(logMsg));
                     LogKernel(logMsg);
                     return 0; // STATUS_SUCCESS
                 }
-                return 0xC0000034ULL; // STATUS_OBJECT_NAME_NOT_FOUND
+                return static_cast<uint64_t>(static_cast<uint32_t>(delSt ? delSt : static_cast<int32_t>(0xC0000034u)));
             }
             auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
             bool ok = ntfs.isMounted() && ntfs.deleteFile(asciiPath);
@@ -1174,6 +1202,54 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 return 0; // STATUS_SUCCESS
             }
             return 0xC0000034ULL; // STATUS_OBJECT_NAME_NOT_FOUND
+        }
+        case 0x37: { // NtRenameFile (Atomic Same-Volume Ext4 Rename/Move via dynamic ext4fs.sys!)
+            const auto* srcVad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg1);
+            const auto* dstVad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg2);
+            if (!srcVad || !dstVad || arg1 == 0 || arg2 == 0) {
+                return 0xC0000005ULL; // STATUS_ACCESS_VIOLATION
+            }
+            const auto* wSrc = reinterpret_cast<const uint16_t*>(arg1);
+            const auto* wDst = reinterpret_cast<const uint16_t*>(arg2);
+            char srcAscii[128]{}, dstAscii[128]{};
+            size_t sl = 0, dl = 0;
+            while (sl + 1 < sizeof(srcAscii) && wSrc[sl] != 0) {
+                srcAscii[sl] = (wSrc[sl] < 128) ? static_cast<char>(wSrc[sl]) : '?';
+                ++sl;
+            }
+            srcAscii[sl] = '\0';
+            while (dl + 1 < sizeof(dstAscii) && wDst[dl] != 0) {
+                dstAscii[dl] = (wDst[dl] < 128) ? static_cast<char>(wDst[dl]) : '?';
+                ++dl;
+            }
+            dstAscii[dl] = '\0';
+
+            char srcExt4[64]{}, dstExt4[64]{};
+            if (extractExt4RelativePath(srcAscii, srcExt4, sizeof(srcExt4)) &&
+                extractExt4RelativePath(dstAscii, dstExt4, sizeof(dstExt4))) {
+                micant::abi::MicaExt4RenameReq rnReq{};
+                copyStr(rnReq.srcName, srcExt4, sizeof(rnReq.srcName));
+                copyStr(rnReq.dstName, dstExt4, sizeof(rnReq.dstName));
+                uint64_t rnInfo = 0;
+                int32_t rnSt = dispatchExt4VfsIoctlLocked(
+                    micant::abi::MICA_IOCTL_EXT4_RENAME, &rnReq, sizeof(rnReq), rnInfo
+                );
+                bool ok = (rnSt == 0);
+                UartSerial::print("  -> NtRenameFile (0x37 Ext4 E:\\ via ext4fs.sys): '");
+                UartSerial::print(srcAscii);
+                UartSerial::print("' -> '");
+                UartSerial::print(dstAscii);
+                UartSerial::print(ok ? "' -> STATUS_SUCCESS (Atomic Inode Rename + CRC32C Sealed)\r\n" : "' -> FAILED\r\n");
+                if (ok) {
+                    char logMsg[128];
+                    copyStr(logMsg, "[Syscall] NtRenameFile (0x37): Renamed Ext4 ", sizeof(logMsg));
+                    concatStr(logMsg, srcExt4, sizeof(logMsg));
+                    LogKernel(logMsg);
+                    return 0;
+                }
+                return static_cast<uint64_t>(static_cast<uint32_t>(rnSt ? rnSt : static_cast<int32_t>(0xC0000034u)));
+            }
+            return 0xC00000BBULL; // STATUS_NOT_SUPPORTED (cross-volume or non-Ext4)
         }
         case 0x60: { // NtLoadDll (Runtime LoadLibraryW / GetModuleHandleW into Active Process CR3 Arena)
             const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg1);
@@ -2024,15 +2100,17 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             LogKernel(dispLog);
             return 0;
         }
-        case 0x90: { // NtNetQueryAdapterInfo
+        case 0x90: { // NtNetQueryAdapterInfo (ABI backwards-compatible >= 112 B)
             const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg1);
-            if (!vad || arg1 == 0 || arg2 < sizeof(micant::km::e1000_baremetal::NetAdapterInfo) ||
-                arg1 + sizeof(micant::km::e1000_baremetal::NetAdapterInfo) > vad->endVa) {
+            size_t copySz = (arg2 < sizeof(micant::km::e1000_baremetal::NetAdapterInfo))
+                ? static_cast<size_t>(arg2)
+                : sizeof(micant::km::e1000_baremetal::NetAdapterInfo);
+            if (!vad || arg1 == 0 || copySz < 112u || arg1 + copySz > vad->endVa) {
                 return 0xC0000005ULL;
             }
             micant::km::e1000_baremetal::NetAdapterInfo info{};
             micant::km::e1000_baremetal::BareMetalE1000Engine::get().queryAdapterInfo(info);
-            std::memcpy(reinterpret_cast<void*>(arg1), &info, sizeof(info));
+            std::memcpy(reinterpret_cast<void*>(arg1), &info, copySz);
             return 0;
         }
         case 0x91: { // NtNetSocketCreate (arg1 == 2 -> SOCK_DGRAM UDP, else SOCK_STREAM TCP)
@@ -2041,14 +2119,20 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             }
             return micant::km::e1000_baremetal::BareMetalE1000Engine::get().createTcpSocket();
         }
-        case 0x92: { // NtNetSocketConnect (Real ARP + RFC 793 TCP 3-Way Handshake SYN/SYN-ACK/ACK!)
+        case 0x92: { // NtNetSocketConnect (Real ARP + RFC 793 TCP 3-Way Handshake + MSI Vector 0x43 IRQ-RX!)
             struct NtNetConnK { uint64_t hSock; uint32_t ipNet; uint16_t portHost; uint16_t res; };
             const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg1);
             if (!vad || arg1 == 0 || arg1 + sizeof(NtNetConnK) > vad->endVa) return 0xC0000005ULL;
-            auto* req = reinterpret_cast<const NtNetConnK*>(arg1);
-            bool ok = micant::km::e1000_baremetal::BareMetalE1000Engine::get().tcpConnect(req->hSock, req->ipNet, req->portHost);
+            NtNetConnK kReq{};
+            std::memcpy(&kReq, reinterpret_cast<const void*>(arg1), sizeof(kReq));
+            auto& e1k = micant::km::e1000_baremetal::BareMetalE1000Engine::get();
+            bool ok = false;
+            {
+                ScopedSmapLockedMsiIrq irqGuard(e1k.isMsiEnabled());
+                ok = e1k.tcpConnect(kReq.hSock, kReq.ipNet, kReq.portHost);
+            }
             UartSerial::print("  -> NtNetSocketConnect (0x92 e1000 TCP): Port=");
-            UartSerial::printDec(req->portHost);
+            UartSerial::printDec(kReq.portHost);
             UartSerial::print(ok ? " -> ESTABLISHED (3-Way SYN/SYN-ACK/ACK OK!)\r\n" : " -> FAILED\r\n");
             if (ok) LogKernel("[NET] TCP 3-Way Handshake ESTABLISHED via Intel e1000 DMA!");
             return ok ? 0ULL : 0xC0000001ULL;
@@ -2066,16 +2150,24 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             req->outBytes = sent;
             return (sent >= 0) ? 0ULL : 0xC0000001ULL;
         }
-        case 0x94: { // NtNetSocketRecv
+        case 0x94: { // NtNetSocketRecv (SMAP-Locked MSI Vector 0x43 IRQ-RX Delivery!)
             struct NtNetIoK { uint64_t hSock; uint64_t bufPtr; uint32_t len; int32_t outBytes; };
             const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg1);
             if (!vad || arg1 == 0 || arg1 + sizeof(NtNetIoK) > vad->endVa) return 0xC0000005ULL;
             auto* req = reinterpret_cast<NtNetIoK*>(arg1);
             const auto* bvad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(req->bufPtr);
             if (!bvad || req->bufPtr == 0 || req->bufPtr + req->len > bvad->endVa) return 0xC0000005ULL;
-            int32_t got = micant::km::e1000_baremetal::BareMetalE1000Engine::get().tcpRecv(
-                req->hSock, reinterpret_cast<void*>(req->bufPtr), req->len
-            );
+            uint64_t hSock = req->hSock;
+            uint32_t capLen = (req->len <= sizeof(s_ntfsSyscallReadBuf)) ? req->len : static_cast<uint32_t>(sizeof(s_ntfsSyscallReadBuf));
+            auto& e1k = micant::km::e1000_baremetal::BareMetalE1000Engine::get();
+            int32_t got = -1;
+            {
+                ScopedSmapLockedMsiIrq irqGuard(e1k.isMsiEnabled());
+                got = e1k.tcpRecv(hSock, s_ntfsSyscallReadBuf, capLen);
+            }
+            if (got > 0) {
+                std::memcpy(reinterpret_cast<void*>(req->bufPtr), s_ntfsSyscallReadBuf, static_cast<size_t>(got));
+            }
             req->outBytes = got;
             return (got >= 0) ? 0ULL : 0xC0000001ULL;
         }
@@ -2099,23 +2191,31 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             req->outBytes = sent;
             return (sent >= 0) ? 0ULL : 0xC0000001ULL;
         }
-        case 0x97: { // NtNetUdpRecvFrom (Real RFC 768 UDP Datagram RX via Intel e1000 DMA)
+        case 0x97: { // NtNetUdpRecvFrom (SMAP-Locked MSI Vector 0x43 IRQ-RX Delivery!)
             struct NtNetUdpK { uint64_t hSock; uint32_t ipNet; uint16_t portHost; uint16_t res; uint64_t bufPtr; uint32_t len; int32_t outBytes; };
             const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg1);
             if (!vad || arg1 == 0 || arg1 + sizeof(NtNetUdpK) > vad->endVa) return 0xC0000005ULL;
             auto* req = reinterpret_cast<NtNetUdpK*>(arg1);
             const auto* bvad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(req->bufPtr);
             if (!bvad || req->bufPtr == 0 || req->bufPtr + req->len > bvad->endVa) return 0xC0000005ULL;
+            uint64_t hSock = req->hSock;
+            uint32_t capLen = (req->len <= sizeof(s_ntfsSyscallReadBuf)) ? req->len : static_cast<uint32_t>(sizeof(s_ntfsSyscallReadBuf));
             uint32_t srcIp = 0; uint16_t srcPort = 0;
-            int32_t got = micant::km::e1000_baremetal::BareMetalE1000Engine::get().udpRecvFrom(
-                req->hSock, reinterpret_cast<void*>(req->bufPtr), req->len, srcIp, srcPort
-            );
+            auto& e1k = micant::km::e1000_baremetal::BareMetalE1000Engine::get();
+            int32_t got = -1;
+            {
+                ScopedSmapLockedMsiIrq irqGuard(e1k.isMsiEnabled());
+                got = e1k.udpRecvFrom(hSock, s_ntfsSyscallReadBuf, capLen, srcIp, srcPort);
+            }
+            if (got > 0) {
+                std::memcpy(reinterpret_cast<void*>(req->bufPtr), s_ntfsSyscallReadBuf, static_cast<size_t>(got));
+            }
             req->ipNet = srcIp;
             req->portHost = srcPort;
             req->outBytes = got;
             return (got >= 0) ? 0ULL : 0xC0000001ULL;
         }
-        case 0x98: { // NtNetDnsResolve (Real RFC 1035 Wire UDP DNS A-Record Query via Intel e1000 DMA)
+        case 0x98: { // NtNetDnsResolve (Real RFC 1035 Wire UDP DNS A-Record Query via MSI 0x43 IRQ-RX!)
             struct NtNetDnsK { uint64_t hostPtr; uint32_t dnsIpNet; uint16_t dnsPortHost; uint16_t res; uint64_t outResPtr; };
             const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg1);
             if (!vad || arg1 == 0 || arg1 + sizeof(NtNetDnsK) > vad->endVa) return 0xC0000005ULL;
@@ -2131,13 +2231,19 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             size_t hl = 0;
             while (uh[hl] && hl + 1 < sizeof(hostBuf)) { hostBuf[hl] = uh[hl]; ++hl; }
             hostBuf[hl] = '\0';
+            uint32_t dnsIp = req->dnsIpNet;
+            uint16_t dnsPort = req->dnsPortHost;
+            uint64_t outPtr = req->outResPtr;
 
             micant::km::e1000_baremetal::NetDnsResult res{};
-            bool ok = micant::km::e1000_baremetal::BareMetalE1000Engine::get().dnsResolveA(
-                hostBuf, req->dnsIpNet, req->dnsPortHost, res
-            );
+            auto& e1k = micant::km::e1000_baremetal::BareMetalE1000Engine::get();
+            bool ok = false;
+            {
+                ScopedSmapLockedMsiIrq irqGuard(e1k.isMsiEnabled());
+                ok = e1k.dnsResolveA(hostBuf, dnsIp, dnsPort, res);
+            }
             if (ok) {
-                std::memcpy(reinterpret_cast<void*>(req->outResPtr), &res, sizeof(res));
+                std::memcpy(reinterpret_cast<void*>(outPtr), &res, sizeof(res));
                 UartSerial::print("  -> NtNetDnsResolve (0x98 RFC 1035 UDP): '");
                 UartSerial::print(hostBuf);
                 UartSerial::print("' -> ");
@@ -2147,7 +2253,8 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 UartSerial::printDec((res.resolvedIpNet >> 24) & 0xFFu);
                 UartSerial::print(" (TTL="); UartSerial::printDec(res.ttlSeconds);
                 UartSerial::print("s, RTT="); UartSerial::printDec(res.rttUs);
-                UartSerial::print("us) -> STATUS_SUCCESS\r\n");
+                UartSerial::print("us, RxIrqPkts="); UartSerial::printDec(static_cast<uint32_t>(e1k.getRxIrqPackets()));
+                UartSerial::print(") -> STATUS_SUCCESS\r\n");
                 LogKernel("[NET] RFC 1035 Wire DNS A-Record Resolved via Intel e1000 UDP DMA!");
                 return 0;
             }
@@ -2156,20 +2263,31 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             UartSerial::print("'\r\n");
             return 0xC0000001ULL;
         }
-        case 0x99: { // NtNetDhcpRenew (Live 4-Way RFC 2131 DHCP DISCOVER/OFFER/REQUEST/ACK!)
+        case 0x99: { // NtNetDhcpRenew (Live 4-Way RFC 2131 DHCP via MSI 0x43 IRQ-RX!)
             auto& e1k = micant::km::e1000_baremetal::BareMetalE1000Engine::get();
-            bool ok = e1k.runDhcpHandshake();
-            if (ok && arg1 != 0 && arg2 >= sizeof(micant::km::e1000_baremetal::NetAdapterInfo)) {
+            bool ok = false;
+            {
+                ScopedSmapLockedMsiIrq irqGuard(e1k.isMsiEnabled());
+                ok = e1k.runDhcpHandshake();
+            }
+            size_t copySz = (arg2 < sizeof(micant::km::e1000_baremetal::NetAdapterInfo))
+                ? static_cast<size_t>(arg2)
+                : sizeof(micant::km::e1000_baremetal::NetAdapterInfo);
+            if (ok && arg1 != 0 && copySz >= 112u) {
                 const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg1);
-                if (vad && arg1 + sizeof(micant::km::e1000_baremetal::NetAdapterInfo) <= vad->endVa) {
+                if (vad && arg1 + copySz <= vad->endVa) {
                     micant::km::e1000_baremetal::NetAdapterInfo info{};
                     e1k.queryAdapterInfo(info);
-                    std::memcpy(reinterpret_cast<void*>(arg1), &info, sizeof(info));
+                    std::memcpy(reinterpret_cast<void*>(arg1), &info, copySz);
                 }
             }
             UartSerial::print("  -> NtNetDhcpRenew (0x99 RFC 2131): ");
-            UartSerial::print(ok ? "4-Way DISCOVER/OFFER/REQUEST/ACK LEASE BOUND!\r\n" : "FAILED\r\n");
-            if (ok) LogKernel("[NET] DHCP 4-Way Lease Renewed (DISCOVER/OFFER/REQUEST/ACK)!");
+            UartSerial::print(ok ? "4-Way DISCOVER/OFFER/REQUEST/ACK LEASE BOUND (RxIrqPkts=" : "FAILED\r\n");
+            if (ok) {
+                UartSerial::printDec(static_cast<uint32_t>(e1k.getRxIrqPackets()));
+                UartSerial::print(")!\r\n");
+                LogKernel("[NET] DHCP 4-Way Lease Renewed (DISCOVER/OFFER/REQUEST/ACK)!");
+            }
             return ok ? 0ULL : 0xC0000001ULL;
         }
         case 0x9A: { // NtNetSocketBind (Bind Server TCP Port on Intel e1000)
@@ -2523,11 +2641,14 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
             return 0;
         }
         if (ssn == 0x90 && micant::km::win32k_baremetal::BareMetalWin32kCompositor::get().isDesktopActive()) {
-            // Fast-path quiet NIC telemetry query for taskmgr.exe inside DWM desktop
-            if (arg2 >= sizeof(micant::km::e1000_baremetal::NetAdapterInfo)) {
+            // Fast-path quiet NIC telemetry query for taskmgr.exe inside DWM desktop (backwards-compatible >= 112 B)
+            size_t copySz = (arg2 < sizeof(micant::km::e1000_baremetal::NetAdapterInfo))
+                ? static_cast<size_t>(arg2)
+                : sizeof(micant::km::e1000_baremetal::NetAdapterInfo);
+            if (copySz >= 112u) {
                 micant::km::e1000_baremetal::NetAdapterInfo info{};
                 micant::km::e1000_baremetal::BareMetalE1000Engine::get().queryAdapterInfo(info);
-                frame->rax = micant::km::smap::copyToUser(arg1, &info, sizeof(info)) ? 0ULL : 0xC0000005ULL;
+                frame->rax = micant::km::smap::copyToUser(arg1, &info, copySz) ? 0ULL : 0xC0000005ULL;
             } else {
                 frame->rax = 0xC0000005ULL;
             }
