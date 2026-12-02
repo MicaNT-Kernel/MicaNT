@@ -1190,20 +1190,22 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 return static_cast<uint64_t>(static_cast<uint32_t>(delSt ? delSt : static_cast<int32_t>(0xC0000034u)));
             }
             auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
-            bool ok = ntfs.isMounted() && ntfs.deleteFile(asciiPath);
-            UartSerial::print("  -> NtDeleteFile (0x36 NTFS 3.1): Path='");
+            bool ok = ntfs.isMounted() && (isDirRemove ? ntfs.removeDirectory(asciiPath) : ntfs.deleteFile(asciiPath));
+            UartSerial::print(isDirRemove
+                ? "  -> NtRemoveDirectoryFile (0x36 NTFS 3.1): Path='"
+                : "  -> NtDeleteFile (0x36 NTFS 3.1): Path='");
             UartSerial::print(asciiPath);
-            UartSerial::print(ok ? "' -> STATUS_SUCCESS (MFT+Bitmap+$I30 reclaimed)\r\n" : "' -> STATUS_OBJECT_NAME_NOT_FOUND\r\n");
+            UartSerial::print(ok ? "' -> STATUS_SUCCESS (MFT+Bitmap+$I30 reclaimed)\r\n" : "' -> FAILED\r\n");
             if (ok) {
                 char logMsg[128];
-                copyStr(logMsg, "[Syscall] NtDeleteFile (0x36): Deleted ", sizeof(logMsg));
+                copyStr(logMsg, isDirRemove ? "[Syscall] NtRemoveDirectoryFile (0x36): Removed " : "[Syscall] NtDeleteFile (0x36): Deleted ", sizeof(logMsg));
                 concatStr(logMsg, asciiPath, sizeof(logMsg));
                 LogKernel(logMsg);
                 return 0; // STATUS_SUCCESS
             }
-            return 0xC0000034ULL; // STATUS_OBJECT_NAME_NOT_FOUND
+            return isDirRemove ? 0xC0000101ULL : 0xC0000034ULL;
         }
-        case 0x37: { // NtRenameFile (Atomic Same-Volume Ext4 Rename/Move via dynamic ext4fs.sys!)
+        case 0x37: { // NtRenameFile (Atomic In-Volume Ext4 OR NTFS 3.1 Rename/Move!)
             const auto* srcVad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg1);
             const auto* dstVad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg2);
             if (!srcVad || !dstVad || arg1 == 0 || arg2 == 0) {
@@ -1225,8 +1227,9 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             dstAscii[dl] = '\0';
 
             char srcExt4[64]{}, dstExt4[64]{};
-            if (extractExt4RelativePath(srcAscii, srcExt4, sizeof(srcExt4)) &&
-                extractExt4RelativePath(dstAscii, dstExt4, sizeof(dstExt4))) {
+            bool srcIsExt4 = extractExt4RelativePath(srcAscii, srcExt4, sizeof(srcExt4));
+            bool dstIsExt4 = extractExt4RelativePath(dstAscii, dstExt4, sizeof(dstExt4));
+            if (srcIsExt4 && dstIsExt4) {
                 micant::abi::MicaExt4RenameReq rnReq{};
                 copyStr(rnReq.srcName, srcExt4, sizeof(rnReq.srcName));
                 copyStr(rnReq.dstName, dstExt4, sizeof(rnReq.dstName));
@@ -1249,7 +1252,24 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 }
                 return static_cast<uint64_t>(static_cast<uint32_t>(rnSt ? rnSt : static_cast<int32_t>(0xC0000034u)));
             }
-            return 0xC00000BBULL; // STATUS_NOT_SUPPORTED (cross-volume or non-Ext4)
+            if (!srcIsExt4 && !dstIsExt4) {
+                auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
+                bool ok = ntfs.isMounted() && ntfs.renamePath(srcAscii, dstAscii);
+                UartSerial::print("  -> NtRenameFile (0x37 NTFS 3.1): '");
+                UartSerial::print(srcAscii);
+                UartSerial::print("' -> '");
+                UartSerial::print(dstAscii);
+                UartSerial::print(ok ? "' -> STATUS_SUCCESS (Atomic MFT+$I30 Rename + USA Sealed)\r\n" : "' -> FAILED\r\n");
+                if (ok) {
+                    char logMsg[128];
+                    copyStr(logMsg, "[Syscall] NtRenameFile (0x37): Renamed NTFS ", sizeof(logMsg));
+                    concatStr(logMsg, srcAscii, sizeof(logMsg));
+                    LogKernel(logMsg);
+                    return 0;
+                }
+                return 0xC0000034ULL;
+            }
+            return 0xC00000BBULL; // STATUS_NOT_SUPPORTED (cross-volume: kernel32!MoveFileW copies & deletes!)
         }
         case 0x60: { // NtLoadDll (Runtime LoadLibraryW / GetModuleHandleW into Active Process CR3 Arena)
             const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg1);
@@ -2171,12 +2191,17 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             req->outBytes = got;
             return (got >= 0) ? 0ULL : 0xC0000001ULL;
         }
-        case 0x95: { // NtNetSocketClose (TCP or UDP)
+        case 0x95: { // NtNetSocketClose (TCP or UDP, SMAP-Locked MSI Vector 0x43 IRQ-RX!)
             auto& e1k = micant::km::e1000_baremetal::BareMetalE1000Engine::get();
             if ((arg1 & micant::km::e1000_baremetal::NET_UDP_HANDLE_TAG) == micant::km::e1000_baremetal::NET_UDP_HANDLE_TAG) {
                 return e1k.udpClose(arg1) ? 0ULL : 0xC0000008ULL;
             }
-            return e1k.tcpClose(arg1) ? 0ULL : 0xC0000008ULL;
+            bool closed = false;
+            {
+                ScopedSmapLockedMsiIrq irqGuard(e1k.isMsiEnabled());
+                closed = e1k.tcpClose(arg1);
+            }
+            return closed ? 0ULL : 0xC0000008ULL;
         }
         case 0x96: { // NtNetUdpSendTo (Real RFC 768 UDP Datagram TX via Intel e1000 DMA)
             struct NtNetUdpK { uint64_t hSock; uint32_t ipNet; uint16_t portHost; uint16_t res; uint64_t bufPtr; uint32_t len; int32_t outBytes; };

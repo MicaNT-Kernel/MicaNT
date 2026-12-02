@@ -538,6 +538,12 @@ __declspec(dllexport) int32_t RemoveDirectoryA(const char* lpPathName) noexcept 
     return RemoveDirectoryW(wideBuf);
 }
 
+__declspec(dllexport) int32_t CopyFileW(
+    const wchar_t* lpExistingFileName,
+    const wchar_t* lpNewFileName,
+    int32_t bFailIfExists
+) noexcept;
+
 __declspec(dllexport) int32_t MoveFileW(const wchar_t* lpExistingFileName, const wchar_t* lpNewFileName) noexcept {
     if (!lpExistingFileName || !lpNewFileName) return 0;
     UnicodeString uSrc{0, 0, nullptr}, uDst{0, 0, nullptr};
@@ -550,7 +556,18 @@ __declspec(dllexport) int32_t MoveFileW(const wchar_t* lpExistingFileName, const
     dstOa.length = sizeof(ObjectAttributes);
     dstOa.objectName = &uDst;
     dstOa.attributes = 0x00000040u;
-    return NtSucceeded(NtRenameFile(&srcOa, &dstOa)) ? 1 : 0;
+    uint64_t st = NtRenameFile(&srcOa, &dstOa);
+    if (NtSucceeded(st)) return 1;
+    // Win32 authentic cross-volume move fallback (e.g. C:\ NTFS 3.1 <-> E:\ Ext4): CopyFileW + DeleteFileW!
+    if (st == 0xC00000BBULL) {
+        if (!CopyFileW(lpExistingFileName, lpNewFileName, 1)) return 0;
+        if (!DeleteFileW(lpExistingFileName)) {
+            DeleteFileW(lpNewFileName);
+            return 0;
+        }
+        return 1;
+    }
+    return 0;
 }
 
 __declspec(dllexport) int32_t MoveFileA(const char* lpExistingFileName, const char* lpNewFileName) noexcept {
