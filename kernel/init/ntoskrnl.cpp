@@ -2632,15 +2632,20 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
             frame->rax = KiSystemCall64Dispatcher(ssn, arg1, arg2, arg3);
             return 0;
         }
-        if (ssn == 0x9C) { // Fast-path NtNetSocketAccept (Zero COM1 flood while waiting for inbound TCP SYN!)
+        if (ssn == 0x9C) { // Fast-path NtNetSocketAccept (SMAP-Locked MSI Vector 0x43 IRQ-RX Passive Server TCP!)
             struct NtNetAccK { uint64_t hListen; uint64_t outClient; uint32_t peerIp; uint16_t peerPort; uint16_t res; };
             NtNetAccK req{};
             if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) {
                 frame->rax = 0xC0000005ULL;
                 return 0;
             }
+            auto& e1k = micant::km::e1000_baremetal::BareMetalE1000Engine::get();
             uint32_t pip = 0; uint16_t pport = 0;
-            uint64_t hc = micant::km::e1000_baremetal::BareMetalE1000Engine::get().tcpAcceptNonBlocking(req.hListen, pip, pport);
+            uint64_t hc = 0;
+            {
+                ScopedSmapLockedMsiIrq irqGuard(e1k.isMsiEnabled());
+                hc = e1k.tcpAcceptNonBlocking(req.hListen, pip, pport);
+            }
             if (hc != 0) {
                 req.outClient = hc;
                 req.peerIp = pip;

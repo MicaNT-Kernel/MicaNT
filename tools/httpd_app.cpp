@@ -8,9 +8,10 @@
  *   - CreateFileW, ReadFile, CloseHandle, QuerySystemProcessesMica, QueryNetAdapterInfoMica
  *
  * Live HTTP/1.1 Endpoints served directly from MicaNT bare-metal hardware:
- *   GET /                 -> Bare-Metal HTML Server Dashboard (live IP, MAC, PID, SMP cores)
- *   GET /api/status       -> Live JSON Hardware, SMP, Process & Intel e1000 DMA Telemetry
- *   GET /ntfs/<path>      -> Real on-disk NTFS 3.1 file read via kernel32!CreateFileW + ReadFile
+ *   GET /                 -> Bare-Metal HTML Server Dashboard (live IP, MAC, PID, SMP cores, MSI-RX)
+ *   GET /api/status       -> Live JSON Hardware, SMP, Process & Intel e1000 PCIe MSI 0x43 Telemetry
+ *   GET /ntfs/<path>      -> Real on-disk NVMe NTFS 3.1 file stream via kernel32!CreateFileW + ReadFile
+ *   GET /ext4/<path>      -> Real on-disk AHCI Ext4 E:\ file stream via Ring-0 ext4fs.sys + ReadFile
  *   GET /shutdown         -> Graceful RFC 793 shutdown returning JSON summary & ExitProcess(0)
  *
  * Usage:
@@ -115,6 +116,10 @@ struct NetAdapterInfo {
     uint32_t dhcpRenewCount;
     uint64_t udpPackets;
     uint64_t dnsResolved;
+    uint64_t msiIrqs;
+    uint64_t rxIrqPackets;
+    uint32_t msiVector;
+    uint32_t msiEnabled;
 };
 #pragma pack(pop)
 
@@ -144,10 +149,6 @@ static void AppendStr(char* dst, size_t cap, const char* src) noexcept {
     size_t d = StrLen(dst);
     for (size_t i = 0; src[i] && d + 1 < cap; ++i) dst[d++] = src[i];
     dst[d] = '\0';
-}
-
-static void AppendBytes(char* dst, size_t& len, size_t cap, const char* src, size_t srcLen) noexcept {
-    for (size_t i = 0; i < srcLen && len < cap; ++i) dst[len++] = src[i];
 }
 
 static void AppendU64(char* dst, size_t cap, uint64_t v) noexcept {
@@ -242,6 +243,27 @@ static bool ParseHttpRequestLine(const char* req, int32_t reqLen, char* methodOu
     return (mo > 0 && po > 0);
 }
 
+static bool EndsWith(const char* s, const char* sfx) noexcept {
+    size_t sl = StrLen(s);
+    size_t xl = StrLen(sfx);
+    if (xl > sl) return false;
+    for (size_t i = 0; i < xl; ++i) {
+        if (s[sl - xl + i] != sfx[i]) return false;
+    }
+    return true;
+}
+
+static int32_t SendAll(uint64_t clientSock, const char* data, size_t len) noexcept {
+    size_t off = 0;
+    while (off < len) {
+        size_t chunk = (len - off > 4096u) ? 4096u : (len - off);
+        int32_t sent = send(clientSock, data + off, static_cast<int32_t>(chunk), 0);
+        if (sent <= 0) return -1;
+        off += static_cast<size_t>(sent);
+    }
+    return static_cast<int32_t>(off);
+}
+
 static int32_t SendHttpResponse(
     uint64_t clientSock,
     const char* statusLine,
@@ -249,22 +271,25 @@ static int32_t SendHttpResponse(
     const char* body,
     size_t bodyLen
 ) noexcept {
-    static char txBuf[8192];
-    txBuf[0] = '\0';
-    AppendStr(txBuf, sizeof(txBuf), "HTTP/1.1 ");
-    AppendStr(txBuf, sizeof(txBuf), statusLine);
-    AppendStr(txBuf, sizeof(txBuf), "\r\nServer: MicaNT-HTTPD/10.0 (Bare-Metal x86_64 e1000)\r\nContent-Type: ");
-    AppendStr(txBuf, sizeof(txBuf), contentType);
-    AppendStr(txBuf, sizeof(txBuf), "\r\nContent-Length: ");
-    AppendU64(txBuf, sizeof(txBuf), bodyLen);
-    AppendStr(txBuf, sizeof(txBuf), "\r\nConnection: close\r\n\r\n");
+    char hdrBuf[512];
+    hdrBuf[0] = '\0';
+    AppendStr(hdrBuf, sizeof(hdrBuf), "HTTP/1.1 ");
+    AppendStr(hdrBuf, sizeof(hdrBuf), statusLine);
+    AppendStr(hdrBuf, sizeof(hdrBuf), "\r\nServer: MicaNT-HTTPD/10.0 (Bare-Metal x86_64 e1000 MSI-0x43)\r\nContent-Type: ");
+    AppendStr(hdrBuf, sizeof(hdrBuf), contentType);
+    AppendStr(hdrBuf, sizeof(hdrBuf), "\r\nContent-Length: ");
+    AppendU64(hdrBuf, sizeof(hdrBuf), bodyLen);
+    AppendStr(hdrBuf, sizeof(hdrBuf), "\r\nConnection: close\r\n\r\n");
 
-    size_t totalLen = StrLen(txBuf);
-    AppendBytes(txBuf, totalLen, sizeof(txBuf), body, bodyLen);
-    return send(clientSock, txBuf, static_cast<int32_t>(totalLen), 0);
+    size_t hdrLen = StrLen(hdrBuf);
+    if (SendAll(clientSock, hdrBuf, hdrLen) < 0) return -1;
+    if (bodyLen > 0) {
+        if (SendAll(clientSock, body, bodyLen) < 0) return -1;
+    }
+    return static_cast<int32_t>(hdrLen + bodyLen);
 }
 
-static bool ReadNtfsFile(const char* urlSubPath, char* outBuf, uint32_t maxBytes, uint32_t& outRead) noexcept {
+static bool ReadVfsFile(const char* volPrefix, const char* urlSubPath, char* outBuf, uint32_t maxBytes, uint32_t& outRead) noexcept {
     outRead = 0;
     if (!urlSubPath || !urlSubPath[0]) return false;
 
@@ -273,12 +298,20 @@ static bool ReadNtfsFile(const char* urlSubPath, char* outBuf, uint32_t maxBytes
         if (urlSubPath[i] == '.' && urlSubPath[i + 1] == '.') return false;
     }
 
-    wchar_t wPath[160];
+    wchar_t wPath[192];
     size_t o = 0;
-    if (urlSubPath[0] != '/' && urlSubPath[0] != '\\') {
+    if (volPrefix && volPrefix[0]) {
+        for (size_t i = 0; volPrefix[i] && o + 1 < 192; ++i) {
+            wPath[o++] = static_cast<wchar_t>(static_cast<unsigned char>(volPrefix[i]));
+        }
+    }
+    size_t startIdx = 0;
+    while (urlSubPath[startIdx] == '/' || urlSubPath[startIdx] == '\\') ++startIdx;
+    if (!urlSubPath[startIdx]) return false;
+    if (o == 0 || wPath[o - 1] != L'\\') {
         wPath[o++] = L'\\';
     }
-    for (size_t i = 0; urlSubPath[i] && o + 1 < 160; ++i) {
+    for (size_t i = startIdx; urlSubPath[i] && o + 1 < 192; ++i) {
         char c = urlSubPath[i];
         wPath[o++] = (c == '/') ? L'\\' : static_cast<wchar_t>(static_cast<unsigned char>(c));
     }
@@ -288,18 +321,28 @@ static bool ReadNtfsFile(const char* urlSubPath, char* outBuf, uint32_t maxBytes
     if (hFile == reinterpret_cast<void*>(-1) || hFile == nullptr) {
         return false;
     }
-    uint32_t got = 0;
-    int32_t ok = ReadFile(hFile, outBuf, maxBytes, &got, nullptr);
+    uint32_t total = 0;
+    while (total < maxBytes) {
+        uint32_t got = 0;
+        uint32_t want = maxBytes - total;
+        if (want > 16384u) want = 16384u;
+        int32_t ok = ReadFile(hFile, outBuf + total, want, &got, nullptr);
+        if (!ok) {
+            CloseHandle(hFile);
+            return false;
+        }
+        if (got == 0) break;
+        total += got;
+    }
     CloseHandle(hFile);
-    if (!ok) return false;
-    outRead = got;
+    outRead = total;
     return true;
 }
 
 static NtSysProcSnap  g_snap;
 static NetAdapterInfo g_nic;
 static char           g_reqBuf[2048];
-static char           g_bodyBuf[6144];
+static char           g_bodyBuf[32768];
 
 } // namespace
 
@@ -358,7 +401,7 @@ extern "C" void WinMainEntry() noexcept {
     AppendStr(bLine, sizeof(bLine), " | PID=");
     AppendU64(bLine, sizeof(bLine), GetCurrentProcessId());
     PrintLine(hOut, bLine);
-    PrintLine(hOut, "[httpd] Routes: GET / | GET /api/status | GET /ntfs/<path> | GET /shutdown");
+    PrintLine(hOut, "[httpd] Routes: GET / | GET /api/status | GET /ntfs/<p> | GET /ext4/<p> | GET /shutdown");
 
     uint32_t servedCount = 0;
     bool running = true;
@@ -413,13 +456,13 @@ extern "C" void WinMainEntry() noexcept {
             AppendU64(g_bodyBuf, sizeof(g_bodyBuf), servedCount);
             AppendStr(g_bodyBuf, sizeof(g_bodyBuf),
                 "</li></ul><p>Endpoints: <a href=\"/api/status\">/api/status</a> | "
-                "<a href=\"/ntfs/README.txt\">/ntfs/README.txt</a> | "
-                "<a href=\"/ntfs/MicaNT/system.ini\">/ntfs/MicaNT/system.ini</a></p></body></html>\r\n");
+                "<a href=\"/ntfs/MicaNT/system.ini\">/ntfs/MicaNT/system.ini</a> | "
+                "<a href=\"/ext4/payload_12k.bin\">/ext4/payload_12k.bin</a></p></body></html>\r\n");
             bodyLen = StrLen(g_bodyBuf);
         } else if (StrEq(path, "/api/status")) {
             ctype = "application/json";
             g_bodyBuf[0] = '\0';
-            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "{\"server\":\"MicaNT-HTTPD/10.0\",\"milestone\":16,\"arch\":\"x86_64-uefi\",\"cores\":");
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "{\"server\":\"MicaNT-HTTPD/10.0\",\"milestone\":27,\"arch\":\"x86_64-uefi\",\"cores\":");
             AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_snap.onlineCores ? g_snap.onlineCores : 4);
             AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"procs\":");
             AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_snap.procCount);
@@ -441,22 +484,48 @@ extern "C" void WinMainEntry() noexcept {
             AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_nic.txPackets);
             AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"rx_pkts\":");
             AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_nic.rxPackets);
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"udp_pkts\":");
+            AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_nic.udpPackets);
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"dns_resolved\":");
+            AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_nic.dnsResolved);
             AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"tcp_handshakes\":");
             AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_nic.tcpHandshakes);
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"msi_enabled\":");
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), g_nic.msiEnabled ? "true" : "false");
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"msi_vector\":");
+            AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_nic.msiVector);
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"msi_irqs\":");
+            AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_nic.msiIrqs);
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"irq_rx_pkts\":");
+            AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_nic.rxIrqPackets);
             AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"requests_served\":");
             AppendU64(g_bodyBuf, sizeof(g_bodyBuf), servedCount);
             AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "}\r\n");
             bodyLen = StrLen(g_bodyBuf);
         } else if (StartsWith(path, "/ntfs/") && path[6] != '\0') {
             uint32_t fileBytes = 0;
-            if (ReadNtfsFile(path + 5, g_bodyBuf, static_cast<uint32_t>(sizeof(g_bodyBuf) - 1), fileBytes)) {
-                ctype = "text/plain; charset=utf-8";
+            if (ReadVfsFile("", path + 6, g_bodyBuf, static_cast<uint32_t>(sizeof(g_bodyBuf)), fileBytes)) {
+                ctype = EndsWith(path, ".bin") ? "application/octet-stream" : "text/plain; charset=utf-8";
                 bodyLen = fileBytes;
             } else {
                 statusStr = "404 Not Found";
                 ctype = "text/plain";
                 g_bodyBuf[0] = '\0';
                 AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "404 NTFS File Not Found: ");
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), path + 5);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "\r\n");
+                bodyLen = StrLen(g_bodyBuf);
+            }
+        } else if (StartsWith(path, "/ext4/") && path[6] != '\0') {
+            uint32_t fileBytes = 0;
+            if (ReadVfsFile("E:", path + 6, g_bodyBuf, static_cast<uint32_t>(sizeof(g_bodyBuf)), fileBytes)) {
+                ctype = EndsWith(path, ".bin") ? "application/octet-stream" : "text/plain; charset=utf-8";
+                bodyLen = fileBytes;
+            } else {
+                statusStr = "404 Not Found";
+                ctype = "text/plain";
+                g_bodyBuf[0] = '\0';
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "404 Ext4 File Not Found: ");
                 AppendStr(g_bodyBuf, sizeof(g_bodyBuf), path + 5);
                 AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "\r\n");
                 bodyLen = StrLen(g_bodyBuf);
