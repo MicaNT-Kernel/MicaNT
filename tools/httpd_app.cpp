@@ -29,10 +29,27 @@ void* memset(void* dst, int c, size_t n) noexcept {
     return dst;
 }
 
+struct Win32FindDataW {
+    uint32_t dwFileAttributes;
+    uint64_t ftCreationTime;
+    uint64_t ftLastAccessTime;
+    uint64_t ftLastWriteTime;
+    uint32_t nFileSizeHigh;
+    uint32_t nFileSizeLow;
+    uint32_t dwReserved0;
+    uint32_t dwReserved1;
+    wchar_t  cFileName[260];
+    wchar_t  cAlternateFileName[14];
+};
+
 __declspec(dllimport) void*       GetStdHandle(uint32_t nStdHandle) noexcept;
 __declspec(dllimport) int32_t     WriteFile(void* hFile, const void* buf, uint32_t len, uint32_t* written, void* ov) noexcept;
 __declspec(dllimport) void*       CreateFileW(const wchar_t* name, uint32_t access, uint32_t share, void* sa, uint32_t disp, uint32_t flags, void* tmpl) noexcept;
 __declspec(dllimport) int32_t     ReadFile(void* hFile, void* buf, uint32_t toRead, uint32_t* got, void* ov) noexcept;
+__declspec(dllimport) int32_t     DeleteFileW(const wchar_t* lpFileName) noexcept;
+__declspec(dllimport) void*       FindFirstFileW(const wchar_t* lpFileName, Win32FindDataW* lpFindFileData) noexcept;
+__declspec(dllimport) int32_t     FindNextFileW(void* hFindFile, Win32FindDataW* lpFindFileData) noexcept;
+__declspec(dllimport) int32_t     FindClose(void* hFindFile) noexcept;
 __declspec(dllimport) int32_t     CloseHandle(void* h) noexcept;
 __declspec(dllimport) const char* GetCommandLineA() noexcept;
 __declspec(dllimport) uint32_t    GetCurrentProcessId() noexcept;
@@ -368,6 +385,75 @@ static bool WriteVfsFile(const char* volPrefix, const char* urlSubPath, const ch
     return true;
 }
 
+static bool DeleteVfsFile(const char* volPrefix, const char* urlSubPath) noexcept {
+    wchar_t wPath[192];
+    if (!BuildVfsWidePath(volPrefix, urlSubPath, wPath, 192)) return false;
+    return DeleteFileW(wPath) != 0;
+}
+
+static bool ListVfsDirJson(const char* fsName, const char* volPrefix, const char* urlSubPath, char* outBuf, size_t cap) noexcept {
+    // Reject path traversal
+    if (urlSubPath) {
+        for (size_t i = 0; urlSubPath[i]; ++i) {
+            if (urlSubPath[i] == '.' && urlSubPath[i + 1] == '.') return false;
+        }
+    }
+    wchar_t wPat[192];
+    size_t o = 0;
+    if (volPrefix && volPrefix[0]) {
+        for (size_t i = 0; volPrefix[i] && o + 4 < 192; ++i) {
+            wPat[o++] = static_cast<wchar_t>(static_cast<unsigned char>(volPrefix[i]));
+        }
+    }
+    if (o == 0 || wPat[o - 1] != L'\\') wPat[o++] = L'\\';
+    if (urlSubPath && urlSubPath[0]) {
+        size_t s = 0;
+        while (urlSubPath[s] == '/' || urlSubPath[s] == '\\') ++s;
+        for (size_t i = s; urlSubPath[i] && o + 4 < 192; ++i) {
+            char c = urlSubPath[i];
+            wPat[o++] = (c == '/') ? L'\\' : static_cast<wchar_t>(static_cast<unsigned char>(c));
+        }
+        if (o > 0 && wPat[o - 1] != L'\\') wPat[o++] = L'\\';
+    }
+    wPat[o++] = L'*';
+    wPat[o] = L'\0';
+
+    Win32FindDataW fd{};
+    void* hFind = FindFirstFileW(wPat, &fd);
+    if (hFind == reinterpret_cast<void*>(-1) || hFind == nullptr) return false;
+
+    outBuf[0] = '\0';
+    AppendStr(outBuf, cap, "{\"fs\":\"");
+    AppendStr(outBuf, cap, fsName);
+    AppendStr(outBuf, cap, "\",\"entries\":[");
+    uint32_t count = 0;
+    do {
+        if (count > 0) AppendStr(outBuf, cap, ",");
+        AppendStr(outBuf, cap, "{\"name\":\"");
+        char nm[128];
+        size_t no = 0;
+        for (size_t i = 0; fd.cFileName[i] && no + 1 < sizeof(nm); ++i) {
+            char c = static_cast<char>(fd.cFileName[i] & 0x7Fu);
+            if (c == '"' || c == '\\') c = '_';
+            nm[no++] = c;
+        }
+        nm[no] = '\0';
+        AppendStr(outBuf, cap, nm);
+        AppendStr(outBuf, cap, "\",\"size\":");
+        uint64_t sz = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | static_cast<uint64_t>(fd.nFileSizeLow);
+        AppendU64(outBuf, cap, sz);
+        AppendStr(outBuf, cap, ",\"dir\":");
+        AppendStr(outBuf, cap, (fd.dwFileAttributes & 0x10u) ? "true}" : "false}");
+        count++;
+        if (count >= 64u) break;
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+    AppendStr(outBuf, cap, "],\"count\":");
+    AppendU64(outBuf, cap, count);
+    AppendStr(outBuf, cap, "}\r\n");
+    return true;
+}
+
 static int32_t FindHeaderEnd(const char* buf, int32_t len) noexcept {
     for (int32_t i = 0; i + 3 < len; ++i) {
         if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n') {
@@ -471,7 +557,7 @@ extern "C" void WinMainEntry() noexcept {
     AppendStr(bLine, sizeof(bLine), " | PID=");
     AppendU64(bLine, sizeof(bLine), GetCurrentProcessId());
     PrintLine(hOut, bLine);
-    PrintLine(hOut, "[httpd] Routes: GET/POST /ntfs/<p> | GET/POST /ext4/<p> | GET / /api/status /shutdown");
+    PrintLine(hOut, "[httpd] Routes: GET/POST/DELETE /ntfs/<p> | /ext4/<p> | GET / /api/status /shutdown");
 
     uint32_t servedCount = 0;
     bool running = true;
@@ -571,6 +657,41 @@ extern "C" void WinMainEntry() noexcept {
                 AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "\r\n");
                 bodyLen = StrLen(g_bodyBuf);
             }
+        } else if (StrEq(method, "DELETE") && ((StartsWith(path, "/ntfs/") && path[6] != '\0') || (StartsWith(path, "/ext4/") && path[6] != '\0'))) {
+            bool isExt4 = StartsWith(path, "/ext4/");
+            const char* volPfx = isExt4 ? "E:" : "";
+            const char* fsName = isExt4 ? "ext4" : "ntfs";
+            if (DeleteVfsFile(volPfx, path + 6)) {
+                statusStr = "200 OK";
+                ctype = "application/json";
+                g_bodyBuf[0] = '\0';
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "{\"deleted\":true,\"fs\":\"");
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), fsName);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "\",\"path\":\"");
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), path + 6);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "\"}\r\n");
+                bodyLen = StrLen(g_bodyBuf);
+            } else {
+                statusStr = "404 Not Found";
+                ctype = "text/plain";
+                g_bodyBuf[0] = '\0';
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "404 Delete Target Not Found: ");
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), path);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "\r\n");
+                bodyLen = StrLen(g_bodyBuf);
+            }
+        } else if (StrEq(path, "/ntfs") || StrEq(path, "/ntfs/") || StrEq(path, "/ext4") || StrEq(path, "/ext4/")) {
+            bool isExt4 = StartsWith(path, "/ext4");
+            if (ListVfsDirJson(isExt4 ? "ext4" : "ntfs", isExt4 ? "E:" : "C:", "", g_bodyBuf, sizeof(g_bodyBuf))) {
+                ctype = "application/json";
+                bodyLen = StrLen(g_bodyBuf);
+            } else {
+                statusStr = "404 Not Found";
+                ctype = "text/plain";
+                g_bodyBuf[0] = '\0';
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "404 Directory Not Found\r\n");
+                bodyLen = StrLen(g_bodyBuf);
+            }
         } else if (StrEq(path, "/") || StrEq(path, "/index.html")) {
             ctype = "text/html; charset=utf-8";
             g_bodyBuf[0] = '\0';
@@ -596,7 +717,7 @@ extern "C" void WinMainEntry() noexcept {
         } else if (StrEq(path, "/api/status")) {
             ctype = "application/json";
             g_bodyBuf[0] = '\0';
-            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "{\"server\":\"MicaNT-HTTPD/10.0\",\"milestone\":28,\"arch\":\"x86_64-uefi\",\"cores\":");
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "{\"server\":\"MicaNT-HTTPD/10.0\",\"milestone\":29,\"arch\":\"x86_64-uefi\",\"cores\":");
             AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_snap.onlineCores ? g_snap.onlineCores : 4);
             AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"procs\":");
             AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_snap.procCount);
