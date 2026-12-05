@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include "../include/micant/shared/abi/ddk.hpp"
 
 extern "C" {
 
@@ -54,6 +55,7 @@ __declspec(dllimport) int32_t     CloseHandle(void* h) noexcept;
 __declspec(dllimport) const char* GetCommandLineA() noexcept;
 __declspec(dllimport) uint32_t    GetCurrentProcessId() noexcept;
 __declspec(dllimport) int32_t     QuerySystemProcessesMica(void* outBuf, uint32_t bufLen) noexcept;
+__declspec(dllimport) int32_t     QuerySystemModulesMica(void* outBuf, uint32_t bufLen) noexcept;
 __declspec(dllimport) void        ExitProcess(uint32_t uExitCode) noexcept;
 
 __declspec(dllimport) int32_t  WSAStartup(uint16_t wVersionRequested, void* lpWSAData) noexcept;
@@ -193,6 +195,19 @@ static void AppendHexByte(char* dst, size_t cap, uint8_t b) noexcept {
 static void AppendHex16(char* dst, size_t cap, uint16_t v) noexcept {
     AppendHexByte(dst, cap, static_cast<uint8_t>((v >> 8) & 0xFFu));
     AppendHexByte(dst, cap, static_cast<uint8_t>(v & 0xFFu));
+}
+
+static void AppendHex64(char* dst, size_t cap, uint64_t v) noexcept {
+    AppendStr(dst, cap, "0x");
+    for (int s = 56; s >= 0; s -= 8) {
+        AppendHexByte(dst, cap, static_cast<uint8_t>((v >> s) & 0xFFu));
+    }
+}
+
+static uint32_t PopCount32(uint32_t v) noexcept {
+    uint32_t c = 0;
+    while (v) { c += (v & 1u); v >>= 1; }
+    return c;
 }
 
 static void AppendIpv4(char* dst, size_t cap, uint32_t ip) noexcept {
@@ -495,9 +510,10 @@ static int64_t ParseContentLength(const char* hdr, int32_t hdrLen) noexcept {
 }
 
 static NtSysProcSnap  g_snap;
+static micant::abi::MicaSystemModuleSnapshot g_mods;
 static NetAdapterInfo g_nic;
 static char           g_reqBuf[4096];
-static char           g_uploadBuf[32768];
+static char           g_uploadBuf[65536];
 static char           g_bodyBuf[32768];
 
 } // namespace
@@ -557,7 +573,7 @@ extern "C" void WinMainEntry() noexcept {
     AppendStr(bLine, sizeof(bLine), " | PID=");
     AppendU64(bLine, sizeof(bLine), GetCurrentProcessId());
     PrintLine(hOut, bLine);
-    PrintLine(hOut, "[httpd] Routes: GET/POST/DELETE /ntfs/<p> | /ext4/<p> | GET / /api/status /shutdown");
+    PrintLine(hOut, "[httpd] Routes: GET/POST/DELETE /ntfs|/ext4 | GET /api/status /api/drivers /shutdown");
 
     uint32_t servedCount = 0;
     bool running = true;
@@ -630,7 +646,7 @@ extern "C" void WinMainEntry() noexcept {
             statusStr = "413 Payload Too Large";
             ctype = "text/plain";
             g_bodyBuf[0] = '\0';
-            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "413 Payload Too Large (max 32768 B)\r\n");
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "413 Payload Too Large (max 65536 B)\r\n");
             bodyLen = StrLen(g_bodyBuf);
         } else if (isPost && ((StartsWith(path, "/ntfs/") && path[6] != '\0') || (StartsWith(path, "/ext4/") && path[6] != '\0'))) {
             bool isExt4 = StartsWith(path, "/ext4/");
@@ -714,10 +730,46 @@ extern "C" void WinMainEntry() noexcept {
                 "<a href=\"/ntfs/MicaNT/system.ini\">/ntfs/MicaNT/system.ini</a> | "
                 "<a href=\"/ext4/payload_12k.bin\">/ext4/payload_12k.bin</a></p></body></html>\r\n");
             bodyLen = StrLen(g_bodyBuf);
+        } else if (StrEq(path, "/api/drivers")) {
+            ctype = "application/json";
+            memset(&g_mods, 0, sizeof(g_mods));
+            QuerySystemModulesMica(&g_mods, sizeof(g_mods));
+            g_bodyBuf[0] = '\0';
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "{\"milestone\":30,\"count\":");
+            AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_mods.moduleCount);
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"smep_cores\":");
+            AppendU64(g_bodyBuf, sizeof(g_bodyBuf), PopCount32(g_mods.smepCoresMask));
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"smap_cores\":");
+            AppendU64(g_bodyBuf, sizeof(g_bodyBuf), PopCount32(g_mods.smapCoresMask));
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"wx_pages\":");
+            AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_mods.wxProtectedPages);
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"total_irps\":");
+            AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_mods.totalDriverIrps);
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"nvme_msi\":");
+            AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_mods.nvmeMsiIrqs);
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"nic_msi\":");
+            AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_mods.nicMsiIrqs);
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"drivers\":[");
+            uint32_t lim = (g_mods.moduleCount <= 16u) ? g_mods.moduleCount : 16u;
+            for (uint32_t d = 0; d < lim; ++d) {
+                if (d > 0) AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",");
+                const auto& m = g_mods.modules[d];
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "{\"name\":\"");
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), m.name);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "\",\"base\":\"");
+                AppendHex64(g_bodyBuf, sizeof(g_bodyBuf), m.baseVa);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "\",\"size\":");
+                AppendU64(g_bodyBuf, sizeof(g_bodyBuf), m.imageSize);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"iat\":");
+                AppendU64(g_bodyBuf, sizeof(g_bodyBuf), m.importsBound);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "}");
+            }
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "]}\r\n");
+            bodyLen = StrLen(g_bodyBuf);
         } else if (StrEq(path, "/api/status")) {
             ctype = "application/json";
             g_bodyBuf[0] = '\0';
-            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "{\"server\":\"MicaNT-HTTPD/10.0\",\"milestone\":29,\"arch\":\"x86_64-uefi\",\"cores\":");
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "{\"server\":\"MicaNT-HTTPD/10.0\",\"milestone\":30,\"arch\":\"x86_64-uefi\",\"cores\":");
             AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_snap.onlineCores ? g_snap.onlineCores : 4);
             AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"procs\":");
             AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_snap.procCount);

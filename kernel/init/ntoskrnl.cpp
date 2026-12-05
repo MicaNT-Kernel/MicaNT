@@ -1065,7 +1065,45 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
             auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
             uint32_t parentPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4;
-            int childSlot = mp.createProcessFromNtfs(ntfs, asciiPath, parentPid, cmdLineAscii[0] ? cmdLineAscii : nullptr);
+            int childSlot = -1;
+            bool spawnedFromExt4 = false;
+            if ((asciiPath[0] == 'E' || asciiPath[0] == 'e') && asciiPath[1] == ':') {
+                // Milestone 30 (LSW 180): Execute native Win32 PE32+ binary directly off writable AHCI Linux Ext4 (E:\) via Ring-0 ext4fs.sys!
+                const char* rel = asciiPath + 2;
+                while (*rel == '\\' || *rel == '/') ++rel;
+                micant::abi::MicaExt4FileInfoReq stReq{};
+                copyStr(stReq.name, rel, sizeof(stReq.name));
+                stReq.createIfMissing = 0u;
+                uint64_t stInfo = 0;
+                if (dispatchExt4VfsIoctlLocked(micant::abi::MICA_IOCTL_EXT4_OPEN_STAT, &stReq, sizeof(stReq), stInfo) == 0 &&
+                    stReq.isDirectory == 0u && stReq.fileSize >= 128u && stReq.fileSize <= sizeof(s_ntfsSyscallReadBuf)) {
+                    uint32_t totalRead = 0;
+                    bool readOk = true;
+                    while (totalRead < stReq.fileSize) {
+                        micant::abi::MicaExt4ReadRangeReq rr{};
+                        rr.inodeNum     = stReq.inodeNum;
+                        rr.byteOffset   = totalRead;
+                        rr.length       = stReq.fileSize - totalRead;
+                        rr.dstKernelPtr = reinterpret_cast<uint64_t>(s_ntfsSyscallReadBuf + totalRead);
+                        uint64_t rrInfo = 0;
+                        if (dispatchExt4VfsIoctlLocked(micant::abi::MICA_IOCTL_EXT4_READ_RANGE, &rr, sizeof(rr), rrInfo) != 0 ||
+                            rr.outBytesRead == 0) {
+                            readOk = false;
+                            break;
+                        }
+                        totalRead += rr.outBytesRead;
+                    }
+                    if (readOk && totalRead == stReq.fileSize) {
+                        childSlot = mp.createProcessFromBuffer(
+                            ntfs, asciiPath, s_ntfsSyscallReadBuf, totalRead, parentPid,
+                            cmdLineAscii[0] ? cmdLineAscii : nullptr
+                        );
+                        spawnedFromExt4 = (childSlot >= 0);
+                    }
+                }
+            } else {
+                childSlot = mp.createProcessFromNtfs(ntfs, asciiPath, parentPid, cmdLineAscii[0] ? cmdLineAscii : nullptr);
+            }
             if (childSlot < 0) {
                 UartSerial::print("  -> NtCreateUserProcess: Failed to spawn '");
                 UartSerial::print(asciiPath);
@@ -1073,7 +1111,8 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 return 0;
             }
             const auto* child = mp.getSlot(static_cast<size_t>(childSlot));
-            UartSerial::print("  -> NtCreateUserProcess (SSN 0x58): Spawned '");
+            UartSerial::print(spawnedFromExt4 ? "  -> NtCreateUserProcess (SSN 0x58 Ext4 E:\\ LSW180): Spawned '"
+                                              : "  -> NtCreateUserProcess (SSN 0x58): Spawned '");
             UartSerial::print(child->imageName);
             UartSerial::print("' PID=");
             UartSerial::printDec(child->pid);
@@ -1088,7 +1127,8 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             UartSerial::print("+");
             UartSerial::printDec(child->dllImportsBound);
             UartSerial::print(") -> STATUS_SUCCESS\r\n");
-            LogKernel("[Ps] NtCreateUserProcess (0x58): Isolated CR3 Child Process Spawned!");
+            LogKernel(spawnedFromExt4 ? "[Ps] NtCreateUserProcess (0x58): PE32+ Launched Off Linux Ext4 E:\\!"
+                                      : "[Ps] NtCreateUserProcess (0x58): Isolated CR3 Child Process Spawned!");
             return child->pid;
         }
         case 0x35: { // NtQueryDirectoryFile (Live NTFS 3.1 Directory Enumeration -> FindFirstFileW/FindNextFileW)

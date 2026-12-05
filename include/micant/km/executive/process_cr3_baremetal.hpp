@@ -344,6 +344,39 @@ public:
         const char* cmdLineAscii = nullptr
     ) noexcept {
         if (!ntfs.isMounted() || !ntfsExePath || m_kernelCr3Phys == 0) return -1;
+        size_t exeBytes = 0;
+        if (!ntfs.readFile(ntfsExePath, s_mpExeRawBuf, sizeof(s_mpExeRawBuf), exeBytes) || exeBytes < 128) {
+            return -1;
+        }
+        return createProcessFromPreloadedBuffer(ntfs, ntfsExePath, exeBytes, parentPid, cmdLineAscii);
+    }
+
+    int createProcessFromBuffer(
+        ntfs_baremetal::BareMetalNtfsVolume& ntfs,
+        const char* imagePath,
+        const uint8_t* peData,
+        size_t exeBytes,
+        uint32_t parentPid = 4,
+        const char* cmdLineAscii = nullptr
+    ) noexcept {
+        if (!ntfs.isMounted() || !imagePath || !peData || exeBytes < 128 ||
+            exeBytes > sizeof(s_mpExeRawBuf) || m_kernelCr3Phys == 0) {
+            return -1;
+        }
+        if (peData != s_mpExeRawBuf) {
+            std::memcpy(s_mpExeRawBuf, peData, exeBytes);
+        }
+        return createProcessFromPreloadedBuffer(ntfs, imagePath, exeBytes, parentPid, cmdLineAscii);
+    }
+
+    int createProcessFromPreloadedBuffer(
+        ntfs_baremetal::BareMetalNtfsVolume& ntfs,
+        const char* ntfsExePath,
+        size_t exeBytes,
+        uint32_t parentPid = 4,
+        const char* cmdLineAscii = nullptr
+    ) noexcept {
+        if (!ntfs.isMounted() || !ntfsExePath || exeBytes < 128 || m_kernelCr3Phys == 0) return -1;
 
         int freeSlot = -1;
         for (size_t i = 0; i < MAX_PROCS; ++i) {
@@ -370,12 +403,6 @@ public:
             }
         }
         if (freeSlot < 0) return -1;
-
-        // 1. Read raw PE32+ executable bytes directly off live NTFS 3.1 via AHCI DMA
-        size_t exeBytes = 0;
-        if (!ntfs.readFile(ntfsExePath, s_mpExeRawBuf, sizeof(s_mpExeRawBuf), exeBytes) || exeBytes < 128) {
-            return -1;
-        }
 
         // 2. Allocate brand-new isolated hardware PML4 (CR3) cloning Ring 0 kernel + MMIO
         uint64_t procCr3 = mm_baremetal::BareMetalPaging::cloneKernelPml4(m_kernelCr3Phys);
