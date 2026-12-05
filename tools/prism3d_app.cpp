@@ -307,14 +307,37 @@ prismx::rt::RasterStats renderHeroShowcase(float yawOffset = 0.0f, float pitchOf
                Mat4f::rotationY(-0.92f - yawOffset * 1.4f) * Mat4f::rotationZ(0.55f + pitchOffset) * Mat4f::scale(0.58f);
     RasterStats st2 = drawMeshIndexed(surf, g_heroDepth, kCubeVerts, 24, kCubeIndices, 36, rs, HERO_W);
 
-    // 4. Authentic PrismX Frosted Mica Backdrop Blur on Top Title Ribbon & Bottom Telemetry Card!
+    // 4. Authentic Wave-11 PrismX SSE2 Frosted Mica Backdrop Blur (Granlund-Montgomery blurRectBox),
+    //    Anti-Aliased SDF Rounded Chrome (fillRoundedRectAlpha), & RGBA32 Alpha Sprite Blit (blitRgba32)!
     MicaBackdropParams mica{};
     mica.blurRadius = 4u;
     mica.blurPasses = 2u;
     mica.tintBGRA = 0xAA0F1C32u;
     mica.luminosityOpacity = 42u;
     applyMicaBackdropBlur(surf, RectI{ 12, 12, static_cast<int32_t>(HERO_W - 24), 38 }, mica, s_blurScratch, HERO_W);
+    fillRoundedRectAlpha(surf, static_cast<int32_t>(HERO_W - 56), 17, 36, 28, 7.0f, 0x3C00E5FFu);
     drawRoundedRect(surf, 12, 12, static_cast<int32_t>(HERO_W - 24), 38, 10.0f, 0u, 0xE600E5FFu, 1.5f);
+
+    // Procedural 20x20 glowing PrismX diamond emblem composited via SSE2 blitRgba32
+    alignas(16) uint32_t emblemPx[20 * 20];
+    for (int32_t ey = 0; ey < 20; ++ey) {
+        for (int32_t ex = 0; ex < 20; ++ex) {
+            int32_t dx = ex - 9; if (dx < 0) dx = -dx;
+            int32_t dy = ey - 9; if (dy < 0) dy = -dy;
+            int32_t md = dx + dy;
+            if (md <= 8) {
+                uint8_t a = static_cast<uint8_t>(255 - md * 14);
+                uint8_t r = static_cast<uint8_t>(40 + (8 - md) * 20);
+                uint8_t g = static_cast<uint8_t>(220 + (8 - md) * 4);
+                uint8_t b = 255u;
+                emblemPx[ey * 20 + ex] = packBGRA(b, g, r, a);
+            } else {
+                emblemPx[ey * 20 + ex] = 0u;
+            }
+        }
+    }
+    Surface32 emblemSurf{ emblemPx, 20u, 20u, 20u };
+    blitRgba32(surf, static_cast<int32_t>(HERO_W - 48), 21, emblemSurf, nullptr, nullptr, 240u, AlphaMode::Straight);
 
     applyMicaBackdropBlur(surf, RectI{ 12, static_cast<int32_t>(HERO_H - 92), static_cast<int32_t>(HERO_W - 24), 80 },
                           mica, s_blurScratch, HERO_W);
@@ -370,8 +393,8 @@ void drawHudOverlay(void* hdc, const prismx::rt::RasterStats& heroStats,
                     const char* footerText) noexcept {
     SetTextColor(hdc, 0xFF00E5FFu);
     TextOutA(hdc, 28, 27,
-             PRISMX_RT_HAS_SSE2 ? "PRISMX RT v1.1 [SSE2 SIMD] | 3D PHONG + MICA FROSTED GLASS"
-                                : "PRISMX RT v1.1 [SCALAR]    | 3D PHONG + MICA FROSTED GLASS",
+             PRISMX_RT_HAS_SSE2 ? "PRISMX RT v1.2 [SSE2 BLUR+BLIT+SDF] | 3D PHONG + MICA"
+                                : "PRISMX RT v1.2 [SCALAR] | 3D PHONG + MICA FROSTED GLASS",
              -1);
 
     char hud1[96]{};

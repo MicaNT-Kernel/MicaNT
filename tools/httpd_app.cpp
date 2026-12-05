@@ -289,19 +289,17 @@ static int32_t SendHttpResponse(
     return static_cast<int32_t>(hdrLen + bodyLen);
 }
 
-static bool ReadVfsFile(const char* volPrefix, const char* urlSubPath, char* outBuf, uint32_t maxBytes, uint32_t& outRead) noexcept {
-    outRead = 0;
-    if (!urlSubPath || !urlSubPath[0]) return false;
+static bool BuildVfsWidePath(const char* volPrefix, const char* urlSubPath, wchar_t* wPath, size_t cap) noexcept {
+    if (!urlSubPath || !urlSubPath[0] || !wPath || cap < 8) return false;
 
     // Reject path traversal
     for (size_t i = 0; urlSubPath[i]; ++i) {
         if (urlSubPath[i] == '.' && urlSubPath[i + 1] == '.') return false;
     }
 
-    wchar_t wPath[192];
     size_t o = 0;
     if (volPrefix && volPrefix[0]) {
-        for (size_t i = 0; volPrefix[i] && o + 1 < 192; ++i) {
+        for (size_t i = 0; volPrefix[i] && o + 1 < cap; ++i) {
             wPath[o++] = static_cast<wchar_t>(static_cast<unsigned char>(volPrefix[i]));
         }
     }
@@ -309,13 +307,21 @@ static bool ReadVfsFile(const char* volPrefix, const char* urlSubPath, char* out
     while (urlSubPath[startIdx] == '/' || urlSubPath[startIdx] == '\\') ++startIdx;
     if (!urlSubPath[startIdx]) return false;
     if (o == 0 || wPath[o - 1] != L'\\') {
+        if (o + 1 >= cap) return false;
         wPath[o++] = L'\\';
     }
-    for (size_t i = startIdx; urlSubPath[i] && o + 1 < 192; ++i) {
+    for (size_t i = startIdx; urlSubPath[i] && o + 1 < cap; ++i) {
         char c = urlSubPath[i];
         wPath[o++] = (c == '/') ? L'\\' : static_cast<wchar_t>(static_cast<unsigned char>(c));
     }
     wPath[o] = L'\0';
+    return true;
+}
+
+static bool ReadVfsFile(const char* volPrefix, const char* urlSubPath, char* outBuf, uint32_t maxBytes, uint32_t& outRead) noexcept {
+    outRead = 0;
+    wchar_t wPath[192];
+    if (!BuildVfsWidePath(volPrefix, urlSubPath, wPath, 192)) return false;
 
     void* hFile = CreateFileW(wPath, 0x80000000u /* GENERIC_READ */, 1u, nullptr, 3u /* OPEN_EXISTING */, 0x80u, nullptr);
     if (hFile == reinterpret_cast<void*>(-1) || hFile == nullptr) {
@@ -339,9 +345,73 @@ static bool ReadVfsFile(const char* volPrefix, const char* urlSubPath, char* out
     return true;
 }
 
+static bool WriteVfsFile(const char* volPrefix, const char* urlSubPath, const char* data, uint32_t dataLen) noexcept {
+    wchar_t wPath[192];
+    if (!BuildVfsWidePath(volPrefix, urlSubPath, wPath, 192)) return false;
+
+    void* hFile = CreateFileW(wPath, 0x40000000u /* GENERIC_WRITE */, 0u, nullptr, 2u /* CREATE_ALWAYS */, 0x80u, nullptr);
+    if (hFile == reinterpret_cast<void*>(-1) || hFile == nullptr) {
+        return false;
+    }
+    uint32_t total = 0;
+    while (total < dataLen) {
+        uint32_t chunk = dataLen - total;
+        if (chunk > 16384u) chunk = 16384u;
+        uint32_t wr = 0;
+        if (!WriteFile(hFile, data + total, chunk, &wr, nullptr) || wr != chunk) {
+            CloseHandle(hFile);
+            return false;
+        }
+        total += wr;
+    }
+    CloseHandle(hFile);
+    return true;
+}
+
+static int32_t FindHeaderEnd(const char* buf, int32_t len) noexcept {
+    for (int32_t i = 0; i + 3 < len; ++i) {
+        if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n') {
+            return i + 4;
+        }
+    }
+    return -1;
+}
+
+static char ToLowerAscii(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;
+}
+
+static int64_t ParseContentLength(const char* hdr, int32_t hdrLen) noexcept {
+    const char key[] = "content-length:";
+    constexpr int32_t kLen = 15;
+    for (int32_t i = 0; i + kLen < hdrLen; ++i) {
+        if (i == 0 || hdr[i - 1] == '\n') {
+            bool match = true;
+            for (int32_t j = 0; j < kLen; ++j) {
+                if (ToLowerAscii(hdr[i + j]) != key[j]) { match = false; break; }
+            }
+            if (match) {
+                int32_t p = i + kLen;
+                while (p < hdrLen && (hdr[p] == ' ' || hdr[p] == '\t')) ++p;
+                int64_t val = 0;
+                bool any = false;
+                while (p < hdrLen && hdr[p] >= '0' && hdr[p] <= '9') {
+                    any = true;
+                    val = val * 10 + (hdr[p] - '0');
+                    if (val > 1048576) return val;
+                    ++p;
+                }
+                return any ? val : -1;
+            }
+        }
+    }
+    return 0;
+}
+
 static NtSysProcSnap  g_snap;
 static NetAdapterInfo g_nic;
-static char           g_reqBuf[2048];
+static char           g_reqBuf[4096];
+static char           g_uploadBuf[32768];
 static char           g_bodyBuf[32768];
 
 } // namespace
@@ -401,7 +471,7 @@ extern "C" void WinMainEntry() noexcept {
     AppendStr(bLine, sizeof(bLine), " | PID=");
     AppendU64(bLine, sizeof(bLine), GetCurrentProcessId());
     PrintLine(hOut, bLine);
-    PrintLine(hOut, "[httpd] Routes: GET / | GET /api/status | GET /ntfs/<p> | GET /ext4/<p> | GET /shutdown");
+    PrintLine(hOut, "[httpd] Routes: GET/POST /ntfs/<p> | GET/POST /ext4/<p> | GET / /api/status /shutdown");
 
     uint32_t servedCount = 0;
     bool running = true;
@@ -413,7 +483,15 @@ extern "C" void WinMainEntry() noexcept {
         if (clientSock == INVALID_SOCKET_VAL) break;
 
         memset(g_reqBuf, 0, sizeof(g_reqBuf));
-        int32_t rlen = recv(clientSock, g_reqBuf, static_cast<int32_t>(sizeof(g_reqBuf) - 1), 0);
+        int32_t rlen = 0;
+        int32_t hdrEnd = -1;
+        while (rlen < static_cast<int32_t>(sizeof(g_reqBuf) - 1)) {
+            int32_t got = recv(clientSock, g_reqBuf + rlen, static_cast<int32_t>(sizeof(g_reqBuf) - 1 - rlen), 0);
+            if (got <= 0) break;
+            rlen += got;
+            hdrEnd = FindHeaderEnd(g_reqBuf, rlen);
+            if (hdrEnd > 0) break;
+        }
         if (rlen <= 0) {
             closesocket(clientSock);
             continue;
@@ -429,6 +507,31 @@ extern "C" void WinMainEntry() noexcept {
             continue;
         }
 
+        // For POST/PUT requests, collect the full Content-Length payload into g_uploadBuf
+        uint32_t uploadLen = 0;
+        bool payloadTooLarge = false;
+        bool isPost = StrEq(method, "POST") || StrEq(method, "PUT");
+        if (isPost && hdrEnd > 0) {
+            int64_t clen = ParseContentLength(g_reqBuf, hdrEnd);
+            if (clen < 0 || clen > static_cast<int64_t>(sizeof(g_uploadBuf))) {
+                payloadTooLarge = true;
+            } else {
+                uint32_t want = static_cast<uint32_t>(clen);
+                int32_t already = rlen - hdrEnd;
+                if (already > 0) {
+                    uint32_t copyN = (static_cast<uint32_t>(already) <= want) ? static_cast<uint32_t>(already) : want;
+                    for (uint32_t k = 0; k < copyN; ++k) g_uploadBuf[k] = g_reqBuf[hdrEnd + static_cast<int32_t>(k)];
+                    uploadLen = copyN;
+                }
+                while (uploadLen < want) {
+                    uint32_t rem = want - uploadLen;
+                    int32_t got = recv(clientSock, g_uploadBuf + uploadLen, static_cast<int32_t>(rem), 0);
+                    if (got <= 0) break;
+                    uploadLen += static_cast<uint32_t>(got);
+                }
+            }
+        }
+
         servedCount++;
         QueryNetAdapterInfoMica(&g_nic, sizeof(g_nic));
         QuerySystemProcessesMica(&g_snap, sizeof(g_snap));
@@ -437,7 +540,38 @@ extern "C" void WinMainEntry() noexcept {
         const char* ctype = "text/plain";
         size_t bodyLen = 0;
 
-        if (StrEq(path, "/") || StrEq(path, "/index.html")) {
+        if (payloadTooLarge) {
+            statusStr = "413 Payload Too Large";
+            ctype = "text/plain";
+            g_bodyBuf[0] = '\0';
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "413 Payload Too Large (max 32768 B)\r\n");
+            bodyLen = StrLen(g_bodyBuf);
+        } else if (isPost && ((StartsWith(path, "/ntfs/") && path[6] != '\0') || (StartsWith(path, "/ext4/") && path[6] != '\0'))) {
+            bool isExt4 = StartsWith(path, "/ext4/");
+            const char* volPfx = isExt4 ? "E:" : "";
+            const char* fsName = isExt4 ? "ext4" : "ntfs";
+            if (WriteVfsFile(volPfx, path + 6, g_uploadBuf, uploadLen)) {
+                statusStr = "201 Created";
+                ctype = "application/json";
+                g_bodyBuf[0] = '\0';
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "{\"created\":true,\"fs\":\"");
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), fsName);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "\",\"path\":\"");
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), path + 6);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "\",\"bytes\":");
+                AppendU64(g_bodyBuf, sizeof(g_bodyBuf), uploadLen);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "}\r\n");
+                bodyLen = StrLen(g_bodyBuf);
+            } else {
+                statusStr = "500 Internal Server Error";
+                ctype = "text/plain";
+                g_bodyBuf[0] = '\0';
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "500 VFS Write Failed: ");
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), path);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "\r\n");
+                bodyLen = StrLen(g_bodyBuf);
+            }
+        } else if (StrEq(path, "/") || StrEq(path, "/index.html")) {
             ctype = "text/html; charset=utf-8";
             g_bodyBuf[0] = '\0';
             AppendStr(g_bodyBuf, sizeof(g_bodyBuf),
@@ -462,7 +596,7 @@ extern "C" void WinMainEntry() noexcept {
         } else if (StrEq(path, "/api/status")) {
             ctype = "application/json";
             g_bodyBuf[0] = '\0';
-            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "{\"server\":\"MicaNT-HTTPD/10.0\",\"milestone\":27,\"arch\":\"x86_64-uefi\",\"cores\":");
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "{\"server\":\"MicaNT-HTTPD/10.0\",\"milestone\":28,\"arch\":\"x86_64-uefi\",\"cores\":");
             AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_snap.onlineCores ? g_snap.onlineCores : 4);
             AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"procs\":");
             AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_snap.procCount);
