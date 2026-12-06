@@ -30,6 +30,13 @@ void* memset(void* dst, int c, size_t n) noexcept {
     return dst;
 }
 
+struct ProcessInformation {
+    void*    hProcess;
+    void*    hThread;
+    uint32_t dwProcessId;
+    uint32_t dwThreadId;
+};
+
 struct Win32FindDataW {
     uint32_t dwFileAttributes;
     uint64_t ftCreationTime;
@@ -56,6 +63,16 @@ __declspec(dllimport) const char* GetCommandLineA() noexcept;
 __declspec(dllimport) uint32_t    GetCurrentProcessId() noexcept;
 __declspec(dllimport) int32_t     QuerySystemProcessesMica(void* outBuf, uint32_t bufLen) noexcept;
 __declspec(dllimport) int32_t     QuerySystemModulesMica(void* outBuf, uint32_t bufLen) noexcept;
+__declspec(dllimport) int32_t     LoadDriverMica(const char* ntfsPath, const char* shortName) noexcept;
+__declspec(dllimport) int32_t     UnloadDriverMica(const char* driverName) noexcept;
+__declspec(dllimport) int32_t     DeviceIoControlMica(void* reqStruct) noexcept;
+__declspec(dllimport) int32_t     CreateProcessW(const wchar_t* lpApplicationName, wchar_t* lpCommandLine,
+                                                 void* lpProcessAttributes, void* lpThreadAttributes,
+                                                 int32_t bInheritHandles, uint32_t dwCreationFlags,
+                                                 void* lpEnvironment, const wchar_t* lpCurrentDirectory,
+                                                 void* lpStartupInfo, ProcessInformation* lpProcessInformation) noexcept;
+__declspec(dllimport) uint32_t    WaitForSingleObject(void* hHandle, uint32_t dwMilliseconds) noexcept;
+__declspec(dllimport) int32_t     GetExitCodeProcess(void* hProcess, uint32_t* lpExitCode) noexcept;
 __declspec(dllimport) void        ExitProcess(uint32_t uExitCode) noexcept;
 
 __declspec(dllimport) int32_t  WSAStartup(uint16_t wVersionRequested, void* lpWSAData) noexcept;
@@ -197,10 +214,60 @@ static void AppendHex16(char* dst, size_t cap, uint16_t v) noexcept {
     AppendHexByte(dst, cap, static_cast<uint8_t>(v & 0xFFu));
 }
 
+static void AppendHex32(char* dst, size_t cap, uint32_t v) noexcept {
+    AppendStr(dst, cap, "0x");
+    for (int s = 24; s >= 0; s -= 8) {
+        AppendHexByte(dst, cap, static_cast<uint8_t>((v >> s) & 0xFFu));
+    }
+}
+
 static void AppendHex64(char* dst, size_t cap, uint64_t v) noexcept {
     AppendStr(dst, cap, "0x");
     for (int s = 56; s >= 0; s -= 8) {
         AppendHexByte(dst, cap, static_cast<uint8_t>((v >> s) & 0xFFu));
+    }
+}
+
+static void AppendJsonEscaped(char* dst, size_t cap, const char* src) noexcept {
+    size_t d = StrLen(dst);
+    for (size_t i = 0; src && src[i] && d + 2 < cap; ++i) {
+        unsigned char c = static_cast<unsigned char>(src[i]);
+        if (c == '\\' || c == '"') {
+            if (d + 3 >= cap) break;
+            dst[d++] = '\\';
+            dst[d++] = static_cast<char>(c);
+        } else if (c >= 0x20u && c < 0x7Fu) {
+            dst[d++] = static_cast<char>(c);
+        }
+    }
+    dst[d] = '\0';
+}
+
+static void TrimPayloadToStr(const char* src, uint32_t len, char* dst, size_t cap) noexcept {
+    uint32_t s = 0;
+    while (s < len && (src[s] == ' ' || src[s] == '\t' || src[s] == '\r' || src[s] == '\n')) ++s;
+    uint32_t e = len;
+    while (e > s && (src[e - 1] == ' ' || src[e - 1] == '\t' || src[e - 1] == '\r' || src[e - 1] == '\n')) --e;
+    size_t o = 0;
+    for (uint32_t i = s; i < e && o + 1 < cap; ++i) dst[o++] = src[i];
+    dst[o] = '\0';
+}
+
+static const char* ExtractBaseName(const char* path) noexcept {
+    const char* base = path;
+    for (const char* p = path; p && *p; ++p) {
+        if (*p == '\\' || *p == '/') base = p + 1;
+    }
+    return base;
+}
+
+static const char* ProcStateName(uint32_t st) noexcept {
+    switch (st) {
+        case 1: return "Ready";
+        case 2: return "Running";
+        case 3: return "Waiting";
+        case 4: return "Exited";
+        default: return "System";
     }
 }
 
@@ -573,7 +640,7 @@ extern "C" void WinMainEntry() noexcept {
     AppendStr(bLine, sizeof(bLine), " | PID=");
     AppendU64(bLine, sizeof(bLine), GetCurrentProcessId());
     PrintLine(hOut, bLine);
-    PrintLine(hOut, "[httpd] Routes: GET/POST/DELETE /ntfs|/ext4 | GET /api/status /api/drivers /shutdown");
+    PrintLine(hOut, "[httpd] Routes: GET/POST/DELETE /ntfs|/ext4 | /api/status /api/procs /api/drivers[/load|/unload|/crypto] /api/exec /shutdown");
 
     uint32_t servedCount = 0;
     bool running = true;
@@ -730,12 +797,163 @@ extern "C" void WinMainEntry() noexcept {
                 "<a href=\"/ntfs/MicaNT/system.ini\">/ntfs/MicaNT/system.ini</a> | "
                 "<a href=\"/ext4/payload_12k.bin\">/ext4/payload_12k.bin</a></p></body></html>\r\n");
             bodyLen = StrLen(g_bodyBuf);
+        } else if (isPost && StrEq(path, "/api/drivers/load")) {
+            char drvPath[128]{};
+            TrimPayloadToStr(g_uploadBuf, uploadLen, drvPath, sizeof(drvPath));
+            const char* base = ExtractBaseName(drvPath);
+            ctype = "application/json";
+            g_bodyBuf[0] = '\0';
+            if (drvPath[0] != '\0' && LoadDriverMica(drvPath, base)) {
+                statusStr = "200 OK";
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "{\"loaded\":true,\"name\":\"");
+                AppendJsonEscaped(g_bodyBuf, sizeof(g_bodyBuf), base);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "\",\"path\":\"");
+                AppendJsonEscaped(g_bodyBuf, sizeof(g_bodyBuf), drvPath);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "\"}\r\n");
+            } else {
+                statusStr = "500 Internal Server Error";
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "{\"loaded\":false,\"path\":\"");
+                AppendJsonEscaped(g_bodyBuf, sizeof(g_bodyBuf), drvPath);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "\"}\r\n");
+            }
+            bodyLen = StrLen(g_bodyBuf);
+        } else if (isPost && StrEq(path, "/api/drivers/unload")) {
+            char drvName[64]{};
+            TrimPayloadToStr(g_uploadBuf, uploadLen, drvName, sizeof(drvName));
+            ctype = "application/json";
+            g_bodyBuf[0] = '\0';
+            if (drvName[0] != '\0' && UnloadDriverMica(drvName)) {
+                statusStr = "200 OK";
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "{\"unloaded\":true,\"name\":\"");
+                AppendJsonEscaped(g_bodyBuf, sizeof(g_bodyBuf), drvName);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "\"}\r\n");
+            } else {
+                statusStr = "404 Not Found";
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "{\"unloaded\":false,\"name\":\"");
+                AppendJsonEscaped(g_bodyBuf, sizeof(g_bodyBuf), drvName);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "\"}\r\n");
+            }
+            bodyLen = StrLen(g_bodyBuf);
+        } else if (isPost && StrEq(path, "/api/drivers/crypto")) {
+            uint32_t inLen = (uploadLen <= 512u) ? uploadLen : 512u;
+            micant::abi::MicaCryptoHashReply rep{};
+            micant::abi::MicaDeviceIoControlReq req{};
+            const char devNm[] = "\\Device\\MicaCrypto";
+            for (size_t k = 0; devNm[k] && k + 1 < sizeof(req.deviceName); ++k) req.deviceName[k] = devNm[k];
+            req.ioControlCode = micant::abi::MICA_IOCTL_CRYPTO_HASH;
+            req.inputLength   = inLen;
+            req.inputPtr      = reinterpret_cast<uint64_t>(g_uploadBuf);
+            req.outputLength  = sizeof(rep);
+            req.outputPtr     = reinterpret_cast<uint64_t>(&rep);
+            ctype = "application/json";
+            g_bodyBuf[0] = '\0';
+            if (DeviceIoControlMica(&req)) {
+                statusStr = "200 OK";
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "{\"device\":\"\\\\Device\\\\MicaCrypto\",\"crc32\":\"");
+                AppendHex32(g_bodyBuf, sizeof(g_bodyBuf), rep.crc32);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "\",\"fnv64\":\"");
+                AppendHex64(g_bodyBuf, sizeof(g_bodyBuf), rep.fnv64);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "\",\"len\":");
+                AppendU64(g_bodyBuf, sizeof(g_bodyBuf), rep.inputLen);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "}\r\n");
+            } else {
+                statusStr = "503 Service Unavailable";
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "{\"error\":\"driver_unavailable\",\"device\":\"\\\\Device\\\\MicaCrypto\"}\r\n");
+            }
+            bodyLen = StrLen(g_bodyBuf);
+        } else if (isPost && StrEq(path, "/api/exec")) {
+            char cmdLine[224]{};
+            TrimPayloadToStr(g_uploadBuf, uploadLen, cmdLine, sizeof(cmdLine));
+            char exeTok[128]{};
+            size_t ti = 0;
+            while (cmdLine[ti] && cmdLine[ti] != ' ' && cmdLine[ti] != '\t' && ti + 1 < sizeof(exeTok)) {
+                exeTok[ti] = cmdLine[ti];
+                ++ti;
+            }
+            exeTok[ti] = '\0';
+            char resolvedExe[160]{};
+            bool hasSlashOrColon = false;
+            for (size_t k = 0; exeTok[k]; ++k) {
+                if (exeTok[k] == '\\' || exeTok[k] == '/' || exeTok[k] == ':') { hasSlashOrColon = true; break; }
+            }
+            if (!hasSlashOrColon && exeTok[0] != '\0') {
+                AppendStr(resolvedExe, sizeof(resolvedExe), "\\Windows\\System32\\");
+            }
+            AppendStr(resolvedExe, sizeof(resolvedExe), exeTok);
+            wchar_t wExe[160]{};
+            wchar_t wCmd[240]{};
+            for (size_t k = 0; resolvedExe[k] && k + 1 < 160; ++k) wExe[k] = static_cast<wchar_t>(resolvedExe[k]);
+            for (size_t k = 0; cmdLine[k] && k + 1 < 240; ++k) wCmd[k] = static_cast<wchar_t>(cmdLine[k]);
+
+            ProcessInformation pi{};
+            ctype = "application/json";
+            g_bodyBuf[0] = '\0';
+            if (resolvedExe[0] != '\0' &&
+                CreateProcessW(wExe, wCmd, nullptr, nullptr, 0, 0, nullptr, nullptr, nullptr, &pi)) {
+                uint32_t waitRes = WaitForSingleObject(pi.hProcess, 0xFFFFFFFFu);
+                uint32_t exitCode = 0xBADu;
+                GetExitCodeProcess(pi.hProcess, &exitCode);
+                statusStr = "200 OK";
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "{\"executed\":true,\"pid\":");
+                AppendU64(g_bodyBuf, sizeof(g_bodyBuf), pi.dwProcessId);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"wait\":");
+                AppendU64(g_bodyBuf, sizeof(g_bodyBuf), waitRes);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"exit_code\":");
+                AppendU64(g_bodyBuf, sizeof(g_bodyBuf), exitCode);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"path\":\"");
+                AppendJsonEscaped(g_bodyBuf, sizeof(g_bodyBuf), resolvedExe);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "\"}\r\n");
+            } else {
+                statusStr = "500 Internal Server Error";
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "{\"executed\":false,\"path\":\"");
+                AppendJsonEscaped(g_bodyBuf, sizeof(g_bodyBuf), resolvedExe);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "\"}\r\n");
+            }
+            bodyLen = StrLen(g_bodyBuf);
+        } else if (StrEq(path, "/api/procs")) {
+            ctype = "application/json";
+            g_bodyBuf[0] = '\0';
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "{\"milestone\":31,\"cores\":");
+            AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_snap.onlineCores ? g_snap.onlineCores : 4);
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"proc_count\":");
+            AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_snap.procCount);
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"preempts\":");
+            AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_snap.totalPreemptSwitches);
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"ticks\":");
+            AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_snap.totalClockTicks);
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"procs\":[");
+            uint32_t lim = (g_snap.procCount <= 8u) ? g_snap.procCount : 8u;
+            uint32_t emitted = 0;
+            for (uint32_t k = 0; k < lim; ++k) {
+                const auto& r = g_snap.rows[k];
+                if (r.pid == 0) continue;
+                if (emitted++ > 0) AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",");
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "{\"pid\":");
+                AppendU64(g_bodyBuf, sizeof(g_bodyBuf), r.pid);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"ppid\":");
+                AppendU64(g_bodyBuf, sizeof(g_bodyBuf), r.parentPid);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"state\":\"");
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ProcStateName(r.state));
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "\",\"dlls\":");
+                AppendU64(g_bodyBuf, sizeof(g_bodyBuf), r.dllCount);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"cr3\":\"");
+                AppendHex64(g_bodyBuf, sizeof(g_bodyBuf), r.cr3Phys);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "\",\"ticks\":");
+                AppendU64(g_bodyBuf, sizeof(g_bodyBuf), r.cpuTicks);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"syscalls\":");
+                AppendU64(g_bodyBuf, sizeof(g_bodyBuf), r.syscallCount);
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"name\":\"");
+                AppendJsonEscaped(g_bodyBuf, sizeof(g_bodyBuf), r.imageName[0] ? r.imageName : "proc.exe");
+                AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "\"}");
+            }
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "]}\r\n");
+            bodyLen = StrLen(g_bodyBuf);
         } else if (StrEq(path, "/api/drivers")) {
             ctype = "application/json";
             memset(&g_mods, 0, sizeof(g_mods));
             QuerySystemModulesMica(&g_mods, sizeof(g_mods));
             g_bodyBuf[0] = '\0';
-            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "{\"milestone\":30,\"count\":");
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "{\"milestone\":31,\"count\":");
             AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_mods.moduleCount);
             AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"smep_cores\":");
             AppendU64(g_bodyBuf, sizeof(g_bodyBuf), PopCount32(g_mods.smepCoresMask));
@@ -769,7 +987,7 @@ extern "C" void WinMainEntry() noexcept {
         } else if (StrEq(path, "/api/status")) {
             ctype = "application/json";
             g_bodyBuf[0] = '\0';
-            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "{\"server\":\"MicaNT-HTTPD/10.0\",\"milestone\":30,\"arch\":\"x86_64-uefi\",\"cores\":");
+            AppendStr(g_bodyBuf, sizeof(g_bodyBuf), "{\"server\":\"MicaNT-HTTPD/10.0\",\"milestone\":31,\"arch\":\"x86_64-uefi\",\"cores\":");
             AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_snap.onlineCores ? g_snap.onlineCores : 4);
             AppendStr(g_bodyBuf, sizeof(g_bodyBuf), ",\"procs\":");
             AppendU64(g_bodyBuf, sizeof(g_bodyBuf), g_snap.procCount);

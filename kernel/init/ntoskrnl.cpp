@@ -647,6 +647,59 @@ static int32_t dispatchExt4VfsIoctlLocked(uint32_t ioctlCode, void* sysBuf, uint
     return st;
 }
 
+static bool isExt4DrivePath(const char* asciiPath, const char*& outRel) noexcept {
+    outRel = nullptr;
+    if (!asciiPath) return false;
+    if ((asciiPath[0] == 'E' || asciiPath[0] == 'e') && asciiPath[1] == ':') {
+        const char* rel = asciiPath + 2;
+        while (*rel == '\\' || *rel == '/') ++rel;
+        outRel = rel;
+        return true;
+    }
+    return false;
+}
+
+// Reads an entire Ext4 file from E:\ into a kernel buffer while keeping CR4.SMAP strictly LOCKED (RFLAGS.AC = 0).
+static bool readExt4FileSmapLocked(const char* asciiPath, uint8_t* dstBuf, size_t maxBytes, size_t& outBytes) noexcept {
+    outBytes = 0;
+    const char* rel = nullptr;
+    if (!isExt4DrivePath(asciiPath, rel) || !rel || rel[0] == '\0' || !dstBuf || maxBytes < 128u) {
+        return false;
+    }
+    micant::km::smap::clacIfSmap();
+    auto& sysLdr = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+    micant::abi::MicaExt4FileInfoReq stReq{};
+    copyStr(stReq.name, rel, sizeof(stReq.name));
+    stReq.createIfMissing = 0u;
+    uint64_t stInfo = 0;
+    if (sysLdr.dispatchIrpToDevice(
+            "\\Device\\Ext4Vol", micant::abi::MICA_IRP_MJ_DEVICE_CONTROL,
+            &stReq, sizeof(stReq), sizeof(stReq), micant::abi::MICA_IOCTL_EXT4_OPEN_STAT, stInfo) != 0) {
+        return false;
+    }
+    if (stReq.isDirectory != 0u || stReq.fileSize < 128u || stReq.fileSize > maxBytes) {
+        return false;
+    }
+    uint32_t totalRead = 0;
+    while (totalRead < stReq.fileSize) {
+        micant::abi::MicaExt4ReadRangeReq rr{};
+        rr.inodeNum     = stReq.inodeNum;
+        rr.byteOffset   = totalRead;
+        rr.length       = stReq.fileSize - totalRead;
+        rr.dstKernelPtr = reinterpret_cast<uint64_t>(dstBuf + totalRead);
+        uint64_t rrInfo = 0;
+        if (sysLdr.dispatchIrpToDevice(
+                "\\Device\\Ext4Vol", micant::abi::MICA_IRP_MJ_DEVICE_CONTROL,
+                &rr, sizeof(rr), sizeof(rr), micant::abi::MICA_IOCTL_EXT4_READ_RANGE, rrInfo) != 0 ||
+            rr.outBytesRead == 0) {
+            return false;
+        }
+        totalRead += rr.outBytesRead;
+    }
+    outBytes = totalRead;
+    return (totalRead == stReq.fileSize);
+}
+
 struct ScopedSmapLockedMsiIrq {
     bool reenabled{false};
     uint64_t savedRflags{0};
@@ -826,7 +879,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
     UartSerial::print("\r\n");
 
     // --- Strict Narrow-STAC/CLAC Hardened Syscalls (CR4.SMAP LOCKED during all Ring-0 driver execution!) ---
-    if (ssn == 0x7A) { // NtLoadDriver: Runtime PE32+ .sys Load off live NVMe/AHCI NTFS into PML4[501]
+    if (ssn == 0x7A) { // NtLoadDriver: Runtime PE32+ .sys Load off live NVMe NTFS or AHCI Linux Ext4 (E:\) into PML4[501]
         char kPath[128]{}, kShort[48]{};
         if (!micant::km::smap::copyUserAsciiString(kPath, sizeof(kPath), arg1)) {
             return 0xC0000005ULL;
@@ -838,18 +891,32 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
         auto& sysLdr = micant::km::sys_loader::BareMetalSysDriverLoader::get();
         // RFLAGS.AC == 0 (SMAP LOCKED) throughout .sys load, IAT bind, W^X lock, & DriverEntry()!
-        const auto* drv = sysLdr.loadDriverFromNtfs(ntfs, kPath, nameArg);
+        const micant::km::sys_loader::LoadedSysDriver* drv = nullptr;
+        bool loadedFromExt4 = false;
+        const char* ext4Rel = nullptr;
+        if (isExt4DrivePath(kPath, ext4Rel)) {
+            // Milestone 31 (LSW 181): Hot-load Ring-0 PE32+ .sys directly off writable AHCI Linux Ext4 (E:\) via ext4fs.sys!
+            size_t ext4Bytes = 0;
+            if (readExt4FileSmapLocked(kPath, s_ntfsSyscallReadBuf, sizeof(s_ntfsSyscallReadBuf), ext4Bytes)) {
+                drv = sysLdr.loadDriverFromBuffer(s_ntfsSyscallReadBuf, ext4Bytes, nameArg);
+                loadedFromExt4 = (drv != nullptr);
+            }
+        } else {
+            drv = sysLdr.loadDriverFromNtfs(ntfs, kPath, nameArg);
+        }
         if (!drv || drv->initStatus != 0) {
             return 0xC0000001ULL;
         }
-        UartSerial::print("  -> NtLoadDriver (0x7A): Loaded '");
+        UartSerial::print(loadedFromExt4 ? "  -> NtLoadDriver (0x7A Ext4 E:\\ LSW181): Loaded '"
+                                         : "  -> NtLoadDriver (0x7A): Loaded '");
         UartSerial::print(drv->name);
         UartSerial::print("' @ 0x");
         UartSerial::printHex64(drv->baseVa);
         UartSerial::print(" (IAT=");
         UartSerial::printDec(drv->importsBound);
         UartSerial::print(" | W^X Ring0 | SMAP Locked) -> STATUS_SUCCESS\r\n");
-        LogKernel("[SysLdr] NtLoadDriver (0x7A): Runtime .sys Driver Loaded into PML4[501]!");
+        LogKernel(loadedFromExt4 ? "[SysLdr] NtLoadDriver (0x7A): Runtime .sys Driver Loaded Off Linux Ext4 E:\\!"
+                                 : "[SysLdr] NtLoadDriver (0x7A): Runtime .sys Driver Loaded into PML4[501]!");
         return 0;
     }
     if (ssn == 0x7B) { // NtDeviceIoControlFile: Live Ring-3 -> Ring-0 IRP Dispatch into Loaded .sys Drivers!
@@ -1067,39 +1134,18 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             uint32_t parentPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4;
             int childSlot = -1;
             bool spawnedFromExt4 = false;
-            if ((asciiPath[0] == 'E' || asciiPath[0] == 'e') && asciiPath[1] == ':') {
-                // Milestone 30 (LSW 180): Execute native Win32 PE32+ binary directly off writable AHCI Linux Ext4 (E:\) via Ring-0 ext4fs.sys!
-                const char* rel = asciiPath + 2;
-                while (*rel == '\\' || *rel == '/') ++rel;
-                micant::abi::MicaExt4FileInfoReq stReq{};
-                copyStr(stReq.name, rel, sizeof(stReq.name));
-                stReq.createIfMissing = 0u;
-                uint64_t stInfo = 0;
-                if (dispatchExt4VfsIoctlLocked(micant::abi::MICA_IOCTL_EXT4_OPEN_STAT, &stReq, sizeof(stReq), stInfo) == 0 &&
-                    stReq.isDirectory == 0u && stReq.fileSize >= 128u && stReq.fileSize <= sizeof(s_ntfsSyscallReadBuf)) {
-                    uint32_t totalRead = 0;
-                    bool readOk = true;
-                    while (totalRead < stReq.fileSize) {
-                        micant::abi::MicaExt4ReadRangeReq rr{};
-                        rr.inodeNum     = stReq.inodeNum;
-                        rr.byteOffset   = totalRead;
-                        rr.length       = stReq.fileSize - totalRead;
-                        rr.dstKernelPtr = reinterpret_cast<uint64_t>(s_ntfsSyscallReadBuf + totalRead);
-                        uint64_t rrInfo = 0;
-                        if (dispatchExt4VfsIoctlLocked(micant::abi::MICA_IOCTL_EXT4_READ_RANGE, &rr, sizeof(rr), rrInfo) != 0 ||
-                            rr.outBytesRead == 0) {
-                            readOk = false;
-                            break;
-                        }
-                        totalRead += rr.outBytesRead;
-                    }
-                    if (readOk && totalRead == stReq.fileSize) {
-                        childSlot = mp.createProcessFromBuffer(
-                            ntfs, asciiPath, s_ntfsSyscallReadBuf, totalRead, parentPid,
-                            cmdLineAscii[0] ? cmdLineAscii : nullptr
-                        );
-                        spawnedFromExt4 = (childSlot >= 0);
-                    }
+            const char* ext4ExecRel = nullptr;
+            if (isExt4DrivePath(asciiPath, ext4ExecRel)) {
+                // Milestone 30/31 (LSW 180): Execute native Win32 PE32+ binary directly off writable AHCI Linux Ext4 (E:\) via Ring-0 ext4fs.sys!
+                size_t ext4Bytes = 0;
+                bool readOk = readExt4FileSmapLocked(asciiPath, s_ntfsSyscallReadBuf, sizeof(s_ntfsSyscallReadBuf), ext4Bytes);
+                micant::km::smap::stacIfSmap();
+                if (readOk && ext4Bytes >= 128u) {
+                    childSlot = mp.createProcessFromBuffer(
+                        ntfs, asciiPath, s_ntfsSyscallReadBuf, ext4Bytes, parentPid,
+                        cmdLineAscii[0] ? cmdLineAscii : nullptr
+                    );
+                    spawnedFromExt4 = (childSlot >= 0);
                 }
             } else {
                 childSlot = mp.createProcessFromNtfs(ntfs, asciiPath, parentPid, cmdLineAscii[0] ? cmdLineAscii : nullptr);

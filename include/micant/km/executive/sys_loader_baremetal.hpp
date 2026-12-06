@@ -317,16 +317,16 @@ public:
     }
 
     /**
-     * @brief Load a real PE32+ .sys kernel driver off live NTFS 3.1 into canonical
-     *        high-half Ring-0 memory (PML4[501]), apply .reloc, bind ntoskrnl.exe IAT,
-     *        enforce Ring-0 W^X PTEs, and execute DriverEntry()!
+     * @brief Load a real PE32+ .sys kernel driver from a pre-read kernel buffer into
+     *        canonical high-half Ring-0 memory (PML4[501]), apply .reloc, bind ntoskrnl.exe
+     *        IAT, enforce Ring-0 W^X PTEs, and execute DriverEntry()!
      */
-    const LoadedSysDriver* loadDriverFromNtfs(
-        ntfs_baremetal::BareMetalNtfsVolume& ntfs,
-        const char* ntfsPath,
+    const LoadedSysDriver* loadDriverFromBuffer(
+        const uint8_t* rawBuf,
+        size_t rawSize,
         const char* shortName
     ) noexcept {
-        if (!ntfs.isMounted() || !ntfsPath) return nullptr;
+        if (!rawBuf || rawSize < sizeof(pe_baremetal::DosHeader)) return nullptr;
         if (shortName) {
             if (const auto* existing = findDriverByName(shortName)) return existing;
         }
@@ -336,17 +336,11 @@ public:
         }
         if (freeSlot >= MAX_SYS_DRIVERS) return nullptr;
 
-        size_t rawSize = 0;
-        if (!ntfs.readFile(ntfsPath, s_sysRawBuf, sizeof(s_sysRawBuf), rawSize) ||
-            rawSize < sizeof(pe_baremetal::DosHeader)) {
-            return nullptr;
-        }
-
-        const auto* dos = reinterpret_cast<const pe_baremetal::DosHeader*>(s_sysRawBuf);
+        const auto* dos = reinterpret_cast<const pe_baremetal::DosHeader*>(rawBuf);
         if (dos->e_magic != 0x5A4D || dos->e_lfanew < 0) return nullptr;
         size_t ntOff = static_cast<size_t>(dos->e_lfanew);
         if (ntOff + sizeof(pe_baremetal::NtHeaders64) > rawSize) return nullptr;
-        const auto* nt = reinterpret_cast<const pe_baremetal::NtHeaders64*>(s_sysRawBuf + ntOff);
+        const auto* nt = reinterpret_cast<const pe_baremetal::NtHeaders64*>(rawBuf + ntOff);
         if (nt->signature != 0x00004550u || nt->fileHeader.machine != 0x8664u ||
             nt->optionalHeader.magic != 0x020Bu) {
             return nullptr;
@@ -361,9 +355,10 @@ public:
         auto* mappedBase = reinterpret_cast<uint8_t*>(baseVa);
 
         // 2. Map PE headers & sections + apply authentic .reloc DIR64/HIGHLOW relocations
+        const char* modLabel = shortName ? shortName : "driver.sys";
         pe_baremetal::LoadedPeModule peMod{};
         if (!pe_baremetal::BareMetalPeLoader::get().mapAndRelocateImage(
-                s_sysRawBuf, rawSize, mappedBase, imgSize, shortName ? shortName : ntfsPath, peMod)) {
+                rawBuf, rawSize, mappedBase, imgSize, modLabel, peMod)) {
             return nullptr;
         }
 
@@ -425,7 +420,7 @@ public:
         slot = LoadedSysDriver{};
         slot.inUse = true;
         m_driverCount++;
-        copyStr(slot.name, shortName ? shortName : ntfsPath, sizeof(slot.name));
+        copyStr(slot.name, modLabel, sizeof(slot.name));
         slot.baseVa = baseVa;
         slot.entryVa = peMod.entryPointVa;
         slot.imageSize = imgSize;
@@ -452,6 +447,28 @@ public:
         auto entryFn = reinterpret_cast<micant::abi::MicaDriverEntryFn>(peMod.entryPointVa);
         slot.initStatus = entryFn(&slot.driverObj, regPath);
         return &slot;
+    }
+
+    /**
+     * @brief Load a real PE32+ .sys kernel driver off live NTFS 3.1 into canonical
+     *        high-half Ring-0 memory (PML4[501]), apply .reloc, bind ntoskrnl.exe IAT,
+     *        enforce Ring-0 W^X PTEs, and execute DriverEntry()!
+     */
+    const LoadedSysDriver* loadDriverFromNtfs(
+        ntfs_baremetal::BareMetalNtfsVolume& ntfs,
+        const char* ntfsPath,
+        const char* shortName
+    ) noexcept {
+        if (!ntfs.isMounted() || !ntfsPath) return nullptr;
+        if (shortName) {
+            if (const auto* existing = findDriverByName(shortName)) return existing;
+        }
+        size_t rawSize = 0;
+        if (!ntfs.readFile(ntfsPath, s_sysRawBuf, sizeof(s_sysRawBuf), rawSize) ||
+            rawSize < sizeof(pe_baremetal::DosHeader)) {
+            return nullptr;
+        }
+        return loadDriverFromBuffer(s_sysRawBuf, rawSize, shortName ? shortName : ntfsPath);
     }
 
     /**
