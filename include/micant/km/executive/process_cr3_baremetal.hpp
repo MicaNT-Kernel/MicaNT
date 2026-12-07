@@ -129,6 +129,8 @@ struct Cr3ProcessSlot {
     TrapFrame64  trapFrame{};
     alignas(16) uint8_t fxState[512]{};
     bool         fxValid{false};
+    uint64_t     userExceptionDispatcher{0}; // Ring-3 ntdll!KiUserExceptionDispatcher VA
+    bool         inUserException{false};     // Reentrancy guard against nested fatal faults
     mm_baremetal::BareMetalVadTable vadTable{};
     pe_baremetal::BareMetalPeLoader peLoader{};
 };

@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstddef>
 #include "micant/shared/abi/mm.hpp"
+#include "micant/shared/abi/hal.hpp"
 
 extern "C" {
 
@@ -1204,6 +1205,99 @@ __declspec(dllexport) uint64_t NtDeviceIoControlFile(void* reqStruct) noexcept {
 __declspec(dllexport) uint64_t NtUnloadDriver(const char* driverName) noexcept {
     if (!driverName) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x7C, reinterpret_cast<uint64_t>(driverName), 0, 0);
+}
+
+// ============================================================================
+// 5. Hardware Performance Counter, HAL Security Telemetry & NT Exception Dispatch
+//    (SSNs 0x31, 0x43, 0x44, 0x7D)
+// ============================================================================
+
+using VectoredHandlerFn = int32_t (*)(micant::abi::MicaExceptionPointers*);
+static constexpr size_t MAX_VEH_HANDLERS = 8;
+static VectoredHandlerFn s_vehHandlers[MAX_VEH_HANDLERS]{};
+
+__declspec(dllexport) uint64_t NtQueryPerformanceCounter(
+    uint64_t* performanceCounter,
+    uint64_t* performanceFrequency
+) noexcept {
+    if (!performanceCounter) return NT_STATUS_INVALID_PARAMETER;
+    micant::abi::MicaPerfCounterOut out{};
+    uint64_t st = NtSyscall3(0x31, reinterpret_cast<uint64_t>(&out), 0, 0);
+    if (static_cast<int32_t>(static_cast<uint32_t>(st)) >= 0) {
+        *performanceCounter = out.counter;
+        if (performanceFrequency) *performanceFrequency = out.frequency;
+    }
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtQueryHalSecurityInfo(void* infoBuf, uint32_t infoLen) noexcept {
+    if (!infoBuf || infoLen < sizeof(micant::abi::MicaHalSecurityInfo)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x7D, reinterpret_cast<uint64_t>(infoBuf), infoLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtContinue(void* contextRecord, uint32_t testAlert) noexcept {
+    if (!contextRecord) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x43, reinterpret_cast<uint64_t>(contextRecord), testAlert, 0);
+}
+
+__declspec(dllexport) void KiUserExceptionDispatcher(
+    micant::abi::MicaExceptionRecord* excRec,
+    micant::abi::MicaContext64* ctx
+) noexcept {
+    if (excRec && ctx) {
+        micant::abi::MicaExceptionPointers ep{excRec, ctx};
+        for (size_t i = 0; i < MAX_VEH_HANDLERS; ++i) {
+            VectoredHandlerFn fn = s_vehHandlers[i];
+            if (fn) {
+                int32_t action = fn(&ep);
+                if (action == micant::abi::MICA_EXCEPTION_CONTINUE_EXECUTION) {
+                    NtContinue(ctx, 0);
+                }
+            }
+        }
+    }
+    uint32_t code = excRec ? excRec->exceptionCode : micant::abi::MICA_STATUS_ACCESS_VIOLATION;
+    NtTerminateProcess(nullptr, code);
+}
+
+__declspec(dllexport) void* RtlAddVectoredExceptionHandler(uint32_t first, void* handler) noexcept {
+    if (!handler) return nullptr;
+    auto fn = reinterpret_cast<VectoredHandlerFn>(handler);
+    size_t slot = MAX_VEH_HANDLERS;
+    if (first != 0) {
+        for (size_t i = 0; i < MAX_VEH_HANDLERS; ++i) {
+            if (!s_vehHandlers[i]) { slot = i; break; }
+        }
+        if (slot < MAX_VEH_HANDLERS && slot > 0) {
+            for (size_t k = slot; k > 0; --k) s_vehHandlers[k] = s_vehHandlers[k - 1];
+            slot = 0;
+        }
+    } else {
+        for (size_t i = 0; i < MAX_VEH_HANDLERS; ++i) {
+            if (!s_vehHandlers[i]) { slot = i; break; }
+        }
+    }
+    if (slot >= MAX_VEH_HANDLERS) return nullptr;
+    s_vehHandlers[slot] = fn;
+    // Register ntdll!KiUserExceptionDispatcher in current process's Ring-0 slot (SSN 0x44)
+    NtSyscall3(0x44, reinterpret_cast<uint64_t>(&KiUserExceptionDispatcher), 0, 0);
+    return reinterpret_cast<void*>(slot + 1ULL);
+}
+
+__declspec(dllexport) uint32_t RtlRemoveVectoredExceptionHandler(void* handle) noexcept {
+    uint64_t raw = reinterpret_cast<uint64_t>(handle);
+    if (raw == 0 || raw > MAX_VEH_HANDLERS) return 0;
+    size_t slot = static_cast<size_t>(raw - 1ULL);
+    if (!s_vehHandlers[slot]) return 0;
+    s_vehHandlers[slot] = nullptr;
+    bool anyLeft = false;
+    for (size_t i = 0; i < MAX_VEH_HANDLERS; ++i) {
+        if (s_vehHandlers[i]) { anyLeft = true; break; }
+    }
+    if (!anyLeft) {
+        NtSyscall3(0x44, 0, 0, 0);
+    }
+    return 1;
 }
 
 } // extern "C"

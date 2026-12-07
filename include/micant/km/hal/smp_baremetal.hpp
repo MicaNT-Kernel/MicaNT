@@ -219,8 +219,13 @@ private:
     uint64_t        m_lapicPhysBase{micant::hal::idt::LAPIC_DEFAULT_PHYSICAL_BASE};
     uint64_t        m_kernelCr3Phys{0};
     uint64_t        m_apSyscallEntryRip{0};
+    volatile uint32_t m_wpCoresMask{0};
+    volatile uint32_t m_nxeCoresMask{0};
+    volatile uint32_t m_osxmmexcptCoresMask{0};
     volatile uint32_t m_smepCoresMask{0};
     volatile uint32_t m_smapCoresMask{0};
+    volatile uint32_t m_umipCoresMask{0};
+    volatile uint32_t m_fsgsbaseCoresMask{0};
     volatile uint32_t m_tlbShootdownCount{0};
     bool            m_isX2Apic{false};
     bool            m_madtParsed{false};
@@ -606,7 +611,7 @@ private:
             0x0D, 0x01, 0x09, 0x00, 0x00,                   // or eax, 0x901 (SCE | LME | NXE)
             0x0F, 0x30,                                     // wrmsr
             0x0F, 0x20, 0xC0,                               // mov eax, cr0
-            0x0D, 0x02, 0x00, 0x00, 0x80,                   // or eax, 0x80000002 (PG | MP)
+            0x0D, 0x02, 0x00, 0x01, 0x80,                   // or eax, 0x80010002 (PG | WP | MP)
             0x25, 0xFB, 0xFF, 0xFF, 0xFF,                   // and eax, ~4 (clear CR0.EM)
             0x0F, 0x22, 0xC0,                               // mov cr0, eax
             0xEA, 0xA0, 0x80, 0x00, 0x00, 0x10, 0x00        // ljmp 0x10:0x000080A0
@@ -658,6 +663,32 @@ private:
         mb->idtrLimit = idtr.lim;
         mb->idtrBase = idtr.base;
         m_trampolineInstalled = true;
+    }
+
+    void armCoreSecurityControls(uint32_t logicalCoreIdx) noexcept {
+        if (logicalCoreIdx >= 32) return;
+        uint32_t bit = (1u << logicalCoreIdx);
+        if (micant::cpu::enableWriteProtect()) {
+            __atomic_fetch_or(&m_wpCoresMask, bit, __ATOMIC_ACQ_REL);
+        }
+        if (micant::cpu::enableNxeIfSupported()) {
+            __atomic_fetch_or(&m_nxeCoresMask, bit, __ATOMIC_ACQ_REL);
+        }
+        if (micant::cpu::enableOsXmmExcpt()) {
+            __atomic_fetch_or(&m_osxmmexcptCoresMask, bit, __ATOMIC_ACQ_REL);
+        }
+        if (micant::cpu::enableSmepIfSupported()) {
+            __atomic_fetch_or(&m_smepCoresMask, bit, __ATOMIC_ACQ_REL);
+        }
+        if (micant::km::smap::enableSmapIfSupported()) {
+            __atomic_fetch_or(&m_smapCoresMask, bit, __ATOMIC_ACQ_REL);
+        }
+        if (micant::cpu::enableUmipIfSupported()) {
+            __atomic_fetch_or(&m_umipCoresMask, bit, __ATOMIC_ACQ_REL);
+        }
+        if (micant::cpu::enableFsGsBaseIfSupported()) {
+            __atomic_fetch_or(&m_fsgsbaseCoresMask, bit, __ATOMIC_ACQ_REL);
+        }
     }
 
 public:
@@ -713,14 +744,14 @@ public:
         __asm__ __volatile__("movl %%gs:0x14, %0" : "=r"(gsApic));
 #endif
         bsp.verifiedGsApic = gsApic;
+        __atomic_store_n(&m_wpCoresMask, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&m_nxeCoresMask, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&m_osxmmexcptCoresMask, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&m_smepCoresMask, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&m_smapCoresMask, 0u, __ATOMIC_RELAXED);
-        if (micant::cpu::enableSmepIfSupported()) {
-            __atomic_fetch_or(&m_smepCoresMask, 1u, __ATOMIC_ACQ_REL);
-        }
-        if (micant::km::smap::enableSmapIfSupported()) {
-            __atomic_fetch_or(&m_smapCoresMask, 1u, __ATOMIC_ACQ_REL);
-        }
+        __atomic_store_n(&m_umipCoresMask, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&m_fsgsbaseCoresMask, 0u, __ATOMIC_RELAXED);
+        armCoreSecurityControls(0);
         __atomic_store_n(&bsp.onlineFlag, 1u, __ATOMIC_RELEASE);
 
         uint64_t bspCr3 = 0;
@@ -1099,14 +1130,9 @@ public:
         kpcr.hardwareApicId = hwApic;
         kpcr.bootTsc = readTsc();
 
-        // 3. Arm private per-AP GDT64 (Ring 0 + Ring 3), TSS64, SYSCALL MSRs, CR4.SMEP/SMAP, and bind IA32_GS_BASE
+        // 3. Arm private per-AP GDT64 (Ring 0 + Ring 3), TSS64, SYSCALL MSRs, & full CPU security controls
         armApForRing3(kpcr);
-        if (micant::cpu::enableSmepIfSupported() && logicalCoreIdx < 32) {
-            __atomic_fetch_or(&m_smepCoresMask, (1u << static_cast<uint32_t>(logicalCoreIdx)), __ATOMIC_ACQ_REL);
-        }
-        if (micant::km::smap::enableSmapIfSupported() && logicalCoreIdx < 32) {
-            __atomic_fetch_or(&m_smapCoresMask, (1u << static_cast<uint32_t>(logicalCoreIdx)), __ATOMIC_ACQ_REL);
-        }
+        armCoreSecurityControls(static_cast<uint32_t>(logicalCoreIdx));
         uint32_t gsReadBack = 0;
 #if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
         __asm__ __volatile__("movl %%gs:0x14, %0" : "=r"(gsReadBack));
@@ -1180,8 +1206,13 @@ public:
     [[nodiscard]] uint64_t getBenchExpectedTotal() const noexcept { return m_benchExpectedTotal; }
     [[nodiscard]] uint32_t getTotalApR3ThreadsDispatched() const noexcept { return m_totalApR3ThreadsDispatched; }
     [[nodiscard]] uint32_t getTotalApR3ThreadsCompleted() const noexcept { return m_totalApR3ThreadsCompleted; }
+    [[nodiscard]] uint32_t getWpCoresMask() const noexcept { return __atomic_load_n(&m_wpCoresMask, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getNxeCoresMask() const noexcept { return __atomic_load_n(&m_nxeCoresMask, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getOsXmmExcptCoresMask() const noexcept { return __atomic_load_n(&m_osxmmexcptCoresMask, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getSmepCoresMask() const noexcept { return __atomic_load_n(&m_smepCoresMask, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getSmapCoresMask() const noexcept { return __atomic_load_n(&m_smapCoresMask, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getUmipCoresMask() const noexcept { return __atomic_load_n(&m_umipCoresMask, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getFsGsBaseCoresMask() const noexcept { return __atomic_load_n(&m_fsgsbaseCoresMask, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getTotalTlbShootdowns() const noexcept { return __atomic_load_n(&m_tlbShootdownCount, __ATOMIC_ACQUIRE); }
     [[nodiscard]] const KpcrBareMetal64* getKpcr(uint32_t idx) const noexcept {
         return (idx < m_madtCoreCount) ? &m_kpcrs[idx] : nullptr;

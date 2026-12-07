@@ -286,6 +286,7 @@ def main():
         ("tools/win32_proc_b.cpp",      "win32_proc_b.exe"),
         ("tools/win32_nt_suite.cpp",    "win32_nt_suite.exe"),
         ("tools/win32_section_test.cpp","win32_section_test.exe"),
+        ("tools/win32_hal_sec_test.cpp","win32_hal_sec_test.exe"),
         ("tools/win32_smp_threads.cpp", "win32_smp_threads.exe"),
     ]
     if kernel32_implib.exists():

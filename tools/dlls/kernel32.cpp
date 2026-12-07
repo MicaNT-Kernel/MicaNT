@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstddef>
 #include "micant/shared/abi/mm.hpp"
+#include "micant/shared/abi/hal.hpp"
 
 extern "C" {
 
@@ -140,6 +141,10 @@ __declspec(dllimport) uint64_t NtQuerySystemInformation(
 __declspec(dllimport) uint64_t NtLoadDriver(const char* ntfsPath, const char* shortName) noexcept;
 __declspec(dllimport) uint64_t NtDeviceIoControlFile(void* reqStruct) noexcept;
 __declspec(dllimport) uint64_t NtUnloadDriver(const char* driverName) noexcept;
+__declspec(dllimport) uint64_t NtQueryPerformanceCounter(uint64_t* performanceCounter, uint64_t* performanceFrequency) noexcept;
+__declspec(dllimport) uint64_t NtQueryHalSecurityInfo(void* infoBuf, uint32_t infoLen) noexcept;
+__declspec(dllimport) void*    RtlAddVectoredExceptionHandler(uint32_t first, void* handler) noexcept;
+__declspec(dllimport) uint32_t RtlRemoveVectoredExceptionHandler(void* handle) noexcept;
 
 struct ProcessInformation {
     void*    hProcess;
@@ -934,7 +939,31 @@ __declspec(dllexport) void GetSystemInfo(void* lpSystemInfo) noexcept {
     *static_cast<SystemInfo*>(lpSystemInfo) = SystemInfo{};
 }
 
+__declspec(dllexport) int32_t QueryPerformanceCounter(uint64_t* lpPerformanceCount) noexcept {
+    if (!lpPerformanceCount) return 0;
+    uint64_t freq = 0;
+    return NtSucceeded(NtQueryPerformanceCounter(lpPerformanceCount, &freq)) ? 1 : 0;
+}
+
+__declspec(dllexport) int32_t QueryPerformanceFrequency(uint64_t* lpFrequency) noexcept {
+    if (!lpFrequency) return 0;
+    uint64_t cnt = 0;
+    return NtSucceeded(NtQueryPerformanceCounter(&cnt, lpFrequency)) ? 1 : 0;
+}
+
+__declspec(dllexport) void* AddVectoredExceptionHandler(uint32_t first, void* handler) noexcept {
+    return RtlAddVectoredExceptionHandler(first, handler);
+}
+
+__declspec(dllexport) uint32_t RemoveVectoredExceptionHandler(void* handle) noexcept {
+    return RtlRemoveVectoredExceptionHandler(handle);
+}
+
 __declspec(dllexport) uint64_t GetTickCount64() noexcept {
+    uint64_t cnt = 0, freq = 0;
+    if (NtSucceeded(NtQueryPerformanceCounter(&cnt, &freq)) && freq > 0) {
+        return (cnt / (freq / 1000ULL ? (freq / 1000ULL) : 1ULL));
+    }
     return 1000;
 }
 

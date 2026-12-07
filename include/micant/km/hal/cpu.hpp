@@ -298,4 +298,115 @@ inline bool enableSmepIfSupported() noexcept {
 #endif
 }
 
+/**
+ * @brief Enforce CR0.WP (Write Protect, bit 16) so Ring 0 cannot overwrite read-only W^X pages.
+ */
+inline bool enableWriteProtect() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint64_t cr0 = 0;
+    __asm__ __volatile__("mov %%cr0, %0" : "=r"(cr0));
+    cr0 |= (1ULL << 16); // CR0.WP
+    __asm__ __volatile__("mov %0, %%cr0" : : "r"(cr0) : "memory");
+    __asm__ __volatile__("mov %%cr0, %0" : "=r"(cr0));
+    return (cr0 & (1ULL << 16)) != 0;
+#else
+    return false;
+#endif
+}
+
+/**
+ * @brief Enforce IA32_EFER.NXE (bit 11) on this processor core so PTE_NX is hardware-enforced.
+ */
+inline bool enableNxeIfSupported() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint64_t efer = cpuRdmsr(MSR_EFER);
+    if ((efer & EFER_NXE) == 0) {
+        cpuWrmsr(MSR_EFER, efer | EFER_NXE | EFER_SCE);
+        efer = cpuRdmsr(MSR_EFER);
+    }
+    return (efer & EFER_NXE) != 0;
+#else
+    return false;
+#endif
+}
+
+/**
+ * @brief Enforce CR4.OSFXSR (bit 9) | CR4.OSXMMEXCPT (bit 10) for FXSAVE64 and #XM SIMD exceptions.
+ */
+inline bool enableOsXmmExcpt() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint64_t cr4 = 0;
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    cr4 |= (1ULL << 9) | (1ULL << 10);
+    __asm__ __volatile__("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    return ((cr4 & ((1ULL << 9) | (1ULL << 10))) == ((1ULL << 9) | (1ULL << 10)));
+#else
+    return false;
+#endif
+}
+
+/**
+ * @brief Query CPUID Leaf 7.0 ECX[2] (UMIP) and enable CR4.UMIP (bit 11).
+ *        Hardware-blocks Ring 3 SGDT/SIDT/SLDT/SMSW/STR info-leak instructions with #GP (0x0D).
+ */
+inline bool enableUmipIfSupported() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint32_t maxLeaf = 0, b0 = 0, c0 = 0, d0 = 0;
+    __asm__ __volatile__("cpuid" : "=a"(maxLeaf), "=b"(b0), "=c"(c0), "=d"(d0) : "a"(0));
+    if (maxLeaf < 7) return false;
+    uint32_t eax = 7, ebx = 0, ecx = 0, edx = 0;
+    __asm__ __volatile__("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
+    if ((ecx & (1u << 2)) == 0) return false;
+    uint64_t cr4 = 0;
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    cr4 |= (1ULL << 11); // CR4.UMIP
+    __asm__ __volatile__("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    return (cr4 & (1ULL << 11)) != 0;
+#else
+    return false;
+#endif
+}
+
+/**
+ * @brief Query CPUID Leaf 7.0 EBX[0] (FSGSBASE) and enable CR4.FSGSBASE (bit 16).
+ */
+inline bool enableFsGsBaseIfSupported() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint32_t maxLeaf = 0, b0 = 0, c0 = 0, d0 = 0;
+    __asm__ __volatile__("cpuid" : "=a"(maxLeaf), "=b"(b0), "=c"(c0), "=d"(d0) : "a"(0));
+    if (maxLeaf < 7) return false;
+    uint32_t eax = 7, ebx = 0, ecx = 0, edx = 0;
+    __asm__ __volatile__("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
+    if ((ebx & 1u) == 0) return false;
+    uint64_t cr4 = 0;
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    cr4 |= (1ULL << 16); // CR4.FSGSBASE
+    __asm__ __volatile__("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    return (cr4 & (1ULL << 16)) != 0;
+#else
+    return false;
+#endif
+}
+
+/**
+ * @brief Read hardware CPUID Leaf 0 12-byte vendor string (e.g. "AuthenticAMD", "GenuineIntel").
+ */
+inline void readCpuVendor(char out[16]) noexcept {
+    if (!out) return;
+    std::memset(out, 0, 16);
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint32_t a = 0, b = 0, c = 0, d = 0;
+    __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0));
+    std::memcpy(out + 0, &b, 4);
+    std::memcpy(out + 4, &d, 4);
+    std::memcpy(out + 8, &c, 4);
+    out[12] = '\0';
+#else
+    std::memcpy(out, "HostSimCPU", 11);
+#endif
+}
+
 } // namespace micant::cpu

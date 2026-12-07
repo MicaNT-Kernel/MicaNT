@@ -43,10 +43,13 @@
 #include "micant/shared/abi/proc.hpp"
 #include "micant/shared/abi/ddk.hpp"
 #include "micant/shared/abi/mm.hpp"
+#include "micant/shared/abi/hal.hpp"
 #include "micant/km/hal/smap_uaccess.hpp"
+#include "micant/km/hal/acpi_baremetal.hpp"
 #include "micant/km/executive/sys_loader_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/executive/process_cr3_baremetal.hpp"
+#include "micant/km/hal/exception_baremetal.hpp"
 #include "micant/km/drivers/net/i210_baremetal.hpp"
 #include "micant/km/drivers/net/e1000_baremetal.hpp"
 
@@ -867,9 +870,10 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
     s_ring3Telemetry.lastSyscallArg2 = arg2;
 
     auto& pm = micant::um::UserProcessManager64::get();
-    // Skip legacy host-sim dispatchSyscall() for bare-metal SMAP-hardened Section/MM SSNs
+    // Skip legacy host-sim dispatchSyscall() for bare-metal SMAP-hardened Section/MM/HAL SSNs
     // (usermode.hpp's legacy SSN_NT_CREATE_SECTION/MAP_VIEW_OF_SECTION raw-dereference arg1/arg3!).
-    if (ssn != 0x4A && ssn != 0x3A && ssn != 0x28 && ssn != 0x2A && ssn != 0x50 && ssn != 0x23) {
+    if (ssn != 0x4A && ssn != 0x3A && ssn != 0x28 && ssn != 0x2A && ssn != 0x50 && ssn != 0x23 &&
+        ssn != 0x31 && ssn != 0x43 && ssn != 0x44 && ssn != 0x7D) {
         micant::km::smap::SmapUserAccessGuard pmUac;
         pm.dispatchSyscall(ssn, arg1, arg2, arg3, 0, s_ring3Telemetry.verifiedCpl, s_ring3Telemetry.verifiedUserCs);
     }
@@ -1060,6 +1064,54 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         auto& nic = micant::km::i210_baremetal::BareMetalI210Driver::get();
         nic.sendPing(targetIp);
         return 0;
+    }
+
+    if (ssn == 0x31) { // NtQueryPerformanceCounter (Live Hardware HPET / ACPI PM Timer, SMAP-Locked!)
+        if (arg1 == 0) return 0xC000000DULL;
+        auto& acpi = micant::km::acpi_baremetal::BareMetalAcpiHal::get();
+        micant::abi::MicaPerfCounterOut out{};
+        out.counter   = acpi.queryPerformanceCounter();
+        out.frequency = acpi.queryPerformanceFrequency();
+        return micant::km::smap::copyToUser(arg1, &out, sizeof(out)) ? 0ULL : 0xC0000005ULL;
+    }
+    if (ssn == 0x7D) { // NtQueryHalSecurityInfo (Live Hardware 4-Core CPU Security, ACPI 2.0, HPET & Exception Telemetry!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaHalSecurityInfo)) return 0xC000000DULL;
+        auto& smp  = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+        auto& acpi = micant::km::acpi_baremetal::BareMetalAcpiHal::get();
+        auto& idt  = micant::hal::idt::InterruptEngine64::get();
+        micant::abi::MicaHalSecurityInfo info{};
+        info.onlineCores             = smp.getOnlineCoreCount();
+        info.madtCores               = smp.getMadtCoreCount();
+        info.wpCoresMask             = smp.getWpCoresMask();
+        info.nxeCoresMask            = smp.getNxeCoresMask();
+        info.smepCoresMask           = smp.getSmepCoresMask();
+        info.smapCoresMask           = smp.getSmapCoresMask();
+        info.umipCoresMask           = smp.getUmipCoresMask();
+        info.fsgsbaseCoresMask       = smp.getFsGsBaseCoresMask();
+        info.osxmmexcptCoresMask     = smp.getOsXmmExcptCoresMask();
+        info.acpiRevision            = acpi.getAcpiRevision();
+        info.hasFadt                 = acpi.hasFadt() ? 1u : 0u;
+        info.hasMadt                 = acpi.hasMadt() ? 1u : 0u;
+        info.hasHpet                 = acpi.isHpetRunning() ? 1u : 0u;
+        info.hasMcfg                 = acpi.hasMcfg() ? 1u : 0u;
+        info.ioApicCount             = acpi.getIoApicCount();
+        info.isoCount                = acpi.getIsoCount();
+        info.sciIrq                  = acpi.getSciIrq();
+        info.pmTimerPort             = acpi.getPmTimerPort();
+        info.pm1aCntPort             = acpi.getPm1aCntPort();
+        info.lapicBusHz              = idt.getCalibratedBusHz();
+        info.rsdpPhys                = acpi.getRsdpPhys();
+        info.ioApicPhys              = acpi.getPrimaryIoApicPhys();
+        info.hpetPhys                = acpi.getHpetPhys();
+        info.hpetFreqHz              = acpi.getHpetFreqHz();
+        info.mcfgEcamPhys            = acpi.getMcfgEcamPhys();
+        info.userExceptionsDispatched = __atomic_load_n(&micant::km::exc_baremetal::g_userExceptionsDispatched, __ATOMIC_ACQUIRE);
+        info.userExceptionsRecovered  = __atomic_load_n(&micant::km::exc_baremetal::g_userExceptionsRecovered, __ATOMIC_ACQUIRE);
+        info.userCrashesIsolated      = __atomic_load_n(&micant::km::exc_baremetal::g_userCrashesIsolated, __ATOMIC_ACQUIRE);
+        info.idtExceptionVectorsArmed = __atomic_load_n(&micant::km::exc_baremetal::g_idtExceptionVectorsArmed, __ATOMIC_ACQUIRE);
+        micant::cpu::readCpuVendor(info.cpuVendor);
+        std::memcpy(info.acpiOemId, acpi.getOemId(), sizeof(info.acpiOemId));
+        return micant::km::smap::copyToUser(arg1, &info, sizeof(info)) ? 0ULL : 0xC0000005ULL;
     }
 
     // --- Authentic NT Section Object & Virtual Memory Protection Syscalls (CR4.SMAP Strictly Locked!) ---
@@ -3042,6 +3094,44 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
             return 0;
         }
 
+        if (ssn == 0x44) { // NtRegisterExceptionDispatcher (Ring-3 ntdll!KiUserExceptionDispatcher VA)
+            auto* curP = mp.getCurrentProcess();
+            if (!curP) { frame->rax = 0xC000000DULL; return 0; }
+            if (arg1 != 0 && (arg1 < 0x10000ULL || arg1 >= 0x00007FFFFFFF0000ULL)) {
+                frame->rax = 0xC0000005ULL;
+                return 0;
+            }
+            curP->userExceptionDispatcher = arg1;
+            curP->inUserException = false;
+            frame->rax = 0ULL;
+            return 0;
+        }
+        if (ssn == 0x43) { // NtContinue (Authentic Ring-3 Exception Recovery w/ Hardware Privilege & RFLAGS Sanitization!)
+            auto* curP = mp.getCurrentProcess();
+            micant::abi::MicaContext64 kCtx{};
+            if (!curP || arg1 == 0 || !micant::km::smap::copyFromUser(&kCtx, arg1, sizeof(kCtx))) {
+                frame->rax = 0xC0000005ULL;
+                return 0;
+            }
+            if (kCtx.rip < 0x10000ULL || kCtx.rip >= 0x00007FFFFFFF0000ULL ||
+                kCtx.rsp < 0x10000ULL || kCtx.rsp >= 0x00007FFFFFFF0000ULL) {
+                frame->rax = 0xC0000005ULL;
+                return 0;
+            }
+            frame->rax    = kCtx.rax; frame->rbx = kCtx.rbx; frame->rcx = kCtx.rcx; frame->rdx = kCtx.rdx;
+            frame->rsi    = kCtx.rsi; frame->rdi = kCtx.rdi; frame->rbp = kCtx.rbp; frame->rsp = kCtx.rsp;
+            frame->r8     = kCtx.r8;  frame->r9  = kCtx.r9;  frame->r10 = kCtx.r10; frame->r11 = kCtx.r11;
+            frame->r12    = kCtx.r12; frame->r13 = kCtx.r13; frame->r14 = kCtx.r14; frame->r15 = kCtx.r15;
+            frame->rip    = kCtx.rip;
+            // Strictly sanitize RFLAGS (clear IOPL/AC/TF, enforce IF=1) and force Ring-3 selectors!
+            frame->rflags = micant::km::exc_baremetal::sanitizeUserRflags(kCtx.rflags);
+            frame->cs     = micant::cpu::SELECTOR_UCODE64;
+            frame->ss     = micant::cpu::SELECTOR_UDATA64;
+            curP->inUserException = false;
+            __atomic_fetch_add(&micant::km::exc_baremetal::g_userExceptionsRecovered, 1u, __ATOMIC_RELAXED);
+            return 0;
+        }
+
         if (ssn == 0x01) { // NtTerminateProcess in Multi-Process CR3 Mode
             // Support terminating another process by PID (taskkill.exe /PID <pid>) when arg1 != -1 & != 0 & != self
             auto* curP = mp.getCurrentProcess();
@@ -3473,6 +3563,153 @@ extern "C" bool MmPageFaultHandler(uint64_t faultVa, uint64_t errorCode, uint64_
         UartSerial::print("\r\n");
     }
     return ok;
+}
+
+extern "C" __attribute__((naked)) void KiReturnToKernelFromException() {
+#if defined(__x86_64__)
+    __asm__ __volatile__(
+        "movq 0*8+s_kernelSavedGprs(%rip), %rbx\n\t"
+        "movq 1*8+s_kernelSavedGprs(%rip), %rbp\n\t"
+        "movq 2*8+s_kernelSavedGprs(%rip), %rdi\n\t"
+        "movq 3*8+s_kernelSavedGprs(%rip), %rsi\n\t"
+        "movq 4*8+s_kernelSavedGprs(%rip), %r12\n\t"
+        "movq 5*8+s_kernelSavedGprs(%rip), %r13\n\t"
+        "movq 6*8+s_kernelSavedGprs(%rip), %r14\n\t"
+        "movq 7*8+s_kernelSavedGprs(%rip), %r15\n\t"
+        "movq s_kernelReturnRspVal(%rip), %rsp\n\t"
+        "movq s_kernelReturnRipVal(%rip), %rax\n\t"
+        "testq %rax, %rax\n\t"
+        "jz 2f\n\t"
+        "jmpq *%rax\n\t"
+        "2: cli; hlt\n\t"
+        "jmp 2b\n\t"
+    );
+#endif
+}
+
+extern "C" uint64_t KiDispatchHardwareException(
+    micant::km::exc_baremetal::ExceptionRawFrame64* raw,
+    uint8_t* fxBuf
+) {
+    micant::km::smap::clacIfSmap();
+    if (!raw) return 1;
+
+    uint64_t faultCr2 = 0;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    __asm__ __volatile__("mov %%cr2, %0" : "=r"(faultCr2));
+#endif
+
+    // 1. For #PF (Vector 0x0E), attempt demand-zero resolution ONLY on non-present non-NOACCESS pages
+    if (raw->vector == 0x0E) {
+        const auto* fVad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(faultCr2);
+        bool isNoAccess = (fVad != nullptr && (fVad->protection & 0xFFu) == micant::km::mm_baremetal::PAGE_NOACCESS);
+        bool isProtViolation = ((raw->errorCode & 0x01ULL) != 0) || isNoAccess;
+        if (!isProtViolation && MmPageFaultHandler(faultCr2, raw->errorCode, raw->rip, raw->rsp)) {
+            return 0;
+        }
+    }
+
+    uint32_t ntCode = micant::km::exc_baremetal::vectorToNtStatus(raw->vector);
+    bool fromRing3  = ((raw->cs & 3ULL) == 3ULL);
+
+    if (fromRing3) {
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        if (mp.isActive()) {
+            auto* curP = mp.getCurrentProcess();
+            // Tier 1: Deliver authentic x64 EXCEPTION_RECORD + MicaContext64 to Ring-3 KiUserExceptionDispatcher
+            if (curP && micant::km::exc_baremetal::deliverExceptionToUserDispatcher(raw, curP, ntCode, faultCr2)) {
+                UartSerial::print("[Ke] Ring-3 Hardware Exception ");
+                UartSerial::print(micant::km::exc_baremetal::vectorMnemonic(raw->vector));
+                UartSerial::print(" (NTSTATUS=0x");
+                UartSerial::printHex32(ntCode);
+                UartSerial::print(", CR2=0x");
+                UartSerial::printHex64(faultCr2);
+                UartSerial::print(", Err=0x");
+                UartSerial::printHex32(static_cast<uint32_t>(raw->errorCode));
+                UartSerial::print(") -> Dispatched to Ring-3 VEH (PID=");
+                UartSerial::printDec(curP->pid);
+                UartSerial::print(")\r\n");
+                return 0;
+            }
+
+            // Tier 2: Unhandled Ring-3 crash -> cleanly isolate & terminate ONLY the faulting process!
+            __atomic_fetch_add(&micant::km::exc_baremetal::g_userCrashesIsolated, 1u, __ATOMIC_RELAXED);
+            if (curP) {
+                uint32_t dyingPid = curP->pid;
+                UartSerial::print("[Ke] Unhandled Ring-3 ");
+                UartSerial::print(micant::km::exc_baremetal::vectorMnemonic(raw->vector));
+                UartSerial::print(" in PID=");
+                UartSerial::printDec(dyingPid);
+                UartSerial::print(" RIP=0x");
+                UartSerial::printHex64(raw->rip);
+                UartSerial::print(" CR2=0x");
+                UartSerial::printHex64(faultCr2);
+                UartSerial::print(" Err=0x");
+                UartSerial::printHex32(static_cast<uint32_t>(raw->errorCode));
+                UartSerial::print(" -> Isolating & Terminating Process (NTSTATUS=0x");
+                UartSerial::printHex32(ntCode);
+                UartSerial::print(")\r\n");
+
+                micant::km::win32k_baremetal::BareMetalWin32kCompositor::get().destroyWindowsForPid(dyingPid);
+                micant::km::smp_baremetal::BareMetalSmpEngine::get().waitAllThreadsForProcess(dyingPid);
+                micant::km::section_baremetal::BareMetalSectionManager::get().cleanupProcessObjects(dyingPid, curP->cr3Phys);
+                for (size_t fh = 0; fh < MAX_KERNEL_FILE_HANDLES; ++fh) {
+                    if (s_kernelFileHandles[fh].inUse && s_kernelFileHandles[fh].ownerPid == dyingPid) {
+                        s_kernelFileHandles[fh].inUse = false;
+                        s_kernelFileHandles[fh].ownerPid = 0;
+                    }
+                }
+            }
+            micant::km::ps_baremetal::TrapFrame64 tf{};
+            micant::km::exc_baremetal::rawFrameToTrapFrame(*raw, tf);
+            uint32_t exitedPid = 0, nextPid = 0, wokenPid = 0;
+            uint64_t nextCr3 = 0;
+            bool allDone = mp.onTerminateSyscall(&tf, ntCode, exitedPid, nextPid, nextCr3, wokenPid, fxBuf);
+            micant::km::exc_baremetal::trapFrameToRawFrame(tf, *raw);
+            UartSerial::print("[Ps] Crash-Isolated Process Exit: PID=");
+            UartSerial::printDec(exitedPid);
+            UartSerial::print(" ExitCode=0x");
+            UartSerial::printHex32(ntCode);
+            UartSerial::print(" [ReclaimedPFN=");
+            UartSerial::printDec(static_cast<uint32_t>(mp.getTotalPagesReclaimed()));
+            UartSerial::print(" FreePFN=");
+            UartSerial::printDec(static_cast<uint32_t>(micant::km::mm_baremetal::BareMetalPfnAllocator::get().getFreePages()));
+            UartSerial::print(" SecPFN=");
+            UartSerial::printDec(static_cast<uint32_t>(micant::km::section_baremetal::BareMetalSectionManager::get().getTotalPagesReclaimed()));
+            UartSerial::print("/");
+            UartSerial::printDec(static_cast<uint32_t>(micant::km::section_baremetal::BareMetalSectionManager::get().getTotalPagesAllocated()));
+            UartSerial::print("]\r\n");
+            LogKernel("[Ke] Ring-3 Hardware Fault Isolated -> Process Terminated Cleanly (Kernel & Shell Safe!)");
+            return allDone ? 1ULL : 0ULL;
+        }
+        // Single-process boot verification fallback
+        OnResilientFault(raw->rip, raw->cs, raw->errorCode, raw->rsp);
+        return 1ULL;
+    }
+
+    // Tier 3: Fatal Ring-0 Kernel-Mode Exception -> Authentic NT KeBugCheckEx STOP Dump!
+    uint64_t cr0 = 0, cr3 = 0, cr4 = 0;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    __asm__ __volatile__("mov %%cr0, %0; mov %%cr3, %1; mov %%cr4, %2" : "=r"(cr0), "=r"(cr3), "=r"(cr4));
+#endif
+    UartSerial::print("\r\n*** STOP: 0x0000007E (SYSTEM_THREAD_EXCEPTION_NOT_HANDLED / KeBugCheckEx) ***\r\n");
+    UartSerial::print("  Vector:   0x"); UartSerial::printHex32(static_cast<uint32_t>(raw->vector));
+    UartSerial::print(" "); UartSerial::print(micant::km::exc_baremetal::vectorMnemonic(raw->vector)); UartSerial::print("\r\n");
+    UartSerial::print("  NTSTATUS: 0x"); UartSerial::printHex32(ntCode);
+    UartSerial::print(" | Err=0x"); UartSerial::printHex64(raw->errorCode);
+    UartSerial::print(" | CR2=0x"); UartSerial::printHex64(faultCr2); UartSerial::print("\r\n");
+    UartSerial::print("  RIP=0x"); UartSerial::printHex64(raw->rip);
+    UartSerial::print(" CS=0x"); UartSerial::printHex32(static_cast<uint32_t>(raw->cs));
+    UartSerial::print(" RSP=0x"); UartSerial::printHex64(raw->rsp);
+    UartSerial::print(" RFLAGS=0x"); UartSerial::printHex64(raw->rflags); UartSerial::print("\r\n");
+    UartSerial::print("  CR0=0x"); UartSerial::printHex64(cr0);
+    UartSerial::print(" CR3=0x"); UartSerial::printHex64(cr3);
+    UartSerial::print(" CR4=0x"); UartSerial::printHex64(cr4); UartSerial::print("\r\n");
+    LogKernel("*** STOP: KeBugCheckEx (Ring-0 Hardware Exception — System Halted) ***");
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    while (true) { __asm__ __volatile__("cli; hlt"); }
+#endif
+    return 1ULL;
 }
 
 extern "C" __attribute__((naked)) void KiPageFaultStub() {
@@ -5996,17 +6233,58 @@ extern "C" micant::NtStatus KiSystemStartup(
         }
     }
 
-    // Initialize 64-bit IDT and Local APIC (Horizon 97 / Suite 341)
+    // Real Bare-Metal ACPI 2.0 HAL & Hardware HPET/PM-Timer Discovery (Milestone 33)
+    {
+        auto& acpiHal = micant::km::acpi_baremetal::BareMetalAcpiHal::get();
+        if (acpiHal.initialize(lpb->acpiTablePhysicalAddress)) {
+            UartSerial::print("[Hal] ACPI ");
+            UartSerial::printDec(acpiHal.getAcpiRevision());
+            UartSerial::print(".0 Tables Verified (OEM='");
+            UartSerial::print(acpiHal.getOemId());
+            UartSerial::print("' RSDP=0x");
+            UartSerial::printHex64(acpiHal.getRsdpPhys());
+            UartSerial::print(" | FADT=");
+            UartSerial::printDec(acpiHal.hasFadt() ? 1u : 0u);
+            UartSerial::print(" [SCI=");
+            UartSerial::printDec(acpiHal.getSciIrq());
+            UartSerial::print(" PM_TMR=0x");
+            UartSerial::printHex32(acpiHal.getPmTimerPort());
+            UartSerial::print(" PM1a=0x");
+            UartSerial::printHex32(acpiHal.getPm1aCntPort());
+            UartSerial::print("] | MADT=");
+            UartSerial::printDec(acpiHal.getMadtCpuCount());
+            UartSerial::print("CPUs/");
+            UartSerial::printDec(acpiHal.getIoApicCount());
+            UartSerial::print("IOAPIC(0x");
+            UartSerial::printHex64(acpiHal.getPrimaryIoApicPhys());
+            UartSerial::print(")/");
+            UartSerial::printDec(acpiHal.getIsoCount());
+            UartSerial::print("ISOs | HPET=");
+            UartSerial::printDec(acpiHal.isHpetRunning() ? 1u : 0u);
+            UartSerial::print(" (0x");
+            UartSerial::printHex64(acpiHal.getHpetPhys());
+            UartSerial::print(" @ ");
+            UartSerial::printDec(static_cast<uint32_t>(acpiHal.getHpetFreqHz()));
+            UartSerial::print(" Hz) | MCFG=");
+            UartSerial::printDec(acpiHal.hasMcfg() ? 1u : 0u);
+            UartSerial::print(")\r\n");
+            LogKernel("[Hal] ACPI 2.0 FADT/MADT/IOAPIC/HPET Verified & Hardware QPC Armed!");
+        }
+    }
+
+    // Initialize 64-bit IDT (All 18 Hardware Exception Vectors + Clock/IPI/MSI IRQs) and Local APIC
     auto& intEngine = micant::hal::idt::InterruptEngine64::get();
     intEngine.initializeIdt();
-    intEngine.setGate(micant::hal::idt::VECTOR_GENERAL_PROTECTION, reinterpret_cast<uint64_t>(&KiResilientExceptionStub), micant::cpu::SELECTOR_KCODE64, 0, 0, false);
-    intEngine.setGate(micant::hal::idt::VECTOR_PAGE_FAULT, reinterpret_cast<uint64_t>(&KiPageFaultStub), micant::cpu::SELECTOR_KCODE64, 0, 0, false);
+    uint32_t armedExcVecs = micant::km::exc_baremetal::installExceptionGates(intEngine);
     intEngine.setGate(micant::hal::idt::VECTOR_CLOCK_TIMER, reinterpret_cast<uint64_t>(&KiClockInterruptStub), micant::cpu::SELECTOR_KCODE64, 0, 0, false);
     intEngine.setGate(micant::km::smp_baremetal::VECTOR_SMP_IPI, reinterpret_cast<uint64_t>(&KiApIpiStub), micant::cpu::SELECTOR_KCODE64, 0, 0, false);
     intEngine.setGate(micant::hal::idt::VECTOR_NVME_MSI, reinterpret_cast<uint64_t>(&KiNvmeMsiInterruptStub), micant::cpu::SELECTOR_KCODE64, 0, 0, false);
     intEngine.setGate(micant::hal::idt::VECTOR_NIC_MSI, reinterpret_cast<uint64_t>(&KiNicMsiInterruptStub), micant::cpu::SELECTOR_KCODE64, 0, 0, false);
     intEngine.loadIdtr();
-    LogKernel("[Hal] 64-bit IDT Prepared (256 vectors configured, Clock 0x30 + SMP IPI 0x3E + NVMe MSI 0x42 + NIC MSI 0x43 Armed).");
+    UartSerial::print("[Hal] 64-bit IDT Loaded: ");
+    UartSerial::printDec(armedExcVecs);
+    UartSerial::print(" Hardware Exception Vectors (#DE..#XM, IST1 on #DF/NMI/#MC) + Clock/IPI/NVMe/NIC IRQs Armed!\r\n");
+    LogKernel("[Hal] 64-bit IDT Armed (18 Exception Vectors + VEH/Crash Isolation + Clock/IPI/MSI).");
     intEngine.initializeLocalApic(micant::hal::idt::LAPIC_DEFAULT_PHYSICAL_BASE);
     if (intEngine.isX2Apic()) {
         LogKernel("[Hal] Local APIC Discovered (x2APIC Active | MSR 0x80F SVR=0x1FF | MSR 0x808 TPR=0x00).");
@@ -6068,21 +6346,30 @@ extern "C" micant::NtStatus KiSystemStartup(
 
     // Update live dashboard & subsystem banners from real hardware SMP discovery
     {
-        uint32_t smepMask = hwSmp.getSmepCoresMask();
-        uint32_t smapMask = hwSmp.getSmapCoresMask();
-        uint32_t smepCores = 0, smapCores = 0;
-        for (uint32_t m = smepMask; m; m >>= 1) smepCores += (m & 1u);
-        for (uint32_t m = smapMask; m; m >>= 1) smapCores += (m & 1u);
-        char smepLog[160];
-        copyStr(smepLog, "[SMP] Hardware CR4.SMEP: ", sizeof(smepLog));
+        auto popcnt32 = [](uint32_t m) noexcept -> uint32_t {
+            uint32_t c = 0;
+            for (; m; m >>= 1) c += (m & 1u);
+            return c;
+        };
+        uint32_t wpCores   = popcnt32(hwSmp.getWpCoresMask());
+        uint32_t nxeCores  = popcnt32(hwSmp.getNxeCoresMask());
+        uint32_t smepCores = popcnt32(hwSmp.getSmepCoresMask());
+        uint32_t smapCores = popcnt32(hwSmp.getSmapCoresMask());
+        uint32_t umipCores = popcnt32(hwSmp.getUmipCoresMask());
+        char smepLog[192];
+        copyStr(smepLog, "[SMP] Hardware Security: WP=", sizeof(smepLog));
+        appendU64Dec(smepLog, sizeof(smepLog), wpCores);
+        concatStr(smepLog, "/", sizeof(smepLog));
+        appendU64Dec(smepLog, sizeof(smepLog), hwOnlineCores);
+        concatStr(smepLog, " NXE=", sizeof(smepLog));
+        appendU64Dec(smepLog, sizeof(smepLog), nxeCores);
+        concatStr(smepLog, " SMEP=", sizeof(smepLog));
         appendU64Dec(smepLog, sizeof(smepLog), smepCores);
-        concatStr(smepLog, "/", sizeof(smepLog));
-        appendU64Dec(smepLog, sizeof(smepLog), hwOnlineCores);
-        concatStr(smepLog, " | CR4.SMAP: ", sizeof(smepLog));
+        concatStr(smepLog, " SMAP=", sizeof(smepLog));
         appendU64Dec(smepLog, sizeof(smepLog), smapCores);
-        concatStr(smepLog, "/", sizeof(smepLog));
-        appendU64Dec(smepLog, sizeof(smepLog), hwOnlineCores);
-        concatStr(smepLog, " Physical Cores Armed (STAC/CLAC Enforced).", sizeof(smepLog));
+        concatStr(smepLog, " UMIP=", sizeof(smepLog));
+        appendU64Dec(smepLog, sizeof(smepLog), umipCores);
+        concatStr(smepLog, " Armed.", sizeof(smepLog));
         LogKernel(smepLog);
     }
     copyStr(s_cpuCardText, "", sizeof(s_cpuCardText));
@@ -7517,7 +7804,16 @@ extern "C" micant::NtStatus KiSystemStartup(
             ShellAddLine("Microarchitecture: Kaby Lake-S (14nm+) | Package: LGA1151", micant::bootvid::Color{220, 235, 255});
             ShellAddLine("Cores / Threads:   4 Cores / 8 SMT Hardware Threads", micant::bootvid::Color{200, 220, 245});
             ShellAddLine("Clock Frequencies: 3.80 GHz Base / 4.20 GHz Turbo (HWP Speed Shift)", micant::bootvid::Color{200, 220, 245});
-            ShellAddLine("Extensions:        FSGSBASE, SMEP, SMAP, AVX2, FMA3, RDRAND, RDSEED", micant::bootvid::Color{200, 220, 245});
+            char extLine[128];
+            auto& smpInfo = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+            copyStr(extLine, "Security Armed:    ", sizeof(extLine));
+            if (smpInfo.getWpCoresMask())   concatStr(extLine, "CR0.WP ", sizeof(extLine));
+            if (smpInfo.getNxeCoresMask())  concatStr(extLine, "NXE ", sizeof(extLine));
+            if (smpInfo.getSmepCoresMask()) concatStr(extLine, "SMEP ", sizeof(extLine));
+            if (smpInfo.getSmapCoresMask()) concatStr(extLine, "SMAP ", sizeof(extLine));
+            if (smpInfo.getUmipCoresMask()) concatStr(extLine, "UMIP ", sizeof(extLine));
+            if (smpInfo.getFsGsBaseCoresMask()) concatStr(extLine, "FSGSBASE", sizeof(extLine));
+            ShellAddLine(extLine, micant::bootvid::Color{200, 220, 245});
             ShellAddLine("Thermal Status:    MSR 0x19C IA32_THERM_STATUS Ingested OK", micant::bootvid::Color{140, 255, 180});
             LogKernel(tempStr);
         } else if (cmd[0] == 'm' && cmd[1] == 'e') {
