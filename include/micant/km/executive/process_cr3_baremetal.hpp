@@ -50,9 +50,11 @@ inline constexpr size_t   PROC_IMAGE_SIZE    = 256 * 1024; // 256 KB (64 x 4KB p
 inline constexpr uint64_t PROC_VA_DLL_BASE   = 0x00000080'00100000ULL;
 inline constexpr size_t   PROC_DLL_SIZE      = 512 * 1024; // 512 KB (128 x 4KB pages)
 
-inline constexpr uint64_t PROC_VA_STACK_BASE = 0x00000080'00200000ULL;
-inline constexpr size_t   PROC_STACK_SIZE    = 64 * 1024;  // 64 KB (16 x 4KB pages)
-inline constexpr uint64_t PROC_VA_STACK_TOP  = PROC_VA_STACK_BASE + PROC_STACK_SIZE - 8; // RSP % 16 == 8
+inline constexpr uint64_t PROC_VA_STACK_GUARD_LIMIT = 0x00000080'001F0000ULL; // 64 KiB auto-grow reserve (0x1F0000 = overflow tripwire)
+inline constexpr size_t   PROC_STACK_RESERVE_TOTAL  = 128 * 1024;             // 64 KiB reserved/guard + 64 KiB committed
+inline constexpr uint64_t PROC_VA_STACK_BASE        = 0x00000080'00200000ULL;
+inline constexpr size_t   PROC_STACK_SIZE           = 64 * 1024;  // 64 KB (16 x 4KB pages)
+inline constexpr uint64_t PROC_VA_STACK_TOP         = PROC_VA_STACK_BASE + PROC_STACK_SIZE - 8; // RSP % 16 == 8
 
 inline constexpr uint64_t PROC_VA_TEB_BASE   = 0x00000080'00300000ULL;
 inline constexpr size_t   PROC_TEB_SIZE      = 16 * 1024;  // 16 KB (4 x 4KB pages)
@@ -492,6 +494,14 @@ public:
                                           mm_baremetal::PTE_USER | mm_baremetal::PTE_NO_EXECUTE;
                 mm_baremetal::BareMetalPaging::protectPageRange(procCr3, PROC_VA_STACK_BASE, PROC_STACK_SIZE, rwNxUser);
                 mm_baremetal::BareMetalPaging::protectPageRange(procCr3, PROC_VA_TEB_BASE,   PROC_TEB_SIZE,   rwNxUser);
+                // Arm initial hardware Stack Guard Page immediately below initial 64 KiB stack (0x80'001FF000)
+                const uint64_t stackGuardPte =
+                    (mm_baremetal::BareMetalPaging::win32ProtectToUserPteFlags(
+                        mm_baremetal::PAGE_READWRITE | mm_baremetal::PAGE_GUARD) & ~mm_baremetal::PTE_PRESENT)
+                    | mm_baremetal::PTE_DEMAND_ZERO;
+                mm_baremetal::BareMetalPaging::setRawLeafPte(
+                    procCr3, PROC_VA_STACK_BASE - mm_baremetal::PAGE_SIZE_4KB, stackGuardPte
+                );
             }
         }
 
@@ -526,7 +536,7 @@ public:
         slot.vadTable.initialize();
         slot.vadTable.registerRegion(PROC_VA_IMAGE_BASE, PROC_IMAGE_SIZE, mm_baremetal::MEM_COMMIT, mm_baremetal::PAGE_EXECUTE_READWRITE);
         slot.vadTable.registerRegion(PROC_VA_DLL_BASE,   PROC_DLL_SIZE,   mm_baremetal::MEM_COMMIT, mm_baremetal::PAGE_EXECUTE_READWRITE);
-        slot.vadTable.registerRegion(PROC_VA_STACK_BASE, PROC_STACK_SIZE, mm_baremetal::MEM_COMMIT, mm_baremetal::PAGE_READWRITE, true);
+        slot.vadTable.registerRegion(PROC_VA_STACK_GUARD_LIMIT, PROC_STACK_RESERVE_TOTAL, mm_baremetal::MEM_COMMIT | mm_baremetal::MEM_RESERVE, mm_baremetal::PAGE_READWRITE, true);
         slot.vadTable.registerRegion(PROC_VA_TEB_BASE,   PROC_TEB_SIZE,   mm_baremetal::MEM_COMMIT, mm_baremetal::PAGE_READWRITE);
         slot.vadTable.setNextDynamicVa(PROC_VA_HEAP_BASE);
 

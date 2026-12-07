@@ -175,12 +175,13 @@ __declspec(dllexport) uint64_t NtAllocateVirtualMemory(
     uint64_t /*zeroBits*/,
     size_t* regionSize,
     uint32_t allocationType,
-    uint32_t /*protect*/
+    uint32_t protect
 ) noexcept {
     if (!baseAddress || !regionSize) return NT_STATUS_INVALID_PARAMETER;
     uint64_t reqBase = reinterpret_cast<uint64_t>(*baseAddress);
     size_t reqSize = (*regionSize != 0) ? *regionSize : 4096;
-    uint64_t allocVa = NtSyscall3(0x18, reqBase, reqSize, allocationType);
+    uint64_t packedFlags = (static_cast<uint64_t>(protect) << 32) | static_cast<uint64_t>(allocationType);
+    uint64_t allocVa = NtSyscall3(0x18, reqBase, reqSize, packedFlags);
     if (allocVa == 0) {
         return NT_STATUS_NO_MEMORY;
     }

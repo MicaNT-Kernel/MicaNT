@@ -132,15 +132,22 @@ private:
         return (b == mm_baremetal::PAGE_READWRITE || b == mm_baremetal::PAGE_EXECUTE_READWRITE);
     }
 
+    static bool isCopyOnWriteProtect(uint32_t prot) noexcept {
+        uint32_t b = prot & 0xFFu;
+        return (b == mm_baremetal::PAGE_WRITECOPY || b == mm_baremetal::PAGE_EXECUTE_WRITECOPY);
+    }
+
     static bool isExecProtect(uint32_t prot) noexcept {
         uint32_t b = prot & 0xFFu;
-        return (b == mm_baremetal::PAGE_EXECUTE || b == mm_baremetal::PAGE_EXECUTE_READ || b == mm_baremetal::PAGE_EXECUTE_READWRITE);
+        return (b == mm_baremetal::PAGE_EXECUTE || b == mm_baremetal::PAGE_EXECUTE_READ ||
+                b == mm_baremetal::PAGE_EXECUTE_READWRITE || b == mm_baremetal::PAGE_EXECUTE_WRITECOPY);
     }
 
     static bool isValidSectionProtect(uint32_t prot) noexcept {
         uint32_t b = prot & 0xFFu;
         return (b == mm_baremetal::PAGE_READONLY || b == mm_baremetal::PAGE_READWRITE ||
-                b == mm_baremetal::PAGE_EXECUTE_READ || b == mm_baremetal::PAGE_EXECUTE_READWRITE);
+                b == mm_baremetal::PAGE_WRITECOPY || b == mm_baremetal::PAGE_EXECUTE_READ ||
+                b == mm_baremetal::PAGE_EXECUTE_READWRITE || b == mm_baremetal::PAGE_EXECUTE_WRITECOPY);
     }
 
     int findSectionByNameLocked(const char* name) const noexcept {
@@ -384,7 +391,7 @@ public:
             return STATUS_INVALID_HANDLE;
         }
 
-        // Enforce NT Section protection ceilings (cannot elevate RO section to RW/X!)
+        // Enforce NT Section protection ceilings (RO sections block shared RW/X, but ALLOW PAGE_WRITECOPY!)
         if (isWriteProtect(win32Protect) && !isWriteProtect(sec.maxProtect)) {
             unlockIrqRestore(flags);
             return STATUS_ACCESS_DENIED;
@@ -393,6 +400,7 @@ public:
             unlockIrqRestore(flags);
             return STATUS_ACCESS_DENIED;
         }
+        (void)isCopyOnWriteProtect(win32Protect);
 
         uint32_t startPage = static_cast<uint32_t>(sectionOffset / mm_baremetal::PAGE_SIZE_4KB);
         if (startPage >= sec.pageCount) {
@@ -476,8 +484,10 @@ public:
             auto& v = m_views[i];
             if (v.inUse && v.ownerPid == ownerPid && v.baseVa == alignedVa) {
                 for (uint32_t p = 0; p < v.mappedPages; ++p) {
+                    // freePhysical=true safely reclaims any private CoW-split PFNs (which cleared PTE_SHARED_SECTION)
+                    // while NEVER touching unmodified shared section PFNs (protected by PTE_SHARED_SECTION)!
                     mm_baremetal::BareMetalPaging::unmapVirtualPage(
-                        ownerCr3, v.baseVa + static_cast<uint64_t>(p) * mm_baremetal::PAGE_SIZE_4KB, false
+                        ownerCr3, v.baseVa + static_cast<uint64_t>(p) * mm_baremetal::PAGE_SIZE_4KB, true
                     );
                 }
                 vadTable.removeSectionVad(v.baseVa);
@@ -527,7 +537,7 @@ public:
                 if (dyingCr3 != 0) {
                     for (uint32_t p = 0; p < v.mappedPages; ++p) {
                         mm_baremetal::BareMetalPaging::unmapVirtualPage(
-                            dyingCr3, v.baseVa + static_cast<uint64_t>(p) * mm_baremetal::PAGE_SIZE_4KB, false
+                            dyingCr3, v.baseVa + static_cast<uint64_t>(p) * mm_baremetal::PAGE_SIZE_4KB, true
                         );
                     }
                 }

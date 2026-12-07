@@ -456,11 +456,18 @@ __declspec(dllexport) void* MapViewOfFile(
 ) noexcept {
     if (!hFileMappingObject) return nullptr;
     uint32_t win32Protect = 0x02u; // PAGE_READONLY
+    bool wantCopy  = (dwDesiredAccess & micant::abi::MICA_FILE_MAP_COPY) != 0;
     bool wantWrite = (dwDesiredAccess & micant::abi::MICA_FILE_MAP_WRITE) != 0;
     bool wantExec  = (dwDesiredAccess & 0x20u) != 0; // FILE_MAP_EXECUTE
-    if (wantWrite && wantExec) win32Protect = 0x40u;      // PAGE_EXECUTE_READWRITE
-    else if (wantWrite)        win32Protect = 0x04u;      // PAGE_READWRITE
-    else if (wantExec)         win32Protect = 0x20u;      // PAGE_EXECUTE_READ
+    if (wantCopy && !wantWrite) {
+        win32Protect = wantExec ? micant::abi::MICA_PAGE_EXECUTE_WRITECOPY : micant::abi::MICA_PAGE_WRITECOPY;
+    } else if (wantWrite && wantExec) {
+        win32Protect = 0x40u; // PAGE_EXECUTE_READWRITE
+    } else if (wantWrite) {
+        win32Protect = 0x04u; // PAGE_READWRITE
+    } else if (wantExec) {
+        win32Protect = 0x20u; // PAGE_EXECUTE_READ
+    }
 
     uint64_t offset = (static_cast<uint64_t>(dwFileOffsetHigh) << 32) | dwFileOffsetLow;
     void* baseAddr = nullptr;

@@ -1361,17 +1361,30 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
 #if defined(__x86_64__)
             __asm__ __volatile__("mov %%cr3, %0" : "=r"(activeCr3));
 #endif
-            uint64_t rawPte = micant::km::mm_baremetal::BareMetalPaging::getRawPte(
-                activeCr3 & micant::km::mm_baremetal::PTE_PHYS_MASK, alignedVa
-            );
+            uint64_t cr3Phys = activeCr3 & micant::km::mm_baremetal::PTE_PHYS_MASK;
+            uint64_t rawPte = micant::km::mm_baremetal::BareMetalPaging::getRawPte(cr3Phys, alignedVa);
+            bool pageCommitted = (rawPte != 0);
+            uint32_t pageState = pageCommitted ? micant::abi::MICA_MEM_COMMIT : micant::abi::MICA_MEM_RESERVE;
+            uint32_t pageProt  = pageCommitted
+                ? micant::km::mm_baremetal::BareMetalPaging::userPteFlagsToWin32Protect(rawPte, vad->protection)
+                : 0u;
+            // Compute contiguous sub-region size with matching State & Protect (authentic NT VirtualQuery semantics!)
+            uint64_t scanVa = alignedVa + micant::km::mm_baremetal::PAGE_SIZE_4KB;
+            while (scanVa < vad->endVa) {
+                uint64_t nextPte = micant::km::mm_baremetal::BareMetalPaging::getRawPte(cr3Phys, scanVa);
+                bool nextCommitted = (nextPte != 0);
+                uint32_t nextState = nextCommitted ? micant::abi::MICA_MEM_COMMIT : micant::abi::MICA_MEM_RESERVE;
+                uint32_t nextProt  = nextCommitted
+                    ? micant::km::mm_baremetal::BareMetalPaging::userPteFlagsToWin32Protect(nextPte, vad->protection)
+                    : 0u;
+                if (nextState != pageState || nextProt != pageProt) break;
+                scanVa += micant::km::mm_baremetal::PAGE_SIZE_4KB;
+            }
             mbi.allocationBase    = vad->startVa;
             mbi.allocationProtect = vad->initialProtect ? vad->initialProtect : vad->protection;
-            mbi.regionSize        = vad->endVa - alignedVa;
-            mbi.state             = (vad->allocationType & micant::km::mm_baremetal::MEM_COMMIT)
-                                    ? micant::abi::MICA_MEM_COMMIT : micant::abi::MICA_MEM_RESERVE;
-            mbi.protect           = (rawPte != 0)
-                                    ? micant::km::mm_baremetal::BareMetalPaging::userPteFlagsToWin32Protect(rawPte, vad->protection)
-                                    : vad->protection;
+            mbi.regionSize        = scanVa - alignedVa;
+            mbi.state             = pageState;
+            mbi.protect           = pageProt;
             mbi.type              = vad->isSectionView ? micant::abi::MICA_MEM_MAPPED : micant::abi::MICA_MEM_PRIVATE;
         }
         return micant::km::smap::copyToUser(arg3, &mbi, sizeof(mbi)) ? 0ULL : 0xC0000005ULL;
@@ -2123,15 +2136,15 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             return 0;
         }
         case 0x18:
-        case 0x55: { // NtAllocateVirtualMemory (Dynamic Userland Heap)
+        case 0x55: { // NtAllocateVirtualMemory (Two-Phase MEM_RESERVE / Lazy MEM_COMMIT / Eager Heap)
             uint64_t baseVa = arg1;
             size_t regionSize = static_cast<size_t>(arg2 ? arg2 : 4096);
+            uint32_t allocType = static_cast<uint32_t>(arg3 & 0xFFFFFFFFULL);
+            uint32_t prot      = static_cast<uint32_t>((arg3 >> 32) & 0xFFFFFFFFULL);
+            if (allocType == 0) allocType = micant::km::mm_baremetal::MEM_COMMIT | micant::km::mm_baremetal::MEM_RESERVE;
+            if (prot == 0)      prot      = micant::km::mm_baremetal::PAGE_READWRITE;
             auto& mm = micant::km::mm_baremetal::BareMetalMemoryManager::get();
-            micant::NtStatus st = mm.allocateVirtualMemory(
-                baseVa, regionSize,
-                micant::km::mm_baremetal::MEM_COMMIT | micant::km::mm_baremetal::MEM_RESERVE,
-                micant::km::mm_baremetal::PAGE_READWRITE
-            );
+            micant::NtStatus st = mm.allocateVirtualMemory(baseVa, regionSize, allocType, prot);
             uint64_t activeCr3 = 0;
 #if defined(__x86_64__)
             __asm__ __volatile__("mov %%cr3, %0" : "=r"(activeCr3));
@@ -2148,6 +2161,10 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             UartSerial::printHex64(activeCr3Phys);
             UartSerial::print(") Size=");
             UartSerial::printDec(static_cast<uint32_t>(regionSize));
+            UartSerial::print(" Type=0x");
+            UartSerial::printHex32(allocType);
+            UartSerial::print(" Prot=0x");
+            UartSerial::printHex32(prot);
             UartSerial::print(" Status=0x");
             UartSerial::printHex32(static_cast<uint32_t>(st));
             UartSerial::print("\r\n");
@@ -2159,13 +2176,16 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             return NT_SUCCESS(st) ? baseVa : 0; // Return allocated base VA on success, 0 on error
         }
         case 0x1E:
-        case 0x1B: { // NtFreeVirtualMemory (Release Userland Heap)
+        case 0x1B: { // NtFreeVirtualMemory (MEM_DECOMMIT or MEM_RELEASE)
             uint64_t baseVa = arg1;
             size_t regionSize = static_cast<size_t>(arg2);
+            uint32_t freeType = arg3 ? static_cast<uint32_t>(arg3) : micant::km::mm_baremetal::MEM_RELEASE;
             auto& mm = micant::km::mm_baremetal::BareMetalMemoryManager::get();
-            micant::NtStatus st = mm.freeVirtualMemory(baseVa, regionSize, micant::km::mm_baremetal::MEM_RELEASE);
+            micant::NtStatus st = mm.freeVirtualMemory(baseVa, regionSize, freeType);
             UartSerial::print("  -> NtFreeVirtualMemory: Base=0x");
             UartSerial::printHex64(baseVa);
+            UartSerial::print(" Type=0x");
+            UartSerial::printHex32(freeType);
             UartSerial::print(" Status=0x");
             UartSerial::printHex32(static_cast<uint32_t>(st));
             UartSerial::print("\r\n");
@@ -3186,6 +3206,17 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
             UartSerial::printDec(static_cast<uint32_t>(micant::km::section_baremetal::BareMetalSectionManager::get().getTotalPagesReclaimed()));
             UartSerial::print("/");
             UartSerial::printDec(static_cast<uint32_t>(micant::km::section_baremetal::BareMetalSectionManager::get().getTotalPagesAllocated()));
+            {
+                const auto& mmt = micant::km::mm_baremetal::BareMetalMemoryManager::get().getTelemetry();
+                UartSerial::print(" CoW=");
+                UartSerial::printDec(static_cast<uint32_t>(mmt.cowSplits));
+                UartSerial::print(" Guard=");
+                UartSerial::printDec(static_cast<uint32_t>(mmt.guardViolations));
+                UartSerial::print(" StackGrow=");
+                UartSerial::printDec(static_cast<uint32_t>(mmt.stackExpansions));
+                UartSerial::print(" DemandZ=");
+                UartSerial::printDec(static_cast<uint32_t>(mmt.demandPagesResolved));
+            }
             UartSerial::print(" RecycledSlots=");
             UartSerial::printDec(static_cast<uint32_t>(mp.getTotalSlotsRecycled()));
             UartSerial::print(" NtfsFreedClust=");
@@ -3599,17 +3630,55 @@ extern "C" uint64_t KiDispatchHardwareException(
     __asm__ __volatile__("mov %%cr2, %0" : "=r"(faultCr2));
 #endif
 
-    // 1. For #PF (Vector 0x0E), attempt demand-zero resolution ONLY on non-present non-NOACCESS pages
+    uint32_t ntCode = micant::km::exc_baremetal::vectorToNtStatus(raw->vector);
+
+    // 1. For #PF (Vector 0x0E), run authentic NT MM resolver (CoW, PAGE_GUARD, Demand-Zero, Stack Expansion/Overflow)
     if (raw->vector == 0x0E) {
-        const auto* fVad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(faultCr2);
-        bool isNoAccess = (fVad != nullptr && (fVad->protection & 0xFFu) == micant::km::mm_baremetal::PAGE_NOACCESS);
-        bool isProtViolation = ((raw->errorCode & 0x01ULL) != 0) || isNoAccess;
-        if (!isProtViolation && MmPageFaultHandler(faultCr2, raw->errorCode, raw->rip, raw->rsp)) {
+        auto& mm = micant::km::mm_baremetal::BareMetalMemoryManager::get();
+        uint64_t cowBefore   = mm.getTelemetry().cowSplits;
+        uint64_t stackBefore = mm.getTelemetry().stackExpansions;
+        uint64_t dzBefore    = mm.getTelemetry().demandPagesResolved;
+        auto pfRes = mm.resolveHardwarePageFault(faultCr2, raw->errorCode, raw->rip, raw->rsp);
+        if (pfRes == micant::km::mm_baremetal::PageFaultResult::ResolvedSilent) {
+            uint64_t curCr3 = 0;
+#if defined(__x86_64__)
+            __asm__ __volatile__("mov %%cr3, %0" : "=r"(curCr3));
+#endif
+            uint64_t newPa = micant::km::mm_baremetal::BareMetalPaging::getPhysicalAddress(
+                curCr3 & micant::km::mm_baremetal::PTE_PHYS_MASK, faultCr2 & ~micant::km::mm_baremetal::PAGE_MASK_4KB
+            );
+            if (mm.getTelemetry().cowSplits > cowBefore) {
+                UartSerial::print("[Mm] Hardware Copy-on-Write #PF Split: VA=0x");
+                UartSerial::printHex64(faultCr2 & ~micant::km::mm_baremetal::PAGE_MASK_4KB);
+                UartSerial::print(" -> NewPrivatePA=0x");
+                UartSerial::printHex64(newPa);
+                UartSerial::print(" (CR3=0x");
+                UartSerial::printHex64(curCr3 & micant::km::mm_baremetal::PTE_PHYS_MASK);
+                UartSerial::print(") -> IRETQ Retry!\r\n");
+            } else if (mm.getTelemetry().stackExpansions > stackBefore) {
+                UartSerial::print("[Mm] Automatic Stack Guard Expansion: VA=0x");
+                UartSerial::printHex64(faultCr2 & ~micant::km::mm_baremetal::PAGE_MASK_4KB);
+                UartSerial::print(" -> StackPA=0x");
+                UartSerial::printHex64(newPa);
+                UartSerial::print(" -> IRETQ Retry!\r\n");
+            } else if (mm.getTelemetry().demandPagesResolved > dzBefore) {
+                UartSerial::print("[Mm] Lazy Demand-Zero #PF Committed: VA=0x");
+                UartSerial::printHex64(faultCr2 & ~micant::km::mm_baremetal::PAGE_MASK_4KB);
+                UartSerial::print(" -> ZeroPA=0x");
+                UartSerial::printHex64(newPa);
+                UartSerial::print(" -> IRETQ Retry!\r\n");
+            }
             return 0;
+        }
+        if (pfRes == micant::km::mm_baremetal::PageFaultResult::GuardPageViolation) {
+            ntCode = micant::abi::MICA_STATUS_GUARD_PAGE_VIOLATION;
+        } else if (pfRes == micant::km::mm_baremetal::PageFaultResult::StackOverflow) {
+            ntCode = micant::abi::MICA_STATUS_STACK_OVERFLOW;
+        } else {
+            ntCode = micant::abi::MICA_STATUS_ACCESS_VIOLATION;
         }
     }
 
-    uint32_t ntCode = micant::km::exc_baremetal::vectorToNtStatus(raw->vector);
     bool fromRing3  = ((raw->cs & 3ULL) == 3ULL);
 
     if (fromRing3) {

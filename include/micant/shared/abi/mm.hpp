@@ -25,16 +25,34 @@ inline constexpr uint64_t MICA_SECTION_HANDLE_TAG = 0x5E000000ULL;
 // Win32 / NT Virtual Memory State & Type Flags
 inline constexpr uint32_t MICA_MEM_COMMIT         = 0x00001000u;
 inline constexpr uint32_t MICA_MEM_RESERVE        = 0x00002000u;
+inline constexpr uint32_t MICA_MEM_DECOMMIT       = 0x00004000u;
+inline constexpr uint32_t MICA_MEM_RELEASE        = 0x00008000u;
 inline constexpr uint32_t MICA_MEM_FREE           = 0x00010000u;
 inline constexpr uint32_t MICA_MEM_PRIVATE        = 0x00020000u;
 inline constexpr uint32_t MICA_MEM_MAPPED         = 0x00040000u;
 inline constexpr uint32_t MICA_MEM_IMAGE          = 0x01000000u;
 
+// Win32 / NT Page Protection Flags
+inline constexpr uint32_t MICA_PAGE_NOACCESS          = 0x00000001u;
+inline constexpr uint32_t MICA_PAGE_READONLY          = 0x00000002u;
+inline constexpr uint32_t MICA_PAGE_READWRITE         = 0x00000004u;
+inline constexpr uint32_t MICA_PAGE_WRITECOPY         = 0x00000008u;
+inline constexpr uint32_t MICA_PAGE_EXECUTE           = 0x00000010u;
+inline constexpr uint32_t MICA_PAGE_EXECUTE_READ      = 0x00000020u;
+inline constexpr uint32_t MICA_PAGE_EXECUTE_READWRITE = 0x00000040u;
+inline constexpr uint32_t MICA_PAGE_EXECUTE_WRITECOPY = 0x00000080u;
+inline constexpr uint32_t MICA_PAGE_GUARD             = 0x00000100u;
+
 // NT Section Allocation & View Access Flags
-inline constexpr uint32_t MICA_SEC_COMMIT         = 0x08000000u;
-inline constexpr uint32_t MICA_FILE_MAP_WRITE     = 0x00000002u;
-inline constexpr uint32_t MICA_FILE_MAP_READ      = 0x00000004u;
-inline constexpr uint32_t MICA_FILE_MAP_ALL_ACCESS= 0x000F001Fu;
+inline constexpr uint32_t MICA_SEC_COMMIT          = 0x08000000u;
+inline constexpr uint32_t MICA_FILE_MAP_COPY       = 0x00000001u;
+inline constexpr uint32_t MICA_FILE_MAP_WRITE      = 0x00000002u;
+inline constexpr uint32_t MICA_FILE_MAP_READ       = 0x00000004u;
+inline constexpr uint32_t MICA_FILE_MAP_ALL_ACCESS = 0x000F001Fu;
+
+// NT Memory Exception Status Codes
+inline constexpr uint32_t MICA_STATUS_GUARD_PAGE_VIOLATION = 0x80000001u;
+inline constexpr uint32_t MICA_STATUS_STACK_OVERFLOW       = 0xC00000FDu;
 
 #pragma pack(push, 1)
 
