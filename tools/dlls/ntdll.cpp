@@ -25,6 +25,7 @@
 #include <cstddef>
 #include "micant/shared/abi/mm.hpp"
 #include "micant/shared/abi/hal.hpp"
+#include "micant/shared/abi/sync.hpp"
 
 extern "C" {
 
@@ -1299,6 +1300,269 @@ __declspec(dllexport) uint32_t RtlRemoveVectoredExceptionHandler(void* handle) n
         NtSyscall3(0x44, 0, 0, 0);
     }
     return 1;
+}
+
+// ============================================================================
+// 8. Milestone 35: Authentic NT Object Manager (Ob) & Kernel Dispatcher (Ke)
+//    Native Syscall Gateways (Events, Mutants, Semaphores, Timers, Dup/Query)
+// ============================================================================
+
+static void CopyWideObjectNameAscii(char* dst, size_t cap, ObjectAttributes* oa) noexcept {
+    if (!dst || cap == 0) return;
+    dst[0] = '\0';
+    if (!oa || !oa->objectName || !oa->objectName->buffer) return;
+    const wchar_t* src = oa->objectName->buffer;
+    size_t maxChars = oa->objectName->length / sizeof(wchar_t);
+    size_t i = 0;
+    while (i + 1 < cap && src[i] != 0 && (maxChars == 0 || i < maxChars)) {
+        dst[i] = (src[i] < 128) ? static_cast<char>(src[i]) : '?';
+        ++i;
+    }
+    dst[i] = '\0';
+}
+
+__declspec(dllexport) uint64_t NtCreateEvent(
+    void** eventHandle,
+    uint32_t desiredAccess,
+    ObjectAttributes* objectAttributes,
+    uint32_t eventType,
+    uint32_t initialState
+) noexcept {
+    if (!eventHandle) return NT_STATUS_INVALID_PARAMETER;
+    micant::abi::MicaCreateEventReq req{};
+    CopyWideObjectNameAscii(req.name, sizeof(req.name), objectAttributes);
+    req.desiredAccess    = desiredAccess;
+    req.eventType        = eventType;
+    req.initialState     = initialState;
+    req.handleAttributes = objectAttributes ? objectAttributes->attributes : 0u;
+    uint64_t st = NtSyscall3(0x48, reinterpret_cast<uint64_t>(&req), 0, 0);
+    if (static_cast<int32_t>(static_cast<uint32_t>(st)) >= 0) {
+        *eventHandle = reinterpret_cast<void*>(req.outHandle);
+    } else {
+        *eventHandle = nullptr;
+    }
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtOpenEvent(
+    void** eventHandle,
+    uint32_t desiredAccess,
+    ObjectAttributes* objectAttributes
+) noexcept {
+    if (!eventHandle || !objectAttributes) return NT_STATUS_INVALID_PARAMETER;
+    micant::abi::MicaOpenSyncObjReq req{};
+    CopyWideObjectNameAscii(req.name, sizeof(req.name), objectAttributes);
+    req.desiredAccess    = desiredAccess;
+    req.expectedKind     = 1u;
+    req.handleAttributes = objectAttributes->attributes;
+    uint64_t st = NtSyscall3(0x40, reinterpret_cast<uint64_t>(&req), 0, 0);
+    *eventHandle = (static_cast<int32_t>(static_cast<uint32_t>(st)) >= 0)
+        ? reinterpret_cast<void*>(req.outHandle) : nullptr;
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtSetEvent(void* eventHandle, int32_t* previousState) noexcept {
+    return NtSyscall3(0x0E, reinterpret_cast<uint64_t>(eventHandle), reinterpret_cast<uint64_t>(previousState), 0);
+}
+
+__declspec(dllexport) uint64_t NtResetEvent(void* eventHandle, int32_t* previousState) noexcept {
+    return NtSyscall3(0x49, reinterpret_cast<uint64_t>(eventHandle), reinterpret_cast<uint64_t>(previousState), 0);
+}
+
+__declspec(dllexport) uint64_t NtCreateMutant(
+    void** mutantHandle,
+    uint32_t desiredAccess,
+    ObjectAttributes* objectAttributes,
+    uint32_t initialOwner
+) noexcept {
+    if (!mutantHandle) return NT_STATUS_INVALID_PARAMETER;
+    micant::abi::MicaCreateMutantReq req{};
+    CopyWideObjectNameAscii(req.name, sizeof(req.name), objectAttributes);
+    req.desiredAccess    = desiredAccess;
+    req.initialOwner     = initialOwner;
+    req.handleAttributes = objectAttributes ? objectAttributes->attributes : 0u;
+    uint64_t st = NtSyscall3(0x4B, reinterpret_cast<uint64_t>(&req), 0, 0);
+    *mutantHandle = (static_cast<int32_t>(static_cast<uint32_t>(st)) >= 0)
+        ? reinterpret_cast<void*>(req.outHandle) : nullptr;
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtOpenMutant(
+    void** mutantHandle,
+    uint32_t desiredAccess,
+    ObjectAttributes* objectAttributes
+) noexcept {
+    if (!mutantHandle || !objectAttributes) return NT_STATUS_INVALID_PARAMETER;
+    micant::abi::MicaOpenSyncObjReq req{};
+    CopyWideObjectNameAscii(req.name, sizeof(req.name), objectAttributes);
+    req.desiredAccess    = desiredAccess;
+    req.expectedKind     = 2u;
+    req.handleAttributes = objectAttributes->attributes;
+    uint64_t st = NtSyscall3(0x4C, reinterpret_cast<uint64_t>(&req), 0, 0);
+    *mutantHandle = (static_cast<int32_t>(static_cast<uint32_t>(st)) >= 0)
+        ? reinterpret_cast<void*>(req.outHandle) : nullptr;
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtReleaseMutant(void* mutantHandle, int32_t* previousCount) noexcept {
+    return NtSyscall3(0x4D, reinterpret_cast<uint64_t>(mutantHandle), reinterpret_cast<uint64_t>(previousCount), 0);
+}
+
+__declspec(dllexport) uint64_t NtCreateSemaphore(
+    void** semaphoreHandle,
+    uint32_t desiredAccess,
+    ObjectAttributes* objectAttributes,
+    int32_t initialCount,
+    int32_t maximumCount
+) noexcept {
+    if (!semaphoreHandle) return NT_STATUS_INVALID_PARAMETER;
+    micant::abi::MicaCreateSemaphoreReq req{};
+    CopyWideObjectNameAscii(req.name, sizeof(req.name), objectAttributes);
+    req.desiredAccess    = desiredAccess;
+    req.initialCount     = initialCount;
+    req.maximumCount     = maximumCount;
+    req.handleAttributes = objectAttributes ? objectAttributes->attributes : 0u;
+    uint64_t st = NtSyscall3(0x4E, reinterpret_cast<uint64_t>(&req), 0, 0);
+    *semaphoreHandle = (static_cast<int32_t>(static_cast<uint32_t>(st)) >= 0)
+        ? reinterpret_cast<void*>(req.outHandle) : nullptr;
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtOpenSemaphore(
+    void** semaphoreHandle,
+    uint32_t desiredAccess,
+    ObjectAttributes* objectAttributes
+) noexcept {
+    if (!semaphoreHandle || !objectAttributes) return NT_STATUS_INVALID_PARAMETER;
+    micant::abi::MicaOpenSyncObjReq req{};
+    CopyWideObjectNameAscii(req.name, sizeof(req.name), objectAttributes);
+    req.desiredAccess    = desiredAccess;
+    req.expectedKind     = 3u;
+    req.handleAttributes = objectAttributes->attributes;
+    uint64_t st = NtSyscall3(0x4F, reinterpret_cast<uint64_t>(&req), 0, 0);
+    *semaphoreHandle = (static_cast<int32_t>(static_cast<uint32_t>(st)) >= 0)
+        ? reinterpret_cast<void*>(req.outHandle) : nullptr;
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtReleaseSemaphore(
+    void* semaphoreHandle,
+    int32_t releaseCount,
+    int32_t* previousCount
+) noexcept {
+    return NtSyscall3(
+        0x51,
+        reinterpret_cast<uint64_t>(semaphoreHandle),
+        static_cast<uint64_t>(static_cast<uint32_t>(releaseCount)),
+        reinterpret_cast<uint64_t>(previousCount)
+    );
+}
+
+__declspec(dllexport) uint64_t NtCreateTimer(
+    void** timerHandle,
+    uint32_t desiredAccess,
+    ObjectAttributes* objectAttributes,
+    uint32_t timerType
+) noexcept {
+    if (!timerHandle) return NT_STATUS_INVALID_PARAMETER;
+    micant::abi::MicaCreateTimerReq req{};
+    CopyWideObjectNameAscii(req.name, sizeof(req.name), objectAttributes);
+    req.desiredAccess    = desiredAccess;
+    req.timerType        = timerType;
+    req.handleAttributes = objectAttributes ? objectAttributes->attributes : 0u;
+    uint64_t st = NtSyscall3(0x53, reinterpret_cast<uint64_t>(&req), 0, 0);
+    *timerHandle = (static_cast<int32_t>(static_cast<uint32_t>(st)) >= 0)
+        ? reinterpret_cast<void*>(req.outHandle) : nullptr;
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtSetTimer(
+    void* timerHandle,
+    uint64_t dueTimeMs,
+    uint32_t periodMs,
+    uint32_t* previousState
+) noexcept {
+    micant::abi::MicaSetTimerReq req{};
+    req.handle    = reinterpret_cast<uint64_t>(timerHandle);
+    req.dueTimeMs = dueTimeMs;
+    req.periodMs  = periodMs;
+    uint64_t st = NtSyscall3(0x54, reinterpret_cast<uint64_t>(&req), 0, 0);
+    if (static_cast<int32_t>(static_cast<uint32_t>(st)) >= 0 && previousState) {
+        *previousState = req.outPreviousState;
+    }
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtCancelTimer(void* timerHandle, uint32_t* currentState) noexcept {
+    return NtSyscall3(0x56, reinterpret_cast<uint64_t>(timerHandle), reinterpret_cast<uint64_t>(currentState), 0);
+}
+
+__declspec(dllexport) uint64_t NtDuplicateObject(
+    void* sourceProcessHandle,
+    void* sourceHandle,
+    void* targetProcessHandle,
+    void** targetHandle,
+    uint32_t desiredAccess,
+    uint32_t handleAttributes,
+    uint32_t options
+) noexcept {
+    micant::abi::MicaDuplicateObjectReq req{};
+    req.sourceProcessHandle = reinterpret_cast<uint64_t>(sourceProcessHandle);
+    req.sourceHandle        = reinterpret_cast<uint64_t>(sourceHandle);
+    req.targetProcessHandle = reinterpret_cast<uint64_t>(targetProcessHandle);
+    req.desiredAccess       = desiredAccess;
+    req.handleAttributes    = handleAttributes;
+    req.options             = options;
+    uint64_t st = NtSyscall3(0x3C, reinterpret_cast<uint64_t>(&req), 0, 0);
+    if (static_cast<int32_t>(static_cast<uint32_t>(st)) >= 0) {
+        if (targetHandle) *targetHandle = reinterpret_cast<void*>(req.outTargetHandle);
+    } else if (targetHandle) {
+        *targetHandle = nullptr;
+    }
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtQueryObject(
+    void* handle,
+    uint32_t infoClass,
+    void* infoBuf,
+    uint32_t infoLen,
+    uint32_t* returnLength
+) noexcept {
+    if (!infoBuf || infoLen == 0) return NT_STATUS_INVALID_PARAMETER;
+    uint64_t st = NtSyscall3(0x10, reinterpret_cast<uint64_t>(handle), infoClass, reinterpret_cast<uint64_t>(infoBuf));
+    if (static_cast<int32_t>(static_cast<uint32_t>(st)) >= 0 && returnLength) {
+        *returnLength = infoLen;
+    }
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtSetInformationObject(
+    void* handle,
+    uint32_t mask,
+    uint32_t flags
+) noexcept {
+    return NtSyscall3(0x57, reinterpret_cast<uint64_t>(handle), mask, flags);
+}
+
+__declspec(dllexport) uint64_t NtWaitForMultipleObjects(
+    uint32_t count,
+    void* const* handles,
+    uint32_t waitType,
+    bool /*alertable*/,
+    uint64_t* timeoutMs
+) noexcept {
+    if (!handles || count == 0 || count > micant::abi::MICA_MAX_WAIT_OBJECTS) {
+        return NT_STATUS_INVALID_PARAMETER;
+    }
+    micant::abi::MicaWaitMultipleReq req{};
+    req.count     = count;
+    req.waitType  = waitType;
+    req.timeoutMs = timeoutMs ? *timeoutMs : 0xFFFFFFFFULL;
+    for (uint32_t i = 0; i < count; ++i) {
+        req.handles[i] = reinterpret_cast<uint64_t>(handles[i]);
+    }
+    return NtSyscall3(0x5D, reinterpret_cast<uint64_t>(&req), 0, 0);
 }
 
 } // extern "C"

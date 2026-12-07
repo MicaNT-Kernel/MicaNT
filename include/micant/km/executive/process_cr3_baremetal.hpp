@@ -35,6 +35,7 @@
 #include "micant/km/hal/cpu.hpp"
 #include "micant/km/hal/smap_uaccess.hpp"
 #include "micant/km/executive/mm_baremetal.hpp"
+#include "micant/km/executive/dispatcher_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 
@@ -102,14 +103,25 @@ enum class Cr3ProcState : uint8_t {
     Terminated = 4
 };
 
+enum class Cr3WaitKind : uint8_t {
+    None              = 0,
+    ProcessExit       = 1,
+    DispatcherObjects = 2
+};
+
 struct Cr3ProcessSlot {
     bool         inUse{false};
     Cr3ProcState state{Cr3ProcState::Free};
+    Cr3WaitKind  waitKind{Cr3WaitKind::None};
     uint32_t     pid{0};
     uint32_t     tid{0};
     uint32_t     parentPid{0};
     uint32_t     exitCode{NT_STILL_ACTIVE};
     uint32_t     waitTargetPid{0};
+    uint32_t     waitObjCount{0};
+    bool         waitAll{false};
+    uint64_t     waitDeadlineMs{~0ULL};
+    uint32_t     waitObjIndices[micant::abi::MICA_MAX_WAIT_OBJECTS]{};
     char         imageName[64]{};
 
     uint64_t     cr3Phys{0};
@@ -616,6 +628,60 @@ public:
     }
 
     /**
+     * @brief Poll hardware Waitable Timers & wake any Waiting processes whose Dispatcher Objects
+     *        are now signaled/abandoned or whose millisecond wait timeout expired.
+     */
+    size_t wakeWaitersForDispatcherObjects(uint64_t nowMs) noexcept {
+        auto& disp = micant::km::ob_sync::BareMetalDispatcherManager::get();
+        uint32_t fired[8]{};
+        disp.pollTimers(nowMs, fired, 8);
+
+        size_t woken = 0;
+        for (size_t i = 0; i < MAX_PROCS; ++i) {
+            auto& slot = m_procs[i];
+            if (!slot.inUse || slot.state != Cr3ProcState::Waiting) continue;
+
+            if (slot.waitKind == Cr3WaitKind::DispatcherObjects && slot.waitObjCount > 0) {
+                uint32_t status = micant::abi::MICA_STATUS_TIMEOUT;
+                if (disp.trySatisfyWait(slot.pid, slot.waitObjIndices, slot.waitObjCount, slot.waitAll, status)) {
+                    disp.unpinWaitObjects(slot.waitObjIndices, slot.waitObjCount);
+                    slot.trapFrame.rax  = status;
+                    slot.waitKind       = Cr3WaitKind::None;
+                    slot.waitObjCount   = 0;
+                    slot.waitAll        = false;
+                    slot.waitDeadlineMs = ~0ULL;
+                    slot.state          = Cr3ProcState::Ready;
+                    disp.noteWaitWakeup();
+                    m_totalWaitWakeups++;
+                    woken++;
+                } else if (slot.waitDeadlineMs != ~0ULL && nowMs >= slot.waitDeadlineMs) {
+                    disp.unpinWaitObjects(slot.waitObjIndices, slot.waitObjCount);
+                    slot.trapFrame.rax  = micant::abi::MICA_STATUS_TIMEOUT;
+                    slot.waitKind       = Cr3WaitKind::None;
+                    slot.waitObjCount   = 0;
+                    slot.waitAll        = false;
+                    slot.waitDeadlineMs = ~0ULL;
+                    slot.state          = Cr3ProcState::Ready;
+                    disp.noteTimeout();
+                    m_totalWaitWakeups++;
+                    woken++;
+                }
+            } else if (slot.waitKind == Cr3WaitKind::ProcessExit &&
+                       slot.waitDeadlineMs != ~0ULL && nowMs >= slot.waitDeadlineMs) {
+                slot.trapFrame.rax  = micant::abi::MICA_STATUS_TIMEOUT;
+                slot.waitKind       = Cr3WaitKind::None;
+                slot.waitTargetPid  = 0;
+                slot.waitDeadlineMs = ~0ULL;
+                slot.state          = Cr3ProcState::Ready;
+                disp.noteTimeout();
+                m_totalWaitWakeups++;
+                woken++;
+            }
+        }
+        return woken;
+    }
+
+    /**
      * @brief Preemptive 100 Hz Local APIC Timer hook (Vector 0x30).
      */
     bool onClockInterrupt(
@@ -625,12 +691,17 @@ public:
         uint32_t& outNewPid,
         uint64_t& outOldCr3,
         uint64_t& outNewCr3,
-        uint8_t* fxBuf = nullptr
+        uint8_t* fxBuf = nullptr,
+        uint64_t nowMs = 0
     ) noexcept {
         outOldPid = outNewPid = 0;
         outOldCr3 = outNewCr3 = 0;
         if (!m_active || !frame) return false;
         if ((frame->cs & 3ULL) != 3ULL) return false; // Never preempt Ring 0!
+
+        if (nowMs > 0) {
+            wakeWaitersForDispatcherObjects(nowMs);
+        }
 
         m_totalClockTicksInR3++;
         auto& cur = m_procs[m_currentIdx];
@@ -716,7 +787,9 @@ public:
             saveFxState(cur);
         }
         cur.state = Cr3ProcState::Waiting;
+        cur.waitKind = Cr3WaitKind::ProcessExit;
         cur.waitTargetPid = targetPid;
+        cur.waitDeadlineMs = ~0ULL;
         cur.waitCount++;
         m_totalBlockingWaits++;
 
@@ -738,6 +811,169 @@ public:
         writeCr3(nxt.cr3Phys);
         writeGsBase(nxt.tebVa);
         return true;
+    }
+
+    /**
+     * @brief Authentic NT KeWaitForSingleObject / KeWaitForMultipleObjects blocking wait
+     *        over per-process Object Manager handles (Events, Mutants, Semaphores, Timers).
+     * @return true if caller blocked and hardware CR3 switched to another Ready process.
+     */
+    bool onWaitForDispatcherSyscall(
+        TrapFrame64* frame,
+        const uint64_t* handles,
+        uint32_t count,
+        bool waitAll,
+        uint64_t timeoutMs,
+        uint64_t (*nowMsFn)(),
+        uint32_t& outCallerPid,
+        uint32_t& outSwitchedPid,
+        uint64_t& outNextCr3,
+        uint8_t* fxBuf = nullptr
+    ) noexcept {
+        outCallerPid = outSwitchedPid = 0;
+        outNextCr3 = 0;
+        if (!m_active || !frame) return false;
+
+        auto& cur = m_procs[m_currentIdx];
+        outCallerPid = cur.pid;
+
+        auto& disp = micant::km::ob_sync::BareMetalDispatcherManager::get();
+        uint32_t objIndices[micant::abi::MICA_MAX_WAIT_OBJECTS]{};
+        uint32_t pinSt = disp.resolveAndPinWaitObjects(cur.pid, handles, count, waitAll, objIndices);
+        if (pinSt != micant::abi::MICA_STATUS_SUCCESS) {
+            frame->rax = pinSt;
+            return false;
+        }
+
+        uint64_t nowMs = nowMsFn ? nowMsFn() : 0;
+        wakeWaitersForDispatcherObjects(nowMs);
+
+        uint32_t waitStatus = micant::abi::MICA_STATUS_TIMEOUT;
+        if (disp.trySatisfyWait(cur.pid, objIndices, count, waitAll, waitStatus)) {
+            disp.unpinWaitObjects(objIndices, count);
+            frame->rax = waitStatus;
+            return false;
+        }
+
+        if (timeoutMs == 0) {
+            disp.unpinWaitObjects(objIndices, count);
+            disp.noteTimeout();
+            frame->rax = micant::abi::MICA_STATUS_TIMEOUT;
+            return false;
+        }
+
+        uint64_t deadlineMs = (timeoutMs == 0xFFFFFFFFULL || timeoutMs == ~0ULL)
+            ? ~0ULL
+            : (nowMs + timeoutMs);
+
+        int nextIdx = findNextReadySlot(m_currentIdx);
+        if (nextIdx >= 0 && static_cast<size_t>(nextIdx) != m_currentIdx) {
+            cur.trapFrame = *frame;
+            if (fxBuf) {
+                std::memcpy(cur.fxState, fxBuf, 512);
+                cur.fxValid = true;
+            } else {
+                saveFxState(cur);
+            }
+            cur.state          = Cr3ProcState::Waiting;
+            cur.waitKind       = Cr3WaitKind::DispatcherObjects;
+            cur.waitTargetPid  = 0;
+            cur.waitObjCount   = count;
+            cur.waitAll        = waitAll;
+            cur.waitDeadlineMs = deadlineMs;
+            for (uint32_t i = 0; i < count; ++i) cur.waitObjIndices[i] = objIndices[i];
+            cur.waitCount++;
+            m_totalBlockingWaits++;
+            disp.noteWaitBlock();
+
+            auto& nxt = m_procs[nextIdx];
+            m_currentIdx = static_cast<size_t>(nextIdx);
+            nxt.state = Cr3ProcState::Running;
+            outSwitchedPid = nxt.pid;
+            outNextCr3 = nxt.cr3Phys;
+
+            *frame = nxt.trapFrame;
+            if (fxBuf) {
+                if (nxt.fxValid) std::memcpy(fxBuf, nxt.fxState, 512);
+            } else {
+                restoreFxState(nxt);
+            }
+            mm_baremetal::BareMetalVadTable::setActiveTable(&nxt.vadTable);
+            writeCr3(nxt.cr3Phys);
+            writeGsBase(nxt.tebVa);
+            return true;
+        }
+
+        // Single-runnable-process wait with finite timeout or armed HPET Waitable Timer:
+        // Wait directly against live hardware HPET ms clock without risking deadlock.
+        if (nowMsFn && (deadlineMs != ~0ULL || disp.hasAnyArmedTimer())) {
+            disp.noteWaitBlock();
+            cur.waitCount++;
+            m_totalBlockingWaits++;
+            while (true) {
+                uint64_t t = nowMsFn();
+                wakeWaitersForDispatcherObjects(t);
+                if (disp.trySatisfyWait(cur.pid, objIndices, count, waitAll, waitStatus)) {
+                    disp.unpinWaitObjects(objIndices, count);
+                    disp.noteWaitWakeup();
+                    m_totalWaitWakeups++;
+                    frame->rax = waitStatus;
+                    return false;
+                }
+                if (deadlineMs != ~0ULL && t >= deadlineMs) {
+                    disp.unpinWaitObjects(objIndices, count);
+                    disp.noteTimeout();
+                    frame->rax = micant::abi::MICA_STATUS_TIMEOUT;
+                    return false;
+                }
+                // Check if another Waiting process became Ready (e.g., its timer fired!)
+                int wokenIdx = findNextReadySlot(m_currentIdx);
+                if (wokenIdx >= 0 && static_cast<size_t>(wokenIdx) != m_currentIdx) {
+                    cur.trapFrame = *frame;
+                    if (fxBuf) {
+                        std::memcpy(cur.fxState, fxBuf, 512);
+                        cur.fxValid = true;
+                    } else {
+                        saveFxState(cur);
+                    }
+                    cur.state          = Cr3ProcState::Waiting;
+                    cur.waitKind       = Cr3WaitKind::DispatcherObjects;
+                    cur.waitTargetPid  = 0;
+                    cur.waitObjCount   = count;
+                    cur.waitAll        = waitAll;
+                    cur.waitDeadlineMs = deadlineMs;
+                    for (uint32_t i = 0; i < count; ++i) cur.waitObjIndices[i] = objIndices[i];
+
+                    auto& nxt = m_procs[wokenIdx];
+                    m_currentIdx = static_cast<size_t>(wokenIdx);
+                    nxt.state = Cr3ProcState::Running;
+                    outSwitchedPid = nxt.pid;
+                    outNextCr3 = nxt.cr3Phys;
+
+                    *frame = nxt.trapFrame;
+                    if (fxBuf) {
+                        if (nxt.fxValid) std::memcpy(fxBuf, nxt.fxState, 512);
+                    } else {
+                        restoreFxState(nxt);
+                    }
+                    mm_baremetal::BareMetalVadTable::setActiveTable(&nxt.vadTable);
+                    writeCr3(nxt.cr3Phys);
+                    writeGsBase(nxt.tebVa);
+                    return true;
+                }
+                if (deadlineMs == ~0ULL && !disp.hasAnyArmedTimer()) {
+                    break;
+                }
+#if defined(__x86_64__)
+                __asm__ __volatile__("pause" ::: "memory");
+#endif
+            }
+        }
+
+        disp.unpinWaitObjects(objIndices, count);
+        disp.noteTimeout();
+        frame->rax = micant::abi::MICA_STATUS_TIMEOUT;
+        return false;
     }
 
     /**
@@ -797,6 +1033,14 @@ public:
         if (target.state == Cr3ProcState::Terminated || target.state == Cr3ProcState::Free) return false;
 
         target.exitCode = exitCode;
+        if (target.state == Cr3ProcState::Waiting &&
+            target.waitKind == Cr3WaitKind::DispatcherObjects &&
+            target.waitObjCount > 0) {
+            micant::km::ob_sync::BareMetalDispatcherManager::get().unpinWaitObjects(
+                target.waitObjIndices, target.waitObjCount);
+            target.waitObjCount = 0;
+            target.waitKind = Cr3WaitKind::None;
+        }
         target.state = Cr3ProcState::Terminated;
         m_totalProcessesExited++;
         m_exitHistory[m_exitHistoryHead % MAX_EXIT_HISTORY] = ExitHistoryEntry{target.pid, exitCode};
@@ -807,9 +1051,13 @@ public:
             target.cr3Phys = 0;
         }
         for (size_t i = 0; i < MAX_PROCS; ++i) {
-            if (m_procs[i].inUse && m_procs[i].state == Cr3ProcState::Waiting && m_procs[i].waitTargetPid == target.pid) {
+            if (m_procs[i].inUse && m_procs[i].state == Cr3ProcState::Waiting &&
+                m_procs[i].waitKind == Cr3WaitKind::ProcessExit &&
+                m_procs[i].waitTargetPid == target.pid) {
                 m_procs[i].state = Cr3ProcState::Ready;
+                m_procs[i].waitKind = Cr3WaitKind::None;
                 m_procs[i].waitTargetPid = 0;
+                m_procs[i].waitDeadlineMs = ~0ULL;
                 m_totalWaitWakeups++;
             }
         }
@@ -850,9 +1098,12 @@ public:
         for (size_t i = 0; i < MAX_PROCS; ++i) {
             if (m_procs[i].inUse &&
                 m_procs[i].state == Cr3ProcState::Waiting &&
+                m_procs[i].waitKind == Cr3WaitKind::ProcessExit &&
                 m_procs[i].waitTargetPid == cur.pid) {
                 m_procs[i].state = Cr3ProcState::Ready;
+                m_procs[i].waitKind = Cr3WaitKind::None;
                 m_procs[i].waitTargetPid = 0;
+                m_procs[i].waitDeadlineMs = ~0ULL;
                 outWokenPid = m_procs[i].pid;
                 m_totalWaitWakeups++;
             }

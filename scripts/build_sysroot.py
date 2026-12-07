@@ -288,6 +288,7 @@ def main():
         ("tools/win32_section_test.cpp","win32_section_test.exe"),
         ("tools/win32_hal_sec_test.cpp","win32_hal_sec_test.exe"),
         ("tools/win32_mm_vmm_test.cpp", "win32_mm_vmm_test.exe"),
+        ("tools/win32_ob_sync_test.cpp","win32_ob_sync_test.exe"),
         ("tools/win32_smp_threads.cpp", "win32_smp_threads.exe"),
     ]
     if kernel32_implib.exists():

@@ -13,6 +13,7 @@
 #include <cstddef>
 #include "micant/shared/abi/mm.hpp"
 #include "micant/shared/abi/hal.hpp"
+#include "micant/shared/abi/sync.hpp"
 
 extern "C" {
 
@@ -145,6 +146,50 @@ __declspec(dllimport) uint64_t NtQueryPerformanceCounter(uint64_t* performanceCo
 __declspec(dllimport) uint64_t NtQueryHalSecurityInfo(void* infoBuf, uint32_t infoLen) noexcept;
 __declspec(dllimport) void*    RtlAddVectoredExceptionHandler(uint32_t first, void* handler) noexcept;
 __declspec(dllimport) uint32_t RtlRemoveVectoredExceptionHandler(void* handle) noexcept;
+__declspec(dllimport) uint64_t NtCreateEvent(
+    void** eventHandle, uint32_t desiredAccess, ObjectAttributes* objectAttributes, uint32_t eventType, uint32_t initialState
+) noexcept;
+__declspec(dllimport) uint64_t NtOpenEvent(
+    void** eventHandle, uint32_t desiredAccess, ObjectAttributes* objectAttributes
+) noexcept;
+__declspec(dllimport) uint64_t NtSetEvent(void* eventHandle, int32_t* previousState) noexcept;
+__declspec(dllimport) uint64_t NtResetEvent(void* eventHandle, int32_t* previousState) noexcept;
+__declspec(dllimport) uint64_t NtCreateMutant(
+    void** mutantHandle, uint32_t desiredAccess, ObjectAttributes* objectAttributes, uint32_t initialOwner
+) noexcept;
+__declspec(dllimport) uint64_t NtOpenMutant(
+    void** mutantHandle, uint32_t desiredAccess, ObjectAttributes* objectAttributes
+) noexcept;
+__declspec(dllimport) uint64_t NtReleaseMutant(void* mutantHandle, int32_t* previousCount) noexcept;
+__declspec(dllimport) uint64_t NtCreateSemaphore(
+    void** semaphoreHandle, uint32_t desiredAccess, ObjectAttributes* objectAttributes, int32_t initialCount, int32_t maximumCount
+) noexcept;
+__declspec(dllimport) uint64_t NtOpenSemaphore(
+    void** semaphoreHandle, uint32_t desiredAccess, ObjectAttributes* objectAttributes
+) noexcept;
+__declspec(dllimport) uint64_t NtReleaseSemaphore(void* semaphoreHandle, int32_t releaseCount, int32_t* previousCount) noexcept;
+__declspec(dllimport) uint64_t NtCreateTimer(
+    void** timerHandle, uint32_t desiredAccess, ObjectAttributes* objectAttributes, uint32_t timerType
+) noexcept;
+__declspec(dllimport) uint64_t NtSetTimer(void* timerHandle, uint64_t dueTimeMs, uint32_t periodMs, uint32_t* previousState) noexcept;
+__declspec(dllimport) uint64_t NtCancelTimer(void* timerHandle, uint32_t* currentState) noexcept;
+__declspec(dllimport) uint64_t NtDuplicateObject(
+    void* sourceProcessHandle, void* sourceHandle, void* targetProcessHandle, void** targetHandle,
+    uint32_t desiredAccess, uint32_t handleAttributes, uint32_t options
+) noexcept;
+__declspec(dllimport) uint64_t NtQueryObject(
+    void* handle, uint32_t infoClass, void* infoBuf, uint32_t infoLen, uint32_t* returnLength
+) noexcept;
+__declspec(dllimport) uint64_t NtSetInformationObject(void* handle, uint32_t mask, uint32_t flags) noexcept;
+__declspec(dllimport) uint64_t NtWaitForMultipleObjects(
+    uint32_t count, void* const* handles, uint32_t waitType, bool alertable, uint64_t* timeoutMs
+) noexcept;
+
+struct Win32SecurityAttributes {
+    uint32_t nLength;
+    void*    lpSecurityDescriptor;
+    int32_t  bInheritHandle;
+};
 
 struct ProcessInformation {
     void*    hProcess;
@@ -159,6 +204,32 @@ bool DllMain(void*, unsigned long, void*) noexcept {
 
 static inline bool NtSucceeded(uint64_t status) noexcept {
     return static_cast<int32_t>(static_cast<uint32_t>(status)) >= 0;
+}
+
+static inline void K32SetLastErrorRaw(uint32_t err) noexcept {
+#if defined(__x86_64__)
+    uint64_t teb = 0;
+    __asm__ __volatile__("movq %%gs:0x30, %0" : "=r"(teb));
+    if (teb) *reinterpret_cast<uint32_t*>(teb + 0x68) = err;
+#else
+    (void)err;
+#endif
+}
+
+static inline uint32_t K32NtStatusToWin32(uint64_t status) noexcept {
+    switch (static_cast<uint32_t>(status)) {
+        case micant::abi::MICA_STATUS_SUCCESS:                  return 0u;
+        case micant::abi::MICA_STATUS_OBJECT_NAME_EXISTS:       return 183u; // ERROR_ALREADY_EXISTS
+        case micant::abi::MICA_STATUS_INVALID_HANDLE:           return 6u;   // ERROR_INVALID_HANDLE
+        case micant::abi::MICA_STATUS_HANDLE_NOT_CLOSABLE:      return 6u;   // ERROR_INVALID_HANDLE
+        case micant::abi::MICA_STATUS_INVALID_PARAMETER:        return 87u;  // ERROR_INVALID_PARAMETER
+        case micant::abi::MICA_STATUS_ACCESS_DENIED:            return 5u;   // ERROR_ACCESS_DENIED
+        case micant::abi::MICA_STATUS_OBJECT_TYPE_MISMATCH:     return 6u;   // ERROR_INVALID_HANDLE
+        case micant::abi::MICA_STATUS_OBJECT_NAME_NOT_FOUND:    return 2u;   // ERROR_FILE_NOT_FOUND
+        case micant::abi::MICA_STATUS_MUTANT_NOT_OWNED:         return 288u; // ERROR_NOT_OWNER
+        case micant::abi::MICA_STATUS_SEMAPHORE_LIMIT_EXCEEDED: return 298u; // ERROR_TOO_MANY_POSTS
+        default:                                                return 31u;  // ERROR_GEN_FAILURE
+    }
 }
 
 // ============================================================================
@@ -214,7 +285,27 @@ __declspec(dllexport) void Sleep(uint32_t /*dwMilliseconds*/) noexcept {
 __declspec(dllexport) uint32_t WaitForSingleObject(void* hHandle, uint32_t dwMilliseconds) noexcept {
     uint64_t timeout = dwMilliseconds;
     uint64_t st = NtWaitForSingleObject(hHandle, false, &timeout);
-    return NtSucceeded(st) ? 0u : 0xFFFFFFFFu; // WAIT_OBJECT_0 or WAIT_FAILED
+    if (!NtSucceeded(st)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(st));
+        return 0xFFFFFFFFu; // WAIT_FAILED
+    }
+    return static_cast<uint32_t>(st); // Exact WAIT_OBJECT_0 (0), WAIT_ABANDONED (0x80), or WAIT_TIMEOUT (0x102)
+}
+
+__declspec(dllexport) uint32_t WaitForMultipleObjects(
+    uint32_t nCount,
+    void* const* lpHandles,
+    int32_t bWaitAll,
+    uint32_t dwMilliseconds
+) noexcept {
+    uint64_t timeout = dwMilliseconds;
+    uint32_t waitType = bWaitAll ? micant::abi::MICA_WAIT_ALL : micant::abi::MICA_WAIT_ANY;
+    uint64_t st = NtWaitForMultipleObjects(nCount, lpHandles, waitType, false, &timeout);
+    if (!NtSucceeded(st)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(st));
+        return 0xFFFFFFFFu;
+    }
+    return static_cast<uint32_t>(st);
 }
 
 __declspec(dllexport) int32_t GetExitCodeProcess(void* hProcess, uint32_t* lpExitCode) noexcept {
@@ -589,7 +680,11 @@ __declspec(dllexport) int32_t WriteFile(
 
 __declspec(dllexport) int32_t CloseHandle(void* hObject) noexcept {
     uint64_t st = NtClose(hObject);
-    return NtSucceeded(st) ? 1 : 0;
+    if (!NtSucceeded(st)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(st));
+        return 0;
+    }
+    return 1;
 }
 
 __declspec(dllexport) int32_t CreateDirectoryW(
@@ -984,13 +1079,249 @@ __declspec(dllexport) uint32_t GetLastError() noexcept {
 }
 
 __declspec(dllexport) void SetLastError(uint32_t dwErrCode) noexcept {
-#if defined(__x86_64__)
-    uint64_t teb = 0;
-    __asm__ __volatile__("movq %%gs:0x30, %0" : "=r"(teb));
-    if (teb) *reinterpret_cast<uint32_t*>(teb + 0x68) = dwErrCode;
-#else
-    (void)dwErrCode;
-#endif
+    K32SetLastErrorRaw(dwErrCode);
+}
+
+// ============================================================================
+// 7. Milestone 35: Authentic Win32 Synchronization & Handle Management APIs
+//    (Zero Direct Syscalls -> Pure PE32+ IAT Forwarding into ntdll.dll)
+// ============================================================================
+
+__declspec(dllexport) void* CreateEventW(
+    void* lpEventAttributes,
+    int32_t bManualReset,
+    int32_t bInitialState,
+    const wchar_t* lpName
+) noexcept {
+    UnicodeString uName{0, 0, nullptr};
+    ObjectAttributes oa{sizeof(ObjectAttributes), nullptr, nullptr, 0, nullptr, nullptr};
+    if (lpName && lpName[0] != 0) {
+        RtlInitUnicodeString(&uName, lpName);
+        oa.objectName = &uName;
+    }
+    if (lpEventAttributes) {
+        const auto* sa = static_cast<const Win32SecurityAttributes*>(lpEventAttributes);
+        if (sa->bInheritHandle) oa.attributes |= micant::abi::MICA_OBJ_INHERIT;
+    }
+    void* h = nullptr;
+    uint64_t st = NtCreateEvent(&h, micant::abi::MICA_EVENT_ALL_ACCESS, &oa, bManualReset ? 0u : 1u, bInitialState ? 1u : 0u);
+    K32SetLastErrorRaw(K32NtStatusToWin32(st));
+    return NtSucceeded(st) ? h : nullptr;
+}
+
+__declspec(dllexport) void* OpenEventW(
+    uint32_t dwDesiredAccess,
+    int32_t bInheritHandle,
+    const wchar_t* lpName
+) noexcept {
+    if (!lpName || lpName[0] == 0) {
+        K32SetLastErrorRaw(87u);
+        return nullptr;
+    }
+    UnicodeString uName{0, 0, nullptr};
+    RtlInitUnicodeString(&uName, lpName);
+    ObjectAttributes oa{sizeof(ObjectAttributes), nullptr, &uName, bInheritHandle ? micant::abi::MICA_OBJ_INHERIT : 0u, nullptr, nullptr};
+    void* h = nullptr;
+    uint64_t st = NtOpenEvent(&h, dwDesiredAccess, &oa);
+    K32SetLastErrorRaw(K32NtStatusToWin32(st));
+    return NtSucceeded(st) ? h : nullptr;
+}
+
+__declspec(dllexport) int32_t SetEvent(void* hEvent) noexcept {
+    uint64_t st = NtSetEvent(hEvent, nullptr);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    return 1;
+}
+
+__declspec(dllexport) int32_t ResetEvent(void* hEvent) noexcept {
+    uint64_t st = NtResetEvent(hEvent, nullptr);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    return 1;
+}
+
+__declspec(dllexport) void* CreateMutexW(
+    void* lpMutexAttributes,
+    int32_t bInitialOwner,
+    const wchar_t* lpName
+) noexcept {
+    UnicodeString uName{0, 0, nullptr};
+    ObjectAttributes oa{sizeof(ObjectAttributes), nullptr, nullptr, 0, nullptr, nullptr};
+    if (lpName && lpName[0] != 0) {
+        RtlInitUnicodeString(&uName, lpName);
+        oa.objectName = &uName;
+    }
+    if (lpMutexAttributes) {
+        const auto* sa = static_cast<const Win32SecurityAttributes*>(lpMutexAttributes);
+        if (sa->bInheritHandle) oa.attributes |= micant::abi::MICA_OBJ_INHERIT;
+    }
+    void* h = nullptr;
+    uint64_t st = NtCreateMutant(&h, micant::abi::MICA_MUTANT_ALL_ACCESS, &oa, bInitialOwner ? 1u : 0u);
+    K32SetLastErrorRaw(K32NtStatusToWin32(st));
+    return NtSucceeded(st) ? h : nullptr;
+}
+
+__declspec(dllexport) void* OpenMutexW(
+    uint32_t dwDesiredAccess,
+    int32_t bInheritHandle,
+    const wchar_t* lpName
+) noexcept {
+    if (!lpName || lpName[0] == 0) { K32SetLastErrorRaw(87u); return nullptr; }
+    UnicodeString uName{0, 0, nullptr};
+    RtlInitUnicodeString(&uName, lpName);
+    ObjectAttributes oa{sizeof(ObjectAttributes), nullptr, &uName, bInheritHandle ? micant::abi::MICA_OBJ_INHERIT : 0u, nullptr, nullptr};
+    void* h = nullptr;
+    uint64_t st = NtOpenMutant(&h, dwDesiredAccess, &oa);
+    K32SetLastErrorRaw(K32NtStatusToWin32(st));
+    return NtSucceeded(st) ? h : nullptr;
+}
+
+__declspec(dllexport) int32_t ReleaseMutex(void* hMutex) noexcept {
+    uint64_t st = NtReleaseMutant(hMutex, nullptr);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    return 1;
+}
+
+__declspec(dllexport) void* CreateSemaphoreW(
+    void* lpSemaphoreAttributes,
+    int32_t lInitialCount,
+    int32_t lMaximumCount,
+    const wchar_t* lpName
+) noexcept {
+    UnicodeString uName{0, 0, nullptr};
+    ObjectAttributes oa{sizeof(ObjectAttributes), nullptr, nullptr, 0, nullptr, nullptr};
+    if (lpName && lpName[0] != 0) {
+        RtlInitUnicodeString(&uName, lpName);
+        oa.objectName = &uName;
+    }
+    if (lpSemaphoreAttributes) {
+        const auto* sa = static_cast<const Win32SecurityAttributes*>(lpSemaphoreAttributes);
+        if (sa->bInheritHandle) oa.attributes |= micant::abi::MICA_OBJ_INHERIT;
+    }
+    void* h = nullptr;
+    uint64_t st = NtCreateSemaphore(&h, micant::abi::MICA_SEMAPHORE_ALL_ACCESS, &oa, lInitialCount, lMaximumCount);
+    K32SetLastErrorRaw(K32NtStatusToWin32(st));
+    return NtSucceeded(st) ? h : nullptr;
+}
+
+__declspec(dllexport) void* OpenSemaphoreW(
+    uint32_t dwDesiredAccess,
+    int32_t bInheritHandle,
+    const wchar_t* lpName
+) noexcept {
+    if (!lpName || lpName[0] == 0) { K32SetLastErrorRaw(87u); return nullptr; }
+    UnicodeString uName{0, 0, nullptr};
+    RtlInitUnicodeString(&uName, lpName);
+    ObjectAttributes oa{sizeof(ObjectAttributes), nullptr, &uName, bInheritHandle ? micant::abi::MICA_OBJ_INHERIT : 0u, nullptr, nullptr};
+    void* h = nullptr;
+    uint64_t st = NtOpenSemaphore(&h, dwDesiredAccess, &oa);
+    K32SetLastErrorRaw(K32NtStatusToWin32(st));
+    return NtSucceeded(st) ? h : nullptr;
+}
+
+__declspec(dllexport) int32_t ReleaseSemaphore(
+    void* hSemaphore,
+    int32_t lReleaseCount,
+    int32_t* lpPreviousCount
+) noexcept {
+    uint64_t st = NtReleaseSemaphore(hSemaphore, lReleaseCount, lpPreviousCount);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    return 1;
+}
+
+__declspec(dllexport) void* CreateWaitableTimerW(
+    void* lpTimerAttributes,
+    int32_t bManualReset,
+    const wchar_t* lpTimerName
+) noexcept {
+    UnicodeString uName{0, 0, nullptr};
+    ObjectAttributes oa{sizeof(ObjectAttributes), nullptr, nullptr, 0, nullptr, nullptr};
+    if (lpTimerName && lpTimerName[0] != 0) {
+        RtlInitUnicodeString(&uName, lpTimerName);
+        oa.objectName = &uName;
+    }
+    if (lpTimerAttributes) {
+        const auto* sa = static_cast<const Win32SecurityAttributes*>(lpTimerAttributes);
+        if (sa->bInheritHandle) oa.attributes |= micant::abi::MICA_OBJ_INHERIT;
+    }
+    void* h = nullptr;
+    uint64_t st = NtCreateTimer(&h, micant::abi::MICA_TIMER_ALL_ACCESS, &oa, bManualReset ? 0u : 1u);
+    K32SetLastErrorRaw(K32NtStatusToWin32(st));
+    return NtSucceeded(st) ? h : nullptr;
+}
+
+__declspec(dllexport) int32_t SetWaitableTimer(
+    void* hTimer,
+    const int64_t* lpDueTime,
+    int32_t lPeriod,
+    void* /*pfnCompletionRoutine*/,
+    void* /*lpArgToCompletionRoutine*/,
+    int32_t /*fResume*/
+) noexcept {
+    if (!lpDueTime || lPeriod < 0) { K32SetLastErrorRaw(87u); return 0; }
+    int64_t raw = *lpDueTime;
+    uint64_t dueMs = (raw < 0)
+        ? static_cast<uint64_t>(((-raw) + 9999LL) / 10000LL)
+        : static_cast<uint64_t>(raw / 10000LL);
+    uint64_t st = NtSetTimer(hTimer, dueMs, static_cast<uint32_t>(lPeriod), nullptr);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    return 1;
+}
+
+__declspec(dllexport) int32_t CancelWaitableTimer(void* hTimer) noexcept {
+    uint64_t st = NtCancelTimer(hTimer, nullptr);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    return 1;
+}
+
+__declspec(dllexport) int32_t DuplicateHandle(
+    void* hSourceProcessHandle,
+    void* hSourceHandle,
+    void* hTargetProcessHandle,
+    void** lpTargetHandle,
+    uint32_t dwDesiredAccess,
+    int32_t bInheritHandle,
+    uint32_t dwOptions
+) noexcept {
+    uint32_t attrs = bInheritHandle ? micant::abi::MICA_OBJ_INHERIT : 0u;
+    uint64_t st = NtDuplicateObject(
+        hSourceProcessHandle, hSourceHandle, hTargetProcessHandle, lpTargetHandle,
+        dwDesiredAccess, attrs, dwOptions
+    );
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    return 1;
+}
+
+__declspec(dllexport) int32_t SetHandleInformation(void* hObject, uint32_t dwMask, uint32_t dwFlags) noexcept {
+    uint64_t st = NtSetInformationObject(hObject, dwMask, dwFlags);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetHandleInformation(void* hObject, uint32_t* lpdwFlags) noexcept {
+    if (!lpdwFlags) { K32SetLastErrorRaw(87u); return 0; }
+    uint32_t f = 0;
+    uint64_t st = NtQueryObject(hObject, micant::abi::MICA_OBJECT_HANDLE_FLAG_CLASS, &f, sizeof(f), nullptr);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    *lpdwFlags = f;
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryObjectInfoMica(void* hObject, void* outBasicInfo) noexcept {
+    if (!outBasicInfo) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryObject(
+        hObject, micant::abi::MICA_OBJECT_BASIC_INFO_CLASS, outBasicInfo, sizeof(micant::abi::MicaObjectBasicInfo), nullptr
+    );
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryObTelemetryMica(void* outTelemetry) noexcept {
+    if (!outTelemetry) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryObject(
+        nullptr, micant::abi::MICA_OBJECT_TELEMETRY_INFO_CLASS, outTelemetry, sizeof(micant::abi::MicaObTelemetry), nullptr
+    );
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    return 1;
 }
 
 } // extern "C"
