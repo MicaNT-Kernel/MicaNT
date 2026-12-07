@@ -23,6 +23,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include "micant/shared/abi/mm.hpp"
 
 extern "C" {
 
@@ -203,11 +204,144 @@ __declspec(dllexport) uint64_t NtQueryVirtualMemory(
     void* /*processHandle*/,
     void* baseAddress,
     uint32_t infoClass,
-    void* /*memoryInformation*/,
-    size_t /*memoryInformationLength*/,
-    size_t* /*returnLength*/
+    void* memoryInformation,
+    size_t memoryInformationLength,
+    size_t* returnLength
 ) noexcept {
+    if (infoClass == 0 && memoryInformation != nullptr) {
+        if (memoryInformationLength < sizeof(micant::abi::MicaMemoryBasicInfo)) {
+            return NT_STATUS_INVALID_PARAMETER;
+        }
+        uint64_t st = NtSyscall3(
+            0x23,
+            reinterpret_cast<uint64_t>(baseAddress),
+            0,
+            reinterpret_cast<uint64_t>(memoryInformation)
+        );
+        if (st == NT_STATUS_SUCCESS && returnLength) {
+            *returnLength = sizeof(micant::abi::MicaMemoryBasicInfo);
+        }
+        return st;
+    }
     return NtSyscall3(0x23, reinterpret_cast<uint64_t>(baseAddress), infoClass, 0);
+}
+
+__declspec(dllexport) uint64_t NtProtectVirtualMemory(
+    void* /*processHandle*/,
+    void** baseAddress,
+    size_t* regionSize,
+    uint32_t newProtect,
+    uint32_t* oldProtect
+) noexcept {
+    if (!baseAddress || !regionSize || !oldProtect || *baseAddress == nullptr || *regionSize == 0) {
+        return NT_STATUS_INVALID_PARAMETER;
+    }
+    micant::abi::MicaProtectVmReq req{};
+    req.baseAddress = reinterpret_cast<uint64_t>(*baseAddress);
+    req.regionSize  = *regionSize;
+    req.newProtect  = newProtect;
+    uint64_t st = NtSyscall3(0x50, reinterpret_cast<uint64_t>(&req), 0, 0);
+    if (static_cast<int32_t>(static_cast<uint32_t>(st)) >= 0) {
+        *oldProtect = req.outOldProtect;
+    }
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtCreateSection(
+    void** sectionHandle,
+    uint32_t /*desiredAccess*/,
+    ObjectAttributes* objectAttributes,
+    uint64_t* maximumSize,
+    uint32_t sectionPageProtection,
+    uint32_t allocationAttributes,
+    void* fileHandle
+) noexcept {
+    if (!sectionHandle) return NT_STATUS_INVALID_PARAMETER;
+    *sectionHandle = nullptr;
+    micant::abi::MicaCreateSectionReq req{};
+    req.fileHandle           = reinterpret_cast<uint64_t>(fileHandle);
+    req.maximumSize          = maximumSize ? *maximumSize : 0ULL;
+    req.pageProtection       = sectionPageProtection;
+    req.allocationAttributes = allocationAttributes ? allocationAttributes : micant::abi::MICA_SEC_COMMIT;
+    if (objectAttributes && objectAttributes->objectName && objectAttributes->objectName->buffer) {
+        const wchar_t* ws = objectAttributes->objectName->buffer;
+        size_t n = 0;
+        while (ws[n] != 0 && n + 1 < sizeof(req.name)) {
+            req.name[n] = (ws[n] < 128) ? static_cast<char>(ws[n]) : '?';
+            ++n;
+        }
+        req.name[n] = '\0';
+    }
+    uint64_t st = NtSyscall3(0x4A, reinterpret_cast<uint64_t>(&req), 0, 0);
+    if (static_cast<int32_t>(static_cast<uint32_t>(st)) >= 0) {
+        *sectionHandle = reinterpret_cast<void*>(req.outSectionHandle);
+    }
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtOpenSection(
+    void** sectionHandle,
+    uint32_t desiredAccess,
+    ObjectAttributes* objectAttributes
+) noexcept {
+    if (!sectionHandle || !objectAttributes || !objectAttributes->objectName || !objectAttributes->objectName->buffer) {
+        return NT_STATUS_INVALID_PARAMETER;
+    }
+    *sectionHandle = nullptr;
+    char nameBuf[64]{};
+    const wchar_t* ws = objectAttributes->objectName->buffer;
+    size_t n = 0;
+    while (ws[n] != 0 && n + 1 < sizeof(nameBuf)) {
+        nameBuf[n] = (ws[n] < 128) ? static_cast<char>(ws[n]) : '?';
+        ++n;
+    }
+    nameBuf[n] = '\0';
+    uint64_t outH = 0;
+    uint64_t st = NtSyscall3(
+        0x3A,
+        reinterpret_cast<uint64_t>(nameBuf),
+        desiredAccess,
+        reinterpret_cast<uint64_t>(&outH)
+    );
+    if (static_cast<int32_t>(static_cast<uint32_t>(st)) >= 0) {
+        *sectionHandle = reinterpret_cast<void*>(outH);
+    }
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtMapViewOfSection(
+    void* sectionHandle,
+    void* /*processHandle*/,
+    void** baseAddress,
+    uint64_t /*zeroBits*/,
+    size_t /*commitSize*/,
+    uint64_t* sectionOffset,
+    size_t* viewSize,
+    uint32_t /*inheritDisposition*/,
+    uint32_t /*allocationType*/,
+    uint32_t win32Protect
+) noexcept {
+    if (!sectionHandle || !baseAddress) return NT_STATUS_INVALID_PARAMETER;
+    micant::abi::MicaMapViewReq req{};
+    req.sectionHandle = reinterpret_cast<uint64_t>(sectionHandle);
+    req.baseAddress   = reinterpret_cast<uint64_t>(*baseAddress);
+    req.sectionOffset = sectionOffset ? *sectionOffset : 0ULL;
+    req.viewSize      = viewSize ? static_cast<uint64_t>(*viewSize) : 0ULL;
+    req.win32Protect  = win32Protect;
+    uint64_t st = NtSyscall3(0x28, reinterpret_cast<uint64_t>(&req), 0, 0);
+    if (static_cast<int32_t>(static_cast<uint32_t>(st)) >= 0) {
+        *baseAddress = reinterpret_cast<void*>(req.outBaseAddress);
+        if (viewSize) *viewSize = static_cast<size_t>(req.outViewSize);
+    }
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtUnmapViewOfSection(
+    void* /*processHandle*/,
+    void* baseAddress
+) noexcept {
+    if (!baseAddress) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x2A, reinterpret_cast<uint64_t>(baseAddress), 0, 0);
 }
 
 __declspec(dllexport) uint64_t NtCreateFile(

@@ -42,6 +42,7 @@
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 #include "micant/shared/abi/proc.hpp"
 #include "micant/shared/abi/ddk.hpp"
+#include "micant/shared/abi/mm.hpp"
 #include "micant/km/hal/smap_uaccess.hpp"
 #include "micant/km/executive/sys_loader_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
@@ -53,6 +54,7 @@
 #include "micant/km/executive/ob_baremetal.hpp"
 #include "micant/km/executive/io_baremetal.hpp"
 #include "micant/km/executive/mm_baremetal.hpp"
+#include "micant/km/executive/section_baremetal.hpp"
 #include "micant/km/executive/cm_baremetal.hpp"
 
 #include "micant/km/executive/win32k_baremetal.hpp"
@@ -865,7 +867,9 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
     s_ring3Telemetry.lastSyscallArg2 = arg2;
 
     auto& pm = micant::um::UserProcessManager64::get();
-    {
+    // Skip legacy host-sim dispatchSyscall() for bare-metal SMAP-hardened Section/MM SSNs
+    // (usermode.hpp's legacy SSN_NT_CREATE_SECTION/MAP_VIEW_OF_SECTION raw-dereference arg1/arg3!).
+    if (ssn != 0x4A && ssn != 0x3A && ssn != 0x28 && ssn != 0x2A && ssn != 0x50 && ssn != 0x23) {
         micant::km::smap::SmapUserAccessGuard pmUac;
         pm.dispatchSyscall(ssn, arg1, arg2, arg3, 0, s_ring3Telemetry.verifiedCpl, s_ring3Telemetry.verifiedUserCs);
     }
@@ -1056,6 +1060,269 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         auto& nic = micant::km::i210_baremetal::BareMetalI210Driver::get();
         nic.sendPing(targetIp);
         return 0;
+    }
+
+    // --- Authentic NT Section Object & Virtual Memory Protection Syscalls (CR4.SMAP Strictly Locked!) ---
+    if (ssn == 0x4A) { // NtCreateSection (Named/Anonymous Shared Memory OR NTFS/Ext4 File-Backed Section!)
+        micant::abi::MicaCreateSectionReq kReq{};
+        if (!micant::km::smap::copyFromUser(&kReq, arg1, sizeof(kReq))) {
+            UartSerial::print("  -> NtCreateSection (0x4A): copyFromUser FAILED arg1=0x");
+            UartSerial::printHex64(arg1);
+            UartSerial::print("\r\n");
+            return 0xC0000005ULL;
+        }
+        kReq.name[sizeof(kReq.name) - 1] = '\0';
+
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t ownerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+
+        bool isFileBacked = (kReq.fileHandle != 0 && kReq.fileHandle != ~0ULL);
+        const uint8_t* fileData = nullptr;
+        size_t fileLen = 0;
+
+        if (isFileBacked) {
+            auto* he = lookupKernelFileHandle(kReq.fileHandle);
+            if (!he || he->isDirectory) {
+                UartSerial::print("  -> NtCreateSection (0x4A): invalid fileHandle=0x");
+                UartSerial::printHex64(kReq.fileHandle);
+                UartSerial::print(" maxSz=0x");
+                UartSerial::printHex64(kReq.maximumSize);
+                UartSerial::print(" prot=0x");
+                UartSerial::printHex32(kReq.pageProtection);
+                UartSerial::print(" attr=0x");
+                UartSerial::printHex32(kReq.allocationAttributes);
+                UartSerial::print(" name='");
+                UartSerial::print(kReq.name);
+                UartSerial::print("'\r\n");
+                return 0xC0000008ULL; // STATUS_INVALID_HANDLE
+            }
+            if (he->fileSize > sizeof(s_ntfsSyscallReadBuf)) {
+                return 0xC0000017ULL; // STATUS_NO_MEMORY
+            }
+            if (he->isExt4) {
+                if (he->fileSize > 0) {
+                    auto& sysLdr = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+                    uint32_t totalRead = 0;
+                    while (totalRead < he->fileSize) {
+                        micant::abi::MicaExt4ReadRangeReq rr{};
+                        rr.inodeNum     = he->ext4Inode;
+                        rr.byteOffset   = totalRead;
+                        rr.length       = static_cast<uint32_t>(he->fileSize) - totalRead;
+                        rr.dstKernelPtr = reinterpret_cast<uint64_t>(s_ntfsSyscallReadBuf + totalRead);
+                        uint64_t rrInfo = 0;
+                        if (sysLdr.dispatchIrpToDevice(
+                                "\\Device\\Ext4Vol", micant::abi::MICA_IRP_MJ_DEVICE_CONTROL,
+                                &rr, sizeof(rr), sizeof(rr), micant::abi::MICA_IOCTL_EXT4_READ_RANGE, rrInfo) != 0 ||
+                            rr.outBytesRead == 0) {
+                            return 0xC0000001ULL;
+                        }
+                        totalRead += rr.outBytesRead;
+                    }
+                    fileLen = totalRead;
+                }
+                fileData = s_ntfsSyscallReadBuf;
+            } else {
+                auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
+                if (!ntfs.readFile(he->path, s_ntfsSyscallReadBuf, sizeof(s_ntfsSyscallReadBuf), fileLen)) {
+                    return 0xC0000001ULL;
+                }
+                fileData = s_ntfsSyscallReadBuf;
+            }
+        }
+
+        uint64_t outH = 0;
+        uint32_t st = micant::km::section_baremetal::BareMetalSectionManager::get().createSection(
+            kReq.name, kReq.maximumSize, kReq.pageProtection, ownerPid,
+            isFileBacked, fileData, fileLen, outH
+        );
+        if (static_cast<int32_t>(st) < 0) {
+            UartSerial::print("  -> NtCreateSection (0x4A): createSection FAILED st=0x");
+            UartSerial::printHex32(st);
+            UartSerial::print(" fh=0x");
+            UartSerial::printHex64(kReq.fileHandle);
+            UartSerial::print(" maxSz=");
+            UartSerial::printDec(static_cast<uint32_t>(kReq.maximumSize));
+            UartSerial::print(" prot=0x");
+            UartSerial::printHex32(kReq.pageProtection);
+            UartSerial::print("\r\n");
+            return static_cast<uint64_t>(st);
+        }
+        kReq.outSectionHandle = outH;
+        if (!micant::km::smap::copyToUser(arg1, &kReq, sizeof(kReq))) {
+            UartSerial::print("  -> NtCreateSection (0x4A): copyToUser FAILED\r\n");
+            micant::km::section_baremetal::BareMetalSectionManager::get().closeSectionHandle(outH);
+            return 0xC0000005ULL;
+        }
+        UartSerial::print("  -> NtCreateSection (0x4A): Handle=0x");
+        UartSerial::printHex64(outH);
+        UartSerial::print(isFileBacked ? " [FileBacked" : " [SharedMem");
+        if (kReq.name[0]) {
+            UartSerial::print(" '");
+            UartSerial::print(kReq.name);
+            UartSerial::print("'");
+        }
+        UartSerial::print("] Size=");
+        UartSerial::printDec(static_cast<uint32_t>(isFileBacked ? fileLen : kReq.maximumSize));
+        UartSerial::print("B -> 0x");
+        UartSerial::printHex32(st);
+        UartSerial::print("\r\n");
+        LogKernel("[Mm] NtCreateSection (0x4A): NT Section Object Created!");
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x3A) { // NtOpenSection (Open Existing Named NT Section Object Across Isolated CR3s)
+        char kName[64]{};
+        if (!micant::km::smap::copyUserAsciiString(kName, sizeof(kName), arg1) || kName[0] == '\0') {
+            return 0xC0000005ULL;
+        }
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t ownerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint64_t outH = 0;
+        uint32_t st = micant::km::section_baremetal::BareMetalSectionManager::get().openSection(
+            kName, static_cast<uint32_t>(arg2), ownerPid, outH
+        );
+        if (static_cast<int32_t>(st) < 0) {
+            return static_cast<uint64_t>(st);
+        }
+        if (arg3 != 0 && !micant::km::smap::copyToUser(arg3, &outH, sizeof(outH))) {
+            micant::km::section_baremetal::BareMetalSectionManager::get().closeSectionHandle(outH);
+            return 0xC0000005ULL;
+        }
+        UartSerial::print("  -> NtOpenSection (0x3A): '");
+        UartSerial::print(kName);
+        UartSerial::print("' -> Handle=0x");
+        UartSerial::printHex64(outH);
+        UartSerial::print(" (PID=");
+        UartSerial::printDec(ownerPid);
+        UartSerial::print(") -> STATUS_SUCCESS\r\n");
+        return 0;
+    }
+
+    if (ssn == 0x28) { // NtMapViewOfSection (Map Shared Section PFNs into Caller's Isolated Hardware CR3!)
+        micant::abi::MicaMapViewReq kReq{};
+        if (!micant::km::smap::copyFromUser(&kReq, arg1, sizeof(kReq))) {
+            return 0xC0000005ULL;
+        }
+        uint64_t activeCr3 = 0;
+#if defined(__x86_64__)
+        __asm__ __volatile__("mov %%cr3, %0" : "=r"(activeCr3));
+#endif
+        uint64_t activeCr3Phys = activeCr3 & micant::km::mm_baremetal::PTE_PHYS_MASK;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t ownerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+
+        uint64_t outVa = 0, outSz = 0;
+        uint32_t st = micant::km::section_baremetal::BareMetalSectionManager::get().mapViewOfSection(
+            kReq.sectionHandle, ownerPid, activeCr3Phys,
+            micant::km::mm_baremetal::BareMetalVadTable::get(),
+            kReq.sectionOffset, kReq.viewSize, kReq.win32Protect, outVa, outSz
+        );
+        if (static_cast<int32_t>(st) < 0) {
+            return static_cast<uint64_t>(st);
+        }
+        kReq.outBaseAddress = outVa;
+        kReq.outViewSize    = outSz;
+        if (!micant::km::smap::copyToUser(arg1, &kReq, sizeof(kReq))) {
+            micant::km::section_baremetal::BareMetalSectionManager::get().unmapViewOfSection(
+                ownerPid, activeCr3Phys, micant::km::mm_baremetal::BareMetalVadTable::get(), outVa
+            );
+            return 0xC0000005ULL;
+        }
+        uint64_t backingPa = micant::km::mm_baremetal::BareMetalPaging::getPhysicalAddress(activeCr3Phys, outVa);
+        UartSerial::print("  -> NtMapViewOfSection (0x28): PID=");
+        UartSerial::printDec(ownerPid);
+        UartSerial::print(" CR3=0x");
+        UartSerial::printHex64(activeCr3Phys);
+        UartSerial::print(" VA=0x");
+        UartSerial::printHex64(outVa);
+        UartSerial::print(" -> SharedPA=0x");
+        UartSerial::printHex64(backingPa);
+        UartSerial::print(" (");
+        UartSerial::printDec(static_cast<uint32_t>(outSz));
+        UartSerial::print("B) -> STATUS_SUCCESS\r\n");
+        LogKernel("[Mm] NtMapViewOfSection (0x28): Shared Section View Mapped into Isolated CR3!");
+        return 0;
+    }
+
+    if (ssn == 0x2A) { // NtUnmapViewOfSection (Unmap View & Reclaim PFNs Only When Last Ref Closes)
+        uint64_t activeCr3 = 0;
+#if defined(__x86_64__)
+        __asm__ __volatile__("mov %%cr3, %0" : "=r"(activeCr3));
+#endif
+        uint64_t activeCr3Phys = activeCr3 & micant::km::mm_baremetal::PTE_PHYS_MASK;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t ownerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t st = micant::km::section_baremetal::BareMetalSectionManager::get().unmapViewOfSection(
+            ownerPid, activeCr3Phys, micant::km::mm_baremetal::BareMetalVadTable::get(), arg1
+        );
+        UartSerial::print("  -> NtUnmapViewOfSection (0x2A): PID=");
+        UartSerial::printDec(ownerPid);
+        UartSerial::print(" VA=0x");
+        UartSerial::printHex64(arg1);
+        UartSerial::print(" -> 0x");
+        UartSerial::printHex32(st);
+        UartSerial::print("\r\n");
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x50) { // NtProtectVirtualMemory (Hardware x86-64 PTE RW/NX/RO Protection Update!)
+        micant::abi::MicaProtectVmReq kReq{};
+        if (!micant::km::smap::copyFromUser(&kReq, arg1, sizeof(kReq))) {
+            return 0xC0000005ULL;
+        }
+        uint32_t oldProt = 0;
+        micant::NtStatus st = micant::km::mm_baremetal::BareMetalMemoryManager::get().protectVirtualMemory(
+            kReq.baseAddress, static_cast<size_t>(kReq.regionSize), kReq.newProtect, oldProt
+        );
+        if (!NT_SUCCESS(st)) {
+            return static_cast<uint64_t>(static_cast<uint32_t>(st));
+        }
+        kReq.outOldProtect = oldProt;
+        if (!micant::km::smap::copyToUser(arg1, &kReq, sizeof(kReq))) {
+            return 0xC0000005ULL;
+        }
+        UartSerial::print("  -> NtProtectVirtualMemory (0x50): VA=0x");
+        UartSerial::printHex64(kReq.baseAddress);
+        UartSerial::print(" Old=0x");
+        UartSerial::printHex32(oldProt);
+        UartSerial::print(" -> New=0x");
+        UartSerial::printHex32(kReq.newProtect);
+        UartSerial::print(" (HW PTE Updated + INVLPG) -> STATUS_SUCCESS\r\n");
+        return 0;
+    }
+
+    if (ssn == 0x23 && arg2 == 0 && arg3 != 0) { // NtQueryVirtualMemory (MemoryBasicInformation -> 48B Live VAD + HW PTE)
+        const auto& vtbl = micant::km::mm_baremetal::BareMetalVadTable::get();
+        const auto* vad = vtbl.findVad(arg1);
+        micant::abi::MicaMemoryBasicInfo mbi{};
+        uint64_t alignedVa = arg1 & ~micant::km::mm_baremetal::PAGE_MASK_4KB;
+        mbi.baseAddress = alignedVa;
+        if (!vad) {
+            mbi.allocationBase    = 0;
+            mbi.allocationProtect = 0;
+            mbi.regionSize        = micant::km::mm_baremetal::PAGE_SIZE_4KB;
+            mbi.state             = micant::abi::MICA_MEM_FREE;
+            mbi.protect           = micant::km::mm_baremetal::PAGE_NOACCESS;
+            mbi.type              = 0;
+        } else {
+            uint64_t activeCr3 = 0;
+#if defined(__x86_64__)
+            __asm__ __volatile__("mov %%cr3, %0" : "=r"(activeCr3));
+#endif
+            uint64_t rawPte = micant::km::mm_baremetal::BareMetalPaging::getRawPte(
+                activeCr3 & micant::km::mm_baremetal::PTE_PHYS_MASK, alignedVa
+            );
+            mbi.allocationBase    = vad->startVa;
+            mbi.allocationProtect = vad->initialProtect ? vad->initialProtect : vad->protection;
+            mbi.regionSize        = vad->endVa - alignedVa;
+            mbi.state             = (vad->allocationType & micant::km::mm_baremetal::MEM_COMMIT)
+                                    ? micant::abi::MICA_MEM_COMMIT : micant::abi::MICA_MEM_RESERVE;
+            mbi.protect           = (rawPte != 0)
+                                    ? micant::km::mm_baremetal::BareMetalPaging::userPteFlagsToWin32Protect(rawPte, vad->protection)
+                                    : vad->protection;
+            mbi.type              = vad->isSectionView ? micant::abi::MICA_MEM_MAPPED : micant::abi::MICA_MEM_PRIVATE;
+        }
+        return micant::km::smap::copyToUser(arg3, &mbi, sizeof(mbi)) ? 0ULL : 0xC0000005ULL;
     }
 
     // Scoped STAC/CLAC guard for legacy user-buffer syscalls; CLAC automatically executes on return!
@@ -1700,6 +1967,10 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             }
             if (tag == micant::km::cm_baremetal::REG_KEY_HANDLE_TAG) {
                 micant::km::cm_baremetal::BareMetalConfigManager::get().closeKey(arg1);
+                return 0;
+            }
+            if (tag == micant::abi::MICA_SECTION_HANDLE_TAG) {
+                micant::km::section_baremetal::BareMetalSectionManager::get().closeSectionHandle(arg1);
                 return 0;
             }
             if (tag == micant::km::smp_baremetal::SMP_THREAD_HANDLE_TAG) {
@@ -2780,6 +3051,12 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
                 if (targetPid > 4) {
                     micant::km::win32k_baremetal::BareMetalWin32kCompositor::get().destroyWindowsForPid(targetPid);
                     micant::km::smp_baremetal::BareMetalSmpEngine::get().waitAllThreadsForProcess(targetPid);
+                    uint64_t targetCr3 = 0;
+                    for (size_t ps = 0; ps < micant::km::ps_baremetal::BareMetalCr3ProcessManager::MAX_PROCS; ++ps) {
+                        const auto* sl = mp.getSlot(ps);
+                        if (sl && sl->inUse && sl->pid == targetPid) { targetCr3 = sl->cr3Phys; break; }
+                    }
+                    micant::km::section_baremetal::BareMetalSectionManager::get().cleanupProcessObjects(targetPid, targetCr3);
                     for (size_t fh = 0; fh < MAX_KERNEL_FILE_HANDLES; ++fh) {
                         if (s_kernelFileHandles[fh].inUse && s_kernelFileHandles[fh].ownerPid == targetPid) {
                             s_kernelFileHandles[fh].inUse = false;
@@ -2795,6 +3072,7 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
                 uint32_t dyingPid = curP->pid;
                 micant::km::win32k_baremetal::BareMetalWin32kCompositor::get().destroyWindowsForPid(dyingPid);
                 micant::km::smp_baremetal::BareMetalSmpEngine::get().waitAllThreadsForProcess(dyingPid);
+                micant::km::section_baremetal::BareMetalSectionManager::get().cleanupProcessObjects(dyingPid, curP->cr3Phys);
                 // Reclaim any leaked NTFS kernel file handles owned by dyingPid
                 for (size_t fh = 0; fh < MAX_KERNEL_FILE_HANDLES; ++fh) {
                     if (s_kernelFileHandles[fh].inUse && s_kernelFileHandles[fh].ownerPid == dyingPid) {
@@ -2814,6 +3092,10 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
             UartSerial::printDec(static_cast<uint32_t>(mp.getTotalPagesReclaimed()));
             UartSerial::print(" FreePFN=");
             UartSerial::printDec(static_cast<uint32_t>(micant::km::mm_baremetal::BareMetalPfnAllocator::get().getFreePages()));
+            UartSerial::print(" SecPFN=");
+            UartSerial::printDec(static_cast<uint32_t>(micant::km::section_baremetal::BareMetalSectionManager::get().getTotalPagesReclaimed()));
+            UartSerial::print("/");
+            UartSerial::printDec(static_cast<uint32_t>(micant::km::section_baremetal::BareMetalSectionManager::get().getTotalPagesAllocated()));
             UartSerial::print(" RecycledSlots=");
             UartSerial::printDec(static_cast<uint32_t>(mp.getTotalSlotsRecycled()));
             UartSerial::print(" NtfsFreedClust=");

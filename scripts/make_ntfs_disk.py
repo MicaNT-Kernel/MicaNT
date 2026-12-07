@@ -328,15 +328,36 @@ def build_dir_mft_record(rec_num: int, parent_mft: int, name: str, children, all
         ) + end_only
         attrs.append(build_resident_attr(0x90, ir_payload, attr_id=2, name="$I30"))
 
-        indx_lcn = alloc_cluster_fn(1)
-        indx_block = build_indx_block(0, children)
-        write_cluster_fn(indx_lcn, indx_block)
+        # Pack sorted children across 1 or more 4096-byte INDX blocks!
+        sorted_children = sorted(children, key=lambda x: x[2].upper())
+        max_payload = INDEX_BLOCK_SIZE - 0x40 - 16
+        chunks = []
+        cur_chunk = []
+        cur_bytes = 0
+        for ch in sorted_children:
+            fn_len = len(build_filename_payload(ch[1], ch[2], ch[3], ch[4], ch[5]))
+            entry_len = (16 + fn_len + 7) & ~7
+            if cur_chunk and (cur_bytes + entry_len > max_payload):
+                chunks.append(cur_chunk)
+                cur_chunk = []
+                cur_bytes = 0
+            cur_chunk.append(ch)
+            cur_bytes += entry_len
+        if cur_chunk or not chunks:
+            chunks.append(cur_chunk)
+
+        num_blocks = len(chunks)
+        first_lcn = alloc_cluster_fn(num_blocks)
+        for vcn, grp in enumerate(chunks):
+            indx_block = build_indx_block(vcn, grp)
+            write_cluster_fn(first_lcn + vcn, indx_block)
+        total_alloc = num_blocks * INDEX_BLOCK_SIZE
         attrs.append(
             build_nonresident_attr(
                 0xA0,
-                [(1, indx_lcn)],
-                INDEX_BLOCK_SIZE,
-                INDEX_BLOCK_SIZE,
+                [(num_blocks, first_lcn)],
+                total_alloc,
+                total_alloc,
                 attr_id=3,
                 name="$I30",
             )
@@ -526,7 +547,7 @@ def main():
         "cmd.exe", "tasklist.exe", "taskkill.exe", "cksum.exe", "driverquery.exe", "sc.exe", "prism3d.exe",
         "reg.exe", "ipconfig.exe", "ping.exe", "curl.exe", "nslookup.exe", "httpd.exe", "sndrec.exe",
         "win32_ntfs_probe.exe", "win32_proc_a.exe", "win32_proc_b.exe",
-        "win32_nt_suite.exe", "win32_gui_app.exe", "win32_smp_threads.exe",
+        "win32_nt_suite.exe", "win32_section_test.exe", "win32_gui_app.exe", "win32_smp_threads.exe",
         "smss.exe", "csrss.exe", "explorer.exe", "taskmgr.exe", "notepad.exe",
     ]:
         fpath = sys32_dir / fname

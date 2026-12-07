@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include "micant/shared/abi/mm.hpp"
 
 extern "C" {
 
@@ -73,6 +74,27 @@ __declspec(dllimport) uint64_t NtAllocateVirtualMemory(
 ) noexcept;
 __declspec(dllimport) uint64_t NtFreeVirtualMemory(
     void* processHandle, void** baseAddress, size_t* regionSize, uint32_t freeType
+) noexcept;
+__declspec(dllimport) uint64_t NtProtectVirtualMemory(
+    void* processHandle, void** baseAddress, size_t* regionSize, uint32_t newProtect, uint32_t* oldProtect
+) noexcept;
+__declspec(dllimport) uint64_t NtQueryVirtualMemory(
+    void* processHandle, void* baseAddress, uint32_t infoClass, void* memoryInformation,
+    size_t memoryInformationLength, size_t* returnLength
+) noexcept;
+__declspec(dllimport) uint64_t NtCreateSection(
+    void** sectionHandle, uint32_t desiredAccess, ObjectAttributes* objectAttributes, uint64_t* maximumSize,
+    uint32_t sectionPageProtection, uint32_t allocationAttributes, void* fileHandle
+) noexcept;
+__declspec(dllimport) uint64_t NtOpenSection(
+    void** sectionHandle, uint32_t desiredAccess, ObjectAttributes* objectAttributes
+) noexcept;
+__declspec(dllimport) uint64_t NtMapViewOfSection(
+    void* sectionHandle, void* processHandle, void** baseAddress, uint64_t zeroBits, size_t commitSize,
+    uint64_t* sectionOffset, size_t* viewSize, uint32_t inheritDisposition, uint32_t allocationType, uint32_t win32Protect
+) noexcept;
+__declspec(dllimport) uint64_t NtUnmapViewOfSection(
+    void* processHandle, void* baseAddress
 ) noexcept;
 __declspec(dllimport) uint64_t NtCreateFile(
     void** fileHandle, uint32_t desiredAccess, ObjectAttributes* objectAttributes, IoStatusBlock* ioStatusBlock,
@@ -340,6 +362,114 @@ __declspec(dllexport) int32_t VirtualFree(
     void* base = lpAddress;
     size_t regionSize = dwSize;
     uint64_t st = NtFreeVirtualMemory(GetCurrentProcess(), &base, &regionSize, dwFreeType);
+    return NtSucceeded(st) ? 1 : 0;
+}
+
+__declspec(dllexport) int32_t VirtualProtect(
+    void* lpAddress,
+    size_t dwSize,
+    uint32_t flNewProtect,
+    uint32_t* lpflOldProtect
+) noexcept {
+    if (!lpAddress || dwSize == 0 || !lpflOldProtect) return 0;
+    void* base = lpAddress;
+    size_t sz = dwSize;
+    uint32_t oldProt = 0;
+    uint64_t st = NtProtectVirtualMemory(GetCurrentProcess(), &base, &sz, flNewProtect, &oldProt);
+    if (!NtSucceeded(st)) return 0;
+    *lpflOldProtect = oldProt;
+    return 1;
+}
+
+__declspec(dllexport) size_t VirtualQuery(
+    const void* lpAddress,
+    void* lpBuffer,
+    size_t dwLength
+) noexcept {
+    if (!lpBuffer || dwLength < sizeof(micant::abi::MicaMemoryBasicInfo)) return 0;
+    size_t retLen = 0;
+    uint64_t st = NtQueryVirtualMemory(
+        GetCurrentProcess(), const_cast<void*>(lpAddress), 0, lpBuffer, dwLength, &retLen
+    );
+    return NtSucceeded(st) ? retLen : 0;
+}
+
+__declspec(dllexport) void* CreateFileMappingW(
+    void* hFile,
+    void* /*lpFileMappingAttributes*/,
+    uint32_t flProtect,
+    uint32_t dwMaximumSizeHigh,
+    uint32_t dwMaximumSizeLow,
+    const wchar_t* lpName
+) noexcept {
+    UnicodeString uName{0, 0, nullptr};
+    ObjectAttributes oa{};
+    oa.length = sizeof(ObjectAttributes);
+    oa.attributes = 0x00000040u; // OBJ_CASE_INSENSITIVE
+    if (lpName && lpName[0] != L'\0') {
+        RtlInitUnicodeString(&uName, lpName);
+        oa.objectName = &uName;
+    }
+    uint64_t maxSize = (static_cast<uint64_t>(dwMaximumSizeHigh) << 32) | dwMaximumSizeLow;
+    void* secFile = (hFile == reinterpret_cast<void*>(-1)) ? nullptr : hFile;
+    void* hSection = nullptr;
+    uint64_t st = NtCreateSection(
+        &hSection,
+        micant::abi::MICA_FILE_MAP_ALL_ACCESS,
+        &oa,
+        (maxSize > 0) ? &maxSize : nullptr,
+        flProtect,
+        micant::abi::MICA_SEC_COMMIT,
+        secFile
+    );
+    return NtSucceeded(st) ? hSection : nullptr;
+}
+
+__declspec(dllexport) void* OpenFileMappingW(
+    uint32_t dwDesiredAccess,
+    int32_t /*bInheritHandle*/,
+    const wchar_t* lpName
+) noexcept {
+    if (!lpName || lpName[0] == L'\0') return nullptr;
+    UnicodeString uName{0, 0, nullptr};
+    RtlInitUnicodeString(&uName, lpName);
+    ObjectAttributes oa{};
+    oa.length = sizeof(ObjectAttributes);
+    oa.objectName = &uName;
+    oa.attributes = 0x00000040u;
+    void* hSection = nullptr;
+    uint64_t st = NtOpenSection(&hSection, dwDesiredAccess, &oa);
+    return NtSucceeded(st) ? hSection : nullptr;
+}
+
+__declspec(dllexport) void* MapViewOfFile(
+    void* hFileMappingObject,
+    uint32_t dwDesiredAccess,
+    uint32_t dwFileOffsetHigh,
+    uint32_t dwFileOffsetLow,
+    size_t dwNumberOfBytesToMap
+) noexcept {
+    if (!hFileMappingObject) return nullptr;
+    uint32_t win32Protect = 0x02u; // PAGE_READONLY
+    bool wantWrite = (dwDesiredAccess & micant::abi::MICA_FILE_MAP_WRITE) != 0;
+    bool wantExec  = (dwDesiredAccess & 0x20u) != 0; // FILE_MAP_EXECUTE
+    if (wantWrite && wantExec) win32Protect = 0x40u;      // PAGE_EXECUTE_READWRITE
+    else if (wantWrite)        win32Protect = 0x04u;      // PAGE_READWRITE
+    else if (wantExec)         win32Protect = 0x20u;      // PAGE_EXECUTE_READ
+
+    uint64_t offset = (static_cast<uint64_t>(dwFileOffsetHigh) << 32) | dwFileOffsetLow;
+    void* baseAddr = nullptr;
+    size_t viewSz = dwNumberOfBytesToMap;
+    uint64_t st = NtMapViewOfSection(
+        hFileMappingObject, GetCurrentProcess(), &baseAddr, 0, 0,
+        &offset, &viewSz, 2 /* ViewUnmap */, 0, win32Protect
+    );
+    return NtSucceeded(st) ? baseAddr : nullptr;
+}
+
+__declspec(dllexport) int32_t UnmapViewOfFile(const void* lpBaseAddress) noexcept {
+    if (!lpBaseAddress) return 0;
+    uint64_t st = NtUnmapViewOfSection(GetCurrentProcess(), const_cast<void*>(lpBaseAddress));
     return NtSucceeded(st) ? 1 : 0;
 }
 
