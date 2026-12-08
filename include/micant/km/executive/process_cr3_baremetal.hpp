@@ -36,6 +36,7 @@
 #include "micant/km/hal/smap_uaccess.hpp"
 #include "micant/km/executive/mm_baremetal.hpp"
 #include "micant/km/executive/dispatcher_baremetal.hpp"
+#include "micant/shared/abi/sched.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 
@@ -122,6 +123,9 @@ struct Cr3ProcessSlot {
     bool         waitAll{false};
     uint64_t     waitDeadlineMs{~0ULL};
     uint32_t     waitObjIndices[micant::abi::MICA_MAX_WAIT_OBJECTS]{};
+    int8_t       basePriority{micant::abi::MICA_NT_PRIORITY_NORMAL};
+    int8_t       dynamicPriority{micant::abi::MICA_NT_PRIORITY_NORMAL};
+    uint64_t     affinityMask{0xFULL};
     char         imageName[64]{};
 
     uint64_t     cr3Phys{0};
@@ -176,6 +180,8 @@ private:
     uint64_t       m_totalProcessesExited{0};
     uint64_t       m_totalPagesReclaimed{0};
     uint64_t       m_totalSlotsRecycled{0};
+    uint64_t       m_totalPrioritySwitches{0};
+    uint64_t       m_totalPriorityBoosts{0};
 
     struct ExitHistoryEntry { uint32_t pid{0}; uint32_t exitCode{0}; };
     static constexpr size_t MAX_EXIT_HISTORY = 32;
@@ -278,13 +284,20 @@ private:
     }
 
     int findNextReadySlot(size_t afterIdx) const noexcept {
+        // Authentic NT Priority-Ordered Ready Selection (Levels 1..31) with Round-Robin Tie-Breaking
+        int bestIdx = -1;
+        int8_t bestPrio = -1;
         for (size_t step = 1; step <= MAX_PROCS; ++step) {
             size_t idx = (afterIdx + step) % MAX_PROCS;
             if (m_procs[idx].inUse && m_procs[idx].state == Cr3ProcState::Ready) {
-                return static_cast<int>(idx);
+                int8_t p = m_procs[idx].dynamicPriority;
+                if (p > bestPrio) {
+                    bestPrio = p;
+                    bestIdx = static_cast<int>(idx);
+                }
             }
         }
-        return -1;
+        return bestIdx;
     }
 
     int findSlotByPid(uint32_t pid) const noexcept {
@@ -345,6 +358,32 @@ public:
     [[nodiscard]] uint64_t getTotalProcessesExited() const noexcept { return m_totalProcessesExited; }
     [[nodiscard]] uint64_t getTotalPagesReclaimed() const noexcept { return m_totalPagesReclaimed; }
     [[nodiscard]] uint64_t getTotalSlotsRecycled() const noexcept { return m_totalSlotsRecycled; }
+    [[nodiscard]] uint64_t getTotalPrioritySwitches() const noexcept { return m_totalPrioritySwitches; }
+    [[nodiscard]] uint64_t getTotalPriorityBoosts() const noexcept { return m_totalPriorityBoosts; }
+
+    bool setCurrentThreadPriority(int32_t win32Prio) noexcept {
+        auto* cur = getCurrentProcess();
+        if (!cur) return false;
+        int8_t nt = micant::abi::win32PriorityToNt(win32Prio);
+        cur->basePriority = nt;
+        cur->dynamicPriority = nt;
+        return true;
+    }
+
+    int32_t getCurrentThreadPriority() const noexcept {
+        if (!m_active || m_currentIdx >= MAX_PROCS || !m_procs[m_currentIdx].inUse) {
+            return micant::abi::MICA_THREAD_PRIORITY_NORMAL;
+        }
+        return micant::abi::ntPriorityToWin32(m_procs[m_currentIdx].basePriority);
+    }
+
+    uint64_t setCurrentThreadAffinity(uint64_t newMask) noexcept {
+        auto* cur = getCurrentProcess();
+        if (!cur || newMask == 0) return 0;
+        uint64_t prev = cur->affinityMask;
+        cur->affinityMask = newMask;
+        return prev;
+    }
 
     /**
      * @brief Create a fully isolated Ring-3 Win32 PE32+ process with its OWN hardware CR3,
@@ -643,13 +682,20 @@ public:
 
             if (slot.waitKind == Cr3WaitKind::DispatcherObjects && slot.waitObjCount > 0) {
                 uint32_t status = micant::abi::MICA_STATUS_TIMEOUT;
-                if (disp.trySatisfyWait(slot.pid, slot.waitObjIndices, slot.waitObjCount, slot.waitAll, status)) {
+                if (disp.trySatisfyWait(slot.pid, slot.waitObjIndices, slot.waitObjCount, slot.waitAll, status, slot.tid)) {
                     disp.unpinWaitObjects(slot.waitObjIndices, slot.waitObjCount);
                     slot.trapFrame.rax  = status;
                     slot.waitKind       = Cr3WaitKind::None;
                     slot.waitObjCount   = 0;
                     slot.waitAll        = false;
                     slot.waitDeadlineMs = ~0ULL;
+                    // Authentic NT Wait-Completion Priority Boost (+1, capped at basePriority + 2 & <= 15)
+                    int8_t maxBoost = static_cast<int8_t>(slot.basePriority + 2);
+                    if (maxBoost > 15) maxBoost = 15;
+                    if (slot.dynamicPriority < maxBoost) {
+                        slot.dynamicPriority = static_cast<int8_t>(slot.dynamicPriority + 1);
+                        m_totalPriorityBoosts++;
+                    }
                     slot.state          = Cr3ProcState::Ready;
                     disp.noteWaitWakeup();
                     m_totalWaitWakeups++;
@@ -709,9 +755,21 @@ public:
 
         if (!quantumExpired) return false;
 
+        // Authentic NT Quantum-Expiry Priority Decay: decay boosted dynamicPriority back toward basePriority
+        if (cur.dynamicPriority > cur.basePriority) {
+            cur.dynamicPriority = static_cast<int8_t>(cur.dynamicPriority - 1);
+        }
+
         int nextIdx = findNextReadySlot(m_currentIdx);
         if (nextIdx < 0 || static_cast<size_t>(nextIdx) == m_currentIdx) {
             return false;
+        }
+        // Only preempt if next ready process has priority >= current process
+        if (m_procs[nextIdx].dynamicPriority < cur.dynamicPriority) {
+            return false;
+        }
+        if (m_procs[nextIdx].dynamicPriority > cur.dynamicPriority) {
+            m_totalPrioritySwitches++;
         }
 
         auto& nxt = m_procs[nextIdx];
@@ -828,7 +886,8 @@ public:
         uint32_t& outCallerPid,
         uint32_t& outSwitchedPid,
         uint64_t& outNextCr3,
-        uint8_t* fxBuf = nullptr
+        uint8_t* fxBuf = nullptr,
+        bool (*hasActivePeersFn)(uint32_t) = nullptr
     ) noexcept {
         outCallerPid = outSwitchedPid = 0;
         outNextCr3 = 0;
@@ -849,7 +908,7 @@ public:
         wakeWaitersForDispatcherObjects(nowMs);
 
         uint32_t waitStatus = micant::abi::MICA_STATUS_TIMEOUT;
-        if (disp.trySatisfyWait(cur.pid, objIndices, count, waitAll, waitStatus)) {
+        if (disp.trySatisfyWait(cur.pid, objIndices, count, waitAll, waitStatus, cur.tid)) {
             disp.unpinWaitObjects(objIndices, count);
             frame->rax = waitStatus;
             return false;
@@ -904,16 +963,17 @@ public:
             return true;
         }
 
-        // Single-runnable-process wait with finite timeout or armed HPET Waitable Timer:
-        // Wait directly against live hardware HPET ms clock without risking deadlock.
-        if (nowMsFn && (deadlineMs != ~0ULL || disp.hasAnyArmedTimer())) {
+        // Single-runnable-process wait with finite timeout, armed HPET Waitable Timer,
+        // OR live sibling AP worker threads executing in parallel on physical cores 1..N-1!
+        bool hasPeers = hasActivePeersFn ? hasActivePeersFn(cur.pid) : false;
+        if (nowMsFn && (deadlineMs != ~0ULL || disp.hasAnyArmedTimer() || hasPeers)) {
             disp.noteWaitBlock();
             cur.waitCount++;
             m_totalBlockingWaits++;
             while (true) {
                 uint64_t t = nowMsFn();
                 wakeWaitersForDispatcherObjects(t);
-                if (disp.trySatisfyWait(cur.pid, objIndices, count, waitAll, waitStatus)) {
+                if (disp.trySatisfyWait(cur.pid, objIndices, count, waitAll, waitStatus, cur.tid)) {
                     disp.unpinWaitObjects(objIndices, count);
                     disp.noteWaitWakeup();
                     m_totalWaitWakeups++;
@@ -961,7 +1021,8 @@ public:
                     writeGsBase(nxt.tebVa);
                     return true;
                 }
-                if (deadlineMs == ~0ULL && !disp.hasAnyArmedTimer()) {
+                bool peersNow = hasActivePeersFn ? hasActivePeersFn(cur.pid) : false;
+                if (deadlineMs == ~0ULL && !disp.hasAnyArmedTimer() && !peersNow) {
                     break;
                 }
 #if defined(__x86_64__)

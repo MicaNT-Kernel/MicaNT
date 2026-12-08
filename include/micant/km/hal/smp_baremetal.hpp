@@ -30,6 +30,7 @@
 #include "micant/km/hal/idt.hpp"
 #include "micant/km/hal/smap_uaccess.hpp"
 #include "micant/km/executive/mm_baremetal.hpp"
+#include "micant/shared/abi/sched.hpp"
 
 namespace micant::km::smp_baremetal {
 
@@ -126,7 +127,8 @@ enum class SmpThreadState : uint32_t {
     Free       = 0,
     Dispatched = 1,
     Running    = 2,
-    Terminated = 3
+    Terminated = 3,
+    Suspended  = 4
 };
 
 struct alignas(64) SmpThreadSlot {
@@ -144,6 +146,11 @@ struct alignas(64) SmpThreadSlot {
     uint64_t          exitThunkAddress{0};
     uint64_t          userStackTop{0};
     uint64_t          tebVa{0};
+    int8_t            basePriority{micant::abi::MICA_NT_PRIORITY_NORMAL};
+    int8_t            dynamicPriority{micant::abi::MICA_NT_PRIORITY_NORMAL};
+    uint16_t          padPrio{0};
+    volatile uint32_t suspendCount{0};
+    uint64_t          affinityMask{0xFULL};
 };
 
 // ============================================================================
@@ -242,6 +249,8 @@ private:
     // Global Ring-3 multi-core telemetry
     volatile uint32_t m_totalApR3ThreadsDispatched{0};
     volatile uint32_t m_totalApR3ThreadsCompleted{0};
+    volatile uint64_t m_totalThreadsSuspended{0};
+    volatile uint64_t m_totalThreadsResumed{0};
 
     static inline uint64_t readTsc() noexcept {
 #if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
@@ -883,7 +892,8 @@ public:
         uint32_t preferredCoreIdx,
         uint64_t& outThreadHandle,
         uint32_t& outThreadId,
-        uint32_t& outTargetApicId
+        uint32_t& outTargetApicId,
+        bool createSuspended = false
     ) noexcept {
         outThreadHandle = 0;
         outThreadId = 0;
@@ -892,34 +902,36 @@ public:
 
         m_threadAllocLock.lock();
 
-        // 1. Choose an idle online AP core (preferring preferredCoreIdx if 1..m_madtCoreCount-1)
+        // 1. Choose an idle online AP core (deferred until ResumeThread if CREATE_SUSPENDED!)
         uint32_t chosenCore = 0;
-        if (preferredCoreIdx >= 1 && preferredCoreIdx < m_madtCoreCount) {
-            auto& cand = m_kpcrs[preferredCoreIdx];
-            if (__atomic_load_n(&cand.onlineFlag, __ATOMIC_ACQUIRE) != 0 &&
-                __atomic_load_n(&cand.r3Armed, __ATOMIC_ACQUIRE) != 0 &&
-                __atomic_load_n(&cand.activeThreadSlot, __ATOMIC_ACQUIRE) == INVALID_THREAD_SLOT &&
-                __atomic_load_n(&cand.pendingThreadSlot, __ATOMIC_ACQUIRE) == INVALID_THREAD_SLOT) {
-                chosenCore = preferredCoreIdx;
-            }
-        }
-        if (chosenCore == 0) {
-            for (uint32_t tries = 0; tries < m_madtCoreCount - 1; ++tries) {
-                uint32_t idx = 1 + ((m_rrNextApIdx - 1 + tries) % (m_madtCoreCount - 1));
-                auto& cand = m_kpcrs[idx];
+        if (!createSuspended) {
+            if (preferredCoreIdx >= 1 && preferredCoreIdx < m_madtCoreCount) {
+                auto& cand = m_kpcrs[preferredCoreIdx];
                 if (__atomic_load_n(&cand.onlineFlag, __ATOMIC_ACQUIRE) != 0 &&
                     __atomic_load_n(&cand.r3Armed, __ATOMIC_ACQUIRE) != 0 &&
                     __atomic_load_n(&cand.activeThreadSlot, __ATOMIC_ACQUIRE) == INVALID_THREAD_SLOT &&
                     __atomic_load_n(&cand.pendingThreadSlot, __ATOMIC_ACQUIRE) == INVALID_THREAD_SLOT) {
-                    chosenCore = idx;
-                    m_rrNextApIdx = 1 + (idx % (m_madtCoreCount - 1));
-                    break;
+                    chosenCore = preferredCoreIdx;
                 }
             }
-        }
-        if (chosenCore == 0) {
-            m_threadAllocLock.unlock();
-            return false;
+            if (chosenCore == 0) {
+                for (uint32_t tries = 0; tries < m_madtCoreCount - 1; ++tries) {
+                    uint32_t idx = 1 + ((m_rrNextApIdx - 1 + tries) % (m_madtCoreCount - 1));
+                    auto& cand = m_kpcrs[idx];
+                    if (__atomic_load_n(&cand.onlineFlag, __ATOMIC_ACQUIRE) != 0 &&
+                        __atomic_load_n(&cand.r3Armed, __ATOMIC_ACQUIRE) != 0 &&
+                        __atomic_load_n(&cand.activeThreadSlot, __ATOMIC_ACQUIRE) == INVALID_THREAD_SLOT &&
+                        __atomic_load_n(&cand.pendingThreadSlot, __ATOMIC_ACQUIRE) == INVALID_THREAD_SLOT) {
+                        chosenCore = idx;
+                        m_rrNextApIdx = 1 + (idx % (m_madtCoreCount - 1));
+                        break;
+                    }
+                }
+            }
+            if (chosenCore == 0) {
+                m_threadAllocLock.unlock();
+                return false;
+            }
         }
 
         // 2. Allocate an SmpThreadSlot (slot indices 1..MAX_SMP_THREADS-1 so stack/TEB offsets stay clean)
@@ -956,7 +968,8 @@ public:
         auto& pfn = micant::km::mm_baremetal::BareMetalPfnAllocator::get();
         uint64_t flags = micant::km::mm_baremetal::PTE_PRESENT |
                          micant::km::mm_baremetal::PTE_WRITABLE |
-                         micant::km::mm_baremetal::PTE_USER;
+                         micant::km::mm_baremetal::PTE_USER |
+                         micant::km::mm_baremetal::PTE_NO_EXECUTE;
         for (uint64_t p = 0; p < 16; ++p) {
             uint64_t phys = pfn.allocatePage();
             if (!phys) {
@@ -995,21 +1008,189 @@ public:
         th.exitThunkAddress = exitThunkAddress;
         th.userStackTop = stackTopVa;
         th.tebVa = tebVa;
-        __atomic_store_n(&th.state, static_cast<uint32_t>(SmpThreadState::Dispatched), __ATOMIC_RELEASE);
-
-        auto& targetAp = m_kpcrs[chosenCore];
-        __atomic_store_n(&targetAp.pendingThreadSlot, static_cast<uint64_t>(slotIdx), __ATOMIC_RELEASE);
-        __atomic_fetch_add(&m_totalApR3ThreadsDispatched, 1u, __ATOMIC_ACQ_REL);
+        th.basePriority = micant::abi::MICA_NT_PRIORITY_NORMAL;
+        th.dynamicPriority = micant::abi::MICA_NT_PRIORITY_NORMAL;
+        th.affinityMask = (preferredCoreIdx >= 1 && preferredCoreIdx < m_madtCoreCount)
+            ? (1ULL << preferredCoreIdx)
+            : ((1ULL << m_madtCoreCount) - 1ULL);
+        th.suspendCount = createSuspended ? 1u : 0u;
 
         outThreadHandle = SMP_THREAD_HANDLE_TAG | static_cast<uint64_t>(slotIdx);
         outThreadId = tid;
-        outTargetApicId = targetAp.hardwareApicId;
 
-        // Fire real hardware Vector 0x3E IPI to wake targetAp out of HLT into Ring 3!
-        sendIpiRaw(targetAp.hardwareApicId, 0x00004000u | VECTOR_SMP_IPI);
+        if (createSuspended) {
+            __atomic_store_n(&th.state, static_cast<uint32_t>(SmpThreadState::Suspended), __ATOMIC_RELEASE);
+            __atomic_fetch_add(&m_totalThreadsSuspended, 1ULL, __ATOMIC_RELAXED);
+            outTargetApicId = 0xFFFFFFFFu;
+        } else {
+            __atomic_store_n(&th.state, static_cast<uint32_t>(SmpThreadState::Dispatched), __ATOMIC_RELEASE);
+            auto& targetAp = m_kpcrs[chosenCore];
+            __atomic_store_n(&targetAp.pendingThreadSlot, static_cast<uint64_t>(slotIdx), __ATOMIC_RELEASE);
+            __atomic_fetch_add(&m_totalApR3ThreadsDispatched, 1u, __ATOMIC_ACQ_REL);
+            outTargetApicId = targetAp.hardwareApicId;
+            // Fire real hardware Vector 0x3E IPI to wake targetAp out of HLT into Ring 3!
+            sendIpiRaw(targetAp.hardwareApicId, 0x00004000u | VECTOR_SMP_IPI);
+        }
 
         m_threadAllocLock.unlock();
         return true;
+    }
+
+    bool suspendThreadHandle(uint64_t hThread, uint32_t& outPrevCount) noexcept {
+        outPrevCount = 0;
+        if ((hThread & 0xFF000000ULL) != SMP_THREAD_HANDLE_TAG) return false;
+        size_t slotIdx = static_cast<size_t>(hThread & ~SMP_THREAD_HANDLE_TAG);
+        if (slotIdx == 0 || slotIdx >= MAX_SMP_THREADS) return false;
+        m_threadAllocLock.lock();
+        auto& th = m_threads[slotIdx];
+        uint32_t st = __atomic_load_n(&th.state, __ATOMIC_ACQUIRE);
+        if (st == static_cast<uint32_t>(SmpThreadState::Free) ||
+            st == static_cast<uint32_t>(SmpThreadState::Terminated)) {
+            m_threadAllocLock.unlock();
+            return false;
+        }
+        outPrevCount = __atomic_fetch_add(&th.suspendCount, 1u, __ATOMIC_ACQ_REL);
+        __atomic_fetch_add(&m_totalThreadsSuspended, 1ULL, __ATOMIC_RELAXED);
+        m_threadAllocLock.unlock();
+        return true;
+    }
+
+    bool resumeThreadHandle(uint64_t hThread, uint32_t& outPrevCount, uint32_t& outDispatchedApic) noexcept {
+        outPrevCount = 0;
+        outDispatchedApic = 0xFFFFFFFFu;
+        if ((hThread & 0xFF000000ULL) != SMP_THREAD_HANDLE_TAG) return false;
+        size_t slotIdx = static_cast<size_t>(hThread & ~SMP_THREAD_HANDLE_TAG);
+        if (slotIdx == 0 || slotIdx >= MAX_SMP_THREADS) return false;
+        m_threadAllocLock.lock();
+        auto& th = m_threads[slotIdx];
+        uint32_t st = __atomic_load_n(&th.state, __ATOMIC_ACQUIRE);
+        if (st == static_cast<uint32_t>(SmpThreadState::Free) ||
+            st == static_cast<uint32_t>(SmpThreadState::Terminated)) {
+            m_threadAllocLock.unlock();
+            return false;
+        }
+        uint32_t prev = __atomic_load_n(&th.suspendCount, __ATOMIC_ACQUIRE);
+        outPrevCount = prev;
+        if (prev == 0) {
+            m_threadAllocLock.unlock();
+            return true;
+        }
+        uint32_t nextCnt = prev - 1u;
+        __atomic_store_n(&th.suspendCount, nextCnt, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&m_totalThreadsResumed, 1ULL, __ATOMIC_RELAXED);
+
+        if (nextCnt == 0 && st == static_cast<uint32_t>(SmpThreadState::Suspended)) {
+            // Select an idle online AP core matching th.affinityMask!
+            uint32_t chosenCore = 0;
+            for (uint32_t idx = 1; idx < m_madtCoreCount; ++idx) {
+                if ((th.affinityMask & (1ULL << idx)) == 0) continue;
+                auto& cand = m_kpcrs[idx];
+                if (__atomic_load_n(&cand.onlineFlag, __ATOMIC_ACQUIRE) != 0 &&
+                    __atomic_load_n(&cand.r3Armed, __ATOMIC_ACQUIRE) != 0 &&
+                    __atomic_load_n(&cand.activeThreadSlot, __ATOMIC_ACQUIRE) == INVALID_THREAD_SLOT &&
+                    __atomic_load_n(&cand.pendingThreadSlot, __ATOMIC_ACQUIRE) == INVALID_THREAD_SLOT) {
+                    chosenCore = idx;
+                    break;
+                }
+            }
+            if (chosenCore == 0) {
+                for (uint32_t idx = 1; idx < m_madtCoreCount; ++idx) {
+                    auto& cand = m_kpcrs[idx];
+                    if (__atomic_load_n(&cand.onlineFlag, __ATOMIC_ACQUIRE) != 0 &&
+                        __atomic_load_n(&cand.r3Armed, __ATOMIC_ACQUIRE) != 0 &&
+                        __atomic_load_n(&cand.activeThreadSlot, __ATOMIC_ACQUIRE) == INVALID_THREAD_SLOT &&
+                        __atomic_load_n(&cand.pendingThreadSlot, __ATOMIC_ACQUIRE) == INVALID_THREAD_SLOT) {
+                        chosenCore = idx;
+                        break;
+                    }
+                }
+            }
+            if (chosenCore == 0) {
+                __atomic_store_n(&th.suspendCount, prev, __ATOMIC_RELEASE);
+                m_threadAllocLock.unlock();
+                return false;
+            }
+            th.targetCoreIdx = chosenCore;
+            __atomic_store_n(&th.state, static_cast<uint32_t>(SmpThreadState::Dispatched), __ATOMIC_RELEASE);
+            auto& targetAp = m_kpcrs[chosenCore];
+            __atomic_store_n(&targetAp.pendingThreadSlot, static_cast<uint64_t>(slotIdx), __ATOMIC_RELEASE);
+            __atomic_fetch_add(&m_totalApR3ThreadsDispatched, 1u, __ATOMIC_ACQ_REL);
+            outDispatchedApic = targetAp.hardwareApicId;
+            sendIpiRaw(targetAp.hardwareApicId, 0x00004000u | VECTOR_SMP_IPI);
+        }
+
+        m_threadAllocLock.unlock();
+        return true;
+    }
+
+    bool setThreadPriorityHandle(uint64_t hThread, int32_t win32Prio) noexcept {
+        if ((hThread & 0xFF000000ULL) != SMP_THREAD_HANDLE_TAG) return false;
+        size_t slotIdx = static_cast<size_t>(hThread & ~SMP_THREAD_HANDLE_TAG);
+        if (slotIdx == 0 || slotIdx >= MAX_SMP_THREADS) return false;
+        auto& th = m_threads[slotIdx];
+        if (__atomic_load_n(&th.state, __ATOMIC_ACQUIRE) == static_cast<uint32_t>(SmpThreadState::Free)) return false;
+        int8_t nt = micant::abi::win32PriorityToNt(win32Prio);
+        th.basePriority = nt;
+        th.dynamicPriority = nt;
+        return true;
+    }
+
+    bool getThreadPriorityHandle(uint64_t hThread, int32_t& outWin32Prio) noexcept {
+        if ((hThread & 0xFF000000ULL) != SMP_THREAD_HANDLE_TAG) return false;
+        size_t slotIdx = static_cast<size_t>(hThread & ~SMP_THREAD_HANDLE_TAG);
+        if (slotIdx == 0 || slotIdx >= MAX_SMP_THREADS) return false;
+        auto& th = m_threads[slotIdx];
+        if (__atomic_load_n(&th.state, __ATOMIC_ACQUIRE) == static_cast<uint32_t>(SmpThreadState::Free)) return false;
+        outWin32Prio = micant::abi::ntPriorityToWin32(th.basePriority);
+        return true;
+    }
+
+    bool setThreadAffinityHandle(uint64_t hThread, uint64_t newMask, uint64_t& outPrevMask) noexcept {
+        outPrevMask = 0;
+        if (newMask == 0 || (hThread & 0xFF000000ULL) != SMP_THREAD_HANDLE_TAG) return false;
+        size_t slotIdx = static_cast<size_t>(hThread & ~SMP_THREAD_HANDLE_TAG);
+        if (slotIdx == 0 || slotIdx >= MAX_SMP_THREADS) return false;
+        auto& th = m_threads[slotIdx];
+        if (__atomic_load_n(&th.state, __ATOMIC_ACQUIRE) == static_cast<uint32_t>(SmpThreadState::Free)) return false;
+        outPrevMask = th.affinityMask;
+        th.affinityMask = newMask;
+        return true;
+    }
+
+    bool queryThreadBasicInfo(uint64_t hThread, micant::abi::MicaThreadBasicInfo& out) noexcept {
+        out = micant::abi::MicaThreadBasicInfo{};
+        if ((hThread & 0xFF000000ULL) != SMP_THREAD_HANDLE_TAG) return false;
+        size_t slotIdx = static_cast<size_t>(hThread & ~SMP_THREAD_HANDLE_TAG);
+        if (slotIdx == 0 || slotIdx >= MAX_SMP_THREADS) return false;
+        auto& th = m_threads[slotIdx];
+        uint32_t st = __atomic_load_n(&th.state, __ATOMIC_ACQUIRE);
+        if (st == static_cast<uint32_t>(SmpThreadState::Free)) return false;
+        out.threadId         = th.threadId;
+        out.ownerPid         = th.ownerPid;
+        out.basePriority     = th.basePriority;
+        out.dynamicPriority  = th.dynamicPriority;
+        out.affinityMask     = th.affinityMask;
+        out.suspendCount     = __atomic_load_n(&th.suspendCount, __ATOMIC_ACQUIRE);
+        out.executedOnApicId = __atomic_load_n(&th.executedOnApicId, __ATOMIC_ACQUIRE);
+        out.exitCode         = __atomic_load_n(&th.exitCode, __ATOMIC_ACQUIRE);
+        out.state            = st;
+        return true;
+    }
+
+    [[nodiscard]] uint64_t getTotalThreadsSuspended() const noexcept { return __atomic_load_n(&m_totalThreadsSuspended, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint64_t getTotalThreadsResumed() const noexcept { return __atomic_load_n(&m_totalThreadsResumed, __ATOMIC_ACQUIRE); }
+
+    [[nodiscard]] bool hasActiveThreadsForProcess(uint32_t ownerPid) const noexcept {
+        for (size_t i = 1; i < MAX_SMP_THREADS; ++i) {
+            if (m_threads[i].ownerPid == ownerPid) {
+                uint32_t st = __atomic_load_n(&m_threads[i].state, __ATOMIC_ACQUIRE);
+                if (st == static_cast<uint32_t>(SmpThreadState::Dispatched) ||
+                    st == static_cast<uint32_t>(SmpThreadState::Running)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     bool waitForThreadHandle(uint64_t hThread) noexcept {
@@ -1080,9 +1261,12 @@ public:
         size_t slotIdx = static_cast<size_t>(hThread & ~SMP_THREAD_HANDLE_TAG);
         if (slotIdx == 0 || slotIdx >= MAX_SMP_THREADS) return false;
         auto& th = m_threads[slotIdx];
-        if (__atomic_load_n(&th.state, __ATOMIC_ACQUIRE) == static_cast<uint32_t>(SmpThreadState::Terminated)) {
+        uint32_t st = __atomic_load_n(&th.state, __ATOMIC_ACQUIRE);
+        if (st == static_cast<uint32_t>(SmpThreadState::Terminated) ||
+            st == static_cast<uint32_t>(SmpThreadState::Suspended)) {
             reclaimThreadPages(slotIdx);
             th.ownerPid = 0;
+            th.suspendCount = 0;
             __atomic_store_n(&th.state, static_cast<uint32_t>(SmpThreadState::Free), __ATOMIC_RELEASE);
         }
         return true;

@@ -14,6 +14,7 @@
 #include "micant/shared/abi/mm.hpp"
 #include "micant/shared/abi/hal.hpp"
 #include "micant/shared/abi/sync.hpp"
+#include "micant/shared/abi/sched.hpp"
 
 extern "C" {
 
@@ -184,6 +185,12 @@ __declspec(dllimport) uint64_t NtSetInformationObject(void* handle, uint32_t mas
 __declspec(dllimport) uint64_t NtWaitForMultipleObjects(
     uint32_t count, void* const* handles, uint32_t waitType, bool alertable, uint64_t* timeoutMs
 ) noexcept;
+__declspec(dllimport) uint64_t NtSuspendThread(void* threadHandle, uint32_t* previousSuspendCount) noexcept;
+__declspec(dllimport) uint64_t NtResumeThread(void* threadHandle, uint32_t* previousSuspendCount) noexcept;
+__declspec(dllimport) uint64_t NtSetInformationThread(
+    void* threadHandle, uint32_t threadInfoClass, void* threadInfoBuf, uint32_t threadInfoLen
+) noexcept;
+__declspec(dllimport) uint64_t NtQuerySchedulerIrqlInfo(void* infoBuf, uint32_t runSelfTest) noexcept;
 
 struct Win32SecurityAttributes {
     uint32_t nLength;
@@ -333,26 +340,78 @@ __declspec(dllexport) void* CreateThread(
     size_t /*dwStackSize*/,
     uint32_t (*lpStartAddress)(void*),
     void* lpParameter,
-    uint32_t /*dwCreationFlags*/,
+    uint32_t dwCreationFlags,
     uint32_t* lpThreadId
 ) noexcept {
     if (!lpStartAddress) return nullptr;
     void* hThread = nullptr;
     uint32_t tid = 0;
+    uint32_t prefAndFlags = (dwCreationFlags & micant::abi::MICA_CREATE_SUSPENDED) ? 0x80000000u : 0u;
     uint64_t st = NtCreateThreadEx(
         &hThread,
         reinterpret_cast<uint64_t>(lpStartAddress),
         reinterpret_cast<uint64_t>(lpParameter),
         reinterpret_cast<uint64_t>(&BaseThreadStartThunk),
-        0,
+        prefAndFlags,
         &tid
     );
     if (!NtSucceeded(st) || hThread == nullptr) {
         if (lpThreadId) *lpThreadId = 0;
+        K32SetLastErrorRaw(K32NtStatusToWin32(st));
         return nullptr;
     }
     if (lpThreadId) *lpThreadId = tid;
     return hThread;
+}
+
+__declspec(dllexport) uint32_t SuspendThread(void* hThread) noexcept {
+    uint32_t prev = 0;
+    uint64_t st = NtSuspendThread(hThread, &prev);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0xFFFFFFFFu; }
+    return prev;
+}
+
+__declspec(dllexport) uint32_t ResumeThread(void* hThread) noexcept {
+    uint32_t prev = 0;
+    uint64_t st = NtResumeThread(hThread, &prev);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0xFFFFFFFFu; }
+    return prev;
+}
+
+__declspec(dllexport) int32_t SetThreadPriority(void* hThread, int32_t nPriority) noexcept {
+    uint64_t st = NtSetInformationThread(hThread, micant::abi::MICA_THREAD_INFO_PRIORITY, &nPriority, sizeof(nPriority));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetThreadPriority(void* hThread) noexcept {
+    int32_t prio = micant::abi::MICA_THREAD_PRIORITY_ERROR_RETURN;
+    uint64_t st = NtQueryInformationThread(hThread, micant::abi::MICA_THREAD_INFO_PRIORITY, &prio, sizeof(prio), nullptr);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return micant::abi::MICA_THREAD_PRIORITY_ERROR_RETURN; }
+    return prio;
+}
+
+__declspec(dllexport) uint64_t SetThreadAffinityMask(void* hThread, uint64_t dwThreadAffinityMask) noexcept {
+    uint64_t mask = dwThreadAffinityMask;
+    uint64_t st = NtSetInformationThread(hThread, micant::abi::MICA_THREAD_INFO_AFFINITY, &mask, sizeof(mask));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    return mask; // Kernel writes previous affinity mask back into mask!
+}
+
+__declspec(dllexport) int32_t QueryThreadBasicInfoMica(void* hThread, void* outBasicInfo) noexcept {
+    if (!outBasicInfo) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryInformationThread(
+        hThread, micant::abi::MICA_THREAD_INFO_BASIC, outBasicInfo, sizeof(micant::abi::MicaThreadBasicInfo), nullptr
+    );
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    return 1;
+}
+
+__declspec(dllexport) int32_t QuerySchedulerIrqlInfoMica(void* outInfo, uint32_t runSelfTest) noexcept {
+    if (!outInfo) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQuerySchedulerIrqlInfo(outInfo, runSelfTest);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    return 1;
 }
 
 __declspec(dllexport) int32_t GetExitCodeThread(void* hThread, uint32_t* lpExitCode) noexcept {
@@ -1322,6 +1381,174 @@ __declspec(dllexport) int32_t QueryObTelemetryMica(void* outTelemetry) noexcept 
     );
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     return 1;
+}
+
+// ============================================================================
+// 8. Milestone 36: Authentic Zero-Syscall Per-Thread TLS (PEB/TEB GS:) &
+//    Win32 CRITICAL_SECTION (Lock-Free Fast-Path + Kernel Event Slow-Path)
+// ============================================================================
+
+static inline uint64_t K32ReadSelfTeb() noexcept {
+#if defined(__x86_64__)
+    uint64_t teb = 0;
+    __asm__ __volatile__("movq %%gs:0x30, %0" : "=r"(teb));
+    return teb;
+#else
+    return 0;
+#endif
+}
+
+__declspec(dllexport) uint32_t TlsAlloc() noexcept {
+    uint64_t teb = K32ReadSelfTeb();
+    if (!teb) { K32SetLastErrorRaw(8u); return micant::abi::MICA_TLS_OUT_OF_INDEXES; }
+    uint64_t peb = *reinterpret_cast<const uint64_t*>(teb + 0x60);
+    if (!peb) { K32SetLastErrorRaw(8u); return micant::abi::MICA_TLS_OUT_OF_INDEXES; }
+    auto* bitmap = reinterpret_cast<volatile uint64_t*>(peb + micant::abi::MICA_PEB_TLS_BITMAP_OFFSET);
+    while (true) {
+        uint64_t cur = __atomic_load_n(bitmap, __ATOMIC_ACQUIRE);
+        if (cur == ~0ULL) {
+            K32SetLastErrorRaw(8u);
+            return micant::abi::MICA_TLS_OUT_OF_INDEXES;
+        }
+        uint32_t idx = 0;
+        while (idx < micant::abi::MICA_TLS_MAX_SLOTS && ((cur >> idx) & 1ULL) != 0) ++idx;
+        if (idx >= micant::abi::MICA_TLS_MAX_SLOTS) return micant::abi::MICA_TLS_OUT_OF_INDEXES;
+        uint64_t next = cur | (1ULL << idx);
+        if (__atomic_compare_exchange_n(bitmap, &cur, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            auto* slots = reinterpret_cast<uint64_t*>(teb + micant::abi::MICA_TEB_TLS_SLOTS_OFFSET);
+            slots[idx] = 0;
+            K32SetLastErrorRaw(0u);
+            return idx;
+        }
+    }
+}
+
+__declspec(dllexport) int32_t TlsFree(uint32_t dwTlsIndex) noexcept {
+    if (dwTlsIndex >= micant::abi::MICA_TLS_MAX_SLOTS) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t teb = K32ReadSelfTeb();
+    if (!teb) return 0;
+    uint64_t peb = *reinterpret_cast<const uint64_t*>(teb + 0x60);
+    if (!peb) return 0;
+    auto* bitmap = reinterpret_cast<volatile uint64_t*>(peb + micant::abi::MICA_PEB_TLS_BITMAP_OFFSET);
+    __atomic_fetch_and(bitmap, ~(1ULL << dwTlsIndex), __ATOMIC_ACQ_REL);
+    auto* slots = reinterpret_cast<uint64_t*>(teb + micant::abi::MICA_TEB_TLS_SLOTS_OFFSET);
+    slots[dwTlsIndex] = 0;
+    return 1;
+}
+
+__declspec(dllexport) int32_t TlsSetValue(uint32_t dwTlsIndex, void* lpTlsValue) noexcept {
+    if (dwTlsIndex >= micant::abi::MICA_TLS_MAX_SLOTS) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t teb = K32ReadSelfTeb();
+    if (!teb) return 0;
+    auto* slots = reinterpret_cast<uint64_t*>(teb + micant::abi::MICA_TEB_TLS_SLOTS_OFFSET);
+    slots[dwTlsIndex] = reinterpret_cast<uint64_t>(lpTlsValue);
+    return 1;
+}
+
+__declspec(dllexport) void* TlsGetValue(uint32_t dwTlsIndex) noexcept {
+    if (dwTlsIndex >= micant::abi::MICA_TLS_MAX_SLOTS) { K32SetLastErrorRaw(87u); return nullptr; }
+    uint64_t teb = K32ReadSelfTeb();
+    if (!teb) return nullptr;
+    auto* slots = reinterpret_cast<const uint64_t*>(teb + micant::abi::MICA_TEB_TLS_SLOTS_OFFSET);
+    K32SetLastErrorRaw(0u); // Authentic Win32 contract: TlsGetValue clears LastError on success!
+    return reinterpret_cast<void*>(slots[dwTlsIndex]);
+}
+
+__declspec(dllexport) void InitializeCriticalSection(micant::abi::MicaCriticalSection* cs) noexcept {
+    if (!cs) return;
+    cs->lockCount      = 0;
+    cs->ownerTid       = 0;
+    cs->recursionCount = 0;
+    cs->spinCount      = 2000u;
+    cs->contendedWaits = 0;
+    cs->reserved       = 0; // Active waiterCount
+    cs->lockEvent      = CreateEventW(nullptr, 0, 0, nullptr); // Unnamed auto-reset wake event
+}
+
+__declspec(dllexport) void DeleteCriticalSection(micant::abi::MicaCriticalSection* cs) noexcept {
+    if (!cs) return;
+    if (cs->lockEvent) {
+        CloseHandle(cs->lockEvent);
+        cs->lockEvent = nullptr;
+    }
+    cs->lockCount = 0;
+    cs->ownerTid = 0;
+    cs->recursionCount = 0;
+    cs->reserved = 0;
+}
+
+__declspec(dllexport) int32_t TryEnterCriticalSection(micant::abi::MicaCriticalSection* cs) noexcept {
+    if (!cs) return 0;
+    uint32_t tid = GetCurrentThreadId();
+    if (__atomic_load_n(&cs->ownerTid, __ATOMIC_RELAXED) == tid) {
+        cs->recursionCount = cs->recursionCount + 1u;
+        return 1;
+    }
+    int32_t expected = 0;
+    if (__atomic_compare_exchange_n(&cs->lockCount, &expected, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&cs->ownerTid, tid, __ATOMIC_RELAXED);
+        cs->recursionCount = 1u;
+        return 1;
+    }
+    return 0;
+}
+
+__declspec(dllexport) void EnterCriticalSection(micant::abi::MicaCriticalSection* cs) noexcept {
+    if (!cs) return;
+    uint32_t tid = GetCurrentThreadId();
+    // 1. Zero-syscall re-entrant fast path
+    if (__atomic_load_n(&cs->ownerTid, __ATOMIC_RELAXED) == tid) {
+        cs->recursionCount = cs->recursionCount + 1u;
+        return;
+    }
+    // 2. Zero-syscall uncontended + short multi-core spin fast path
+    uint32_t maxSpin = cs->spinCount ? cs->spinCount : 1u;
+    for (uint32_t s = 0; s < maxSpin; ++s) {
+        int32_t expected = 0;
+        if (__atomic_compare_exchange_n(&cs->lockCount, &expected, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&cs->ownerTid, tid, __ATOMIC_RELAXED);
+            cs->recursionCount = 1u;
+            return;
+        }
+#if defined(__x86_64__)
+        __asm__ __volatile__("pause" ::: "memory");
+#endif
+    }
+    // 3. Contended slow path backed by M35 Kernel Auto-Reset Event!
+    __atomic_fetch_add(&cs->contendedWaits, 1u, __ATOMIC_RELAXED);
+    volatile uint32_t* pWaiters = &cs->reserved;
+    __atomic_fetch_add(pWaiters, 1u, __ATOMIC_ACQ_REL);
+    while (true) {
+        int32_t expected = 0;
+        if (__atomic_compare_exchange_n(&cs->lockCount, &expected, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            __atomic_fetch_sub(pWaiters, 1u, __ATOMIC_ACQ_REL);
+            __atomic_store_n(&cs->ownerTid, tid, __ATOMIC_RELAXED);
+            cs->recursionCount = 1u;
+            return;
+        }
+        if (cs->lockEvent) {
+            WaitForSingleObject(cs->lockEvent, 1u);
+        } else {
+            NtYieldExecution();
+        }
+    }
+}
+
+__declspec(dllexport) void LeaveCriticalSection(micant::abi::MicaCriticalSection* cs) noexcept {
+    if (!cs) return;
+    uint32_t tid = GetCurrentThreadId();
+    if (__atomic_load_n(&cs->ownerTid, __ATOMIC_RELAXED) != tid) return;
+    uint32_t rc = cs->recursionCount;
+    if (rc > 1u) {
+        cs->recursionCount = rc - 1u;
+        return;
+    }
+    cs->recursionCount = 0u;
+    __atomic_store_n(&cs->ownerTid, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&cs->lockCount, 0, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&cs->reserved, __ATOMIC_ACQUIRE) > 0u && cs->lockEvent) {
+        SetEvent(cs->lockEvent);
+    }
 }
 
 } // extern "C"

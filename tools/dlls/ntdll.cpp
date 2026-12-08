@@ -26,6 +26,7 @@
 #include "micant/shared/abi/mm.hpp"
 #include "micant/shared/abi/hal.hpp"
 #include "micant/shared/abi/sync.hpp"
+#include "micant/shared/abi/sched.hpp"
 
 extern "C" {
 
@@ -1563,6 +1564,38 @@ __declspec(dllexport) uint64_t NtWaitForMultipleObjects(
         req.handles[i] = reinterpret_cast<uint64_t>(handles[i]);
     }
     return NtSyscall3(0x5D, reinterpret_cast<uint64_t>(&req), 0, 0);
+}
+
+// ============================================================================
+// 9. Milestone 36: Thread Control, Priority/Affinity & Hardware IRQL/DPC Info
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtSuspendThread(void* threadHandle, uint32_t* previousSuspendCount) noexcept {
+    return NtSyscall3(0x61, reinterpret_cast<uint64_t>(threadHandle), reinterpret_cast<uint64_t>(previousSuspendCount), 0);
+}
+
+__declspec(dllexport) uint64_t NtResumeThread(void* threadHandle, uint32_t* previousSuspendCount) noexcept {
+    return NtSyscall3(0x62, reinterpret_cast<uint64_t>(threadHandle), reinterpret_cast<uint64_t>(previousSuspendCount), 0);
+}
+
+__declspec(dllexport) uint64_t NtSetInformationThread(
+    void* threadHandle,
+    uint32_t threadInfoClass,
+    void* threadInfoBuf,
+    uint32_t threadInfoLen
+) noexcept {
+    if (!threadInfoBuf || threadInfoLen < sizeof(uint32_t)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(
+        0x63,
+        reinterpret_cast<uint64_t>(threadHandle),
+        threadInfoClass,
+        reinterpret_cast<uint64_t>(threadInfoBuf)
+    );
+}
+
+__declspec(dllexport) uint64_t NtQuerySchedulerIrqlInfo(void* infoBuf, uint32_t runSelfTest) noexcept {
+    if (!infoBuf) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x64, reinterpret_cast<uint64_t>(infoBuf), runSelfTest, 0);
 }
 
 } // extern "C"

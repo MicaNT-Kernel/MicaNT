@@ -47,6 +47,7 @@ private:
         uint32_t                    pointerCount{0}; // handleCount + active wait-block refs
         int32_t                     signalState{0};  // Event/Sem/Timer: >0 signaled; Mutant: 1=free, <=0 owned (depth=1-signalState)
         uint32_t                    ownerPid{0};     // Mutant owning PID
+        uint32_t                    ownerTid{0};     // Mutant owning TID (true intra-process multi-thread exclusion!)
         int32_t                     maximumCount{1}; // Semaphore max count
         bool                        abandoned{false};
         bool                        timerActive{false};
@@ -291,7 +292,7 @@ private:
         return &ent;
     }
 
-    bool isSignaledForLocked(const KernelSyncObject& obj, uint32_t waiterPid) const noexcept {
+    bool isSignaledForLocked(const KernelSyncObject& obj, uint32_t waiterTid) const noexcept {
         if (!obj.inUse) return false;
         switch (obj.type) {
             case micant::abi::MicaDispatcherType::EventNotification:
@@ -301,13 +302,13 @@ private:
             case micant::abi::MicaDispatcherType::TimerSynchronization:
                 return obj.signalState > 0;
             case micant::abi::MicaDispatcherType::Mutant:
-                return (obj.signalState > 0) || (obj.ownerPid == waiterPid && waiterPid != 0);
+                return (obj.signalState > 0) || (obj.ownerTid == waiterTid && waiterTid != 0);
             default:
                 return false;
         }
     }
 
-    void satisfyObjectLocked(KernelSyncObject& obj, uint32_t waiterPid, bool& outAbandoned) noexcept {
+    void satisfyObjectLocked(KernelSyncObject& obj, uint32_t waiterPid, uint32_t waiterTid, bool& outAbandoned) noexcept {
         outAbandoned = false;
         switch (obj.type) {
             case micant::abi::MicaDispatcherType::EventNotification:
@@ -325,11 +326,12 @@ private:
             case micant::abi::MicaDispatcherType::Mutant:
                 if (obj.signalState > 0) {
                     obj.ownerPid = waiterPid;
+                    obj.ownerTid = waiterTid;
                     obj.signalState = 0; // Recursion depth = 1
                     outAbandoned = obj.abandoned;
                     obj.abandoned = false;
-                } else if (obj.ownerPid == waiterPid) {
-                    // Recursive acquisition by same owner
+                } else if (obj.ownerTid == waiterTid && waiterTid != 0) {
+                    // Recursive acquisition by same owning thread
                     obj.signalState--;
                 }
                 break;
@@ -437,9 +439,11 @@ public:
         uint32_t desiredAccess,
         uint32_t initialOwner,
         uint32_t handleAttrs,
-        uint64_t& outHandle
+        uint64_t& outHandle,
+        uint32_t callerTid = 0
     ) noexcept {
         outHandle = 0;
+        uint32_t effTid = callerTid ? callerTid : callerPid;
         char norm[64]{};
         normalizeObjectName(norm, sizeof(norm), rawName);
         if (desiredAccess == 0) desiredAccess = micant::abi::MICA_MUTANT_ALL_ACCESS;
@@ -477,9 +481,11 @@ public:
         if (initialOwner) {
             obj.signalState = 0; // Owned, recursion = 1
             obj.ownerPid    = callerPid;
+            obj.ownerTid    = effTid;
         } else {
             obj.signalState = 1; // Free / signaled
             obj.ownerPid    = 0;
+            obj.ownerTid    = 0;
         }
         obj.abandoned = false;
 
@@ -704,11 +710,13 @@ public:
         uint64_t handle,
         int32_t& outPrevCount,
         bool& outBecameSignaled,
-        uint32_t& outObjIdx
+        uint32_t& outObjIdx,
+        uint32_t callerTid = 0
     ) noexcept {
         outPrevCount = 0;
         outBecameSignaled = false;
         outObjIdx = ~0u;
+        uint32_t effTid = callerTid ? callerTid : callerPid;
         uint64_t flags = lockIrqSave();
         auto* ent = resolveHandleLocked(callerPid, handle);
         if (!ent) {
@@ -720,7 +728,7 @@ public:
             unlockIrqRestore(flags);
             return micant::abi::MICA_STATUS_OBJECT_TYPE_MISMATCH;
         }
-        if (obj.signalState > 0 || obj.ownerPid != callerPid) {
+        if (obj.signalState > 0 || obj.ownerTid != effTid) {
             unlockIrqRestore(flags);
             return micant::abi::MICA_STATUS_MUTANT_NOT_OWNED;
         }
@@ -728,6 +736,7 @@ public:
         obj.signalState++;
         if (obj.signalState == 1) {
             obj.ownerPid = 0;
+            obj.ownerTid = 0;
             obj.abandoned = false;
             outBecameSignaled = true;
             outObjIdx = ent->objectIdx;
@@ -1092,10 +1101,12 @@ public:
         const uint32_t* objIndices,
         uint32_t count,
         bool waitAll,
-        uint32_t& outStatus
+        uint32_t& outStatus,
+        uint32_t waiterTid = 0
     ) noexcept {
         outStatus = micant::abi::MICA_STATUS_TIMEOUT;
         if (!objIndices || count == 0) return false;
+        uint32_t effTid = waiterTid ? waiterTid : waiterPid;
 
         uint64_t flags = lockIrqSave();
         if (!waitAll) {
@@ -1103,9 +1114,9 @@ public:
                 uint32_t idx = objIndices[i];
                 if (idx >= MAX_OBJECTS) continue;
                 auto& obj = m_objects[idx];
-                if (isSignaledForLocked(obj, waiterPid)) {
+                if (isSignaledForLocked(obj, effTid)) {
                     bool abandoned = false;
-                    satisfyObjectLocked(obj, waiterPid, abandoned);
+                    satisfyObjectLocked(obj, waiterPid, effTid, abandoned);
                     outStatus = (abandoned ? micant::abi::MICA_STATUS_ABANDONED_WAIT_0 : micant::abi::MICA_STATUS_WAIT_0) + i;
                     unlockIrqRestore(flags);
                     return true;
@@ -1118,7 +1129,7 @@ public:
         // WaitAll: every object must be signaled simultaneously before acquiring ANY of them
         for (uint32_t i = 0; i < count; ++i) {
             uint32_t idx = objIndices[i];
-            if (idx >= MAX_OBJECTS || !isSignaledForLocked(m_objects[idx], waiterPid)) {
+            if (idx >= MAX_OBJECTS || !isSignaledForLocked(m_objects[idx], effTid)) {
                 unlockIrqRestore(flags);
                 return false;
             }
@@ -1126,7 +1137,7 @@ public:
         bool anyAbandoned = false;
         for (uint32_t i = 0; i < count; ++i) {
             bool ab = false;
-            satisfyObjectLocked(m_objects[objIndices[i]], waiterPid, ab);
+            satisfyObjectLocked(m_objects[objIndices[i]], waiterPid, effTid, ab);
             if (ab) anyAbandoned = true;
         }
         outStatus = anyAbandoned ? micant::abi::MICA_STATUS_ABANDONED_WAIT_0 : micant::abi::MICA_STATUS_WAIT_0;
@@ -1176,6 +1187,32 @@ public:
     }
 
     /**
+     * @brief Abandon any Mutexes still owned by a terminating thread (NtTerminateThread 0x5B).
+     */
+    size_t abandonMutantsForThread(uint32_t dyingTid, uint32_t* outAbandonedObjIds = nullptr, size_t maxAbandoned = 0) noexcept {
+        if (dyingTid == 0) return 0;
+        size_t abandonedCount = 0;
+        uint64_t flags = lockIrqSave();
+        for (size_t i = 0; i < MAX_OBJECTS; ++i) {
+            auto& obj = m_objects[i];
+            if (obj.inUse && obj.type == micant::abi::MicaDispatcherType::Mutant &&
+                obj.signalState <= 0 && obj.ownerTid == dyingTid) {
+                obj.ownerPid    = 0;
+                obj.ownerTid    = 0;
+                obj.signalState = 1;
+                obj.abandoned   = true;
+                m_totalAbandoned++;
+                if (outAbandonedObjIds && abandonedCount < maxAbandoned) {
+                    outAbandonedObjIds[abandonedCount] = static_cast<uint32_t>(i);
+                }
+                abandonedCount++;
+            }
+        }
+        unlockIrqRestore(flags);
+        return abandonedCount;
+    }
+
+    /**
      * @brief Authentic NT process exit / crash cleanup:
      *   1. Abandon every Mutant owned by dyingPid (signalState=1, abandoned=true, ownerPid=0)
      *   2. Force-close every handle in dyingPid's handle table (ignoring OBJ_PROTECT_FROM_CLOSE)
@@ -1193,6 +1230,7 @@ public:
             if (obj.inUse && obj.type == micant::abi::MicaDispatcherType::Mutant &&
                 obj.signalState <= 0 && obj.ownerPid == dyingPid) {
                 obj.ownerPid    = 0;
+                obj.ownerTid    = 0;
                 obj.signalState = 1;
                 obj.abandoned   = true;
                 m_totalAbandoned++;
