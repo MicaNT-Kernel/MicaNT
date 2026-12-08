@@ -60,6 +60,11 @@ public:
     using DiskReadSinkFn  = bool (*)(uint32_t diskId, uint64_t startLba, uint32_t sectorCount, void* dst) noexcept;
     using DiskWriteSinkFn = bool (*)(uint32_t diskId, uint64_t startLba, uint32_t sectorCount, const void* src) noexcept;
     using DiskGeomSinkFn  = bool (*)(uint32_t diskId, uint64_t* outTotalSectors, uint32_t* outSectorSize) noexcept;
+    using IrqlGetSinkFn   = uint8_t (*)() noexcept;
+    using IrqlRaiseSinkFn = uint8_t (*)(uint8_t newIrql) noexcept;
+    using IrqlLowerSinkFn = void (*)(uint8_t newIrql) noexcept;
+    using DpcQueueSinkFn  = bool (*)(micant::abi::MicaWdkDpcRoutineFn fn, void* ctx, void* arg1, void* arg2) noexcept;
+    using PrivCheckSinkFn = bool (*)(uint32_t privilegeId) noexcept;
 
 private:
     LoadedSysDriver               m_drivers[MAX_SYS_DRIVERS]{};
@@ -74,6 +79,11 @@ private:
     DiskReadSinkFn                m_diskReadSink{nullptr};
     DiskWriteSinkFn               m_diskWriteSink{nullptr};
     DiskGeomSinkFn                m_diskGeomSink{nullptr};
+    IrqlGetSinkFn                 m_irqlGetSink{nullptr};
+    IrqlRaiseSinkFn               m_irqlRaiseSink{nullptr};
+    IrqlLowerSinkFn               m_irqlLowerSink{nullptr};
+    DpcQueueSinkFn                m_dpcQueueSink{nullptr};
+    PrivCheckSinkFn               m_privCheckSink{nullptr};
 
     static inline char toLowerAscii(char c) noexcept {
         return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
@@ -161,6 +171,30 @@ private:
         return 0; // STATUS_SUCCESS
     }
 
+    static void kIoDeleteDevice(micant::abi::MicaDeviceObject* dev) noexcept {
+        if (!dev) return;
+        auto& self = get();
+        if (auto* drv = dev->driverObject) {
+            if (drv->deviceObject == dev) {
+                drv->deviceObject = dev->nextDevice;
+            } else {
+                auto* prev = drv->deviceObject;
+                while (prev && prev->nextDevice && prev->nextDevice != dev) {
+                    prev = prev->nextDevice;
+                }
+                if (prev && prev->nextDevice == dev) {
+                    prev->nextDevice = dev->nextDevice;
+                }
+            }
+        }
+        for (size_t i = 0; i < MAX_SYS_DEVICES; ++i) {
+            if (&self.m_devices[i] == dev) {
+                self.m_devices[i] = micant::abi::MicaDeviceObject{};
+                break;
+            }
+        }
+    }
+
     static void kIoCompleteRequest(micant::abi::MicaIrp* irp, int8_t /*priorityBoost*/) noexcept {
         if (irp) {
             irp->completed = 1;
@@ -176,6 +210,10 @@ private:
         self.m_poolCursor += aligned;
         std::memset(ptr, 0, aligned);
         return ptr;
+    }
+
+    static void* kExAllocatePool2(uint64_t /*poolFlags*/, size_t bytes, uint32_t tag) noexcept {
+        return kExAllocatePoolWithTag(0u, bytes, tag);
     }
 
     static void kExFreePool(void* /*ptr*/) noexcept {
@@ -221,18 +259,56 @@ private:
         return self.m_diskGeomSink(diskId, outTotalSectors, outSectorSize) ? 0 : static_cast<int32_t>(0xC000000Eu);
     }
 
+    static uint8_t kKeGetCurrentIrql() noexcept {
+        auto& self = get();
+        return self.m_irqlGetSink ? self.m_irqlGetSink() : 0u;
+    }
+
+    static uint8_t kKeRaiseIrql(uint8_t newIrql) noexcept {
+        auto& self = get();
+        return self.m_irqlRaiseSink ? self.m_irqlRaiseSink(newIrql) : 0u;
+    }
+
+    static void kKeLowerIrql(uint8_t newIrql) noexcept {
+        auto& self = get();
+        if (self.m_irqlLowerSink) self.m_irqlLowerSink(newIrql);
+    }
+
+    static int32_t kKeInsertQueueDpc(
+        micant::abi::MicaWdkDpcRoutineFn routine,
+        void* deferredContext,
+        void* sysArg1,
+        void* sysArg2
+    ) noexcept {
+        auto& self = get();
+        if (!self.m_dpcQueueSink || !routine) return 0;
+        return self.m_dpcQueueSink(routine, deferredContext, sysArg1, sysArg2) ? 1 : 0;
+    }
+
+    static int32_t kSeSinglePrivilegeCheck(uint32_t privilegeId) noexcept {
+        auto& self = get();
+        return (self.m_privCheckSink && self.m_privCheckSink(privilegeId)) ? 1 : 0;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
-        if (equalExact(funcName, "DbgPrint"))             return reinterpret_cast<uint64_t>(&kDbgPrint);
-        if (equalExact(funcName, "IoCreateDevice"))       return reinterpret_cast<uint64_t>(&kIoCreateDevice);
-        if (equalExact(funcName, "IoCompleteRequest"))    return reinterpret_cast<uint64_t>(&kIoCompleteRequest);
-        if (equalExact(funcName, "ExAllocatePoolWithTag"))return reinterpret_cast<uint64_t>(&kExAllocatePoolWithTag);
-        if (equalExact(funcName, "ExFreePool"))           return reinterpret_cast<uint64_t>(&kExFreePool);
-        if (equalExact(funcName, "KeQuerySystemTime"))    return reinterpret_cast<uint64_t>(&kKeQuerySystemTime);
-        if (equalExact(funcName, "MmGetPhysicalAddress")) return reinterpret_cast<uint64_t>(&kMmGetPhysicalAddress);
-        if (equalExact(funcName, "IoReadDiskSectors"))    return reinterpret_cast<uint64_t>(&kIoReadDiskSectors);
-        if (equalExact(funcName, "IoWriteDiskSectors"))   return reinterpret_cast<uint64_t>(&kIoWriteDiskSectors);
-        if (equalExact(funcName, "IoGetDiskGeometry"))    return reinterpret_cast<uint64_t>(&kIoGetDiskGeometry);
+        if (equalExact(funcName, "DbgPrint"))               return reinterpret_cast<uint64_t>(&kDbgPrint);
+        if (equalExact(funcName, "IoCreateDevice"))         return reinterpret_cast<uint64_t>(&kIoCreateDevice);
+        if (equalExact(funcName, "IoDeleteDevice"))         return reinterpret_cast<uint64_t>(&kIoDeleteDevice);
+        if (equalExact(funcName, "IoCompleteRequest"))      return reinterpret_cast<uint64_t>(&kIoCompleteRequest);
+        if (equalExact(funcName, "ExAllocatePoolWithTag"))  return reinterpret_cast<uint64_t>(&kExAllocatePoolWithTag);
+        if (equalExact(funcName, "ExAllocatePool2"))        return reinterpret_cast<uint64_t>(&kExAllocatePool2);
+        if (equalExact(funcName, "ExFreePool"))             return reinterpret_cast<uint64_t>(&kExFreePool);
+        if (equalExact(funcName, "KeQuerySystemTime"))      return reinterpret_cast<uint64_t>(&kKeQuerySystemTime);
+        if (equalExact(funcName, "MmGetPhysicalAddress"))   return reinterpret_cast<uint64_t>(&kMmGetPhysicalAddress);
+        if (equalExact(funcName, "IoReadDiskSectors"))      return reinterpret_cast<uint64_t>(&kIoReadDiskSectors);
+        if (equalExact(funcName, "IoWriteDiskSectors"))     return reinterpret_cast<uint64_t>(&kIoWriteDiskSectors);
+        if (equalExact(funcName, "IoGetDiskGeometry"))      return reinterpret_cast<uint64_t>(&kIoGetDiskGeometry);
+        if (equalExact(funcName, "KeGetCurrentIrql"))       return reinterpret_cast<uint64_t>(&kKeGetCurrentIrql);
+        if (equalExact(funcName, "KeRaiseIrql"))            return reinterpret_cast<uint64_t>(&kKeRaiseIrql);
+        if (equalExact(funcName, "KeLowerIrql"))            return reinterpret_cast<uint64_t>(&kKeLowerIrql);
+        if (equalExact(funcName, "KeInsertQueueDpc"))       return reinterpret_cast<uint64_t>(&kKeInsertQueueDpc);
+        if (equalExact(funcName, "SeSinglePrivilegeCheck")) return reinterpret_cast<uint64_t>(&kSeSinglePrivilegeCheck);
         return 0;
     }
 
@@ -304,6 +380,20 @@ public:
         m_diskReadSink  = readSink;
         m_diskGeomSink  = geomSink;
         m_diskWriteSink = writeSink;
+    }
+
+    void setExecutiveSinks(
+        IrqlGetSinkFn irqlGet,
+        IrqlRaiseSinkFn irqlRaise,
+        IrqlLowerSinkFn irqlLower,
+        DpcQueueSinkFn dpcQueue,
+        PrivCheckSinkFn privCheck
+    ) noexcept {
+        m_irqlGetSink   = irqlGet;
+        m_irqlRaiseSink = irqlRaise;
+        m_irqlLowerSink = irqlLower;
+        m_dpcQueueSink  = dpcQueue;
+        m_privCheckSink = privCheck;
     }
 
     const LoadedSysDriver* findDriverByName(const char* name) const noexcept {

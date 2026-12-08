@@ -340,6 +340,14 @@ public:
     }
 
     [[nodiscard]] bool isActive() const noexcept { return m_active; }
+    [[nodiscard]] bool hasOtherReadyProcess() const noexcept {
+        for (size_t i = 0; i < MAX_PROCS; ++i) {
+            if (i != m_currentIdx && m_procs[i].inUse && m_procs[i].state == Cr3ProcState::Ready) {
+                return true;
+            }
+        }
+        return false;
+    }
     [[nodiscard]] uint64_t getKernelCr3Phys() const noexcept { return m_kernelCr3Phys; }
     [[nodiscard]] size_t getCurrentIndex() const noexcept { return m_currentIdx; }
     [[nodiscard]] Cr3ProcessSlot* getCurrentProcess() noexcept {
@@ -704,7 +712,8 @@ public:
         uint32_t& outCallerPid,
         uint32_t& outSwitchedPid,
         uint8_t* fxBuf = nullptr,
-        bool (*hasActivePeersFn)(uint32_t) = nullptr
+        bool (*hasActivePeersFn)(uint32_t) = nullptr,
+        uint64_t deadlineMs = ~0ULL
     ) noexcept {
         outCallerPid = outSwitchedPid = 0;
         if (!m_active || !frame) return false;
@@ -721,8 +730,9 @@ public:
             } else {
                 saveFxState(cur);
             }
-            cur.state    = Cr3ProcState::Waiting;
-            cur.waitKind = Cr3WaitKind::IpcEvent;
+            cur.state          = Cr3ProcState::Waiting;
+            cur.waitKind       = Cr3WaitKind::IpcEvent;
+            cur.waitDeadlineMs = deadlineMs;
             cur.waitCount++;
             m_totalBlockingWaits++;
 
@@ -824,6 +834,13 @@ public:
                 disp.noteTimeout();
                 m_totalWaitWakeups++;
                 woken++;
+            } else if (slot.waitKind == Cr3WaitKind::IpcEvent &&
+                       slot.waitDeadlineMs != ~0ULL && nowMs >= slot.waitDeadlineMs) {
+                slot.waitKind       = Cr3WaitKind::None;
+                slot.waitDeadlineMs = ~0ULL;
+                slot.state          = Cr3ProcState::Ready;
+                m_totalWaitWakeups++;
+                woken++;
             }
         }
         return woken;
@@ -915,7 +932,8 @@ public:
         uint32_t& outCallerPid,
         uint32_t& outSwitchedPid,
         uint64_t& outNextCr3,
-        uint8_t* fxBuf = nullptr
+        uint8_t* fxBuf = nullptr,
+        uint64_t (*nowMsFn)() = nullptr
     ) noexcept {
         outCallerPid = outSwitchedPid = 0;
         outNextCr3 = 0;
@@ -935,6 +953,20 @@ public:
         int nextIdx = (m_procs[targetIdx].state == Cr3ProcState::Ready)
             ? targetIdx
             : findNextReadySlot(m_currentIdx);
+        if (nextIdx < 0 && nowMsFn) {
+            // Child (or descendant) is alive in Waiting on a timer/IOCP deadline: wait for HPET wakeup!
+            uint64_t guardDeadline = nowMsFn() + 5000ULL;
+            while (nextIdx < 0 && nowMsFn() < guardDeadline) {
+                wakeWaitersForDispatcherObjects(nowMsFn());
+                nextIdx = (m_procs[targetIdx].state == Cr3ProcState::Ready)
+                    ? targetIdx
+                    : findNextReadySlot(m_currentIdx);
+                if (nextIdx >= 0) break;
+#if defined(__x86_64__)
+                __asm__ __volatile__("pause" ::: "memory");
+#endif
+            }
+        }
         if (nextIdx < 0) {
             return false;
         }

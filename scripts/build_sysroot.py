@@ -291,6 +291,7 @@ def main():
         ("tools/win32_ob_sync_test.cpp","win32_ob_sync_test.exe"),
         ("tools/win32_sched_irql_test.cpp","win32_sched_irql_test.exe"),
         ("tools/win32_ipc_pipe_alpc_test.cpp","win32_ipc_pipe_alpc_test.exe"),
+        ("tools/win32_iocp_io_test.cpp",      "win32_iocp_io_test.exe"),
         ("tools/win32_smp_threads.cpp", "win32_smp_threads.exe"),
     ]
     if kernel32_implib.exists():

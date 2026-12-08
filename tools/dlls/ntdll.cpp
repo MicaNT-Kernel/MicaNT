@@ -29,6 +29,7 @@
 #include "micant/shared/abi/sched.hpp"
 #include "micant/shared/abi/ipc.hpp"
 #include "micant/shared/abi/security.hpp"
+#include "micant/shared/abi/io.hpp"
 
 extern "C" {
 
@@ -1734,6 +1735,40 @@ __declspec(dllexport) uint64_t NtQuerySecurityTelemetry(
 ) noexcept {
     if (!outTel) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x79, reinterpret_cast<uint64_t>(outTel), 0, 0);
+}
+
+// ============================================================================
+// 12. Milestone 39: Authentic NT I/O Completion Ports (IOCP) & Async OVERLAPPED
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtCreateIoCompletion(micant::abi::MicaCreateIocpReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x7E, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtSetIoCompletion(micant::abi::MicaSetIocpReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x7F, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtRemoveIoCompletion(micant::abi::MicaRemoveIocpReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xA4, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtAsyncIoFile(micant::abi::MicaAsyncIoReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xA5, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtCancelIoFileEx(micant::abi::MicaCancelIoReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xA6, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryIoTelemetry(micant::abi::MicaIoTelemetry* outTel) noexcept {
+    if (!outTel) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xA7, reinterpret_cast<uint64_t>(outTel), 0, 0);
 }
 
 } // extern "C"

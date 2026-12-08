@@ -17,6 +17,7 @@
 #include "micant/shared/abi/sched.hpp"
 #include "micant/shared/abi/ipc.hpp"
 #include "micant/shared/abi/security.hpp"
+#include "micant/shared/abi/io.hpp"
 
 extern "C" {
 
@@ -200,6 +201,12 @@ __declspec(dllimport) uint64_t NtAlpcConnectPort(micant::abi::MicaAlpcConnectPor
 __declspec(dllimport) uint64_t NtAlpcAcceptConnectPort(micant::abi::MicaAlpcAcceptPortReq* req) noexcept;
 __declspec(dllimport) uint64_t NtAlpcSendWaitReceivePort(micant::abi::MicaAlpcSendWaitRecvReq* req) noexcept;
 __declspec(dllimport) uint64_t NtQueryIpcTelemetry(micant::abi::MicaIpcTelemetry* outTel) noexcept;
+__declspec(dllimport) uint64_t NtCreateIoCompletion(micant::abi::MicaCreateIocpReq* req) noexcept;
+__declspec(dllimport) uint64_t NtSetIoCompletion(micant::abi::MicaSetIocpReq* req) noexcept;
+__declspec(dllimport) uint64_t NtRemoveIoCompletion(micant::abi::MicaRemoveIocpReq* req) noexcept;
+__declspec(dllimport) uint64_t NtAsyncIoFile(micant::abi::MicaAsyncIoReq* req) noexcept;
+__declspec(dllimport) uint64_t NtCancelIoFileEx(micant::abi::MicaCancelIoReq* req) noexcept;
+__declspec(dllimport) uint64_t NtQueryIoTelemetry(micant::abi::MicaIoTelemetry* outTel) noexcept;
 
 struct Win32StartupInfoW {
     uint32_t cb;
@@ -279,6 +286,10 @@ static inline uint32_t K32NtStatusToWin32(uint64_t status) noexcept {
         case micant::abi::MICA_STATUS_NOT_ALL_ASSIGNED:         return 1300u; // ERROR_NOT_ALL_ASSIGNED
         case micant::abi::MICA_STATUS_BAD_IMPERSONATION_LVL:    return 1346u; // ERROR_BAD_IMPERSONATION_LEVEL
         case micant::abi::MICA_STATUS_INVALID_SECURITY_DESCR:   return 1338u; // ERROR_INVALID_SECURITY_DESCR
+        case micant::abi::MICA_STATUS_PENDING:                  return 997u;  // ERROR_IO_PENDING
+        case micant::abi::MICA_STATUS_CANCELLED:                return 995u;  // ERROR_OPERATION_ABORTED
+        case micant::abi::MICA_STATUS_NOT_FOUND:                return 1168u; // ERROR_NOT_FOUND
+        case micant::abi::MICA_STATUS_TIMEOUT:                  return 258u;  // WAIT_TIMEOUT
         default:                                                return 31u;   // ERROR_GEN_FAILURE
     }
 }
@@ -805,9 +816,36 @@ __declspec(dllexport) int32_t ReadFile(
     void* lpBuffer,
     uint32_t nNumberOfBytesToRead,
     uint32_t* lpNumberOfBytesRead,
-    void* /*lpOverlapped*/
+    void* lpOverlapped
 ) noexcept {
-    if (!lpBuffer) return 0;
+    if (!lpBuffer) { K32SetLastErrorRaw(87u); return 0; }
+    if (lpOverlapped != nullptr) {
+        micant::abi::MicaAsyncIoReq req{};
+        req.fileHandle   = reinterpret_cast<uint64_t>(hFile);
+        req.isWrite      = 0u;
+        req.length       = nNumberOfBytesToRead;
+        req.bufferVa     = reinterpret_cast<uint64_t>(lpBuffer);
+        req.overlappedVa = reinterpret_cast<uint64_t>(lpOverlapped);
+        uint64_t st = NtAsyncIoFile(&req);
+        if (static_cast<uint32_t>(st) == micant::abi::MICA_STATUS_PENDING) {
+            if (lpNumberOfBytesRead) *lpNumberOfBytesRead = 0u;
+            K32SetLastErrorRaw(997u); // ERROR_IO_PENDING
+            return 0;
+        }
+        if (static_cast<uint32_t>(st) == micant::abi::MICA_STATUS_MORE_DATA) {
+            if (lpNumberOfBytesRead) *lpNumberOfBytesRead = req.outBytesTransferred;
+            K32SetLastErrorRaw(234u); // ERROR_MORE_DATA
+            return 0;
+        }
+        if (!NtSucceeded(st)) {
+            if (lpNumberOfBytesRead) *lpNumberOfBytesRead = 0u;
+            K32SetLastErrorRaw(K32NtStatusToWin32(st));
+            return 0;
+        }
+        if (lpNumberOfBytesRead) *lpNumberOfBytesRead = req.outBytesTransferred;
+        K32SetLastErrorRaw(0u);
+        return 1;
+    }
     IoStatusBlock iosb{0, 0};
     uint64_t st = NtReadFile(hFile, nullptr, nullptr, nullptr, &iosb, lpBuffer, nNumberOfBytesToRead, nullptr, nullptr);
     if (static_cast<uint32_t>(st) == micant::abi::MICA_STATUS_MORE_DATA) {
@@ -830,9 +868,31 @@ __declspec(dllexport) int32_t WriteFile(
     const void* lpBuffer,
     uint32_t nNumberOfBytesToWrite,
     uint32_t* lpNumberOfBytesWritten,
-    void* /*lpOverlapped*/
+    void* lpOverlapped
 ) noexcept {
-    if (!lpBuffer) return 0;
+    if (!lpBuffer) { K32SetLastErrorRaw(87u); return 0; }
+    if (lpOverlapped != nullptr) {
+        micant::abi::MicaAsyncIoReq req{};
+        req.fileHandle   = reinterpret_cast<uint64_t>(hFile);
+        req.isWrite      = 1u;
+        req.length       = nNumberOfBytesToWrite;
+        req.bufferVa     = reinterpret_cast<uint64_t>(lpBuffer);
+        req.overlappedVa = reinterpret_cast<uint64_t>(lpOverlapped);
+        uint64_t st = NtAsyncIoFile(&req);
+        if (static_cast<uint32_t>(st) == micant::abi::MICA_STATUS_PENDING) {
+            if (lpNumberOfBytesWritten) *lpNumberOfBytesWritten = 0u;
+            K32SetLastErrorRaw(997u); // ERROR_IO_PENDING
+            return 0;
+        }
+        if (!NtSucceeded(st)) {
+            if (lpNumberOfBytesWritten) *lpNumberOfBytesWritten = 0u;
+            K32SetLastErrorRaw(K32NtStatusToWin32(st));
+            return 0;
+        }
+        if (lpNumberOfBytesWritten) *lpNumberOfBytesWritten = req.outBytesTransferred;
+        K32SetLastErrorRaw(0u);
+        return 1;
+    }
     IoStatusBlock iosb{0, 0};
     uint64_t st = NtWriteFile(hFile, nullptr, nullptr, nullptr, &iosb, lpBuffer, nNumberOfBytesToWrite, nullptr, nullptr);
     if (!NtSucceeded(st)) {
@@ -1818,6 +1878,133 @@ __declspec(dllexport) int32_t AlpcSendWaitReceivePortMica(micant::abi::MicaAlpcS
 
 __declspec(dllexport) int32_t QueryIpcTelemetryMica(micant::abi::MicaIpcTelemetry* outTel) noexcept {
     uint64_t st = NtQueryIpcTelemetry(outTel);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    return 1;
+}
+
+// ============================================================================
+// 11. Milestone 39: Authentic Win32 IOCP & Async OVERLAPPED I/O APIs
+// ============================================================================
+
+__declspec(dllexport) void* CreateIoCompletionPort(
+    void* FileHandle,
+    void* ExistingCompletionPort,
+    uint64_t CompletionKey,
+    uint32_t NumberOfConcurrentThreads
+) noexcept {
+    micant::abi::MicaCreateIocpReq req{};
+    req.fileHandle         = reinterpret_cast<uint64_t>(FileHandle);
+    req.existingIocpHandle = reinterpret_cast<uint64_t>(ExistingCompletionPort);
+    req.completionKey      = CompletionKey;
+    req.maxConcurrency     = NumberOfConcurrentThreads;
+    uint64_t st = NtCreateIoCompletion(&req);
+    if (!NtSucceeded(st) || req.outIocpHandle == 0ULL) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(st));
+        return nullptr;
+    }
+    K32SetLastErrorRaw(0u);
+    return reinterpret_cast<void*>(req.outIocpHandle);
+}
+
+__declspec(dllexport) int32_t PostQueuedCompletionStatus(
+    void* CompletionPort,
+    uint32_t dwNumberOfBytesTransferred,
+    uint64_t dwCompletionKey,
+    micant::abi::MicaOverlapped* lpOverlapped
+) noexcept {
+    micant::abi::MicaSetIocpReq req{};
+    req.iocpHandle       = reinterpret_cast<uint64_t>(CompletionPort);
+    req.completionKey    = dwCompletionKey;
+    req.overlappedVa     = reinterpret_cast<uint64_t>(lpOverlapped);
+    req.status           = 0u;
+    req.bytesTransferred = dwNumberOfBytesTransferred;
+    uint64_t st = NtSetIoCompletion(&req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetQueuedCompletionStatus(
+    void* CompletionPort,
+    uint32_t* lpNumberOfBytesTransferred,
+    uint64_t* lpCompletionKey,
+    micant::abi::MicaOverlapped** lpOverlapped,
+    uint32_t dwMilliseconds
+) noexcept {
+    if (!lpNumberOfBytesTransferred || !lpCompletionKey || !lpOverlapped) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    micant::abi::MicaRemoveIocpReq req{};
+    req.iocpHandle = reinterpret_cast<uint64_t>(CompletionPort);
+    req.timeoutMs  = (dwMilliseconds == 0xFFFFFFFFu) ? 0xFFFFFFFFULL : static_cast<uint64_t>(dwMilliseconds);
+    uint64_t st = NtRemoveIoCompletion(&req);
+    if (!NtSucceeded(st) || static_cast<uint32_t>(st) == micant::abi::MICA_STATUS_TIMEOUT) {
+        *lpOverlapped = nullptr;
+        *lpNumberOfBytesTransferred = 0u;
+        *lpCompletionKey = 0ULL;
+        K32SetLastErrorRaw(K32NtStatusToWin32(st));
+        return 0;
+    }
+    *lpNumberOfBytesTransferred = req.outBytesTransferred;
+    *lpCompletionKey            = req.outCompletionKey;
+    *lpOverlapped               = reinterpret_cast<micant::abi::MicaOverlapped*>(req.outOverlappedVa);
+    if (req.outStatus != 0u) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(req.outStatus));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetOverlappedResult(
+    void* /*hFile*/,
+    micant::abi::MicaOverlapped* lpOverlapped,
+    uint32_t* lpNumberOfBytesTransferred,
+    int32_t bWait
+) noexcept {
+    if (!lpOverlapped || !lpNumberOfBytesTransferred) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    volatile uint64_t* pInternal = &lpOverlapped->internal;
+    while (static_cast<uint32_t>(__atomic_load_n(pInternal, __ATOMIC_ACQUIRE)) == micant::abi::MICA_STATUS_PENDING) {
+        if (!bWait) {
+            K32SetLastErrorRaw(996u); // ERROR_IO_INCOMPLETE
+            return 0;
+        }
+        uint64_t evH = lpOverlapped->hEvent & ~1ULL;
+        if (evH != 0ULL) {
+            WaitForSingleObject(reinterpret_cast<void*>(evH), 0xFFFFFFFFu);
+        } else {
+            NtYieldExecution();
+        }
+    }
+    uint32_t finalSt = static_cast<uint32_t>(__atomic_load_n(pInternal, __ATOMIC_ACQUIRE));
+    *lpNumberOfBytesTransferred = static_cast<uint32_t>(lpOverlapped->internalHigh);
+    if (finalSt != 0u) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(finalSt));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t CancelIoEx(
+    void* hFile,
+    micant::abi::MicaOverlapped* lpOverlapped
+) noexcept {
+    micant::abi::MicaCancelIoReq req{};
+    req.fileHandle   = reinterpret_cast<uint64_t>(hFile);
+    req.overlappedVa = reinterpret_cast<uint64_t>(lpOverlapped);
+    uint64_t st = NtCancelIoFileEx(&req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryIoTelemetryMica(micant::abi::MicaIoTelemetry* outTel) noexcept {
+    uint64_t st = NtQueryIoTelemetry(outTel);
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     return 1;
 }

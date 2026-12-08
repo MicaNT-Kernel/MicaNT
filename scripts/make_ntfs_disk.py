@@ -547,7 +547,7 @@ def main():
         "cmd.exe", "tasklist.exe", "taskkill.exe", "cksum.exe", "driverquery.exe", "sc.exe", "prism3d.exe",
         "reg.exe", "ipconfig.exe", "ping.exe", "curl.exe", "nslookup.exe", "httpd.exe", "sndrec.exe",
         "win32_ntfs_probe.exe", "win32_proc_a.exe", "win32_proc_b.exe",
-        "win32_nt_suite.exe", "win32_section_test.exe", "win32_hal_sec_test.exe", "win32_mm_vmm_test.exe", "win32_ob_sync_test.exe", "win32_sched_irql_test.exe", "win32_ipc_pipe_alpc_test.exe", "win32_srm_security_test.exe", "win32_gui_app.exe", "win32_smp_threads.exe",
+        "win32_nt_suite.exe", "win32_section_test.exe", "win32_hal_sec_test.exe", "win32_mm_vmm_test.exe", "win32_ob_sync_test.exe", "win32_sched_irql_test.exe", "win32_ipc_pipe_alpc_test.exe", "win32_srm_security_test.exe", "win32_iocp_io_test.exe", "win32_gui_app.exe", "win32_smp_threads.exe",
         "smss.exe", "csrss.exe", "explorer.exe", "taskmgr.exe", "notepad.exe",
     ]:
         fpath = sys32_dir / fname

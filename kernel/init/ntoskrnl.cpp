@@ -61,6 +61,7 @@
 #include "micant/km/executive/section_baremetal.hpp"
 #include "micant/km/executive/dispatcher_baremetal.hpp"
 #include "micant/km/executive/ipc_baremetal.hpp"
+#include "micant/km/executive/iocp_baremetal.hpp"
 #include "micant/km/executive/cm_baremetal.hpp"
 
 #include "micant/km/executive/win32k_baremetal.hpp"
@@ -883,6 +884,113 @@ static void KiClockTimerDpcRoutine(void* /*dpc*/, void* /*ctx*/, void* /*a1*/, v
 }
 static micant::km::irql_dpc::KdpcBareMetal s_clockTickDpc{&KiClockTimerDpcRoutine, nullptr, nullptr, nullptr, 0};
 
+// Milestone 39: WDK Driver DPC Pool + Cross-CR3 Async OVERLAPPED / IOCP Completion Helpers
+struct WdkDriverDpcSlot {
+    micant::km::irql_dpc::KdpcBareMetal dpc{};
+    micant::abi::MicaWdkDpcRoutineFn    userFn{nullptr};
+    void*                               userCtx{nullptr};
+    volatile uint32_t                   busy{0};
+};
+static WdkDriverDpcSlot s_wdkDpcPool[8]{};
+
+static void KiWdkDriverDpcTrampoline(void* /*dpc*/, void* slotPtr, void* a1, void* a2) noexcept {
+    if (!slotPtr) return;
+    auto* slot = static_cast<WdkDriverDpcSlot*>(slotPtr);
+    auto fn  = slot->userFn;
+    void* ctx = slot->userCtx;
+    __atomic_store_n(&slot->busy, 0u, __ATOMIC_RELEASE);
+    if (fn) fn(ctx, a1, a2);
+}
+
+static inline uint64_t HalpReadCr3Raw() noexcept {
+    uint64_t cr3 = 0;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    __asm__ __volatile__("mov %%cr3, %0" : "=r"(cr3));
+#endif
+    return cr3;
+}
+
+static inline void HalpWriteCr3Raw(uint64_t cr3) noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    __asm__ __volatile__("mov %0, %%cr3" : : "r"(cr3) : "memory");
+#else
+    (void)cr3;
+#endif
+}
+
+static void HalpSignalOverlappedEvent(uint32_t ownerPid, uint64_t rawHEvent) noexcept {
+    uint64_t evH = rawHEvent & ~1ULL; // Bit 0 is Win32 IOCP suppression flag, not part of handle value!
+    if (evH == 0ULL) return;
+    auto& disp = micant::km::ob_sync::BareMetalDispatcherManager::get();
+    if (!disp.isObHandle(evH)) return;
+    int32_t prev = 0;
+    uint32_t objIdx = ~0u;
+    if (disp.setEvent(ownerPid, evH, prev, objIdx) == 0u) {
+        micant::km::io_baremetal::BareMetalIoCompletionManager::get().noteEventSignaled();
+        micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().wakeWaitersForDispatcherObjects(HalpQueryMonotonicMs());
+    }
+}
+
+static void HalpWriteOverlappedCompletion(
+    uint64_t ownerCr3,
+    uint64_t overlappedVa,
+    uint32_t status,
+    uint32_t bytesTransferred,
+    const uint8_t* dataBuf,
+    uint64_t userBufVa,
+    uint32_t dataLen
+) noexcept {
+    uint64_t savedCr3 = HalpReadCr3Raw();
+    bool switched = (ownerCr3 != 0ULL && (ownerCr3 & ~0xFFFULL) != (savedCr3 & ~0xFFFULL));
+    if (switched) HalpWriteCr3Raw(ownerCr3);
+    {
+        micant::km::smap::SmapUserAccessGuard uac;
+        if (dataBuf && userBufVa >= 0x10000ULL && userBufVa < 0x00007FFFFFFFFFFFULL && dataLen > 0u) {
+            std::memcpy(reinterpret_cast<void*>(userBufVa), dataBuf, dataLen);
+        }
+        if (overlappedVa >= 0x10000ULL && overlappedVa < 0x00007FFFFFFFFFFFULL) {
+            auto* ov = reinterpret_cast<micant::abi::MicaOverlapped*>(overlappedVa);
+            ov->internal     = static_cast<uint64_t>(status);
+            ov->internalHigh = static_cast<uint64_t>(bytesTransferred);
+        }
+    }
+    if (switched) HalpWriteCr3Raw(savedCr3);
+}
+
+static void PumpPendingAsyncPipeIrps() noexcept {
+    auto& iocp = micant::km::io_baremetal::BareMetalIoCompletionManager::get();
+    auto& pipes = micant::km::ipc_baremetal::BareMetalPipeManager::get();
+    micant::km::io_baremetal::CompletedIrpNotification pending[8]{};
+    size_t cnt = iocp.snapshotPendingIrps(pending, 8);
+    if (cnt == 0) return;
+
+    uint8_t kBuf[4096];
+    bool completedAny = false;
+    for (size_t i = 0; i < cnt; ++i) {
+        const auto& irp = pending[i];
+        uint32_t want = (irp.reqLen > sizeof(kBuf)) ? static_cast<uint32_t>(sizeof(kBuf)) : irp.reqLen;
+        uint32_t st = 0;
+        uint64_t nRead = pipes.readPipe(irp.ownerPid, irp.fileHandle, kBuf, want, st);
+        if (nRead == micant::abi::MICA_IPC_WOULD_BLOCK) continue; // Still waiting for peer data or EOF
+
+        uint32_t xfer = (st == 0 || st == micant::abi::MICA_STATUS_MORE_DATA) ? static_cast<uint32_t>(nRead) : 0u;
+        HalpWriteOverlappedCompletion(
+            irp.ownerCr3, irp.overlappedVa, st, xfer,
+            (xfer > 0u) ? kBuf : nullptr, irp.userBufVa, xfer
+        );
+        uint64_t hEvent = 0;
+        if (iocp.finishPendingIrp(irp.ownerPid, irp.fileHandle, irp.overlappedVa, st, xfer, hEvent)) {
+            HalpSignalOverlappedEvent(irp.ownerPid, hEvent);
+            completedAny = true;
+        }
+    }
+    if (completedAny) {
+        micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().wakeWaitersForIpc();
+    }
+}
+
+static uint64_t s_pendingIpcBlockDeadlineMs = ~0ULL;
+
 // Fast Syscall Dispatcher (RAX=ssn -> RCX, RDX=arg1, R8=arg2, R9=arg3)
 extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint64_t arg3) {
     s_ring3Telemetry.syscallDispatchCount++;
@@ -902,7 +1010,8 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
          ssn == 0x5D || ssn == 0x61 || ssn == 0x62 || ssn == 0x63 || ssn == 0x64 ||
          ssn == 0x65 || ssn == 0x66 || ssn == 0x67 || ssn == 0x68 || ssn == 0x69 ||
          ssn == 0x6A || ssn == 0x6B || ssn == 0x6C || ssn == 0x6D || ssn == 0x6E ||
-         ssn == 0x6F || ssn == 0x78 || ssn == 0x79 || ssn == 0x7D);
+         ssn == 0x6F || ssn == 0x78 || ssn == 0x79 || ssn == 0x7D || ssn == 0x7E ||
+         ssn == 0x7F || ssn == 0xA4 || ssn == 0xA5 || ssn == 0xA6 || ssn == 0xA7);
     if (!isBareMetalSmapSsn) {
         micant::km::smap::SmapUserAccessGuard pmUac;
         pm.dispatchSyscall(ssn, arg1, arg2, arg3, 0, s_ring3Telemetry.verifiedCpl, s_ring3Telemetry.verifiedUserCs);
@@ -1802,6 +1911,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         uint64_t nWritten = micant::km::ipc_baremetal::BareMetalPipeManager::get().writePipe(callerPid, arg3, kBuf, len, st);
         if (nWritten == micant::abi::MICA_IPC_WOULD_BLOCK) return micant::abi::MICA_IPC_WOULD_BLOCK;
         if (st != 0) return 0xFFFFFFFF00000000ULL | static_cast<uint64_t>(st);
+        PumpPendingAsyncPipeIrps();
         mp.wakeWaitersForIpc();
         return nWritten;
     }
@@ -2036,6 +2146,224 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
     if (ssn == 0x79) { // NtQuerySecurityTelemetry (Live SRM Token & AccessCheck Counters)
         if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
         auto tel = micant::km::srm_baremetal::BareMetalSecurityMonitor::get().getTelemetry();
+        return micant::km::smap::copyToUser(arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+    }
+
+    // --- Milestone 39: Authentic NT I/O Completion Ports (IOCP) & Async OVERLAPPED I/O (0x7E, 0x7F, 0xA4..0xA7) ---
+    if (ssn == 0x7E) { // NtCreateIoCompletion (Create IOCP OR Associate File/Pipe Handle with IOCP)
+        micant::abi::MicaCreateIocpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint64_t outH = 0;
+        uint32_t st = micant::km::io_baremetal::BareMetalIoCompletionManager::get().createOrAssociate(
+            callerPid, req.fileHandle, req.existingIocpHandle, req.completionKey, req.maxConcurrency, outH
+        );
+        req.outIocpHandle = outH;
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return st;
+    }
+    if (ssn == 0x7F) { // NtSetIoCompletion (PostQueuedCompletionStatus)
+        micant::abi::MicaSetIocpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t st = micant::km::io_baremetal::BareMetalIoCompletionManager::get().postCompletion(
+            callerPid, req.iocpHandle, req.completionKey, req.overlappedVa, req.status, req.bytesTransferred
+        );
+        if (st == 0) mp.wakeWaitersForIpc();
+        return st;
+    }
+    if (ssn == 0xA4) { // NtRemoveIoCompletion (GetQueuedCompletionStatus w/ HPET Timeout & Multi-CR3/SMP Wake)
+        micant::abi::MicaRemoveIocpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        auto& iocp = micant::km::io_baremetal::BareMetalIoCompletionManager::get();
+
+        PumpPendingAsyncPipeIrps();
+        micant::abi::MicaIoCompletionPacket pkt{};
+        uint32_t st = iocp.tryRemoveCompletion(callerPid, req.iocpHandle, pkt);
+        if (st == 0u) {
+            req.outCompletionKey    = pkt.completionKey;
+            req.outOverlappedVa     = pkt.overlappedVa;
+            req.outStatus           = pkt.status;
+            req.outBytesTransferred = pkt.bytesTransferred;
+            if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+            return 0u;
+        }
+        if (st != micant::abi::MICA_STATUS_PENDING) return st; // e.g. STATUS_INVALID_HANDLE
+        if (req.timeoutMs == 0ULL) return micant::abi::MICA_STATUS_TIMEOUT;
+
+        bool infinite = (req.timeoutMs == 0xFFFFFFFFULL || req.timeoutMs == ~0ULL);
+        uint64_t nowMs = HalpQueryMonotonicMs();
+        if (!infinite) {
+            if (req.internalDeadlineMs == 0ULL) {
+                req.internalDeadlineMs = nowMs + req.timeoutMs;
+                if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+            }
+            if (nowMs >= req.internalDeadlineMs) return micant::abi::MICA_STATUS_TIMEOUT;
+        }
+        // If another CR3 process is Ready or a physical AP worker thread is active, yield/block cleanly!
+        bool hasAp = HalpHasActiveSmpPeers(callerPid);
+        bool hasPeerProc = mp.hasOtherReadyProcess();
+        if (hasAp || hasPeerProc) {
+            s_pendingIpcBlockDeadlineMs = infinite ? ~0ULL : req.internalDeadlineMs;
+            return micant::abi::MICA_IPC_WOULD_BLOCK;
+        }
+        // Single-process finite timeout: wait accurately on live 100 MHz HPET silicon!
+        if (!infinite) {
+            while (HalpQueryMonotonicMs() < req.internalDeadlineMs) {
+                if (iocp.tryRemoveCompletion(callerPid, req.iocpHandle, pkt) == 0u) {
+                    req.outCompletionKey    = pkt.completionKey;
+                    req.outOverlappedVa     = pkt.overlappedVa;
+                    req.outStatus           = pkt.status;
+                    req.outBytesTransferred = pkt.bytesTransferred;
+                    return micant::km::smap::copyToUser(arg1, &req, sizeof(req)) ? 0ULL : 0xC0000005ULL;
+                }
+#if defined(__x86_64__)
+                __asm__ __volatile__("pause" ::: "memory");
+#endif
+            }
+        }
+        return micant::abi::MICA_STATUS_TIMEOUT;
+    }
+    if (ssn == 0xA5) { // NtAsyncIoFile (Async OVERLAPPED Read/Write for NPFS Pipes + Offset NTFS/Ext4 Files)
+        micant::abi::MicaAsyncIoReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        if (req.overlappedVa == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaOverlapped ov{};
+        if (!micant::km::smap::copyFromUser(&ov, req.overlappedVa, sizeof(ov))) return 0xC0000005ULL;
+
+        auto& mp   = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        auto* curP = mp.getCurrentProcess();
+        uint32_t callerPid = curP ? curP->pid : 4u;
+        uint64_t callerCr3 = curP ? curP->cr3Phys : HalpReadCr3Raw();
+        auto& iocp = micant::km::io_baremetal::BareMetalIoCompletionManager::get();
+
+        // Mark OVERLAPPED.internal = STATUS_PENDING before executing
+        ov.internal     = micant::abi::MICA_STATUS_PENDING;
+        ov.internalHigh = 0ULL;
+        if (!micant::km::smap::copyToUser(req.overlappedVa, &ov, sizeof(ov))) return 0xC0000005ULL;
+
+        uint32_t len = (req.length > 4096u) ? 4096u : req.length;
+        uint8_t kBuf[4096];
+
+        // Path A: Async OVERLAPPED I/O on NPFS Named/Anonymous Pipe!
+        if (micant::km::ipc_baremetal::BareMetalPipeManager::isPipeHandle(req.fileHandle)) {
+            auto& pipes = micant::km::ipc_baremetal::BareMetalPipeManager::get();
+            if (req.isWrite) {
+                if (len > 0 && !micant::km::smap::copyFromUser(kBuf, req.bufferVa, len)) return 0xC0000005ULL;
+                uint32_t st = 0;
+                uint64_t nw = pipes.writePipe(callerPid, req.fileHandle, kBuf, len, st);
+                if (nw == micant::abi::MICA_IPC_WOULD_BLOCK) return micant::abi::MICA_IPC_WOULD_BLOCK;
+                uint32_t xfer = (st == 0) ? static_cast<uint32_t>(nw) : 0u;
+                ov.internal     = st;
+                ov.internalHigh = xfer;
+                micant::km::smap::copyToUser(req.overlappedVa, &ov, sizeof(ov));
+                iocp.completeImmediateOverlapped(callerPid, req.fileHandle, req.overlappedVa, ov.hEvent, st, xfer);
+                HalpSignalOverlappedEvent(callerPid, ov.hEvent);
+                PumpPendingAsyncPipeIrps();
+                mp.wakeWaitersForIpc();
+                req.outBytesTransferred = xfer;
+                req.outStatus           = st;
+                micant::km::smap::copyToUser(arg1, &req, sizeof(req));
+                return st;
+            } else {
+                uint32_t st = 0;
+                uint64_t nr = pipes.readPipe(callerPid, req.fileHandle, kBuf, len, st);
+                if (nr == micant::abi::MICA_IPC_WOULD_BLOCK) {
+                    // Genuine non-blocking STATUS_PENDING (ERROR_IO_PENDING 997)! Will complete on peer write/close or CancelIoEx!
+                    uint32_t qst = iocp.enqueuePendingIrp(
+                        callerPid, callerCr3, req.fileHandle, req.bufferVa, len, req.overlappedVa, ov.hEvent
+                    );
+                    req.outBytesTransferred = 0u;
+                    req.outStatus           = qst;
+                    micant::km::smap::copyToUser(arg1, &req, sizeof(req));
+                    return qst;
+                }
+                uint32_t xfer = (st == 0 || st == micant::abi::MICA_STATUS_MORE_DATA) ? static_cast<uint32_t>(nr) : 0u;
+                if (xfer > 0 && !micant::km::smap::copyToUser(req.bufferVa, kBuf, xfer)) return 0xC0000005ULL;
+                ov.internal     = st;
+                ov.internalHigh = xfer;
+                micant::km::smap::copyToUser(req.overlappedVa, &ov, sizeof(ov));
+                iocp.completeImmediateOverlapped(callerPid, req.fileHandle, req.overlappedVa, ov.hEvent, st, xfer);
+                HalpSignalOverlappedEvent(callerPid, ov.hEvent);
+                mp.wakeWaitersForIpc();
+                req.outBytesTransferred = xfer;
+                req.outStatus           = st;
+                micant::km::smap::copyToUser(arg1, &req, sizeof(req));
+                return st;
+            }
+        }
+
+        // Path B: Async Offset-Addressed OVERLAPPED Read on Live NVMe NTFS 3.1 or AHCI Linux Ext4!
+        auto* he = lookupKernelFileHandle(req.fileHandle);
+        if (!he || he->isDirectory) return micant::abi::MICA_STATUS_INVALID_HANDLE;
+        uint64_t byteOff = static_cast<uint64_t>(ov.offset) | (static_cast<uint64_t>(ov.offsetHigh) << 32);
+        if (req.isWrite) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        uint32_t actual = 0u;
+        uint32_t st = 0u;
+        if (byteOff < he->fileSize && len > 0u) {
+            size_t rem = static_cast<size_t>(he->fileSize - byteOff);
+            size_t toRead = (len < rem) ? len : rem;
+            if (he->isExt4) {
+                micant::abi::MicaExt4ReadRangeReq rr{};
+                rr.inodeNum     = he->ext4Inode;
+                rr.byteOffset   = static_cast<uint32_t>(byteOff);
+                rr.length       = static_cast<uint32_t>(toRead);
+                rr.dstKernelPtr = reinterpret_cast<uint64_t>(kBuf);
+                uint64_t rrInfo = 0;
+                int32_t rrSt = dispatchExt4VfsIoctlLocked(micant::abi::MICA_IOCTL_EXT4_READ_RANGE, &rr, sizeof(rr), rrInfo);
+                if (rrSt != 0) st = 0xC0000001u;
+                else actual = rr.outBytesRead;
+            } else {
+                auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
+                size_t ar = 0;
+                if (!ntfs.readFileRange(he->mftRecordNumber, byteOff, kBuf, toRead, ar)) st = 0xC0000001u;
+                else actual = static_cast<uint32_t>(ar);
+            }
+            if (st == 0u && actual > 0u) {
+                if (!micant::km::smap::copyToUser(req.bufferVa, kBuf, actual)) return 0xC0000005ULL;
+            }
+        }
+        ov.internal     = st;
+        ov.internalHigh = actual;
+        micant::km::smap::copyToUser(req.overlappedVa, &ov, sizeof(ov));
+        iocp.completeImmediateOverlapped(callerPid, req.fileHandle, req.overlappedVa, ov.hEvent, st, actual);
+        HalpSignalOverlappedEvent(callerPid, ov.hEvent);
+        mp.wakeWaitersForIpc();
+        req.outBytesTransferred = actual;
+        req.outStatus           = st;
+        micant::km::smap::copyToUser(arg1, &req, sizeof(req));
+        return st;
+    }
+    if (ssn == 0xA6) { // NtCancelIoFileEx (CancelIoEx -> STATUS_CANCELLED 0xC0000120 + IOCP & Event Wake!)
+        micant::abi::MicaCancelIoReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        micant::km::io_baremetal::CompletedIrpNotification cancelled[8]{};
+        size_t n = micant::km::io_baremetal::BareMetalIoCompletionManager::get().cancelPendingIrps(
+            callerPid, req.fileHandle, req.overlappedVa, cancelled, 8
+        );
+        for (size_t i = 0; i < n && i < 8; ++i) {
+            HalpWriteOverlappedCompletion(
+                cancelled[i].ownerCr3, cancelled[i].overlappedVa,
+                micant::abi::MICA_STATUS_CANCELLED, 0u, nullptr, 0ULL, 0u
+            );
+            HalpSignalOverlappedEvent(cancelled[i].ownerPid, cancelled[i].hEvent);
+        }
+        if (n > 0) mp.wakeWaitersForIpc();
+        req.outCancelledCount = static_cast<uint32_t>(n);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return (n > 0) ? 0ULL : static_cast<uint64_t>(micant::abi::MICA_STATUS_NOT_FOUND);
+    }
+    if (ssn == 0xA7) { // NtQueryIoTelemetry (Live IOCP & Async OVERLAPPED Counters)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        auto tel = micant::km::io_baremetal::BareMetalIoCompletionManager::get().getTelemetry();
         return micant::km::smap::copyToUser(arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
     }
 
@@ -2892,8 +3220,12 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             if (tag == micant::abi::MICA_PIPE_HANDLE_TAG) {
                 auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
                 uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                micant::km::io_baremetal::BareMetalIoCompletionManager::get().detachHandleAssociation(callerPid, arg1);
                 uint32_t st = micant::km::ipc_baremetal::BareMetalPipeManager::get().closeHandle(callerPid, arg1);
-                if (st == 0) mp.wakeWaitersForIpc();
+                if (st == 0) {
+                    PumpPendingAsyncPipeIrps();
+                    mp.wakeWaitersForIpc();
+                }
                 return st;
             }
             if (tag == micant::abi::MICA_ALPC_HANDLE_TAG) {
@@ -2907,6 +3239,11 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
                 uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
                 return micant::km::srm_baremetal::BareMetalSecurityMonitor::get().closeTokenHandle(callerPid, arg1);
+            }
+            if (tag == micant::abi::MICA_IOCP_HANDLE_TAG) {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                return micant::km::io_baremetal::BareMetalIoCompletionManager::get().closeIocpHandle(callerPid, arg1);
             }
             if (tag == micant::abi::MICA_OB_HANDLE_TAG) {
                 auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
@@ -2923,6 +3260,9 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             }
             auto* he = lookupKernelFileHandle(arg1);
             if (he) {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                micant::km::io_baremetal::BareMetalIoCompletionManager::get().detachHandleAssociation(callerPid, arg1);
                 he->inUse = false;
                 UartSerial::print("  -> NtClose: Closed Handle 0x");
                 UartSerial::printHex64(arg1);
@@ -4061,6 +4401,8 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
                     micant::km::ipc_baremetal::BareMetalPipeManager::get().cleanupProcessPipes(targetPid);
                     micant::km::ipc_baremetal::BareMetalAlpcManager::get().cleanupProcessPorts(targetPid);
                     micant::km::srm_baremetal::BareMetalSecurityMonitor::get().cleanupProcessTokens(targetPid);
+                    micant::km::io_baremetal::BareMetalIoCompletionManager::get().cleanupProcessIo(targetPid);
+                    PumpPendingAsyncPipeIrps();
                     mp.wakeWaitersForIpc();
                     for (size_t fh = 0; fh < MAX_KERNEL_FILE_HANDLES; ++fh) {
                         if (s_kernelFileHandles[fh].inUse && s_kernelFileHandles[fh].ownerPid == targetPid) {
@@ -4093,6 +4435,8 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
                 micant::km::ipc_baremetal::BareMetalPipeManager::get().cleanupProcessPipes(dyingPid);
                 micant::km::ipc_baremetal::BareMetalAlpcManager::get().cleanupProcessPorts(dyingPid);
                 micant::km::srm_baremetal::BareMetalSecurityMonitor::get().cleanupProcessTokens(dyingPid);
+                micant::km::io_baremetal::BareMetalIoCompletionManager::get().cleanupProcessIo(dyingPid);
+                PumpPendingAsyncPipeIrps();
                 mp.wakeWaitersForIpc();
                 // Reclaim any leaked NTFS kernel file handles owned by dyingPid
                 for (size_t fh = 0; fh < MAX_KERNEL_FILE_HANDLES; ++fh) {
@@ -4153,6 +4497,13 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
                 UartSerial::printDec(srmt.activeTokens);
                 UartSerial::print("/");
                 UartSerial::printDec(srmt.activeTokenHandles);
+            }
+            {
+                auto iot = micant::km::io_baremetal::BareMetalIoCompletionManager::get().getTelemetry();
+                UartSerial::print(" Iocp=");
+                UartSerial::printDec(iot.activeIocps);
+                UartSerial::print("/");
+                UartSerial::printDec(iot.pendingAsyncIrps);
             }
             UartSerial::print(" RecycledSlots=");
             UartSerial::printDec(static_cast<uint32_t>(mp.getTotalSlotsRecycled()));
@@ -4273,7 +4624,7 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
             }
             uint32_t callerPid = 0, switchedPid = 0;
             uint64_t nextCr3 = 0;
-            if (mp.onWaitForProcessSyscall(frame, static_cast<uint32_t>(arg1), callerPid, switchedPid, nextCr3, fxBuf)) {
+            if (mp.onWaitForProcessSyscall(frame, static_cast<uint32_t>(arg1), callerPid, switchedPid, nextCr3, fxBuf, &HalpQueryMonotonicMs)) {
                 UartSerial::print("[Ps] NtWaitForSingleObject (0x04): PID=");
                 UartSerial::printDec(callerPid);
                 UartSerial::print(" BLOCKED waiting on PID=");
@@ -4340,8 +4691,10 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
 
         uint64_t ret = KiSystemCall64Dispatcher(ssn, arg1, arg2, arg3);
         if (ret == micant::abi::MICA_IPC_WOULD_BLOCK) {
+            uint64_t ipcDeadline = s_pendingIpcBlockDeadlineMs;
+            s_pendingIpcBlockDeadlineMs = ~0ULL;
             uint32_t cPid = 0, sPid = 0;
-            if (mp.onBlockForIpcSyscall(frame, cPid, sPid, fxBuf, &HalpHasActiveSmpPeers)) {
+            if (mp.onBlockForIpcSyscall(frame, cPid, sPid, fxBuf, &HalpHasActiveSmpPeers, ipcDeadline)) {
                 return 0; // RIP rewound by 2 bytes; IRETQ switches into peer CR3!
             }
             frame->rax = (ssn == 0x24 || ssn == 0x25)
@@ -4729,6 +5082,8 @@ extern "C" uint64_t KiDispatchHardwareException(
                 micant::km::ipc_baremetal::BareMetalPipeManager::get().cleanupProcessPipes(dyingPid);
                 micant::km::ipc_baremetal::BareMetalAlpcManager::get().cleanupProcessPorts(dyingPid);
                 micant::km::srm_baremetal::BareMetalSecurityMonitor::get().cleanupProcessTokens(dyingPid);
+                micant::km::io_baremetal::BareMetalIoCompletionManager::get().cleanupProcessIo(dyingPid);
+                PumpPendingAsyncPipeIrps();
                 mp.wakeWaitersForIpc();
                 for (size_t fh = 0; fh < MAX_KERNEL_FILE_HANDLES; ++fh) {
                     if (s_kernelFileHandles[fh].inUse && s_kernelFileHandles[fh].ownerPid == dyingPid) {
@@ -5260,8 +5615,50 @@ extern "C" __attribute__((used)) uint64_t KiApSyscallDispatch(
         frame->rax = st;
         return 0;
     }
+    // --- Milestone 39: Multi-Core IOCP Worker Thread Pool Syscalls Directly on Physical AP Cores 1..3! ---
+    if (ssn == 0x7F) { // NtSetIoCompletion from AP Core
+        micant::abi::MicaSetIocpReq req{};
+        if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }
+        frame->rax = micant::km::io_baremetal::BareMetalIoCompletionManager::get().postCompletion(
+            apPid, req.iocpHandle, req.completionKey, req.overlappedVa, req.status, req.bytesTransferred
+        );
+        return 0;
+    }
+    if (ssn == 0xA4) { // NtRemoveIoCompletion (GetQueuedCompletionStatus) from Physical AP Core!
+        micant::abi::MicaRemoveIocpReq req{};
+        if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }
+        auto& iocp = micant::km::io_baremetal::BareMetalIoCompletionManager::get();
+        micant::abi::MicaIoCompletionPacket pkt{};
+        uint64_t startMs = HalpQueryMonotonicMs();
+        bool infinite = (req.timeoutMs == 0xFFFFFFFFULL || req.timeoutMs == ~0ULL);
+        uint64_t deadlineMs = infinite ? ~0ULL : (startMs + req.timeoutMs);
+        while (true) {
+            uint32_t st = iocp.tryRemoveCompletion(apPid, req.iocpHandle, pkt);
+            if (st == 0u) {
+                req.outCompletionKey    = pkt.completionKey;
+                req.outOverlappedVa     = pkt.overlappedVa;
+                req.outStatus           = pkt.status;
+                req.outBytesTransferred = pkt.bytesTransferred;
+                frame->rax = ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? 0ULL : 0xC0000005ULL;
+                return 0;
+            }
+            if (st != micant::abi::MICA_STATUS_PENDING) {
+                frame->rax = st;
+                return 0;
+            }
+            if (!infinite && HalpQueryMonotonicMs() >= deadlineMs) {
+                frame->rax = micant::abi::MICA_STATUS_TIMEOUT;
+                return 0;
+            }
+#if defined(__x86_64__)
+            __asm__ __volatile__("pause" ::: "memory");
+#endif
+        }
+    }
     if (ssn == 0x0F) { // NtClose from AP Core
         auto& disp = micant::km::ob_sync::BareMetalDispatcherManager::get();
+        auto& iocp = micant::km::io_baremetal::BareMetalIoCompletionManager::get();
+        if (iocp.isIocpHandle(arg1)) { frame->rax = iocp.closeIocpHandle(apPid, arg1); return 0; }
         frame->rax = disp.isObHandle(arg1) ? disp.closeHandle(apPid, arg1) : 0ULL;
         return 0;
     }
@@ -7404,6 +7801,42 @@ extern "C" micant::NtStatus KiSystemStartup(
                         return true;
                     }
                     return false;
+                }
+            );
+            // Milestone 39: Wire live Hardware CR8 IRQL, KDPC & SRM Privilege Check into WDK .sys exports!
+            sysLdr.setExecutiveSinks(
+                []() noexcept -> uint8_t {
+                    return micant::km::irql_dpc::BareMetalIrqlDpcEngine::get().getCurrentIrql(0u);
+                },
+                [](uint8_t newIrql) noexcept -> uint8_t {
+                    return micant::km::irql_dpc::BareMetalIrqlDpcEngine::get().raiseIrql(newIrql, 0u);
+                },
+                [](uint8_t oldIrql) noexcept {
+                    micant::km::irql_dpc::BareMetalIrqlDpcEngine::get().lowerIrql(oldIrql, 0u);
+                },
+                [](micant::abi::MicaWdkDpcRoutineFn fn, void* ctx, void* a1, void* a2) noexcept -> bool {
+                    if (!fn) return false;
+                    for (size_t i = 0; i < 8; ++i) {
+                        if (__atomic_exchange_n(&s_wdkDpcPool[i].busy, 1u, __ATOMIC_ACQ_REL) == 0u) {
+                            s_wdkDpcPool[i].userFn  = fn;
+                            s_wdkDpcPool[i].userCtx = ctx;
+                            s_wdkDpcPool[i].dpc = micant::km::irql_dpc::KdpcBareMetal{
+                                &KiWdkDriverDpcTrampoline, &s_wdkDpcPool[i], nullptr, nullptr, 0u
+                            };
+                            if (!micant::km::irql_dpc::BareMetalIrqlDpcEngine::get().insertQueueDpc(
+                                    &s_wdkDpcPool[i].dpc, a1, a2, 0u)) {
+                                __atomic_store_n(&s_wdkDpcPool[i].busy, 0u, __ATOMIC_RELEASE);
+                                return false;
+                            }
+                            return true;
+                        }
+                    }
+                    return false;
+                },
+                [](uint32_t privId) noexcept -> bool {
+                    auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                    uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                    return micant::km::srm_baremetal::BareMetalSecurityMonitor::get().seSinglePrivilegeCheck(callerPid, privId);
                 }
             );
             const char* bootDrivers[][2] = {
