@@ -38,6 +38,7 @@
 #include "micant/km/executive/dispatcher_baremetal.hpp"
 #include "micant/shared/abi/sched.hpp"
 #include "micant/shared/abi/ipc.hpp"
+#include "micant/km/executive/srm_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 
@@ -603,6 +604,9 @@ public:
         slot.trapFrame.rflags = 0x00000202ULL; // IF=1!
         slot.trapFrame.rsp    = PROC_VA_STACK_TOP;
         slot.trapFrame.ss     = micant::cpu::SELECTOR_UDATA64;
+
+        // Authentic NT Security Reference Monitor: bind independent inherited primary token!
+        micant::km::srm_baremetal::BareMetalSecurityMonitor::get().inheritProcessToken(parentPid, pid);
 
         m_totalProcessesCreated++;
         return freeSlot;

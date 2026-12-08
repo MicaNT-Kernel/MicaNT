@@ -16,6 +16,7 @@
 #include "micant/shared/abi/sync.hpp"
 #include "micant/shared/abi/sched.hpp"
 #include "micant/shared/abi/ipc.hpp"
+#include "micant/shared/abi/security.hpp"
 
 extern "C" {
 
@@ -272,9 +273,13 @@ static inline uint32_t K32NtStatusToWin32(uint64_t status) noexcept {
         case micant::abi::MICA_STATUS_PIPE_CONNECTED:           return 535u; // ERROR_PIPE_CONNECTED
         case micant::abi::MICA_STATUS_PIPE_LISTENING:           return 536u; // ERROR_PIPE_LISTENING
         case micant::abi::MICA_STATUS_MORE_DATA:                return 234u; // ERROR_MORE_DATA
-        case micant::abi::MICA_STATUS_PORT_DISCONNECTED:        return 109u; // ERROR_BROKEN_PIPE
-        case micant::abi::MICA_STATUS_PORT_CONNECTION_REFUSED:  return 5u;   // ERROR_ACCESS_DENIED
-        default:                                                return 31u;  // ERROR_GEN_FAILURE
+        case micant::abi::MICA_STATUS_PORT_DISCONNECTED:        return 109u;  // ERROR_BROKEN_PIPE
+        case micant::abi::MICA_STATUS_PORT_CONNECTION_REFUSED:  return 5u;    // ERROR_ACCESS_DENIED
+        case micant::abi::MICA_STATUS_PRIVILEGE_NOT_HELD:       return 1314u; // ERROR_PRIVILEGE_NOT_HELD
+        case micant::abi::MICA_STATUS_NOT_ALL_ASSIGNED:         return 1300u; // ERROR_NOT_ALL_ASSIGNED
+        case micant::abi::MICA_STATUS_BAD_IMPERSONATION_LVL:    return 1346u; // ERROR_BAD_IMPERSONATION_LEVEL
+        case micant::abi::MICA_STATUS_INVALID_SECURITY_DESCR:   return 1338u; // ERROR_INVALID_SECURITY_DESCR
+        default:                                                return 31u;   // ERROR_GEN_FAILURE
     }
 }
 
@@ -477,18 +482,27 @@ __declspec(dllexport) int32_t QuerySystemModulesMica(void* outBuf, uint32_t bufL
 }
 
 __declspec(dllexport) int32_t LoadDriverMica(const char* ntfsPath, const char* shortName) noexcept {
-    if (!ntfsPath) return 0;
-    return NtSucceeded(NtLoadDriver(ntfsPath, shortName)) ? 1 : 0;
+    if (!ntfsPath) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtLoadDriver(ntfsPath, shortName);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
 }
 
 __declspec(dllexport) int32_t DeviceIoControlMica(void* reqStruct) noexcept {
-    if (!reqStruct) return 0;
-    return NtSucceeded(NtDeviceIoControlFile(reqStruct)) ? 1 : 0;
+    if (!reqStruct) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtDeviceIoControlFile(reqStruct);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
 }
 
 __declspec(dllexport) int32_t UnloadDriverMica(const char* driverName) noexcept {
-    if (!driverName) return 0;
-    return NtSucceeded(NtUnloadDriver(driverName)) ? 1 : 0;
+    if (!driverName) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtUnloadDriver(driverName);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
 }
 
 __declspec(dllexport) int32_t CreateProcessW(
@@ -758,8 +772,10 @@ __declspec(dllexport) void* CreateFileW(
         dwShareMode, dwCreationDisposition, 0, nullptr, 0
     );
     if (!NtSucceeded(st) || hFile == nullptr) {
+        K32SetLastErrorRaw(NtSucceeded(st) ? 2u : K32NtStatusToWin32(st));
         return reinterpret_cast<void*>(-1);
     }
+    K32SetLastErrorRaw(0u);
     return hFile;
 }
 
@@ -888,7 +904,9 @@ __declspec(dllexport) int32_t DeleteFileW(const wchar_t* lpFileName) noexcept {
     oa.attributes = 0x00000040u;
 
     uint64_t st = NtDeleteFile(&oa);
-    return NtSucceeded(st) ? 1 : 0;
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
 }
 
 __declspec(dllexport) int32_t DeleteFileA(const char* lpFileName) noexcept {

@@ -368,6 +368,21 @@ def main():
         run_command(cmd_reg, "reg.exe")
         print(f"      {GREEN}Compiled reg.exe ({reg_out.stat().st_size:,} bytes, dynamic KERNEL32+ADVAPI32 IAT){RESET}")
 
+    # Build authentic dynamic Ring-3 Milestone 38 SRM Security Test (imports KERNEL32.dll + ADVAPI32.dll -> NTDLL.dll)
+    srm_src = repo_root / "tools" / "win32_srm_security_test.cpp"
+    if kernel32_implib.exists() and advapi32_implib.exists() and srm_src.exists():
+        srm_out = system32 / "win32_srm_security_test.exe"
+        cmd_srm = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-ffreestanding",
+            "-fno-exceptions", "-fno-rtti", "-fno-stack-protector", "-mno-red-zone",
+            "-mno-stack-arg-probe", "-O2", f"-I{include_dir}",
+            "-Wl,--subsystem,console", "-Wl,-e,WinMainEntry", "-Wl,--dynamicbase",
+            "-nostdlib", str(srm_src), str(kernel32_implib), str(advapi32_implib),
+            "-o", str(srm_out)
+        ]
+        run_command(cmd_srm, "win32_srm_security_test.exe")
+        print(f"      {GREEN}Compiled win32_srm_security_test.exe ({srm_out.stat().st_size:,} bytes, dynamic KERNEL32+ADVAPI32 IAT){RESET}")
+
     # Build authentic dynamic Ring-3 Network Utilities (import KERNEL32.dll + WS2_32.dll -> NTDLL.dll)
     ws2_implib = repo_root / "build" / "libws2_32.a"
     if kernel32_implib.exists() and ws2_implib.exists():

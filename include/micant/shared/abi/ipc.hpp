@@ -41,6 +41,7 @@ inline constexpr uint32_t MICA_PEB_STDERR_OFFSET = 0x00A0u;
 
 // Win32 STARTUPINFO flags
 inline constexpr uint32_t MICA_STARTF_USESTDHANDLES = 0x00000100u;
+inline constexpr uint32_t MICA_STARTF_USETOKEN      = 0x00010000u; // CreateProcessAsUserW primary token handle
 
 // Canonical NT Pipe & ALPC Status Codes
 inline constexpr uint32_t MICA_STATUS_PIPE_CONNECTED     = 0xC00000B2u;
@@ -85,15 +86,16 @@ inline constexpr uint32_t MICA_ALPC_INTERNAL_SENT       = 0x80000000u; // Kernel
 
 inline constexpr uint32_t MICA_ALPC_MAX_PAYLOAD = 512u;
 
-// Startup Stdio Redirection Payload passed on NtCreateUserProcess (SSN 0x58 arg3)
+// Startup Stdio & Primary Token Payload passed on NtCreateUserProcess (SSN 0x58 arg3)
 struct MicaStartupStdio {
-    uint32_t flags{0}; // MICA_STARTF_USESTDHANDLES
+    uint32_t flags{0}; // MICA_STARTF_USESTDHANDLES | MICA_STARTF_USETOKEN
     uint32_t reserved{0};
     uint64_t hStdInput{0};
     uint64_t hStdOutput{0};
     uint64_t hStdError{0};
+    uint64_t hPrimaryToken{0}; // Optional CreateProcessAsUserW primary token handle
 };
-static_assert(sizeof(MicaStartupStdio) == 32);
+static_assert(sizeof(MicaStartupStdio) == 40);
 
 // Request for NtCreateNamedPipeFile (SSN 0x65) — handles both Named Pipes & CreatePipe anonymous pair!
 struct MicaCreatePipeReq {

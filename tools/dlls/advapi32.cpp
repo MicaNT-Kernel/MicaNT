@@ -11,6 +11,8 @@
 
 #include <cstdint>
 #include <cstddef>
+#include "micant/shared/abi/ipc.hpp"
+#include "micant/shared/abi/security.hpp"
 
 extern "C" {
 
@@ -18,6 +20,57 @@ extern "C" {
 // 0. Dynamic Imports from C:\Windows\System32\ntdll.dll (Real PE32+ IAT)
 // ============================================================================
 
+struct AdvUnicodeString {
+    uint16_t length;
+    uint16_t maximumLength;
+    wchar_t* buffer;
+};
+
+struct AdvObjectAttributes {
+    uint32_t          length;
+    void*             rootDirectory;
+    AdvUnicodeString* objectName;
+    uint32_t          attributes;
+    void*             securityDescriptor;
+    void*             securityQualityOfService;
+};
+
+struct AdvWin32StartupInfoW {
+    uint32_t cb;
+    uint32_t pad0;
+    wchar_t* lpReserved;
+    wchar_t* lpDesktop;
+    wchar_t* lpTitle;
+    uint32_t dwX;
+    uint32_t dwY;
+    uint32_t dwXSize;
+    uint32_t dwYSize;
+    uint32_t dwXCountChars;
+    uint32_t dwYCountChars;
+    uint32_t dwFillAttribute;
+    uint32_t dwFlags;
+    uint16_t wShowWindow;
+    uint16_t cbReserved2;
+    uint32_t pad1;
+    uint8_t* lpReserved2;
+    void*    hStdInput;
+    void*    hStdOutput;
+    void*    hStdError;
+};
+
+struct AdvProcessInformation {
+    void*    hProcess;
+    void*    hThread;
+    uint32_t dwProcessId;
+    uint32_t dwThreadId;
+};
+
+struct Win32TokenPrivileges {
+    uint32_t privilegeCount;
+    micant::abi::MicaLuidAndAttributes privileges[16];
+};
+
+__declspec(dllimport) void     RtlInitUnicodeString(AdvUnicodeString* dst, const wchar_t* src) noexcept;
 __declspec(dllimport) uint64_t NtOpenKey(void** keyHandle, void* rootHandle, const char* subKeyAscii) noexcept;
 __declspec(dllimport) uint64_t NtCreateKey(void** keyHandle, void* rootHandle, const char* subKeyAscii, uint32_t* outDisposition) noexcept;
 __declspec(dllimport) uint64_t NtQueryValueKey(void* keyHandle, const char* valueNameAscii, uint32_t* outType, void* dataBuf, uint32_t* inOutDataLen) noexcept;
@@ -27,11 +80,51 @@ __declspec(dllimport) uint64_t NtEnumerateValueKey(void* keyHandle, uint32_t ind
 __declspec(dllimport) uint64_t NtEnumerateKey(void* keyHandle, uint32_t index, char* outNameBuf, uint32_t nameCap) noexcept;
 __declspec(dllimport) uint64_t NtFlushKey(void* keyHandle) noexcept;
 __declspec(dllimport) uint64_t NtClose(void* handle) noexcept;
+__declspec(dllimport) uint64_t NtCreateUserProcess(void** processHandle, void** threadHandle, AdvObjectAttributes* imagePathAttr, uint64_t* outPid) noexcept;
+__declspec(dllimport) uint64_t NtOpenProcessToken(void* processHandle, uint32_t desiredAccess, void** tokenHandle) noexcept;
+__declspec(dllimport) uint64_t NtQueryInformationToken(void* tokenHandle, uint32_t infoClass, void* buf, uint32_t bufLen, uint32_t* returnLength) noexcept;
+__declspec(dllimport) uint64_t NtAdjustPrivilegesToken(micant::abi::MicaAdjustPrivilegesReq* req) noexcept;
+__declspec(dllimport) uint64_t NtFilterToken(micant::abi::MicaFilterTokenReq* req) noexcept;
+__declspec(dllimport) uint64_t NtAccessCheck(micant::abi::MicaAccessCheckReq* req) noexcept;
+__declspec(dllimport) uint64_t NtQuerySecurityTelemetry(micant::abi::MicaSrmTelemetry* outTel) noexcept;
 
-static constexpr uint32_t WIN_ERROR_SUCCESS         = 0u;
-static constexpr uint32_t WIN_ERROR_FILE_NOT_FOUND  = 2u;
-static constexpr uint32_t WIN_ERROR_INVALID_PARAM   = 87u;
-static constexpr uint32_t WIN_ERROR_NO_MORE_ITEMS   = 259u;
+static constexpr uint32_t WIN_ERROR_SUCCESS             = 0u;
+static constexpr uint32_t WIN_ERROR_FILE_NOT_FOUND      = 2u;
+static constexpr uint32_t WIN_ERROR_ACCESS_DENIED       = 5u;
+static constexpr uint32_t WIN_ERROR_INVALID_HANDLE      = 6u;
+static constexpr uint32_t WIN_ERROR_INVALID_PARAM       = 87u;
+static constexpr uint32_t WIN_ERROR_INSUFFICIENT_BUFFER = 122u;
+static constexpr uint32_t WIN_ERROR_NO_MORE_ITEMS       = 259u;
+static constexpr uint32_t WIN_ERROR_NOT_ALL_ASSIGNED    = 1300u;
+static constexpr uint32_t WIN_ERROR_PRIVILEGE_NOT_HELD  = 1314u;
+static constexpr uint32_t WIN_ERROR_INVALID_SD          = 1338u;
+static constexpr uint32_t WIN_ERROR_BAD_IMPERSONATION   = 1346u;
+
+static inline void AdvSetLastError(uint32_t err) noexcept {
+#if defined(__x86_64__)
+    uint64_t teb = 0;
+    __asm__ __volatile__("movq %%gs:0x30, %0" : "=r"(teb));
+    if (teb) *reinterpret_cast<uint32_t*>(teb + 0x68) = err;
+#else
+    (void)err;
+#endif
+}
+
+static inline uint32_t AdvNtStatusToWin32(uint64_t st) noexcept {
+    switch (static_cast<uint32_t>(st)) {
+        case 0x00000000u: return WIN_ERROR_SUCCESS;
+        case 0xC0000022u: return WIN_ERROR_ACCESS_DENIED;
+        case 0xC0000008u: return WIN_ERROR_INVALID_HANDLE;
+        case 0xC000000Du: return WIN_ERROR_INVALID_PARAM;
+        case 0xC0000023u: return WIN_ERROR_INSUFFICIENT_BUFFER;
+        case 0xC0000034u: return WIN_ERROR_FILE_NOT_FOUND;
+        case 0x00000106u: return WIN_ERROR_NOT_ALL_ASSIGNED;
+        case 0xC0000061u: return WIN_ERROR_PRIVILEGE_NOT_HELD;
+        case 0xC0000079u: return WIN_ERROR_INVALID_SD;
+        case 0xC00000A5u: return WIN_ERROR_BAD_IMPERSONATION;
+        default:          return WIN_ERROR_INVALID_PARAM;
+    }
+}
 
 static constexpr uint32_t WIN_REG_SZ        = 1u;
 static constexpr uint32_t WIN_REG_EXPAND_SZ = 2u;
@@ -99,7 +192,7 @@ __declspec(dllexport) int32_t RegCreateKeyExA(
     if (!phkResult) return static_cast<int32_t>(WIN_ERROR_INVALID_PARAM);
     uint32_t disp = 0;
     uint64_t st = NtCreateKey(phkResult, hKey, lpSubKey ? lpSubKey : "", &disp);
-    if (!NtOk(st)) return static_cast<int32_t>(WIN_ERROR_FILE_NOT_FOUND);
+    if (!NtOk(st)) return static_cast<int32_t>(AdvNtStatusToWin32(st));
     if (lpdwDisposition) *lpdwDisposition = disp;
     return static_cast<int32_t>(WIN_ERROR_SUCCESS);
 }
@@ -194,7 +287,7 @@ __declspec(dllexport) int32_t RegSetValueExW(
     char nameA[64];
     wideToAscii(lpValueName, nameA, sizeof(nameA));
     uint64_t st = NtSetValueKey(hKey, nameA, dwType, lpData, cbData);
-    return NtOk(st) ? static_cast<int32_t>(WIN_ERROR_SUCCESS) : static_cast<int32_t>(WIN_ERROR_INVALID_PARAM);
+    return NtOk(st) ? static_cast<int32_t>(WIN_ERROR_SUCCESS) : static_cast<int32_t>(AdvNtStatusToWin32(st));
 }
 
 __declspec(dllexport) int32_t RegSetValueExA(
@@ -218,15 +311,15 @@ __declspec(dllexport) int32_t RegSetValueExA(
             if (out + 2 <= sizeof(utf16)) { utf16[out++] = 0; utf16[out++] = 0; }
         }
         uint64_t st = NtSetValueKey(hKey, lpValueName ? lpValueName : "", dwType, utf16, out);
-        return NtOk(st) ? static_cast<int32_t>(WIN_ERROR_SUCCESS) : static_cast<int32_t>(WIN_ERROR_INVALID_PARAM);
+        return NtOk(st) ? static_cast<int32_t>(WIN_ERROR_SUCCESS) : static_cast<int32_t>(AdvNtStatusToWin32(st));
     }
     uint64_t st = NtSetValueKey(hKey, lpValueName ? lpValueName : "", dwType, lpData, cbData);
-    return NtOk(st) ? static_cast<int32_t>(WIN_ERROR_SUCCESS) : static_cast<int32_t>(WIN_ERROR_INVALID_PARAM);
+    return NtOk(st) ? static_cast<int32_t>(WIN_ERROR_SUCCESS) : static_cast<int32_t>(AdvNtStatusToWin32(st));
 }
 
 __declspec(dllexport) int32_t RegDeleteValueA(void* hKey, const char* lpValueName) noexcept {
     uint64_t st = NtDeleteValueKey(hKey, lpValueName ? lpValueName : "");
-    return NtOk(st) ? static_cast<int32_t>(WIN_ERROR_SUCCESS) : static_cast<int32_t>(WIN_ERROR_FILE_NOT_FOUND);
+    return NtOk(st) ? static_cast<int32_t>(WIN_ERROR_SUCCESS) : static_cast<int32_t>(AdvNtStatusToWin32(st));
 }
 
 __declspec(dllexport) int32_t RegDeleteValueW(void* hKey, const wchar_t* lpValueName) noexcept {
@@ -314,20 +407,339 @@ __declspec(dllexport) int32_t RegCloseKey(void* hKey) noexcept {
 }
 
 // ============================================================================
-// 2. Security & Token APIs
+// 2. Milestone 38: Authentic NT Security Reference Monitor & Access Token APIs
+//    (advapi32.dll -> ntdll.dll -> Ring 0 BareMetalSecurityMonitor)
 // ============================================================================
 
-__declspec(dllexport) bool OpenProcessToken(void* /*ProcessHandle*/, uint32_t /*DesiredAccess*/, void** TokenHandle) noexcept {
-    if (TokenHandle) *TokenHandle = reinterpret_cast<void*>(0x100);
-    return true;
+__declspec(dllexport) int32_t OpenProcessToken(
+    void* ProcessHandle,
+    uint32_t DesiredAccess,
+    void** TokenHandle
+) noexcept {
+    if (!TokenHandle) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return 0; }
+    *TokenHandle = nullptr;
+    uint64_t st = NtOpenProcessToken(ProcessHandle, DesiredAccess, TokenHandle);
+    if (!NtOk(st)) {
+        AdvSetLastError(AdvNtStatusToWin32(st));
+        return 0;
+    }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
 }
 
-__declspec(dllexport) bool GetTokenInformation(
-    void* /*TokenHandle*/, int /*TokenInformationClass*/, void* /*TokenInformation*/,
-    uint32_t /*TokenInformationLength*/, uint32_t* ReturnLength
+__declspec(dllexport) int32_t GetTokenInformation(
+    void* TokenHandle,
+    uint32_t TokenInformationClass,
+    void* TokenInformation,
+    uint32_t TokenInformationLength,
+    uint32_t* ReturnLength
 ) noexcept {
-    if (ReturnLength) *ReturnLength = 32;
-    return true;
+    if (!ReturnLength) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return 0; }
+    micant::abi::MicaTokenSnapshot snap{};
+    uint32_t snapLen = 0;
+    uint64_t st = NtQueryInformationToken(
+        TokenHandle, micant::abi::MICA_TOKEN_INFO_MICA_SNAPSHOT,
+        &snap, static_cast<uint32_t>(sizeof(snap)), &snapLen);
+    if (!NtOk(st)) {
+        AdvSetLastError(AdvNtStatusToWin32(st));
+        return 0;
+    }
+
+    auto writeBytes = [&](const void* src, uint32_t needed) noexcept -> int32_t {
+        *ReturnLength = needed;
+        if (!TokenInformation || TokenInformationLength < needed) {
+            AdvSetLastError(WIN_ERROR_INSUFFICIENT_BUFFER);
+            return 0;
+        }
+        const auto* s = static_cast<const uint8_t*>(src);
+        auto* d = static_cast<uint8_t*>(TokenInformation);
+        for (uint32_t i = 0; i < needed; ++i) d[i] = s[i];
+        AdvSetLastError(WIN_ERROR_SUCCESS);
+        return 1;
+    };
+
+    switch (TokenInformationClass) {
+        case micant::abi::MICA_TOKEN_INFO_MICA_SNAPSHOT:
+            return writeBytes(&snap, static_cast<uint32_t>(sizeof(snap)));
+        case micant::abi::MICA_TOKEN_INFO_USER:
+            return writeBytes(&snap.userSid, static_cast<uint32_t>(sizeof(snap.userSid)));
+        case micant::abi::MICA_TOKEN_INFO_OWNER:
+            return writeBytes(&snap.userSid, static_cast<uint32_t>(sizeof(snap.userSid)));
+        case micant::abi::MICA_TOKEN_INFO_PRIMARY_GROUP:
+            return writeBytes(&snap.primaryGroupSid, static_cast<uint32_t>(sizeof(snap.primaryGroupSid)));
+        case micant::abi::MICA_TOKEN_INFO_TYPE:
+            return writeBytes(&snap.tokenType, sizeof(uint32_t));
+        case micant::abi::MICA_TOKEN_INFO_ELEVATION_TYPE:
+            return writeBytes(&snap.elevationType, sizeof(uint32_t));
+        case micant::abi::MICA_TOKEN_INFO_ELEVATION:
+            return writeBytes(&snap.isElevated, sizeof(uint32_t));
+        case micant::abi::MICA_TOKEN_INFO_IS_RESTRICTED:
+            return writeBytes(&snap.isRestricted, sizeof(uint32_t));
+        case micant::abi::MICA_TOKEN_INFO_INTEGRITY_LEVEL: {
+            micant::abi::MicaSidAndAttributes label{};
+            label.sid = micant::abi::makeMandatoryLabelSid(snap.integrityRid);
+            label.attributes = micant::abi::MICA_SE_GROUP_INTEGRITY | micant::abi::MICA_SE_GROUP_INTEGRITY_ENABLED;
+            return writeBytes(&label, static_cast<uint32_t>(sizeof(label)));
+        }
+        case micant::abi::MICA_TOKEN_INFO_PRIVILEGES: {
+            Win32TokenPrivileges tp{};
+            uint32_t cnt = 0;
+            for (uint32_t id = 0; id <= micant::abi::MICA_SE_MAX_PRIVILEGE_ID && cnt < 16u; ++id) {
+                uint64_t bit = (1ULL << id);
+                if ((snap.privilegesPresent & bit) != 0ULL) {
+                    tp.privileges[cnt].luid.lowPart  = id;
+                    tp.privileges[cnt].luid.highPart = 0;
+                    uint32_t a = 0;
+                    if (snap.privilegesEnabledByDefault & bit) a |= micant::abi::MICA_SE_PRIVILEGE_ENABLED_BY_DEFAULT;
+                    if (snap.privilegesEnabled & bit)          a |= micant::abi::MICA_SE_PRIVILEGE_ENABLED;
+                    tp.privileges[cnt].attributes = a;
+                    ++cnt;
+                }
+            }
+            tp.privilegeCount = cnt;
+            return writeBytes(&tp, static_cast<uint32_t>(sizeof(uint32_t) + cnt * sizeof(micant::abi::MicaLuidAndAttributes)));
+        }
+        default:
+            AdvSetLastError(WIN_ERROR_INVALID_PARAM);
+            return 0;
+    }
+}
+
+__declspec(dllexport) int32_t AdjustTokenPrivileges(
+    void* TokenHandle,
+    int32_t DisableAllPrivileges,
+    const Win32TokenPrivileges* NewState,
+    uint32_t /*BufferLength*/,
+    void* /*PreviousState*/,
+    uint32_t* /*ReturnLength*/
+) noexcept {
+    micant::abi::MicaAdjustPrivilegesReq req{};
+    req.tokenHandle = reinterpret_cast<uint64_t>(TokenHandle);
+    req.disableAllPrivileges = DisableAllPrivileges ? 1u : 0u;
+    if (!DisableAllPrivileges && NewState) {
+        uint32_t cnt = (NewState->privilegeCount <= 16u) ? NewState->privilegeCount : 16u;
+        req.privilegeCount = cnt;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            req.privileges[i] = NewState->privileges[i];
+        }
+    }
+    uint64_t st = NtAdjustPrivilegesToken(&req);
+    if (!NtOk(st)) {
+        AdvSetLastError(AdvNtStatusToWin32(st));
+        return 0;
+    }
+    // Authentic Win32 contract: returns TRUE (1) even on STATUS_NOT_ALL_ASSIGNED, setting LastError=1300!
+    AdvSetLastError((static_cast<uint32_t>(st) == micant::abi::MICA_STATUS_NOT_ALL_ASSIGNED)
+                    ? WIN_ERROR_NOT_ALL_ASSIGNED : WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t DuplicateTokenEx(
+    void* hExistingToken,
+    uint32_t dwDesiredAccess,
+    void* /*lpTokenAttributes*/,
+    uint32_t /*ImpersonationLevel*/,
+    uint32_t TokenType,
+    void** phNewToken
+) noexcept {
+    if (!phNewToken) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return 0; }
+    *phNewToken = nullptr;
+    micant::abi::MicaFilterTokenReq req{};
+    req.existingTokenHandle = reinterpret_cast<uint64_t>(hExistingToken);
+    req.desiredAccess       = dwDesiredAccess ? dwDesiredAccess : micant::abi::MICA_TOKEN_ALL_ACCESS;
+    req.newTokenType        = TokenType ? TokenType : micant::abi::MICA_TOKEN_PRIMARY;
+    uint64_t st = NtFilterToken(&req);
+    if (!NtOk(st)) {
+        AdvSetLastError(AdvNtStatusToWin32(st));
+        return 0;
+    }
+    *phNewToken = reinterpret_cast<void*>(req.outNewTokenHandle);
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t CreateRestrictedToken(
+    void* ExistingTokenHandle,
+    uint32_t Flags,
+    uint32_t DisableSidCount,
+    const micant::abi::MicaSidAndAttributes* SidsToDisable,
+    uint32_t DeletePrivilegeCount,
+    const micant::abi::MicaLuidAndAttributes* PrivilegesToDelete,
+    uint32_t RestrictedSidCount,
+    const micant::abi::MicaSidAndAttributes* SidsToRestrict,
+    void** NewTokenHandle
+) noexcept {
+    if (!NewTokenHandle) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return 0; }
+    *NewTokenHandle = nullptr;
+    micant::abi::MicaFilterTokenReq req{};
+    req.existingTokenHandle = reinterpret_cast<uint64_t>(ExistingTokenHandle);
+    req.flags               = Flags;
+    req.desiredAccess       = micant::abi::MICA_TOKEN_ALL_ACCESS;
+    req.newTokenType        = micant::abi::MICA_TOKEN_PRIMARY;
+    if (SidsToDisable) {
+        uint32_t dc = (DisableSidCount <= 4u) ? DisableSidCount : 4u;
+        req.disableSidCount = dc;
+        for (uint32_t i = 0; i < dc; ++i) req.disableSids[i] = SidsToDisable[i].sid;
+    }
+    if (PrivilegesToDelete) {
+        for (uint32_t i = 0; i < DeletePrivilegeCount; ++i) {
+            uint32_t id = PrivilegesToDelete[i].luid.lowPart;
+            if (id <= micant::abi::MICA_SE_MAX_PRIVILEGE_ID) {
+                req.privilegesToDeleteMask |= (1ULL << id);
+            }
+        }
+    }
+    if (SidsToRestrict) {
+        uint32_t rc = (RestrictedSidCount <= micant::abi::MICA_TOKEN_MAX_RESTRICTED_SIDS)
+                    ? RestrictedSidCount : micant::abi::MICA_TOKEN_MAX_RESTRICTED_SIDS;
+        req.restrictedSidCount = rc;
+        for (uint32_t i = 0; i < rc; ++i) req.restrictedSids[i] = SidsToRestrict[i].sid;
+    }
+    uint64_t st = NtFilterToken(&req);
+    if (!NtOk(st)) {
+        AdvSetLastError(AdvNtStatusToWin32(st));
+        return 0;
+    }
+    *NewTokenHandle = reinterpret_cast<void*>(req.outNewTokenHandle);
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t FilterTokenMica(micant::abi::MicaFilterTokenReq* req) noexcept {
+    if (!req) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return 0; }
+    uint64_t st = NtFilterToken(req);
+    if (!NtOk(st)) {
+        AdvSetLastError(AdvNtStatusToWin32(st));
+        return 0;
+    }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t CheckTokenMembership(
+    void* TokenHandle,
+    const micant::abi::MicaSid* SidToCheck,
+    int32_t* IsMember
+) noexcept {
+    if (!SidToCheck || !IsMember) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return 0; }
+    *IsMember = 0;
+    void* hTok = TokenHandle;
+    bool openedTemp = false;
+    if (!hTok) {
+        uint64_t ost = NtOpenProcessToken(reinterpret_cast<void*>(-1), micant::abi::MICA_TOKEN_QUERY, &hTok);
+        if (!NtOk(ost) || !hTok) { AdvSetLastError(AdvNtStatusToWin32(ost)); return 0; }
+        openedTemp = true;
+    }
+    micant::abi::MicaTokenSnapshot snap{};
+    uint32_t retLen = 0;
+    uint64_t qst = NtQueryInformationToken(
+        hTok, micant::abi::MICA_TOKEN_INFO_MICA_SNAPSHOT, &snap, static_cast<uint32_t>(sizeof(snap)), &retLen);
+    if (openedTemp) NtClose(hTok);
+    if (!NtOk(qst)) { AdvSetLastError(AdvNtStatusToWin32(qst)); return 0; }
+
+    bool found = snap.userSid.equals(*SidToCheck);
+    for (uint32_t i = 0; !found && i < snap.groupCount && i < micant::abi::MICA_TOKEN_MAX_GROUPS; ++i) {
+        const auto& g = snap.groups[i];
+        if (g.sid.equals(*SidToCheck) &&
+            (g.attributes & micant::abi::MICA_SE_GROUP_ENABLED) != 0u &&
+            (g.attributes & micant::abi::MICA_SE_GROUP_USE_FOR_DENY_ONLY) == 0u) {
+            found = true;
+        }
+    }
+    *IsMember = found ? 1 : 0;
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t AccessCheckMica(
+    void* TokenHandle,
+    const micant::abi::MicaSecurityDescriptor* SecurityDescriptor,
+    uint32_t DesiredAccess,
+    uint32_t* GrantedAccess,
+    int32_t* AccessStatus
+) noexcept {
+    if (!SecurityDescriptor || !GrantedAccess || !AccessStatus) {
+        AdvSetLastError(WIN_ERROR_INVALID_PARAM);
+        return 0;
+    }
+    micant::abi::MicaAccessCheckReq req{};
+    req.tokenHandle          = reinterpret_cast<uint64_t>(TokenHandle);
+    req.desiredAccess        = DesiredAccess;
+    req.securityDescriptorVa = reinterpret_cast<uint64_t>(SecurityDescriptor);
+    uint64_t st = NtAccessCheck(&req);
+    if (!NtOk(st)) {
+        AdvSetLastError(AdvNtStatusToWin32(st));
+        return 0;
+    }
+    *GrantedAccess = req.outGrantedAccess;
+    *AccessStatus  = (req.outAccessStatus == 0u) ? 1 : 0;
+    AdvSetLastError((req.outAccessStatus == 0u) ? WIN_ERROR_SUCCESS : AdvNtStatusToWin32(req.outAccessStatus));
+    return 1;
+}
+
+__declspec(dllexport) int32_t CreateProcessAsUserW(
+    void* hToken,
+    const wchar_t* lpApplicationName,
+    wchar_t* lpCommandLine,
+    void* /*lpProcessAttributes*/,
+    void* /*lpThreadAttributes*/,
+    int32_t /*bInheritHandles*/,
+    uint32_t /*dwCreationFlags*/,
+    void* /*lpEnvironment*/,
+    const wchar_t* /*lpCurrentDirectory*/,
+    void* lpStartupInfo,
+    AdvProcessInformation* lpProcessInformation
+) noexcept {
+    if (!lpApplicationName) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return 0; }
+    AdvUnicodeString uPath{0, 0, nullptr};
+    RtlInitUnicodeString(&uPath, lpApplicationName);
+
+    micant::abi::MicaStartupStdio stdio{};
+    if (hToken != nullptr) {
+        stdio.flags        |= micant::abi::MICA_STARTF_USETOKEN;
+        stdio.hPrimaryToken = reinterpret_cast<uint64_t>(hToken);
+    }
+    if (lpStartupInfo) {
+        const auto* si = static_cast<const AdvWin32StartupInfoW*>(lpStartupInfo);
+        if ((si->dwFlags & micant::abi::MICA_STARTF_USESTDHANDLES) != 0) {
+            stdio.flags     |= micant::abi::MICA_STARTF_USESTDHANDLES;
+            stdio.hStdInput  = reinterpret_cast<uint64_t>(si->hStdInput);
+            stdio.hStdOutput = reinterpret_cast<uint64_t>(si->hStdOutput);
+            stdio.hStdError  = reinterpret_cast<uint64_t>(si->hStdError);
+        }
+    }
+
+    AdvObjectAttributes oa{};
+    oa.length             = sizeof(AdvObjectAttributes);
+    oa.rootDirectory      = reinterpret_cast<void*>(lpCommandLine);
+    oa.objectName         = &uPath;
+    oa.attributes         = 0x00000040u;
+    oa.securityDescriptor = (stdio.flags != 0u) ? &stdio : nullptr;
+
+    void* hProc = nullptr;
+    void* hThr  = nullptr;
+    uint64_t pid = 0;
+    uint64_t st = NtCreateUserProcess(&hProc, &hThr, &oa, &pid);
+    if (!NtOk(st) || pid == 0) {
+        AdvSetLastError(AdvNtStatusToWin32(st));
+        return 0;
+    }
+    if (lpProcessInformation) {
+        lpProcessInformation->hProcess    = hProc;
+        lpProcessInformation->hThread     = hThr;
+        lpProcessInformation->dwProcessId = static_cast<uint32_t>(pid);
+        lpProcessInformation->dwThreadId  = static_cast<uint32_t>(pid + 100);
+    }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QuerySecurityTelemetryMica(micant::abi::MicaSrmTelemetry* outTel) noexcept {
+    if (!outTel) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return 0; }
+    uint64_t st = NtQuerySecurityTelemetry(outTel);
+    if (!NtOk(st)) { AdvSetLastError(AdvNtStatusToWin32(st)); return 0; }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
 }
 
 // ============================================================================

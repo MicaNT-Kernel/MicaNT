@@ -28,6 +28,7 @@
 #include "micant/shared/abi/sync.hpp"
 #include "micant/shared/abi/sched.hpp"
 #include "micant/shared/abi/ipc.hpp"
+#include "micant/shared/abi/security.hpp"
 
 extern "C" {
 
@@ -377,6 +378,15 @@ __declspec(dllexport) uint64_t NtCreateFile(
         desiredAccess,
         dispFlags
     );
+    if ((h >> 32) == 0xFFFFFFFFu && h != ~0ULL) {
+        uint32_t ntErr = static_cast<uint32_t>(h);
+        *fileHandle = nullptr;
+        if (ioStatusBlock) {
+            ioStatusBlock->status = ntErr;
+            ioStatusBlock->information = 0;
+        }
+        return ntErr;
+    }
     if (h == 0 || h == ~0ULL) {
         *fileHandle = nullptr;
         if (ioStatusBlock) {
@@ -564,6 +574,12 @@ __declspec(dllexport) uint64_t NtCreateUserProcess(
     uint64_t cmdLineW = reinterpret_cast<uint64_t>(imagePathAttr->rootDirectory);
     uint64_t stdioPtr = reinterpret_cast<uint64_t>(imagePathAttr->securityDescriptor);
     uint64_t childPid = NtSyscall3(0x58, reinterpret_cast<uint64_t>(wpath), cmdLineW, stdioPtr);
+    if ((childPid >> 32) == 0xFFFFFFFFu && childPid != ~0ULL) {
+        if (processHandle) *processHandle = nullptr;
+        if (threadHandle)  *threadHandle  = nullptr;
+        if (outPid)        *outPid        = 0;
+        return static_cast<uint32_t>(childPid);
+    }
     if (childPid == 0 || childPid == ~0ULL) {
         if (processHandle) *processHandle = nullptr;
         if (threadHandle)  *threadHandle  = nullptr;
@@ -1652,6 +1668,72 @@ __declspec(dllexport) uint64_t NtAlpcSendWaitReceivePort(micant::abi::MicaAlpcSe
 __declspec(dllexport) uint64_t NtQueryIpcTelemetry(micant::abi::MicaIpcTelemetry* outTel) noexcept {
     if (!outTel) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x6B, reinterpret_cast<uint64_t>(outTel), 0, 0);
+}
+
+// ============================================================================
+// 11. Milestone 38: Authentic NT Security Reference Monitor (Se) Syscalls
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtOpenProcessToken(
+    void* processHandle,
+    uint32_t desiredAccess,
+    void** tokenHandle
+) noexcept {
+    if (!tokenHandle) return NT_STATUS_INVALID_PARAMETER;
+    *tokenHandle = nullptr;
+    micant::abi::MicaOpenTokenReq req{};
+    req.processHandle = reinterpret_cast<uint64_t>(processHandle);
+    req.desiredAccess = desiredAccess;
+    uint64_t st = NtSyscall3(0x6C, reinterpret_cast<uint64_t>(&req), 0, 0);
+    if (static_cast<int32_t>(static_cast<uint32_t>(st)) >= 0) {
+        *tokenHandle = reinterpret_cast<void*>(req.outTokenHandle);
+    }
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtQueryInformationToken(
+    void* tokenHandle,
+    uint32_t tokenInfoClass,
+    void* tokenInformation,
+    uint32_t tokenInformationLength,
+    uint32_t* returnLength
+) noexcept {
+    micant::abi::MicaQueryTokenReq req{};
+    req.tokenHandle = reinterpret_cast<uint64_t>(tokenHandle);
+    req.infoClass   = tokenInfoClass;
+    req.bufLen      = tokenInformationLength;
+    req.outBufVa    = reinterpret_cast<uint64_t>(tokenInformation);
+    uint64_t st = NtSyscall3(0x6D, reinterpret_cast<uint64_t>(&req), 0, 0);
+    if (returnLength) *returnLength = req.outReturnLen;
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtAdjustPrivilegesToken(
+    micant::abi::MicaAdjustPrivilegesReq* req
+) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x6E, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtFilterToken(
+    micant::abi::MicaFilterTokenReq* req
+) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x6F, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtAccessCheck(
+    micant::abi::MicaAccessCheckReq* req
+) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x78, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtQuerySecurityTelemetry(
+    micant::abi::MicaSrmTelemetry* outTel
+) noexcept {
+    if (!outTel) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x79, reinterpret_cast<uint64_t>(outTel), 0, 0);
 }
 
 } // extern "C"
