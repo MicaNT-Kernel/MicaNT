@@ -27,6 +27,7 @@
 #include "micant/shared/abi/hal.hpp"
 #include "micant/shared/abi/sync.hpp"
 #include "micant/shared/abi/sched.hpp"
+#include "micant/shared/abi/ipc.hpp"
 
 extern "C" {
 
@@ -410,18 +411,29 @@ __declspec(dllexport) uint64_t NtReadFile(
         }
         return NT_STATUS_INVALID_PARAMETER;
     }
-    int64_t res = static_cast<int64_t>(NtSyscall3(
+    uint64_t raw = NtSyscall3(
         0x24,
         reinterpret_cast<uint64_t>(fileHandle),
         reinterpret_cast<uint64_t>(buffer),
         length
-    ));
-    if (res < 0) {
+    );
+    if ((raw >> 32) == 0xFFFFFFFEULL) {
         if (ioStatusBlock) {
-            ioStatusBlock->status = NT_STATUS_UNSUCCESSFUL;
+            ioStatusBlock->status = micant::abi::MICA_STATUS_MORE_DATA;
+            ioStatusBlock->information = raw & 0xFFFFFFFFULL;
+        }
+        return micant::abi::MICA_STATUS_MORE_DATA;
+    }
+    int64_t res = static_cast<int64_t>(raw);
+    if (res < 0) {
+        uint64_t errSt = ((raw >> 32) == 0xFFFFFFFFULL && (static_cast<uint32_t>(raw) & 0x80000000u))
+            ? static_cast<uint64_t>(static_cast<uint32_t>(raw))
+            : NT_STATUS_UNSUCCESSFUL;
+        if (ioStatusBlock) {
+            ioStatusBlock->status = errSt;
             ioStatusBlock->information = 0;
         }
-        return NT_STATUS_UNSUCCESSFUL;
+        return errSt;
     }
     if (ioStatusBlock) {
         ioStatusBlock->status = NT_STATUS_SUCCESS;
@@ -448,18 +460,22 @@ __declspec(dllexport) uint64_t NtWriteFile(
         }
         return NT_STATUS_INVALID_PARAMETER;
     }
-    int64_t res = static_cast<int64_t>(NtSyscall3(
+    uint64_t raw = NtSyscall3(
         0x25,
         reinterpret_cast<uint64_t>(buffer),
         length,
         reinterpret_cast<uint64_t>(fileHandle)
-    ));
+    );
+    int64_t res = static_cast<int64_t>(raw);
     if (res < 0) {
+        uint64_t errSt = ((raw >> 32) == 0xFFFFFFFFULL && (static_cast<uint32_t>(raw) & 0x80000000u))
+            ? static_cast<uint64_t>(static_cast<uint32_t>(raw))
+            : NT_STATUS_UNSUCCESSFUL;
         if (ioStatusBlock) {
-            ioStatusBlock->status = NT_STATUS_UNSUCCESSFUL;
+            ioStatusBlock->status = errSt;
             ioStatusBlock->information = 0;
         }
-        return NT_STATUS_UNSUCCESSFUL;
+        return errSt;
     }
     if (ioStatusBlock) {
         ioStatusBlock->status = NT_STATUS_SUCCESS;
@@ -544,9 +560,10 @@ __declspec(dllexport) uint64_t NtCreateUserProcess(
         return NT_STATUS_INVALID_PARAMETER;
     }
     const wchar_t* wpath = imagePathAttr->objectName->buffer;
-    // Optional command line passed via rootDirectory pointer when provided by CreateProcessW
+    // Optional command line passed via rootDirectory & optional MicaStartupStdio via securityDescriptor
     uint64_t cmdLineW = reinterpret_cast<uint64_t>(imagePathAttr->rootDirectory);
-    uint64_t childPid = NtSyscall3(0x58, reinterpret_cast<uint64_t>(wpath), cmdLineW, 0);
+    uint64_t stdioPtr = reinterpret_cast<uint64_t>(imagePathAttr->securityDescriptor);
+    uint64_t childPid = NtSyscall3(0x58, reinterpret_cast<uint64_t>(wpath), cmdLineW, stdioPtr);
     if (childPid == 0 || childPid == ~0ULL) {
         if (processHandle) *processHandle = nullptr;
         if (threadHandle)  *threadHandle  = nullptr;
@@ -1596,6 +1613,45 @@ __declspec(dllexport) uint64_t NtSetInformationThread(
 __declspec(dllexport) uint64_t NtQuerySchedulerIrqlInfo(void* infoBuf, uint32_t runSelfTest) noexcept {
     if (!infoBuf) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x64, reinterpret_cast<uint64_t>(infoBuf), runSelfTest, 0);
+}
+
+// ============================================================================
+// 10. Milestone 37: Authentic NT IPC (NPFS Named/Anonymous Pipes & ALPC Ports)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtCreateNamedPipeFile(micant::abi::MicaCreatePipeReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x65, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtFsControlFile(micant::abi::MicaPipeFsctlReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x66, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtAlpcCreatePort(micant::abi::MicaAlpcCreatePortReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x67, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtAlpcConnectPort(micant::abi::MicaAlpcConnectPortReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x68, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtAlpcAcceptConnectPort(micant::abi::MicaAlpcAcceptPortReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x69, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtAlpcSendWaitReceivePort(micant::abi::MicaAlpcSendWaitRecvReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x6A, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryIpcTelemetry(micant::abi::MicaIpcTelemetry* outTel) noexcept {
+    if (!outTel) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x6B, reinterpret_cast<uint64_t>(outTel), 0, 0);
 }
 
 } // extern "C"

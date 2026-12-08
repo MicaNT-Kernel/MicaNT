@@ -15,6 +15,7 @@
 #include "micant/shared/abi/hal.hpp"
 #include "micant/shared/abi/sync.hpp"
 #include "micant/shared/abi/sched.hpp"
+#include "micant/shared/abi/ipc.hpp"
 
 extern "C" {
 
@@ -191,6 +192,37 @@ __declspec(dllimport) uint64_t NtSetInformationThread(
     void* threadHandle, uint32_t threadInfoClass, void* threadInfoBuf, uint32_t threadInfoLen
 ) noexcept;
 __declspec(dllimport) uint64_t NtQuerySchedulerIrqlInfo(void* infoBuf, uint32_t runSelfTest) noexcept;
+__declspec(dllimport) uint64_t NtCreateNamedPipeFile(micant::abi::MicaCreatePipeReq* req) noexcept;
+__declspec(dllimport) uint64_t NtFsControlFile(micant::abi::MicaPipeFsctlReq* req) noexcept;
+__declspec(dllimport) uint64_t NtAlpcCreatePort(micant::abi::MicaAlpcCreatePortReq* req) noexcept;
+__declspec(dllimport) uint64_t NtAlpcConnectPort(micant::abi::MicaAlpcConnectPortReq* req) noexcept;
+__declspec(dllimport) uint64_t NtAlpcAcceptConnectPort(micant::abi::MicaAlpcAcceptPortReq* req) noexcept;
+__declspec(dllimport) uint64_t NtAlpcSendWaitReceivePort(micant::abi::MicaAlpcSendWaitRecvReq* req) noexcept;
+__declspec(dllimport) uint64_t NtQueryIpcTelemetry(micant::abi::MicaIpcTelemetry* outTel) noexcept;
+
+struct Win32StartupInfoW {
+    uint32_t cb;
+    uint32_t pad0;
+    wchar_t* lpReserved;
+    wchar_t* lpDesktop;
+    wchar_t* lpTitle;
+    uint32_t dwX;
+    uint32_t dwY;
+    uint32_t dwXSize;
+    uint32_t dwYSize;
+    uint32_t dwXCountChars;
+    uint32_t dwYCountChars;
+    uint32_t dwFillAttribute;
+    uint32_t dwFlags;
+    uint16_t wShowWindow;
+    uint16_t cbReserved2;
+    uint32_t pad1;
+    uint8_t* lpReserved2;
+    void*    hStdInput;
+    void*    hStdOutput;
+    void*    hStdError;
+};
+static_assert(sizeof(Win32StartupInfoW) == 104);
 
 struct Win32SecurityAttributes {
     uint32_t nLength;
@@ -235,6 +267,13 @@ static inline uint32_t K32NtStatusToWin32(uint64_t status) noexcept {
         case micant::abi::MICA_STATUS_OBJECT_NAME_NOT_FOUND:    return 2u;   // ERROR_FILE_NOT_FOUND
         case micant::abi::MICA_STATUS_MUTANT_NOT_OWNED:         return 288u; // ERROR_NOT_OWNER
         case micant::abi::MICA_STATUS_SEMAPHORE_LIMIT_EXCEEDED: return 298u; // ERROR_TOO_MANY_POSTS
+        case micant::abi::MICA_STATUS_PIPE_BROKEN:              return 109u; // ERROR_BROKEN_PIPE
+        case micant::abi::MICA_STATUS_PIPE_BUSY:                return 231u; // ERROR_PIPE_BUSY
+        case micant::abi::MICA_STATUS_PIPE_CONNECTED:           return 535u; // ERROR_PIPE_CONNECTED
+        case micant::abi::MICA_STATUS_PIPE_LISTENING:           return 536u; // ERROR_PIPE_LISTENING
+        case micant::abi::MICA_STATUS_MORE_DATA:                return 234u; // ERROR_MORE_DATA
+        case micant::abi::MICA_STATUS_PORT_DISCONNECTED:        return 109u; // ERROR_BROKEN_PIPE
+        case micant::abi::MICA_STATUS_PORT_CONNECTION_REFUSED:  return 5u;   // ERROR_ACCESS_DENIED
         default:                                                return 31u;  // ERROR_GEN_FAILURE
     }
 }
@@ -461,7 +500,7 @@ __declspec(dllexport) int32_t CreateProcessW(
     uint32_t /*dwCreationFlags*/,
     void* /*lpEnvironment*/,
     const wchar_t* /*lpCurrentDirectory*/,
-    void* /*lpStartupInfo*/,
+    void* lpStartupInfo,
     ProcessInformation* lpProcessInformation
 ) noexcept {
     if (!lpApplicationName) return 0;
@@ -469,11 +508,25 @@ __declspec(dllexport) int32_t CreateProcessW(
     UnicodeString uPath{0, 0, nullptr};
     RtlInitUnicodeString(&uPath, lpApplicationName);
 
+    micant::abi::MicaStartupStdio stdio{};
+    void* stdioPtr = nullptr;
+    if (lpStartupInfo) {
+        const auto* si = static_cast<const Win32StartupInfoW*>(lpStartupInfo);
+        if ((si->dwFlags & micant::abi::MICA_STARTF_USESTDHANDLES) != 0) {
+            stdio.flags      = micant::abi::MICA_STARTF_USESTDHANDLES;
+            stdio.hStdInput  = reinterpret_cast<uint64_t>(si->hStdInput);
+            stdio.hStdOutput = reinterpret_cast<uint64_t>(si->hStdOutput);
+            stdio.hStdError  = reinterpret_cast<uint64_t>(si->hStdError);
+            stdioPtr = &stdio;
+        }
+    }
+
     ObjectAttributes oa{};
     oa.length = sizeof(ObjectAttributes);
     oa.rootDirectory = reinterpret_cast<void*>(lpCommandLine);
     oa.objectName = &uPath;
     oa.attributes = 0x00000040u;
+    oa.securityDescriptor = stdioPtr;
 
     void* hProc = nullptr;
     void* hThread = nullptr;
@@ -639,12 +692,42 @@ __declspec(dllexport) int32_t UnmapViewOfFile(const void* lpBaseAddress) noexcep
 // 3. File, Console & Directory Enumeration I/O (Routed through ntdll.dll -> NTFS 3.1)
 // ============================================================================
 
+static inline uint64_t K32ReadSelfPebRaw() noexcept {
+#if defined(__x86_64__)
+    uint64_t teb = 0;
+    __asm__ __volatile__("movq %%gs:0x30, %0" : "=r"(teb));
+    if (teb) return *reinterpret_cast<const uint64_t*>(teb + 0x60);
+#endif
+    return 0;
+}
+
 __declspec(dllexport) void* GetStdHandle(uint32_t nStdHandle) noexcept {
+    uint64_t peb = K32ReadSelfPebRaw();
+    uint64_t h = 0;
     switch (nStdHandle) {
-        case 0xFFFFFFF6u: return reinterpret_cast<void*>(0x10); // STD_INPUT_HANDLE
-        case 0xFFFFFFF5u: return reinterpret_cast<void*>(0x14); // STD_OUTPUT_HANDLE
-        case 0xFFFFFFF4u: return reinterpret_cast<void*>(0x18); // STD_ERROR_HANDLE
-        default:          return reinterpret_cast<void*>(-1);
+        case 0xFFFFFFF6u:
+            h = peb ? *reinterpret_cast<const uint64_t*>(peb + micant::abi::MICA_PEB_STDIN_OFFSET) : 0ULL;
+            return reinterpret_cast<void*>(h ? h : 0x10ULL);
+        case 0xFFFFFFF5u:
+            h = peb ? *reinterpret_cast<const uint64_t*>(peb + micant::abi::MICA_PEB_STDOUT_OFFSET) : 0ULL;
+            return reinterpret_cast<void*>(h ? h : 0x14ULL);
+        case 0xFFFFFFF4u:
+            h = peb ? *reinterpret_cast<const uint64_t*>(peb + micant::abi::MICA_PEB_STDERR_OFFSET) : 0ULL;
+            return reinterpret_cast<void*>(h ? h : 0x18ULL);
+        default:
+            return reinterpret_cast<void*>(-1);
+    }
+}
+
+__declspec(dllexport) int32_t SetStdHandle(uint32_t nStdHandle, void* hHandle) noexcept {
+    uint64_t peb = K32ReadSelfPebRaw();
+    if (!peb) return 0;
+    uint64_t v = reinterpret_cast<uint64_t>(hHandle);
+    switch (nStdHandle) {
+        case 0xFFFFFFF6u: *reinterpret_cast<uint64_t*>(peb + micant::abi::MICA_PEB_STDIN_OFFSET)  = v; return 1;
+        case 0xFFFFFFF5u: *reinterpret_cast<uint64_t*>(peb + micant::abi::MICA_PEB_STDOUT_OFFSET) = v; return 1;
+        case 0xFFFFFFF4u: *reinterpret_cast<uint64_t*>(peb + micant::abi::MICA_PEB_STDERR_OFFSET) = v; return 1;
+        default:          K32SetLastErrorRaw(87u); return 0;
     }
 }
 
@@ -711,11 +794,18 @@ __declspec(dllexport) int32_t ReadFile(
     if (!lpBuffer) return 0;
     IoStatusBlock iosb{0, 0};
     uint64_t st = NtReadFile(hFile, nullptr, nullptr, nullptr, &iosb, lpBuffer, nNumberOfBytesToRead, nullptr, nullptr);
+    if (static_cast<uint32_t>(st) == micant::abi::MICA_STATUS_MORE_DATA) {
+        if (lpNumberOfBytesRead) *lpNumberOfBytesRead = static_cast<uint32_t>(iosb.information);
+        K32SetLastErrorRaw(234u); // ERROR_MORE_DATA
+        return 0;
+    }
     if (!NtSucceeded(st)) {
         if (lpNumberOfBytesRead) *lpNumberOfBytesRead = 0;
+        K32SetLastErrorRaw(K32NtStatusToWin32(st));
         return 0;
     }
     if (lpNumberOfBytesRead) *lpNumberOfBytesRead = static_cast<uint32_t>(iosb.information);
+    K32SetLastErrorRaw(0u);
     return 1;
 }
 
@@ -731,9 +821,11 @@ __declspec(dllexport) int32_t WriteFile(
     uint64_t st = NtWriteFile(hFile, nullptr, nullptr, nullptr, &iosb, lpBuffer, nNumberOfBytesToWrite, nullptr, nullptr);
     if (!NtSucceeded(st)) {
         if (lpNumberOfBytesWritten) *lpNumberOfBytesWritten = 0;
+        K32SetLastErrorRaw(K32NtStatusToWin32(st));
         return 0;
     }
     if (lpNumberOfBytesWritten) *lpNumberOfBytesWritten = static_cast<uint32_t>(iosb.information);
+    K32SetLastErrorRaw(0u);
     return 1;
 }
 
@@ -1549,6 +1641,167 @@ __declspec(dllexport) void LeaveCriticalSection(micant::abi::MicaCriticalSection
     if (__atomic_load_n(&cs->reserved, __ATOMIC_ACQUIRE) > 0u && cs->lockEvent) {
         SetEvent(cs->lockEvent);
     }
+}
+
+// ============================================================================
+// 9. Milestone 37: Win32 NPFS Named/Anonymous Pipes & ALPC Kernel Port APIs
+//    (Zero Direct Syscalls -> Pure PE32+ IAT Forwarding into ntdll.dll)
+// ============================================================================
+
+static void K32CopyWideToAscii(char* dst, size_t cap, const wchar_t* src) noexcept {
+    if (!dst || cap == 0) return;
+    size_t i = 0;
+    if (src) {
+        while (src[i] && i + 1 < cap) {
+            dst[i] = (src[i] < 128) ? static_cast<char>(src[i]) : '?';
+            ++i;
+        }
+    }
+    dst[i] = '\0';
+}
+
+__declspec(dllexport) int32_t CreatePipe(
+    void** hReadPipe,
+    void** hWritePipe,
+    void* lpPipeAttributes,
+    uint32_t nSize
+) noexcept {
+    if (!hReadPipe || !hWritePipe) { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaCreatePipeReq req{};
+    req.openMode      = micant::abi::MICA_PIPE_ACCESS_DUPLEX;
+    req.pipeMode      = micant::abi::MICA_PIPE_TYPE_BYTE;
+    req.outBufferSize = nSize ? nSize : 4096u;
+    req.inBufferSize  = nSize ? nSize : 4096u;
+    if (lpPipeAttributes) {
+        const auto* sa = static_cast<const Win32SecurityAttributes*>(lpPipeAttributes);
+        if (sa->bInheritHandle) req.handleAttributes |= micant::abi::MICA_OBJ_INHERIT;
+    }
+    uint64_t st = NtCreateNamedPipeFile(&req);
+    if (!NtSucceeded(st)) {
+        *hReadPipe = nullptr;
+        *hWritePipe = nullptr;
+        K32SetLastErrorRaw(K32NtStatusToWin32(st));
+        return 0;
+    }
+    *hReadPipe  = reinterpret_cast<void*>(req.outServerOrReadHandle);
+    *hWritePipe = reinterpret_cast<void*>(req.outWriteHandle);
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) void* CreateNamedPipeW(
+    const wchar_t* lpName,
+    uint32_t dwOpenMode,
+    uint32_t dwPipeMode,
+    uint32_t nMaxInstances,
+    uint32_t nOutBufferSize,
+    uint32_t nInBufferSize,
+    uint32_t /*nDefaultTimeOut*/,
+    void* lpSecurityAttributes
+) noexcept {
+    if (!lpName || lpName[0] == 0) { K32SetLastErrorRaw(87u); return reinterpret_cast<void*>(-1); }
+    micant::abi::MicaCreatePipeReq req{};
+    K32CopyWideToAscii(req.name, sizeof(req.name), lpName);
+    req.openMode      = dwOpenMode;
+    req.pipeMode      = dwPipeMode;
+    req.maxInstances  = nMaxInstances ? nMaxInstances : 4u;
+    req.outBufferSize = nOutBufferSize ? nOutBufferSize : 4096u;
+    req.inBufferSize  = nInBufferSize ? nInBufferSize : 4096u;
+    if (lpSecurityAttributes) {
+        const auto* sa = static_cast<const Win32SecurityAttributes*>(lpSecurityAttributes);
+        if (sa->bInheritHandle) req.handleAttributes |= micant::abi::MICA_OBJ_INHERIT;
+    }
+    uint64_t st = NtCreateNamedPipeFile(&req);
+    if (!NtSucceeded(st) || req.outServerOrReadHandle == 0) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(st));
+        return reinterpret_cast<void*>(-1);
+    }
+    K32SetLastErrorRaw(0u);
+    return reinterpret_cast<void*>(req.outServerOrReadHandle);
+}
+
+__declspec(dllexport) int32_t ConnectNamedPipe(void* hNamedPipe, void* /*lpOverlapped*/) noexcept {
+    micant::abi::MicaPipeFsctlReq req{};
+    req.handle    = reinterpret_cast<uint64_t>(hNamedPipe);
+    req.fsctlCode = micant::abi::MICA_FSCTL_PIPE_LISTEN;
+    uint64_t st = NtFsControlFile(&req);
+    if (!NtSucceeded(st)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(st));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t DisconnectNamedPipe(void* hNamedPipe) noexcept {
+    micant::abi::MicaPipeFsctlReq req{};
+    req.handle    = reinterpret_cast<uint64_t>(hNamedPipe);
+    req.fsctlCode = micant::abi::MICA_FSCTL_PIPE_DISCONNECT;
+    uint64_t st = NtFsControlFile(&req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    return 1;
+}
+
+__declspec(dllexport) int32_t PeekNamedPipe(
+    void* hNamedPipe,
+    void* lpBuffer,
+    uint32_t nBufferSize,
+    uint32_t* lpBytesRead,
+    uint32_t* lpTotalBytesAvail,
+    uint32_t* lpBytesLeftThisMessage
+) noexcept {
+    micant::abi::MicaPipeFsctlReq req{};
+    req.handle    = reinterpret_cast<uint64_t>(hNamedPipe);
+    req.fsctlCode = micant::abi::MICA_FSCTL_PIPE_PEEK;
+    req.outBufVa  = reinterpret_cast<uint64_t>(lpBuffer);
+    req.outBufLen = lpBuffer ? nBufferSize : 0u;
+    uint64_t st = NtFsControlFile(&req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    if (lpBytesRead)            *lpBytesRead            = req.outBytesRead;
+    if (lpTotalBytesAvail)      *lpTotalBytesAvail      = req.outTotalBytesAvail;
+    if (lpBytesLeftThisMessage) *lpBytesLeftThisMessage = req.outBytesLeftThisMsg;
+    return 1;
+}
+
+__declspec(dllexport) int32_t WaitNamedPipeW(const wchar_t* lpNamedPipeName, uint32_t nTimeOut) noexcept {
+    if (!lpNamedPipeName) { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaPipeFsctlReq req{};
+    req.fsctlCode = micant::abi::MICA_FSCTL_PIPE_WAIT;
+    req.timeoutMs = nTimeOut;
+    K32CopyWideToAscii(req.pipeName, sizeof(req.pipeName), lpNamedPipeName);
+    uint64_t st = NtFsControlFile(&req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    return 1;
+}
+
+__declspec(dllexport) int32_t AlpcCreatePortMica(micant::abi::MicaAlpcCreatePortReq* req) noexcept {
+    uint64_t st = NtAlpcCreatePort(req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    return 1;
+}
+
+__declspec(dllexport) int32_t AlpcConnectPortMica(micant::abi::MicaAlpcConnectPortReq* req) noexcept {
+    uint64_t st = NtAlpcConnectPort(req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    return 1;
+}
+
+__declspec(dllexport) int32_t AlpcAcceptConnectPortMica(micant::abi::MicaAlpcAcceptPortReq* req) noexcept {
+    uint64_t st = NtAlpcAcceptConnectPort(req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    return 1;
+}
+
+__declspec(dllexport) int32_t AlpcSendWaitReceivePortMica(micant::abi::MicaAlpcSendWaitRecvReq* req) noexcept {
+    uint64_t st = NtAlpcSendWaitReceivePort(req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryIpcTelemetryMica(micant::abi::MicaIpcTelemetry* outTel) noexcept {
+    uint64_t st = NtQueryIpcTelemetry(outTel);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    return 1;
 }
 
 } // extern "C"

@@ -60,6 +60,7 @@
 #include "micant/km/executive/mm_baremetal.hpp"
 #include "micant/km/executive/section_baremetal.hpp"
 #include "micant/km/executive/dispatcher_baremetal.hpp"
+#include "micant/km/executive/ipc_baremetal.hpp"
 #include "micant/km/executive/cm_baremetal.hpp"
 
 #include "micant/km/executive/win32k_baremetal.hpp"
@@ -899,7 +900,8 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
          ssn == 0x4C || ssn == 0x4D || ssn == 0x4E || ssn == 0x4F || ssn == 0x50 ||
          ssn == 0x51 || ssn == 0x53 || ssn == 0x54 || ssn == 0x56 || ssn == 0x57 ||
          ssn == 0x5D || ssn == 0x61 || ssn == 0x62 || ssn == 0x63 || ssn == 0x64 ||
-         ssn == 0x7D);
+         ssn == 0x65 || ssn == 0x66 || ssn == 0x67 || ssn == 0x68 || ssn == 0x69 ||
+         ssn == 0x6A || ssn == 0x6B || ssn == 0x7D);
     if (!isBareMetalSmapSsn) {
         micant::km::smap::SmapUserAccessGuard pmUac;
         pm.dispatchSyscall(ssn, arg1, arg2, arg3, 0, s_ring3Telemetry.verifiedCpl, s_ring3Telemetry.verifiedUserCs);
@@ -1653,6 +1655,11 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
     if (ssn == 0x57) { // NtSetInformationObject (SetHandleInformation: Inherit & ProtectFromClose flags)
         auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
         uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        if (micant::km::ipc_baremetal::BareMetalPipeManager::isPipeHandle(arg1)) {
+            return micant::km::ipc_baremetal::BareMetalPipeManager::get().setHandleInfo(
+                callerPid, arg1, static_cast<uint32_t>(arg2), static_cast<uint32_t>(arg3)
+            );
+        }
         return micant::km::ob_sync::BareMetalDispatcherManager::get().setHandleInfo(
             callerPid, arg1, static_cast<uint32_t>(arg2), static_cast<uint32_t>(arg3)
         );
@@ -1733,6 +1740,208 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         return micant::km::smap::copyToUser(arg1, &info, sizeof(info)) ? 0ULL : 0xC0000005ULL;
     }
 
+    // --- Milestone 37: Authentic NT IPC (NPFS Named/Anonymous Pipes & ALPC Ports), SMAP-Locked ---
+    if (ssn == 0x24 && micant::km::ipc_baremetal::BareMetalPipeManager::isPipeHandle(arg1)) { // NtReadFile on NPFS Pipe
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t maxLen = static_cast<uint32_t>(arg3);
+        if (maxLen > 4096u) maxLen = 4096u;
+        if (arg2 == 0) return 0xFFFFFFFF00000000ULL | 0xC0000005ULL;
+        uint8_t kBuf[4096];
+        uint32_t st = 0;
+        uint64_t nRead = micant::km::ipc_baremetal::BareMetalPipeManager::get().readPipe(callerPid, arg1, kBuf, maxLen, st);
+        if (nRead == micant::abi::MICA_IPC_WOULD_BLOCK) return micant::abi::MICA_IPC_WOULD_BLOCK;
+        if (st != 0 && st != micant::abi::MICA_STATUS_MORE_DATA) {
+            return 0xFFFFFFFF00000000ULL | static_cast<uint64_t>(st);
+        }
+        if (nRead > 0 && !micant::km::smap::copyToUser(arg2, kBuf, static_cast<size_t>(nRead))) {
+            return 0xFFFFFFFF00000000ULL | 0xC0000005ULL;
+        }
+        mp.wakeWaitersForIpc();
+        if (st == micant::abi::MICA_STATUS_MORE_DATA) {
+            return 0xFFFFFFFE00000000ULL | (nRead & 0xFFFFFFFFULL);
+        }
+        return nRead;
+    }
+    if (ssn == 0x25 && micant::km::ipc_baremetal::BareMetalPipeManager::isPipeHandle(arg3)) { // NtWriteFile on NPFS Pipe
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t len = static_cast<uint32_t>(arg2);
+        if (len > 4096u) len = 4096u;
+        if (arg1 == 0 && len > 0) return 0xFFFFFFFF00000000ULL | 0xC0000005ULL;
+        uint8_t kBuf[4096];
+        if (len > 0 && !micant::km::smap::copyFromUser(kBuf, arg1, len)) {
+            return 0xFFFFFFFF00000000ULL | 0xC0000005ULL;
+        }
+        uint32_t st = 0;
+        uint64_t nWritten = micant::km::ipc_baremetal::BareMetalPipeManager::get().writePipe(callerPid, arg3, kBuf, len, st);
+        if (nWritten == micant::abi::MICA_IPC_WOULD_BLOCK) return micant::abi::MICA_IPC_WOULD_BLOCK;
+        if (st != 0) return 0xFFFFFFFF00000000ULL | static_cast<uint64_t>(st);
+        mp.wakeWaitersForIpc();
+        return nWritten;
+    }
+    if (ssn == 0x65) { // NtCreateNamedPipeFile (Named Pipe Server OR Anonymous CreatePipe Pair)
+        micant::abi::MicaCreatePipeReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.name[sizeof(req.name) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint64_t h1 = 0, h2 = 0;
+        uint32_t st = micant::km::ipc_baremetal::BareMetalPipeManager::get().createPipe(
+            callerPid, req.name, req.openMode, req.pipeMode, req.handleAttributes, h1, h2
+        );
+        if (st == 0) {
+            req.outServerOrReadHandle = h1;
+            req.outWriteHandle        = h2;
+            if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) {
+                micant::km::ipc_baremetal::BareMetalPipeManager::get().closeHandle(callerPid, h1);
+                if (h2) micant::km::ipc_baremetal::BareMetalPipeManager::get().closeHandle(callerPid, h2);
+                return 0xC0000005ULL;
+            }
+            mp.wakeWaitersForIpc();
+        }
+        return st;
+    }
+    if (ssn == 0x66) { // NtFsControlFile (ConnectNamedPipe / DisconnectNamedPipe / PeekNamedPipe / WaitNamedPipeW)
+        micant::abi::MicaPipeFsctlReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.pipeName[sizeof(req.pipeName) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint8_t peekBuf[512]{};
+        if (req.outBufLen > sizeof(peekBuf)) req.outBufLen = sizeof(peekBuf);
+        uint64_t res = micant::km::ipc_baremetal::BareMetalPipeManager::get().fsControlPipe(
+            callerPid, req, (req.fsctlCode == micant::abi::MICA_FSCTL_PIPE_PEEK && req.outBufVa != 0) ? peekBuf : nullptr
+        );
+        if (res == micant::abi::MICA_IPC_WOULD_BLOCK) return micant::abi::MICA_IPC_WOULD_BLOCK;
+        if (req.fsctlCode == micant::abi::MICA_FSCTL_PIPE_PEEK && res == 0) {
+            if (req.outBufVa != 0 && req.outBytesRead > 0 &&
+                !micant::km::smap::copyToUser(req.outBufVa, peekBuf, req.outBytesRead)) {
+                return 0xC0000005ULL;
+            }
+        }
+        if (req.fsctlCode == micant::abi::MICA_FSCTL_PIPE_DISCONNECT && res == 0) {
+            mp.wakeWaitersForIpc();
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return res;
+    }
+    if (ssn == 0x67) { // NtAlpcCreatePort (\RPC Control\<name>)
+        micant::abi::MicaAlpcCreatePortReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.portName[sizeof(req.portName) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint64_t outH = 0;
+        uint32_t st = micant::km::ipc_baremetal::BareMetalAlpcManager::get().createPort(callerPid, req.portName, outH);
+        if (st == 0) {
+            req.outPortHandle = outH;
+            if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) {
+                micant::km::ipc_baremetal::BareMetalAlpcManager::get().closeHandle(callerPid, outH);
+                return 0xC0000005ULL;
+            }
+        }
+        return st;
+    }
+    if (ssn == 0x68) { // NtAlpcConnectPort (Blocking Cross-CR3 Client -> Server Handshake)
+        micant::abi::MicaAlpcConnectPortReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.portName[sizeof(req.portName) - 1] = '\0';
+        uint8_t kConnBuf[micant::abi::MICA_ALPC_MAX_PAYLOAD]{};
+        if (req.internalState == 0 && req.connectDataVa != 0 && req.connectDataLen > 0) {
+            uint32_t n = (req.connectDataLen > sizeof(kConnBuf)) ? sizeof(kConnBuf) : req.connectDataLen;
+            if (!micant::km::smap::copyFromUser(kConnBuf, req.connectDataVa, n)) return 0xC0000005ULL;
+        }
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        auto* curP = mp.getCurrentProcess();
+        uint32_t callerPid = curP ? curP->pid : 4u;
+        uint32_t callerTid = curP ? curP->tid : 4u;
+        uint8_t kReplyBuf[micant::abi::MICA_ALPC_MAX_PAYLOAD]{};
+        bool wasNew = (req.internalState == 0);
+        uint64_t res = micant::km::ipc_baremetal::BareMetalAlpcManager::get().connectPort(
+            callerPid, callerTid, req,
+            (wasNew && req.connectDataVa != 0 && req.connectDataLen > 0) ? kConnBuf : nullptr,
+            kReplyBuf, sizeof(kReplyBuf)
+        );
+        if (res == micant::abi::MICA_IPC_WOULD_BLOCK) {
+            // Persist outClientPortHandle & internalState so retry does not double-connect!
+            if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+            if (wasNew) mp.wakeWaitersForIpc();
+            return micant::abi::MICA_IPC_WOULD_BLOCK;
+        }
+        if (res == 0 && req.connectDataVa != 0 && req.outConnectDataLen > 0) {
+            uint32_t n = (req.outConnectDataLen > sizeof(kReplyBuf)) ? sizeof(kReplyBuf) : req.outConnectDataLen;
+            if (!micant::km::smap::copyToUser(req.connectDataVa, kReplyBuf, n)) return 0xC0000005ULL;
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return res;
+    }
+    if (ssn == 0x69) { // NtAlpcAcceptConnectPort
+        micant::abi::MicaAlpcAcceptPortReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        uint8_t kRepBuf[micant::abi::MICA_ALPC_MAX_PAYLOAD]{};
+        if (req.replyDataVa != 0 && req.replyDataLen > 0) {
+            uint32_t n = (req.replyDataLen > sizeof(kRepBuf)) ? sizeof(kRepBuf) : req.replyDataLen;
+            if (!micant::km::smap::copyFromUser(kRepBuf, req.replyDataVa, n)) return 0xC0000005ULL;
+        }
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint64_t outSrvH = 0;
+        uint32_t st = micant::km::ipc_baremetal::BareMetalAlpcManager::get().acceptConnectPort(
+            callerPid, req, (req.replyDataVa != 0 && req.replyDataLen > 0) ? kRepBuf : nullptr, outSrvH
+        );
+        if (st == 0) {
+            req.outServerCommHandle = outSrvH;
+            if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) {
+                if (outSrvH) micant::km::ipc_baremetal::BareMetalAlpcManager::get().closeHandle(callerPid, outSrvH);
+                return 0xC0000005ULL;
+            }
+            mp.wakeWaitersForIpc();
+        }
+        return st;
+    }
+    if (ssn == 0x6A) { // NtAlpcSendWaitReceivePort (Atomic Cross-CR3 RPC Request/Reply!)
+        micant::abi::MicaAlpcSendWaitRecvReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        micant::abi::MicaAlpcMessagePacket sendPkt{};
+        micant::abi::MicaAlpcMessagePacket recvPkt{};
+        bool hasSend = (req.sendPacketVa != 0);
+        bool hasRecv = (req.recvPacketVa != 0);
+        bool wasUnsent = ((req.flags & micant::abi::MICA_ALPC_INTERNAL_SENT) == 0);
+        if (hasSend && wasUnsent) {
+            if (!micant::km::smap::copyFromUser(&sendPkt, req.sendPacketVa, sizeof(sendPkt))) return 0xC0000005ULL;
+        }
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        auto* curP = mp.getCurrentProcess();
+        uint32_t callerPid = curP ? curP->pid : 4u;
+        uint32_t callerTid = curP ? curP->tid : 4u;
+        uint64_t res = micant::km::ipc_baremetal::BareMetalAlpcManager::get().sendWaitReceive(
+            callerPid, callerTid, req,
+            hasSend ? &sendPkt : nullptr,
+            hasRecv ? &recvPkt : nullptr
+        );
+        bool justSent = hasSend && wasUnsent && ((req.flags & micant::abi::MICA_ALPC_INTERNAL_SENT) != 0 || res == 0);
+        if (justSent) mp.wakeWaitersForIpc();
+        if (res == micant::abi::MICA_IPC_WOULD_BLOCK) {
+            // Save INTERNAL_SENT flag back so wakeup retry receives without double-sending!
+            if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+            return micant::abi::MICA_IPC_WOULD_BLOCK;
+        }
+        if (res == 0 && hasRecv) {
+            if (!micant::km::smap::copyToUser(req.recvPacketVa, &recvPkt, sizeof(recvPkt))) return 0xC0000005ULL;
+        }
+        req.outStatus = static_cast<uint32_t>(res);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return res;
+    }
+    if (ssn == 0x6B) { // NtQueryIpcTelemetry (Live NPFS Pipe & ALPC Port Accounting)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaIpcTelemetry tel{};
+        micant::km::ipc_baremetal::BareMetalPipeManager::get().fillTelemetry(tel);
+        micant::km::ipc_baremetal::BareMetalAlpcManager::get().fillTelemetry(tel);
+        return micant::km::smap::copyToUser(arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+    }
+
     // Scoped STAC/CLAC guard for legacy user-buffer syscalls; CLAC automatically executes on return!
     micant::km::smap::SmapUserAccessGuard legacyUac;
 
@@ -1751,6 +1960,24 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 ++len;
             }
             asciiPath[len] = '\0';
+
+            // Milestone 37: Intercept \\.\pipe\<name> & \Device\NamedPipe\<name> for NPFS Named Pipe Client Open!
+            if (micant::km::ipc_baremetal::BareMetalPipeManager::isNamedPipePath(asciiPath)) {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                uint64_t pipeH = 0;
+                uint32_t pst = micant::km::ipc_baremetal::BareMetalPipeManager::get().openNamedPipeClient(callerPid, asciiPath, pipeH);
+                if (pst == 0 && pipeH != 0) {
+                    mp.wakeWaitersForIpc();
+                    UartSerial::print("  -> NtCreateFile (NPFS Named Pipe): Connected '");
+                    UartSerial::print(asciiPath);
+                    UartSerial::print("' -> Handle=0x");
+                    UartSerial::printHex64(pipeH);
+                    UartSerial::print(" (STATUS_SUCCESS)\r\n");
+                    return pipeH;
+                }
+                return 0;
+            }
 
             char ext4Rel[64]{};
             bool isExt4Drive = extractExt4RelativePath(asciiPath, ext4Rel, sizeof(ext4Rel));
@@ -1832,8 +2059,24 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 return 0;
             }
             const auto* child = mp.getSlot(static_cast<size_t>(childSlot));
-            // Authentic NT Handle Inheritance: copy all parent handles marked OBJ_INHERIT into child's handle table!
+            // Authentic NT Handle Inheritance: copy OBJ_INHERIT Ob & NPFS Pipe handles into child's handle tables!
             size_t inheritedHandles = micant::km::ob_sync::BareMetalDispatcherManager::get().inheritHandlesToChild(parentPid, child->pid);
+            inheritedHandles += micant::km::ipc_baremetal::BareMetalPipeManager::get().inheritHandlesToChild(parentPid, child->pid);
+            // Milestone 37: Authentic Win32 STARTF_USESTDHANDLES Child Stdio Redirection (arg3 = MicaStartupStdio*)!
+            if (arg3 != 0) {
+                const auto* sVad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg3);
+                if (sVad && arg3 + sizeof(micant::abi::MicaStartupStdio) <= sVad->endVa) {
+                    micant::abi::MicaStartupStdio stdio{};
+                    std::memcpy(&stdio, reinterpret_cast<const void*>(arg3), sizeof(stdio));
+                    if ((stdio.flags & micant::abi::MICA_STARTF_USESTDHANDLES) != 0) {
+                        auto& pmgr = micant::km::ipc_baremetal::BareMetalPipeManager::get();
+                        if (pmgr.isPipeHandle(stdio.hStdInput))  pmgr.inheritSpecificHandleToChild(parentPid, child->pid, stdio.hStdInput);
+                        if (pmgr.isPipeHandle(stdio.hStdOutput)) pmgr.inheritSpecificHandleToChild(parentPid, child->pid, stdio.hStdOutput);
+                        if (pmgr.isPipeHandle(stdio.hStdError))  pmgr.inheritSpecificHandleToChild(parentPid, child->pid, stdio.hStdError);
+                        mp.setProcessStdioHandles(static_cast<size_t>(childSlot), stdio.hStdInput, stdio.hStdOutput, stdio.hStdError);
+                    }
+                }
+            }
             UartSerial::print(spawnedFromExt4 ? "  -> NtCreateUserProcess (SSN 0x58 Ext4 E:\\ LSW180): Spawned '"
                                               : "  -> NtCreateUserProcess (SSN 0x58): Spawned '");
             UartSerial::print(child->imageName);
@@ -2428,6 +2671,20 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             if (tag == micant::km::cm_baremetal::REG_KEY_HANDLE_TAG) {
                 micant::km::cm_baremetal::BareMetalConfigManager::get().closeKey(arg1);
                 return 0;
+            }
+            if (tag == micant::abi::MICA_PIPE_HANDLE_TAG) {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                uint32_t st = micant::km::ipc_baremetal::BareMetalPipeManager::get().closeHandle(callerPid, arg1);
+                if (st == 0) mp.wakeWaitersForIpc();
+                return st;
+            }
+            if (tag == micant::abi::MICA_ALPC_HANDLE_TAG) {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                uint32_t st = micant::km::ipc_baremetal::BareMetalAlpcManager::get().closeHandle(callerPid, arg1);
+                if (st == 0) mp.wakeWaitersForIpc();
+                return st;
             }
             if (tag == micant::abi::MICA_OB_HANDLE_TAG) {
                 auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
@@ -3579,6 +3836,9 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
                         }
                         mp.wakeWaitersForDispatcherObjects(HalpQueryMonotonicMs());
                     }
+                    micant::km::ipc_baremetal::BareMetalPipeManager::get().cleanupProcessPipes(targetPid);
+                    micant::km::ipc_baremetal::BareMetalAlpcManager::get().cleanupProcessPorts(targetPid);
+                    mp.wakeWaitersForIpc();
                     for (size_t fh = 0; fh < MAX_KERNEL_FILE_HANDLES; ++fh) {
                         if (s_kernelFileHandles[fh].inUse && s_kernelFileHandles[fh].ownerPid == targetPid) {
                             s_kernelFileHandles[fh].inUse = false;
@@ -3607,6 +3867,9 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
                     }
                     mp.wakeWaitersForDispatcherObjects(HalpQueryMonotonicMs());
                 }
+                micant::km::ipc_baremetal::BareMetalPipeManager::get().cleanupProcessPipes(dyingPid);
+                micant::km::ipc_baremetal::BareMetalAlpcManager::get().cleanupProcessPorts(dyingPid);
+                mp.wakeWaitersForIpc();
                 // Reclaim any leaked NTFS kernel file handles owned by dyingPid
                 for (size_t fh = 0; fh < MAX_KERNEL_FILE_HANDLES; ++fh) {
                     if (s_kernelFileHandles[fh].inUse && s_kernelFileHandles[fh].ownerPid == dyingPid) {
@@ -3650,6 +3913,15 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
                 UartSerial::printDec(obt.activeHandles);
                 UartSerial::print(" Aband=");
                 UartSerial::printDec(static_cast<uint32_t>(obt.totalAbandoned));
+            }
+            {
+                micant::abi::MicaIpcTelemetry ipct{};
+                micant::km::ipc_baremetal::BareMetalPipeManager::get().fillTelemetry(ipct);
+                micant::km::ipc_baremetal::BareMetalAlpcManager::get().fillTelemetry(ipct);
+                UartSerial::print(" Pipes=");
+                UartSerial::printDec(ipct.activePipes);
+                UartSerial::print(" Alpc=");
+                UartSerial::printDec(ipct.activeAlpcPorts);
             }
             UartSerial::print(" RecycledSlots=");
             UartSerial::printDec(static_cast<uint32_t>(mp.getTotalSlotsRecycled()));
@@ -3835,7 +4107,18 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
             return 0;
         }
 
-        frame->rax = KiSystemCall64Dispatcher(ssn, arg1, arg2, arg3);
+        uint64_t ret = KiSystemCall64Dispatcher(ssn, arg1, arg2, arg3);
+        if (ret == micant::abi::MICA_IPC_WOULD_BLOCK) {
+            uint32_t cPid = 0, sPid = 0;
+            if (mp.onBlockForIpcSyscall(frame, cPid, sPid, fxBuf, &HalpHasActiveSmpPeers)) {
+                return 0; // RIP rewound by 2 bytes; IRETQ switches into peer CR3!
+            }
+            frame->rax = (ssn == 0x24 || ssn == 0x25)
+                ? (0xFFFFFFFF00000000ULL | static_cast<uint64_t>(micant::abi::MICA_STATUS_PIPE_EMPTY))
+                : static_cast<uint64_t>(micant::abi::MICA_STATUS_TIMEOUT);
+            return 0;
+        }
+        frame->rax = ret;
         return 0;
     }
 
@@ -4212,6 +4495,9 @@ extern "C" uint64_t KiDispatchHardwareException(
                     }
                     mp.wakeWaitersForDispatcherObjects(HalpQueryMonotonicMs());
                 }
+                micant::km::ipc_baremetal::BareMetalPipeManager::get().cleanupProcessPipes(dyingPid);
+                micant::km::ipc_baremetal::BareMetalAlpcManager::get().cleanupProcessPorts(dyingPid);
+                mp.wakeWaitersForIpc();
                 for (size_t fh = 0; fh < MAX_KERNEL_FILE_HANDLES; ++fh) {
                     if (s_kernelFileHandles[fh].inUse && s_kernelFileHandles[fh].ownerPid == dyingPid) {
                         s_kernelFileHandles[fh].inUse = false;

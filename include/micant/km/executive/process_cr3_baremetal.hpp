@@ -37,6 +37,7 @@
 #include "micant/km/executive/mm_baremetal.hpp"
 #include "micant/km/executive/dispatcher_baremetal.hpp"
 #include "micant/shared/abi/sched.hpp"
+#include "micant/shared/abi/ipc.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 
@@ -107,7 +108,8 @@ enum class Cr3ProcState : uint8_t {
 enum class Cr3WaitKind : uint8_t {
     None              = 0,
     ProcessExit       = 1,
-    DispatcherObjects = 2
+    DispatcherObjects = 2,
+    IpcEvent          = 3
 };
 
 struct Cr3ProcessSlot {
@@ -518,6 +520,10 @@ public:
                 *reinterpret_cast<uint32_t*>(PROC_VA_TEB + 0x40) = pid;
                 *reinterpret_cast<uint32_t*>(PROC_VA_TEB + 0x48) = tid;
                 *reinterpret_cast<uint64_t*>(PROC_VA_TEB + 0x60) = PROC_VA_PEB;
+                // Default canonical console stdio handles in PEB (+0x90/+0x98/+0xA0)
+                *reinterpret_cast<uint64_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_STDIN_OFFSET)  = 0x10ULL;
+                *reinterpret_cast<uint64_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_STDOUT_OFFSET) = 0x14ULL;
+                *reinterpret_cast<uint64_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_STDERR_OFFSET) = 0x18ULL;
 
                 const char* effectiveCmd = (cmdLineAscii && cmdLineAscii[0]) ? cmdLineAscii : ntfsExePath;
                 if (effectiveCmd) {
@@ -646,6 +652,98 @@ public:
                 outExitCode = m_exitHistory[i].exitCode;
                 return true;
             }
+        }
+        return false;
+    }
+
+    /**
+     * @brief Install redirected STARTF_USESTDHANDLES handles directly into a newly spawned child's PEB.
+     */
+    bool setProcessStdioHandles(size_t slotIdx, uint64_t hIn, uint64_t hOut, uint64_t hErr) noexcept {
+        if (slotIdx >= MAX_PROCS || !m_procs[slotIdx].inUse || m_procs[slotIdx].cr3Phys == 0) return false;
+        uint64_t savedCr3 = readCr3();
+        writeCr3(m_procs[slotIdx].cr3Phys);
+        {
+            micant::km::smap::SmapUserAccessGuard uac;
+            if (hIn  != 0) *reinterpret_cast<uint64_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_STDIN_OFFSET)  = hIn;
+            if (hOut != 0) *reinterpret_cast<uint64_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_STDOUT_OFFSET) = hOut;
+            if (hErr != 0) *reinterpret_cast<uint64_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_STDERR_OFFSET) = hErr;
+        }
+        writeCr3(savedCr3);
+        return true;
+    }
+
+    /**
+     * @brief Wake all Waiting processes blocked on NPFS Pipe or ALPC Port IPC so they retry cleanly.
+     */
+    size_t wakeWaitersForIpc() noexcept {
+        size_t woken = 0;
+        for (size_t i = 0; i < MAX_PROCS; ++i) {
+            auto& slot = m_procs[i];
+            if (slot.inUse && slot.state == Cr3ProcState::Waiting && slot.waitKind == Cr3WaitKind::IpcEvent) {
+                slot.waitKind = Cr3WaitKind::None;
+                slot.state = Cr3ProcState::Ready;
+                m_totalWaitWakeups++;
+                woken++;
+            }
+        }
+        return woken;
+    }
+
+    /**
+     * @brief Block caller on an IPC syscall (NPFS Pipe / ALPC Port) by rewinding RIP by 2 bytes
+     *        to re-execute the 0F 05 `syscall` instruction upon wakeup, switching CR3 to next Ready process.
+     * @return true if caller blocked & CR3 switched (or yielded for live AP peer); false if would deadlock.
+     */
+    bool onBlockForIpcSyscall(
+        TrapFrame64* frame,
+        uint32_t& outCallerPid,
+        uint32_t& outSwitchedPid,
+        uint8_t* fxBuf = nullptr,
+        bool (*hasActivePeersFn)(uint32_t) = nullptr
+    ) noexcept {
+        outCallerPid = outSwitchedPid = 0;
+        if (!m_active || !frame) return false;
+        auto& cur = m_procs[m_currentIdx];
+        outCallerPid = cur.pid;
+
+        int nextIdx = findNextReadySlot(m_currentIdx);
+        if (nextIdx >= 0 && static_cast<size_t>(nextIdx) != m_currentIdx) {
+            frame->rip -= 2ULL; // Re-execute 2-byte `syscall` (0F 05) upon wakeup!
+            cur.trapFrame = *frame;
+            if (fxBuf) {
+                std::memcpy(cur.fxState, fxBuf, 512);
+                cur.fxValid = true;
+            } else {
+                saveFxState(cur);
+            }
+            cur.state    = Cr3ProcState::Waiting;
+            cur.waitKind = Cr3WaitKind::IpcEvent;
+            cur.waitCount++;
+            m_totalBlockingWaits++;
+
+            auto& nxt = m_procs[nextIdx];
+            m_currentIdx = static_cast<size_t>(nextIdx);
+            nxt.state = Cr3ProcState::Running;
+            outSwitchedPid = nxt.pid;
+
+            *frame = nxt.trapFrame;
+            if (fxBuf) {
+                if (nxt.fxValid) std::memcpy(fxBuf, nxt.fxState, 512);
+            } else {
+                restoreFxState(nxt);
+            }
+            mm_baremetal::BareMetalVadTable::setActiveTable(&nxt.vadTable);
+            writeCr3(nxt.cr3Phys);
+            writeGsBase(nxt.tebVa);
+            return true;
+        }
+        if (hasActivePeersFn && hasActivePeersFn(cur.pid)) {
+            frame->rip -= 2ULL;
+#if defined(__x86_64__)
+            __asm__ __volatile__("pause" ::: "memory");
+#endif
+            return true;
         }
         return false;
     }
