@@ -36,12 +36,16 @@ struct KdpcBareMetal {
     void*              systemArg1{nullptr};
     void*              systemArg2{nullptr};
     volatile uint32_t  inserted{0};
+    uint32_t           targetCore{0xFFFFFFFFu}; // 0xFFFFFFFF = caller's core; else KeSetTargetProcessorDpc target
+    uint8_t            crossCore{0};
+    uint8_t            pad[3]{};
 };
 
 class BareMetalIrqlDpcEngine {
 public:
     static constexpr size_t MAX_CORES      = 16;
     static constexpr size_t DPC_QUEUE_CAP  = 32;
+    using DpcIpiKickFn = void (*)(uint32_t targetCore) noexcept;
 
 private:
     struct alignas(64) PerCpuIrqlState {
@@ -50,16 +54,24 @@ private:
         volatile uint32_t dpcLock{0};
         uint32_t          head{0};
         uint32_t          tail{0};
-        uint32_t          count{0};
+        volatile uint32_t count{0};
+        volatile uint64_t dpcsRetired{0};
+        volatile uint64_t clockDpcs{0};
+        volatile uint64_t crossCoreDpcsQueued{0};
+        volatile uint64_t crossCoreDpcsRetired{0};
         KdpcBareMetal*    ring[DPC_QUEUE_CAP]{};
     };
 
-    PerCpuIrqlState m_cpus[MAX_CORES]{};
+    PerCpuIrqlState   m_cpus[MAX_CORES]{};
+    DpcIpiKickFn      m_dpcIpiKickFn{nullptr};
     volatile uint64_t m_totalIrqlRaises{0};
     volatile uint64_t m_totalIrqlLowers{0};
     volatile uint64_t m_totalDpcsQueued{0};
     volatile uint64_t m_totalDpcsRetired{0};
     volatile uint64_t m_totalClockDpcs{0};
+    volatile uint64_t m_totalApClockDpcs{0};
+    volatile uint64_t m_totalCrossCoreDpcsQueued{0};
+    volatile uint64_t m_totalCrossCoreDpcsRetired{0};
     volatile uint32_t m_hwCr8Verified{0};
     volatile uint32_t m_dpcSelfTestPassed{0};
 
@@ -129,7 +141,9 @@ public:
         size_t c = clampCore(coreIdx);
         m_cpus[c].currentIrql = micant::abi::MICA_PASSIVE_LEVEL;
         m_cpus[c].retiringDpcs = 0;
-        m_cpus[c].head = m_cpus[c].tail = m_cpus[c].count = 0;
+        m_cpus[c].head = 0u;
+        m_cpus[c].tail = 0u;
+        m_cpus[c].count = 0u;
         writeCr8(micant::abi::MICA_PASSIVE_LEVEL);
     }
 
@@ -152,12 +166,44 @@ public:
         return oldIrql;
     }
 
+    void setDpcIpiKickCallback(DpcIpiKickFn fn) noexcept {
+        __atomic_store_n(&m_dpcIpiKickFn, fn, __ATOMIC_RELEASE);
+    }
+
+    [[nodiscard]] static uint8_t readHardwareCr8() noexcept {
+        return readCr8();
+    }
+
+    [[nodiscard]] bool hasPendingDpcs(uint32_t coreIdx) const noexcept {
+        return __atomic_load_n(&m_cpus[clampCore(coreIdx)].count, __ATOMIC_ACQUIRE) > 0u;
+    }
+
+    /**
+     * @brief Restores hardware CR8 and per-CPU IRQL without running DPC retirement
+     *        (used inside Vector 0x3E IPI handlers before EOI; DPCs are retired after EOI).
+     */
+    void restoreIrqlNoDpc(uint8_t oldIrql, uint32_t coreIdx = 0) noexcept {
+        size_t c = clampCore(coreIdx);
+        uint8_t clamped = (oldIrql > micant::abi::MICA_HIGH_LEVEL) ? micant::abi::MICA_HIGH_LEVEL : oldIrql;
+        writeCr8(clamped);
+        __atomic_store_n(&m_cpus[c].currentIrql, clamped, __ATOMIC_RELEASE);
+    }
+
     /**
      * @brief Authentic KeInsertQueueDpc: enqueues a KDPC onto targetCore's FIFO DPC queue.
+     *        If targetCore != callerCore, fires a real hardware Vector 0x3E DPC-IPI to targetCore!
      */
-    bool insertQueueDpc(KdpcBareMetal* dpc, void* sysArg1, void* sysArg2, uint32_t targetCore = 0) noexcept {
+    bool insertQueueDpc(
+        KdpcBareMetal* dpc,
+        void* sysArg1,
+        void* sysArg2,
+        uint32_t targetCore = 0,
+        uint32_t callerCore = 0xFFFFFFFFu
+    ) noexcept {
         if (!dpc || !dpc->routine) return false;
-        size_t c = clampCore(targetCore);
+        uint32_t effTarget = (dpc->targetCore != 0xFFFFFFFFu) ? dpc->targetCore : targetCore;
+        size_t c = clampCore(effTarget);
+        bool isCross = (callerCore != 0xFFFFFFFFu && effTarget != callerCore);
         auto& cpu = m_cpus[c];
         uint64_t fl = lockQueueIrqSave(cpu.dpcLock);
         if (dpc->inserted != 0 || cpu.count >= DPC_QUEUE_CAP) {
@@ -166,12 +212,21 @@ public:
         }
         dpc->systemArg1 = sysArg1;
         dpc->systemArg2 = sysArg2;
+        dpc->crossCore  = isCross ? 1u : 0u;
         dpc->inserted   = 1u;
         cpu.ring[cpu.tail] = dpc;
         cpu.tail = (cpu.tail + 1u) % DPC_QUEUE_CAP;
-        cpu.count++;
+        __atomic_store_n(&cpu.count, cpu.count + 1u, __ATOMIC_RELEASE);
         __atomic_fetch_add(&m_totalDpcsQueued, 1ULL, __ATOMIC_RELAXED);
+        if (isCross) {
+            __atomic_fetch_add(&cpu.crossCoreDpcsQueued, 1ULL, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&m_totalCrossCoreDpcsQueued, 1ULL, __ATOMIC_RELAXED);
+        }
         unlockQueueIrqRestore(cpu.dpcLock, fl);
+        if (isCross) {
+            DpcIpiKickFn kick = __atomic_load_n(&m_dpcIpiKickFn, __ATOMIC_ACQUIRE);
+            if (kick) kick(static_cast<uint32_t>(c));
+        }
         return true;
     }
 
@@ -199,18 +254,27 @@ public:
             KdpcBareMetal* dpc = cpu.ring[cpu.head];
             cpu.ring[cpu.head] = nullptr;
             cpu.head = (cpu.head + 1u) % DPC_QUEUE_CAP;
-            cpu.count--;
+            __atomic_store_n(&cpu.count, cpu.count - 1u, __ATOMIC_RELEASE);
             PKDEFERRED_ROUTINE fn = dpc ? dpc->routine : nullptr;
             void* ctx = dpc ? dpc->deferredContext : nullptr;
             void* a1  = dpc ? dpc->systemArg1 : nullptr;
             void* a2  = dpc ? dpc->systemArg2 : nullptr;
-            if (dpc) dpc->inserted = 0u;
+            bool wasCross = (dpc && dpc->crossCore != 0u);
+            if (dpc) {
+                dpc->crossCore = 0u;
+                dpc->inserted  = 0u;
+            }
             unlockQueueIrqRestore(cpu.dpcLock, fl);
 
             if (fn) {
                 fn(dpc, ctx, a1, a2);
                 retired++;
+                __atomic_fetch_add(&cpu.dpcsRetired, 1ULL, __ATOMIC_RELAXED);
                 __atomic_fetch_add(&m_totalDpcsRetired, 1ULL, __ATOMIC_RELAXED);
+                if (wasCross) {
+                    __atomic_fetch_add(&cpu.crossCoreDpcsRetired, 1ULL, __ATOMIC_RELAXED);
+                    __atomic_fetch_add(&m_totalCrossCoreDpcsRetired, 1ULL, __ATOMIC_RELAXED);
+                }
             }
         }
 
@@ -240,8 +304,32 @@ public:
         }
     }
 
-    void noteClockDpc() noexcept {
+    void noteClockDpc(uint32_t coreIdx = 0) noexcept {
+        size_t c = clampCore(coreIdx);
+        __atomic_fetch_add(&m_cpus[c].clockDpcs, 1ULL, __ATOMIC_RELAXED);
         __atomic_fetch_add(&m_totalClockDpcs, 1ULL, __ATOMIC_RELAXED);
+        if (c > 0) {
+            __atomic_fetch_add(&m_totalApClockDpcs, 1ULL, __ATOMIC_RELAXED);
+        }
+    }
+
+    [[nodiscard]] uint64_t getPerCpuDpcsRetired(uint32_t coreIdx) const noexcept {
+        return __atomic_load_n(&m_cpus[clampCore(coreIdx)].dpcsRetired, __ATOMIC_ACQUIRE);
+    }
+    [[nodiscard]] uint64_t getPerCpuClockDpcs(uint32_t coreIdx) const noexcept {
+        return __atomic_load_n(&m_cpus[clampCore(coreIdx)].clockDpcs, __ATOMIC_ACQUIRE);
+    }
+    [[nodiscard]] uint64_t getPerCpuCrossCoreDpcsRetired(uint32_t coreIdx) const noexcept {
+        return __atomic_load_n(&m_cpus[clampCore(coreIdx)].crossCoreDpcsRetired, __ATOMIC_ACQUIRE);
+    }
+    [[nodiscard]] uint64_t getTotalCrossCoreDpcsQueued() const noexcept {
+        return __atomic_load_n(&m_totalCrossCoreDpcsQueued, __ATOMIC_ACQUIRE);
+    }
+    [[nodiscard]] uint64_t getTotalCrossCoreDpcsRetired() const noexcept {
+        return __atomic_load_n(&m_totalCrossCoreDpcsRetired, __ATOMIC_ACQUIRE);
+    }
+    [[nodiscard]] uint64_t getTotalApClockDpcs() const noexcept {
+        return __atomic_load_n(&m_totalApClockDpcs, __ATOMIC_ACQUIRE);
     }
 
     /**

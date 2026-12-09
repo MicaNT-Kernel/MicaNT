@@ -67,6 +67,7 @@
 #include "micant/shared/abi/boot_hal_sec.hpp"
 #include "micant/shared/abi/hal_full.hpp"
 #include "micant/shared/abi/cpu_sec.hpp"
+#include "micant/shared/abi/sched_smp.hpp"
 #include "micant/km/hal/ioapic_rtc_baremetal.hpp"
 #include "micant/km/hal/hal_pci_dma_baremetal.hpp"
 #include "micant/km/hal/hal_clock_irq_baremetal.hpp"
@@ -889,19 +890,31 @@ static bool HalpHasActiveSmpPeers(uint32_t ownerPid) noexcept {
     return micant::km::smp_baremetal::BareMetalSmpEngine::get().hasActiveThreadsForProcess(ownerPid);
 }
 
-static void KiClockTimerDpcRoutine(void* /*dpc*/, void* /*ctx*/, void* /*a1*/, void* /*a2*/) noexcept {
-    micant::km::irql_dpc::BareMetalIrqlDpcEngine::get().noteClockDpc();
+static void KiClockTimerDpcRoutine(void* /*dpc*/, void* ctx, void* /*a1*/, void* /*a2*/) noexcept {
+    uint32_t coreIdx = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ctx));
+    micant::km::irql_dpc::BareMetalIrqlDpcEngine::get().noteClockDpc(coreIdx);
 }
-static micant::km::irql_dpc::KdpcBareMetal s_clockTickDpc{&KiClockTimerDpcRoutine, nullptr, nullptr, nullptr, 0};
+static micant::km::irql_dpc::KdpcBareMetal s_clockTickDpcs[16]{};
 
-// Milestone 39: WDK Driver DPC Pool + Cross-CR3 Async OVERLAPPED / IOCP Completion Helpers
+static micant::km::irql_dpc::KdpcBareMetal* HalpGetClockTickDpc(uint32_t coreIdx) noexcept {
+    uint32_t c = (coreIdx < 16u) ? coreIdx : 0u;
+    auto& dpc = s_clockTickDpcs[c];
+    if (!dpc.routine) {
+        dpc.routine         = &KiClockTimerDpcRoutine;
+        dpc.deferredContext = reinterpret_cast<void*>(static_cast<uintptr_t>(c));
+        dpc.targetCore      = c;
+    }
+    return &dpc;
+}
+
+// Milestone 39 & 47: WDK Driver DPC Pool (16 concurrent slots incl. cross-core KeSetTargetProcessorDpc!)
 struct WdkDriverDpcSlot {
     micant::km::irql_dpc::KdpcBareMetal dpc{};
     micant::abi::MicaWdkDpcRoutineFn    userFn{nullptr};
     void*                               userCtx{nullptr};
     volatile uint32_t                   busy{0};
 };
-static WdkDriverDpcSlot s_wdkDpcPool[8]{};
+static WdkDriverDpcSlot s_wdkDpcPool[16]{};
 
 static void KiWdkDriverDpcTrampoline(void* /*dpc*/, void* slotPtr, void* a1, void* a2) noexcept {
     if (!slotPtr) return;
@@ -1190,13 +1203,19 @@ static bool HalpTerminateNonCurrentProcessFull(uint32_t targetPid, uint32_t exit
 static void KiDispatchReadyProcessesToIdleAps() noexcept {
     auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
     if (!mp.isActive()) return;
-    uint32_t neededMask = mp.findIdleEligibleApMask();
-    if (neededMask == 0u) return;
     auto& hwSmp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
     uint32_t totalCores = hwSmp.getMadtCoreCount();
+    uint32_t idleApMask = 0u;
     for (uint32_t c = 1u; c < totalCores && c < 32u; ++c) {
-        if ((neededMask & (1u << c)) == 0u) continue;
         if (hwSmp.isApCoreIdleForProcess(c)) {
+            idleApMask |= (1u << c);
+        }
+    }
+    if (idleApMask == 0u) return;
+    uint32_t neededMask = mp.findIdleEligibleApMask(idleApMask);
+    if (neededMask == 0u) return;
+    for (uint32_t c = 1u; c < totalCores && c < 32u; ++c) {
+        if ((neededMask & (1u << c)) != 0u) {
             hwSmp.sendRescheduleIpiToCore(c);
         }
     }
@@ -1572,13 +1591,88 @@ static void HalpFillCpuSecurityTelemetry(
     }
 }
 
+static void HalpFillSchedulerSmpTelemetry(
+    micant::abi::MicaSchedulerSmpTelemetry& tel,
+    const micant::km::ps_baremetal::Cr3ProcessSlot* callerProc
+) noexcept {
+    tel = micant::abi::MicaSchedulerSmpTelemetry{};
+    auto& hwSmp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+    auto& irql  = micant::km::irql_dpc::BareMetalIrqlDpcEngine::get();
+    auto& mp    = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+    auto& acpi  = micant::km::acpi_baremetal::BareMetalAcpiHal::get();
+
+    uint32_t online = hwSmp.getOnlineCoreCount();
+    if (online == 0u) online = 1u;
+    uint32_t sratNodes = acpi.getSratNumaNodes();
+    tel.onlineCores           = online;
+    tel.numaNodeCount         = (sratNodes > 0u) ? sratNodes : 1u;
+    tel.apicModeX2            = hwSmp.isX2Apic() ? 1u : 0u;
+    tel.readySummaryMask      = mp.getReadySummaryMask();
+    tel.activeProcessorMask   = hwSmp.getActiveProcessorMask();
+    tel.balanceSetScans       = mp.getBalanceSetScans();
+    tel.starvationBoosts      = mp.getStarvationBoosts();
+    tel.priorityClassChanges  = mp.getPriorityClassChanges();
+    tel.realtimePreemptions   = mp.getRealtimePreemptions();
+    tel.idealProcessorHits    = mp.getIdealProcessorHits();
+    tel.workStealMigrations   = mp.getWorkStealMigrations();
+    tel.ipiGenericCallsTotal  = hwSmp.getIpiGenericCallsTotal();
+    tel.ipiGenericCoreExecs   = hwSmp.getIpiGenericCoreExecs();
+    tel.tlbShootdownsTotal    = hwSmp.getTotalTlbShootdowns();
+    tel.tlbShootdownCoreAcks  = hwSmp.getTlbShootdownCoreAcks();
+    tel.crossCoreDpcsQueued   = irql.getTotalCrossCoreDpcsQueued();
+    tel.crossCoreDpcsRetired  = irql.getTotalCrossCoreDpcsRetired();
+    tel.apClockDpcsTotal      = irql.getTotalApClockDpcs();
+    if (callerProc) {
+        tel.callerPriorityClass  = callerProc->priorityClass;
+        tel.callerBasePriority   = static_cast<int32_t>(callerProc->basePriority);
+        tel.callerIdealProcessor = (callerProc->idealProcessor < online)
+                                 ? callerProc->idealProcessor : callerProc->lastCoreIdx;
+    } else {
+        tel.callerPriorityClass  = micant::abi::MICA_NORMAL_PRIORITY_CLASS;
+        tel.callerBasePriority   = micant::abi::MICA_NT_PRIORITY_NORMAL;
+        tel.callerIdealProcessor = 0u;
+    }
+
+    uint32_t curCore = hwSmp.getCurrentLogicalCoreIdx();
+    uint32_t copyN = (online < micant::abi::MICA_SCHED_SMP_MAX_CORES)
+                   ? online : micant::abi::MICA_SCHED_SMP_MAX_CORES;
+    for (uint32_t i = 0; i < copyN; ++i) {
+        auto& dst = tel.perCpu[i];
+        dst.logicalCoreIdx = i;
+        if (const auto* kp = hwSmp.getKpcr(i)) {
+            dst.hardwareApicId  = kp->hardwareApicId;
+            dst.online          = __atomic_load_n(&kp->onlineFlag, __ATOMIC_ACQUIRE);
+            dst.currentPid      = (i == 0 && mp.getCurrentProcess())
+                                ? mp.getCurrentProcess()->pid
+                                : __atomic_load_n(&kp->prcb.currentPid, __ATOMIC_ACQUIRE);
+            dst.idleTicks       = __atomic_load_n(&kp->prcb.idleTicks, __ATOMIC_ACQUIRE);
+            dst.kernelTicks     = __atomic_load_n(&kp->prcb.kernelTicks, __ATOMIC_ACQUIRE);
+            dst.userTicks       = __atomic_load_n(&kp->prcb.userTicks, __ATOMIC_ACQUIRE);
+            dst.ipiGenericCount = __atomic_load_n(&kp->prcb.ipiGenericCount, __ATOMIC_ACQUIRE);
+            dst.tlbFlushCount   = __atomic_load_n(&kp->prcb.tlbFlushCount, __ATOMIC_ACQUIRE);
+            dst.contextSwitches = (i == 0)
+                                ? (mp.getTotalPreemptiveSwitches() + mp.getTotalVoluntaryYields())
+                                : __atomic_load_n(&kp->prcb.cr3Switches, __ATOMIC_ACQUIRE);
+        }
+        dst.currentIrql       = irql.getCurrentIrql(i);
+        dst.hwCr8             = (i == curCore) ? micant::km::irql_dpc::BareMetalIrqlDpcEngine::readHardwareCr8()
+                                               : dst.currentIrql;
+        dst.dpcCount          = irql.getPerCpuDpcsRetired(i);
+        dst.clockDpcCount     = irql.getPerCpuClockDpcs(i);
+        dst.crossCoreDpcCount = irql.getPerCpuCrossCoreDpcsRetired(i);
+    }
+}
+
 static bool HalpBounceBspIfPinnedToAp(
     micant::km::ps_baremetal::BareMetalCr3ProcessManager& mp,
     micant::km::ps_baremetal::TrapFrame64* frame,
     uint8_t* fxBuf
 ) noexcept {
     auto* curP = mp.getCurrentProcess();
-    if (!curP || !curP->apEligible || (curP->affinityMask & 1ULL) != 0ULL) return false;
+    if (!curP || !curP->apEligible) return false;
+    bool hardPinnedOffBsp = ((curP->affinityMask & 1ULL) == 0ULL);
+    bool bouncedIdealAp   = (curP->requiresBspOnce && curP->idealProcessor >= 1u && curP->idealProcessor < 32u);
+    if (!hardPinnedOffBsp && !bouncedIdealAp) return false;
     uint32_t swPid = 0;
     uint64_t swCr3 = 0;
     if (mp.bounceCurrentBspProcessBackToAp(
@@ -1612,7 +1706,11 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
          ssn == 0x7F || ssn == 0xA4 || ssn == 0xA5 || ssn == 0xA6 || ssn == 0xA7 ||
          ssn == 0xA8 || ssn == 0xA9 || ssn == 0xAA || ssn == 0xAB || ssn == 0xAC ||
          ssn == 0xAD || ssn == 0xAE || ssn == 0xAF || ssn == 0xB1 || ssn == 0xB2 ||
-         ssn == 0xB3 || ssn == 0xB4 || ssn == 0xB5 || ssn == 0xB6);
+         ssn == 0xB3 || ssn == 0xB4 || ssn == 0xB5 || ssn == 0xB6 || ssn == 0xB7);
+    {
+        auto& mpAcc = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        if (mpAcc.isActive()) mpAcc.noteCurrentProcessSyscall(mpAcc.getCurrentIndex());
+    }
     if (!isBareMetalSmapSsn) {
         micant::km::smap::SmapUserAccessGuard pmUac;
         pm.dispatchSyscall(ssn, arg1, arg2, arg3, 0, s_ring3Telemetry.verifiedCpl, s_ring3Telemetry.verifiedUserCs);
@@ -2475,6 +2573,30 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             if (!ok) return micant::abi::MICA_STATUS_INVALID_HANDLE;
             return micant::km::smap::copyToUser(arg3, &prevMask, sizeof(prevMask)) ? 0ULL : 0xC0000005ULL;
         }
+        if (arg2 == micant::abi::MICA_THREAD_INFO_IDEAL_PROCESSOR) {
+            uint32_t newIdeal = 0u;
+            if (!micant::km::smap::copyFromUser(&newIdeal, arg3, sizeof(newIdeal))) return 0xC0000005ULL;
+            uint32_t onlineCores = hwSmp.getOnlineCoreCount();
+            if (onlineCores == 0u) onlineCores = 1u;
+            uint32_t prevIdeal = 0u;
+            bool ok = false;
+            if (isSelf) {
+                uint32_t curPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 0u;
+                ok = (curPid != 0u) && mp.setProcessIdealProcessor(curPid, newIdeal, onlineCores, prevIdeal);
+                if (ok) KiDispatchReadyProcessesToIdleAps();
+            } else if ((arg1 & 0xFF000000ULL) == micant::km::smp_baremetal::SMP_THREAD_HANDLE_TAG) {
+                ok = hwSmp.setThreadIdealProcessorHandle(arg1, newIdeal, prevIdeal);
+            } else {
+                uint32_t targetPid = static_cast<uint32_t>(arg1);
+                if (auto* byTid = mp.findProcessByTid(targetPid)) {
+                    targetPid = byTid->pid;
+                }
+                ok = mp.setProcessIdealProcessor(targetPid, newIdeal, onlineCores, prevIdeal);
+                if (ok) KiDispatchReadyProcessesToIdleAps();
+            }
+            if (!ok) return micant::abi::MICA_STATUS_INVALID_HANDLE;
+            return micant::km::smap::copyToUser(arg3, &prevIdeal, sizeof(prevIdeal)) ? 0ULL : 0xC0000005ULL;
+        }
         return micant::abi::MICA_STATUS_INVALID_PARAMETER;
     }
     if (ssn == 0x64) { // NtQuerySchedulerIrqlInfo (Live Hardware CR8 IRQL + KDPC + Priority Scheduler Telemetry)
@@ -3130,6 +3252,19 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             UartSerial::print(" -> STATUS_SUCCESS\r\n");
             return 0ULL;
         }
+        if (arg2 == micant::abi::MICA_PROCESS_INFO_PRIORITY_CLASS && arg3 != 0) {
+            uint32_t win32Class = 0u;
+            if (!micant::km::smap::copyFromUser(&win32Class, arg3, sizeof(win32Class))) return 0xC0000005ULL;
+            if (!mp.setProcessPriorityClass(targetPid, win32Class)) {
+                return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            }
+            UartSerial::print("  -> [Ke] NtSetInformationProcess (0x1C PriorityClass): PID=");
+            UartSerial::printDec(targetPid);
+            UartSerial::print(" Class=0x");
+            UartSerial::printHex32(win32Class);
+            UartSerial::print(" -> STATUS_SUCCESS\r\n");
+            return 0ULL;
+        }
         if (arg2 != micant::abi::MICA_PROCESS_INFO_AFFINITY_MASK || arg3 == 0) {
             return micant::abi::MICA_STATUS_INVALID_PARAMETER;
         }
@@ -3203,6 +3338,13 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         uint32_t callerMit = curP ? curP->mitigationFlags : micant::abi::MICA_MITFLAG_DEP_PERMANENT;
         micant::abi::MicaCpuSecurityTelemetry tel{};
         HalpFillCpuSecurityTelemetry(tel, callerKCr3, callerMit);
+        return micant::km::smap::copyToUser(arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+    }
+    if (ssn == 0xB7) { // NtQuerySchedulerSmpTelemetry (Milestone 47: 100% Clean-Room Windows NT x64 Scheduler & SMP!)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        micant::abi::MicaSchedulerSmpTelemetry tel{};
+        HalpFillSchedulerSmpTelemetry(tel, mp.getCurrentProcess());
         return micant::km::smap::copyToUser(arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
     }
 
@@ -3725,6 +3867,30 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 std::memcpy(reinterpret_cast<void*>(arg3), &req, sizeof(req));
                 return 0;
             }
+            if (arg2 == micant::abi::MICA_PROCESS_INFO_PRIORITY_CLASS) {
+                const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg3);
+                if (!vad || arg3 == 0 || arg3 + sizeof(uint32_t) > vad->endVa) {
+                    return 0xC0000005ULL;
+                }
+                uint32_t cls = micant::abi::MICA_NORMAL_PRIORITY_CLASS;
+                if (!mp.getProcessPriorityClass(targetPid, cls)) {
+                    return 0xC0000008ULL;
+                }
+                *reinterpret_cast<uint32_t*>(arg3) = cls;
+                return 0;
+            }
+            if (arg2 == micant::abi::MICA_PROCESS_INFO_TIMES) {
+                const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg3);
+                if (!vad || arg3 == 0 || arg3 + sizeof(micant::abi::MicaProcessTimes) > vad->endVa) {
+                    return 0xC0000005ULL;
+                }
+                micant::abi::MicaProcessTimes pt{};
+                if (!mp.queryProcessTimes(targetPid, pt)) {
+                    return 0xC0000008ULL;
+                }
+                std::memcpy(reinterpret_cast<void*>(arg3), &pt, sizeof(pt));
+                return 0;
+            }
             if (arg2 == micant::abi::MICA_PROCESS_INFO_AFFINITY_MASK) {
                 const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg3);
                 if (!vad || arg3 == 0 || arg3 + sizeof(micant::abi::MicaProcessAffinityInfo) > vad->endVa) {
@@ -4214,7 +4380,52 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             HalpColdResetServer();
             return 0;
         }
-        case 0x11: { // NtQuerySystemInformation (Class 5 = Live Process & SMP/DWM Telemetry Snapshot)
+        case 0x11: { // NtQuerySystemInformation (Class 5=Processes, Class 8=ProcessorPerformance, Class 0x49=LogicalProcessor)
+            if (arg1 == micant::abi::MICA_SYSINFO_PROCESSOR_PERFORMANCE && arg2 != 0 &&
+                arg3 >= sizeof(micant::abi::MicaProcessorPerfInfo)) {
+                const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg2);
+                if (!vad || arg2 + arg3 > vad->endVa) return 0xC0000005ULL;
+                auto& smp  = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+                auto& irql = micant::km::irql_dpc::BareMetalIrqlDpcEngine::get();
+                uint32_t online = smp.getOnlineCoreCount() ? smp.getOnlineCoreCount() : 1u;
+                uint32_t maxSlots = static_cast<uint32_t>(arg3 / sizeof(micant::abi::MicaProcessorPerfInfo));
+                uint32_t nOut = (online < maxSlots) ? online : maxSlots;
+                auto* dstArr = reinterpret_cast<micant::abi::MicaProcessorPerfInfo*>(arg2);
+                for (uint32_t i = 0; i < nOut; ++i) {
+                    micant::abi::MicaProcessorPerfInfo pi{};
+                    if (const auto* kp = smp.getKpcr(i)) {
+                        uint64_t idleT = __atomic_load_n(&kp->prcb.idleTicks, __ATOMIC_ACQUIRE);
+                        uint64_t kernT = __atomic_load_n(&kp->prcb.kernelTicks, __ATOMIC_ACQUIRE);
+                        uint64_t userT = __atomic_load_n(&kp->prcb.userTicks, __ATOMIC_ACQUIRE);
+                        uint64_t dpcs  = irql.getPerCpuDpcsRetired(i);
+                        uint64_t irqs  = (i == 0)
+                            ? (irql.getPerCpuClockDpcs(0) + __atomic_load_n(&kp->ipiReceived, __ATOMIC_ACQUIRE))
+                            : (__atomic_load_n(&kp->prcb.apClockTicks, __ATOMIC_ACQUIRE) +
+                               __atomic_load_n(&kp->ipiReceived, __ATOMIC_ACQUIRE));
+                        pi.idleTime100ns      = idleT * 100000ULL;
+                        // Authentic NT: KernelTime includes IdleTime + active kernel ticks!
+                        pi.kernelTime100ns    = (idleT + kernT) * 100000ULL + s_ring3Telemetry.syscallDispatchCount * (i == 0 ? 100ULL : 0ULL);
+                        pi.userTime100ns      = userT * 100000ULL;
+                        pi.dpcTime100ns       = dpcs * 250ULL;
+                        pi.interruptTime100ns = irqs * 100ULL;
+                        pi.interruptCount     = static_cast<uint32_t>(irqs);
+                        pi.dpcCount           = static_cast<uint32_t>(dpcs);
+                    }
+                    dstArr[i] = pi;
+                }
+                return static_cast<uint64_t>(nOut);
+            }
+            if (arg1 == micant::abi::MICA_SYSINFO_LOGICAL_PROCESSOR && arg2 != 0 &&
+                arg3 >= sizeof(micant::abi::MicaLogicalProcessorInfo)) {
+                const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg2);
+                if (!vad || arg2 + sizeof(micant::abi::MicaLogicalProcessorInfo) > vad->endVa) return 0xC0000005ULL;
+                auto& smp  = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+                auto& acpi = micant::km::acpi_baremetal::BareMetalAcpiHal::get();
+                micant::abi::MicaLogicalProcessorInfo topo{};
+                smp.probeLogicalProcessorTopology(acpi.getSratNumaNodes(), topo);
+                std::memcpy(reinterpret_cast<void*>(arg2), &topo, sizeof(topo));
+                return 0;
+            }
             if (arg1 == 5 && arg2 != 0 && arg3 >= 64) {
                 const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg2);
                 if (!vad || arg2 + arg3 > vad->endVa) return 0xC0000005ULL;
@@ -6585,10 +6796,22 @@ extern "C" void KiClockPreemptHandler(micant::km::ps_baremetal::TrapFrame64* fra
     micant::km::sec_baremetal::BareMetalKernelSec::get().updateKuserSharedDataTick(HalpQueryMonotonicMs());
 
     // Enqueue authentic kernel clock DPC -> automatically retired at DISPATCH_LEVEL upon KeLowerIrql!
-    irql.insertQueueDpc(&s_clockTickDpc, nullptr, nullptr, 0);
+    irql.insertQueueDpc(HalpGetClockTickDpc(0u), nullptr, nullptr, 0u, 0u);
     irql.lowerIrql(prevIrql, 0);
 
     auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+    mp.syncSchedTickFromMs(HalpQueryMonotonicMs());
+    if (auto* bspKpcr = micant::km::smp_baremetal::BareMetalSmpEngine::get().getKpcrMut(0u)) {
+        if (frame && (frame->cs & 3ULL) == 3ULL) {
+            __atomic_fetch_add(&bspKpcr->prcb.userTicks, 1ULL, __ATOMIC_RELAXED);
+        } else if (mp.isActive() && mp.getCurrentProcess() &&
+                   mp.getCurrentProcess()->state == micant::km::ps_baremetal::Cr3ProcState::Running &&
+                   mp.getCurrentProcess()->runningOnCore == 0u) {
+            __atomic_fetch_add(&bspKpcr->prcb.kernelTicks, 1ULL, __ATOMIC_RELAXED);
+        } else {
+            __atomic_fetch_add(&bspKpcr->prcb.idleTicks, 1ULL, __ATOMIC_RELAXED);
+        }
+    }
     if (mp.isActive() && frame && (frame->cs & 3ULL) == 3ULL) {
         uint32_t oldPid = 0, newPid = 0;
         uint64_t oldCr3 = 0, newCr3 = 0;
@@ -7124,15 +7347,32 @@ static uint64_t KiApClockPreemptHandlerImpl(
 ) {
     micant::km::smap::clacIfSmap();
     auto& hwSmp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+    auto& irql  = micant::km::irql_dpc::BareMetalIrqlDpcEngine::get();
+    uint32_t coreIdx = kpcr ? kpcr->logicalCoreIdx : hwSmp.getCurrentLogicalCoreIdx();
+
+    // Authentic NT Per-CPU Hardware CR8 IRQL & 100 Hz AP Clock DPC Retirement!
+    uint8_t prevIrql = irql.raiseIrql(micant::abi::MICA_CLOCK_LEVEL, coreIdx);
     hwSmp.sendSelfLapicEoi();
+
+    if (kpcr) {
+        __atomic_fetch_add(&kpcr->prcb.apClockTicks, 1ULL, __ATOMIC_RELAXED);
+        if (frame && (frame->cs & 3ULL) == 3ULL) {
+            __atomic_fetch_add(&kpcr->prcb.userTicks, 1ULL, __ATOMIC_RELAXED);
+        } else {
+            __atomic_fetch_add(&kpcr->prcb.kernelTicks, 1ULL, __ATOMIC_RELAXED);
+        }
+    }
+
+    irql.insertQueueDpc(HalpGetClockTickDpc(coreIdx), nullptr, nullptr, coreIdx, coreIdx);
+    irql.lowerIrql(prevIrql, coreIdx);
 
     if (!kpcr || !frame || (frame->cs & 3ULL) != 3ULL) return 0ULL;
 
-    __atomic_fetch_add(&kpcr->prcb.apClockTicks, 1ULL, __ATOMIC_RELAXED);
     uint64_t procSlotIdx = __atomic_load_n(&kpcr->prcb.activeProcessSlot, __ATOMIC_ACQUIRE);
     if (procSlotIdx == micant::km::smp_baremetal::INVALID_PROC_SLOT) return 0ULL;
 
     auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+    mp.syncSchedTickFromMs(HalpQueryMonotonicMs());
     uint32_t q = __atomic_fetch_add(&kpcr->prcb.quantumCounter, 1u, __ATOMIC_RELAXED) + 1u;
     bool reschedKick = (__atomic_exchange_n(&kpcr->prcb.reschedulePending, 0u, __ATOMIC_ACQ_REL) != 0u);
     if (q < 2u && !reschedKick) return 0ULL;
@@ -7378,6 +7618,13 @@ static uint64_t KiApSyscallDispatchImpl(
         uint32_t callerMit = ownerProc ? ownerProc->mitigationFlags : micant::abi::MICA_MITFLAG_DEP_PERMANENT;
         micant::abi::MicaCpuSecurityTelemetry tel{};
         HalpFillCpuSecurityTelemetry(tel, callerKCr3, callerMit);
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0xB7) { // NtQuerySchedulerSmpTelemetry from any AP core!
+        if (arg1 == 0) { frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER; return 0; }
+        micant::abi::MicaSchedulerSmpTelemetry tel{};
+        HalpFillSchedulerSmpTelemetry(tel, ownerProc);
         frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         return 0;
     }
@@ -7804,6 +8051,7 @@ static uint64_t KiApSyscallDispatchImpl(
                 KiDispatchReadyProcessesToIdleAps();
                 return 1ULL;
             }
+            frame->rax = 0x40000024ULL; // STATUS_NO_YIELD_PERFORMED
             return 0ULL;
         }
         while (th && __atomic_load_n(&th->suspendCount, __ATOMIC_ACQUIRE) > 0) {
@@ -10052,28 +10300,32 @@ extern "C" micant::NtStatus KiSystemStartup(
                     return false;
                 }
             );
-            // Milestone 39: Wire live Hardware CR8 IRQL, KDPC & SRM Privilege Check into WDK .sys exports!
+            // Milestone 39 & 47: Per-CPU Hardware CR8 IRQL, KDPC & SRM Privilege Check into WDK .sys exports!
             sysLdr.setExecutiveSinks(
                 []() noexcept -> uint8_t {
-                    return micant::km::irql_dpc::BareMetalIrqlDpcEngine::get().getCurrentIrql(0u);
+                    uint32_t coreIdx = micant::km::smp_baremetal::BareMetalSmpEngine::get().getCurrentLogicalCoreIdx();
+                    return micant::km::irql_dpc::BareMetalIrqlDpcEngine::get().getCurrentIrql(coreIdx);
                 },
                 [](uint8_t newIrql) noexcept -> uint8_t {
-                    return micant::km::irql_dpc::BareMetalIrqlDpcEngine::get().raiseIrql(newIrql, 0u);
+                    uint32_t coreIdx = micant::km::smp_baremetal::BareMetalSmpEngine::get().getCurrentLogicalCoreIdx();
+                    return micant::km::irql_dpc::BareMetalIrqlDpcEngine::get().raiseIrql(newIrql, coreIdx);
                 },
                 [](uint8_t oldIrql) noexcept {
-                    micant::km::irql_dpc::BareMetalIrqlDpcEngine::get().lowerIrql(oldIrql, 0u);
+                    uint32_t coreIdx = micant::km::smp_baremetal::BareMetalSmpEngine::get().getCurrentLogicalCoreIdx();
+                    micant::km::irql_dpc::BareMetalIrqlDpcEngine::get().lowerIrql(oldIrql, coreIdx);
                 },
                 [](micant::abi::MicaWdkDpcRoutineFn fn, void* ctx, void* a1, void* a2) noexcept -> bool {
                     if (!fn) return false;
-                    for (size_t i = 0; i < 8; ++i) {
+                    uint32_t coreIdx = micant::km::smp_baremetal::BareMetalSmpEngine::get().getCurrentLogicalCoreIdx();
+                    for (size_t i = 0; i < 16; ++i) {
                         if (__atomic_exchange_n(&s_wdkDpcPool[i].busy, 1u, __ATOMIC_ACQ_REL) == 0u) {
                             s_wdkDpcPool[i].userFn  = fn;
                             s_wdkDpcPool[i].userCtx = ctx;
                             s_wdkDpcPool[i].dpc = micant::km::irql_dpc::KdpcBareMetal{
-                                &KiWdkDriverDpcTrampoline, &s_wdkDpcPool[i], nullptr, nullptr, 0u
+                                &KiWdkDriverDpcTrampoline, &s_wdkDpcPool[i], nullptr, nullptr, 0u, coreIdx, 0u, {}
                             };
                             if (!micant::km::irql_dpc::BareMetalIrqlDpcEngine::get().insertQueueDpc(
-                                    &s_wdkDpcPool[i].dpc, a1, a2, 0u)) {
+                                    &s_wdkDpcPool[i].dpc, a1, a2, coreIdx, coreIdx)) {
                                 __atomic_store_n(&s_wdkDpcPool[i].busy, 0u, __ATOMIC_RELEASE);
                                 return false;
                             }
@@ -10142,6 +10394,63 @@ extern "C" micant::NtStatus KiSystemStartup(
                     }
 #endif
                     irql.lowerIrql(oldIrql, 0u);
+                }
+            );
+            // Milestone 47: Wire 7 authentic NT Ke/SMP WDK exports (35 total) into .sys IAT resolver!
+            sysLdr.setSmpSchedSinks(
+                [](uint64_t* activeMask) noexcept -> uint32_t {
+                    auto& hwSmp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+                    if (activeMask) *activeMask = hwSmp.getActiveProcessorMask();
+                    return hwSmp.getOnlineCoreCount() ? hwSmp.getOnlineCoreCount() : 1u;
+                },
+                []() noexcept -> uint64_t {
+                    return micant::km::smp_baremetal::BareMetalSmpEngine::get().getActiveProcessorMask();
+                },
+                []() noexcept -> uint32_t {
+                    return micant::km::smp_baremetal::BareMetalSmpEngine::get().getCurrentLogicalCoreIdx();
+                },
+                [](volatile uint64_t* spinLock) noexcept -> uint8_t {
+                    uint32_t coreIdx = micant::km::smp_baremetal::BareMetalSmpEngine::get().getCurrentLogicalCoreIdx();
+                    uint8_t oldIrql = micant::km::irql_dpc::BareMetalIrqlDpcEngine::get().raiseIrql(
+                        micant::abi::MICA_DISPATCH_LEVEL, coreIdx);
+                    if (spinLock) {
+                        while (__atomic_exchange_n(spinLock, 1ULL, __ATOMIC_ACQUIRE) != 0ULL) {
+#if defined(__x86_64__)
+                            __asm__ __volatile__("pause" ::: "memory");
+#endif
+                        }
+                    }
+                    return oldIrql;
+                },
+                [](volatile uint64_t* spinLock, uint8_t oldIrql) noexcept {
+                    if (spinLock) {
+                        __atomic_store_n(spinLock, 0ULL, __ATOMIC_RELEASE);
+                    }
+                    uint32_t coreIdx = micant::km::smp_baremetal::BareMetalSmpEngine::get().getCurrentLogicalCoreIdx();
+                    micant::km::irql_dpc::BareMetalIrqlDpcEngine::get().lowerIrql(oldIrql, coreIdx);
+                },
+                [](micant::abi::MicaWdkDpcRoutineFn fn, void* ctx, void* a1, void* a2, uint32_t targetCore) noexcept -> bool {
+                    if (!fn) return false;
+                    uint32_t callerCore = micant::km::smp_baremetal::BareMetalSmpEngine::get().getCurrentLogicalCoreIdx();
+                    for (size_t i = 0; i < 16; ++i) {
+                        if (__atomic_exchange_n(&s_wdkDpcPool[i].busy, 1u, __ATOMIC_ACQ_REL) == 0u) {
+                            s_wdkDpcPool[i].userFn  = fn;
+                            s_wdkDpcPool[i].userCtx = ctx;
+                            s_wdkDpcPool[i].dpc = micant::km::irql_dpc::KdpcBareMetal{
+                                &KiWdkDriverDpcTrampoline, &s_wdkDpcPool[i], nullptr, nullptr, 0u, targetCore, 0u, {}
+                            };
+                            if (!micant::km::irql_dpc::BareMetalIrqlDpcEngine::get().insertQueueDpc(
+                                    &s_wdkDpcPool[i].dpc, a1, a2, targetCore, callerCore)) {
+                                __atomic_store_n(&s_wdkDpcPool[i].busy, 0u, __ATOMIC_RELEASE);
+                                return false;
+                            }
+                            return true;
+                        }
+                    }
+                    return false;
+                },
+                [](micant::abi::MicaIpiBroadcastFn fn, uint64_t ctx) noexcept -> uint64_t {
+                    return micant::km::smp_baremetal::BareMetalSmpEngine::get().executeIpiGenericCall(fn, ctx);
                 }
             );
             const char* bootDrivers[][2] = {

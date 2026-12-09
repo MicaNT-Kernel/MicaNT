@@ -24,6 +24,7 @@
 #include "micant/shared/abi/boot_hal_sec.hpp"
 #include "micant/shared/abi/hal_full.hpp"
 #include "micant/shared/abi/cpu_sec.hpp"
+#include "micant/shared/abi/sched_smp.hpp"
 
 extern "C" {
 
@@ -230,6 +231,7 @@ __declspec(dllimport) uint64_t NtQueryBootHalSecurity(micant::abi::MicaBootHalSe
 __declspec(dllimport) uint64_t NtGenRandom(void* outBuf, uint32_t byteLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryHalTelemetry(micant::abi::MicaHalFullTelemetry* outTel) noexcept;
 __declspec(dllimport) uint64_t NtQueryCpuSecurityTelemetry(micant::abi::MicaCpuSecurityTelemetry* outTel) noexcept;
+__declspec(dllimport) uint64_t NtQuerySchedulerSmpTelemetry(micant::abi::MicaSchedulerSmpTelemetry* outTel) noexcept;
 __declspec(dllimport) void     RtlRaiseException(micant::abi::MicaExceptionRecord* excRec) noexcept;
 __declspec(dllimport) void     MicaNtCaptureContext(micant::abi::MicaContext64* ctx) noexcept;
 __declspec(dllimport) void     MicaNtRestoreContext(micant::abi::MicaContext64* ctx, micant::abi::MicaExceptionRecord* excRec) noexcept;
@@ -2429,6 +2431,139 @@ __declspec(dllexport) int32_t GetProcessMitigationPolicy(
     );
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     *reinterpret_cast<uint32_t*>(lpBuffer) = req.flags;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// ============================================================================
+// 18. Milestone 47: 100% Clean-Room Windows NT x64 Scheduler & SMP APIs (0 syscalls)
+// ============================================================================
+
+__declspec(dllexport) int32_t SetPriorityClass(void* hProcess, uint32_t dwPriorityClass) noexcept {
+    uint32_t cls = dwPriorityClass;
+    uint64_t st = NtSetInformationProcess(
+        hProcess, micant::abi::MICA_PROCESS_INFO_PRIORITY_CLASS, &cls, sizeof(cls)
+    );
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) uint32_t GetPriorityClass(void* hProcess) noexcept {
+    uint32_t cls = 0u;
+    uint64_t st = NtQueryInformationProcess(
+        hProcess, micant::abi::MICA_PROCESS_INFO_PRIORITY_CLASS, &cls, sizeof(cls), nullptr
+    );
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0u; }
+    K32SetLastErrorRaw(0u);
+    return cls;
+}
+
+__declspec(dllexport) uint32_t SetThreadIdealProcessor(void* hThread, uint32_t dwIdealProcessor) noexcept {
+    uint32_t idealVal = dwIdealProcessor;
+    uint64_t st = NtSetInformationThread(
+        hThread, micant::abi::MICA_THREAD_INFO_IDEAL_PROCESSOR, &idealVal, sizeof(idealVal)
+    );
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0xFFFFFFFFu; }
+    K32SetLastErrorRaw(0u);
+    return idealVal; // Kernel writes previous ideal processor back into idealVal!
+}
+
+__declspec(dllexport) int32_t SwitchToThread() noexcept {
+    uint64_t st = NtYieldExecution();
+    K32SetLastErrorRaw(0u);
+    return (st == 0ULL) ? 1 : 0; // Authentic NT: STATUS_SUCCESS -> 1, STATUS_NO_YIELD_PERFORMED (0x40000024) -> 0
+}
+
+__declspec(dllexport) int32_t QueryProcessorPerfMica(
+    micant::abi::MicaProcessorPerfInfo* outArr,
+    uint32_t maxCores,
+    uint32_t* outCoreCount
+) noexcept {
+    if (!outArr || maxCores == 0u) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQuerySystemInformation(
+        micant::abi::MICA_SYSINFO_PROCESSOR_PERFORMANCE,
+        outArr,
+        maxCores * static_cast<uint32_t>(sizeof(micant::abi::MicaProcessorPerfInfo)),
+        nullptr
+    );
+    if (!NtSucceeded(st) || st == 0ULL) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    if (outCoreCount) *outCoreCount = static_cast<uint32_t>(st);
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetSystemTimes(
+    uint64_t* lpIdleTime,
+    uint64_t* lpKernelTime,
+    uint64_t* lpUserTime
+) noexcept {
+    micant::abi::MicaProcessorPerfInfo perCpu[micant::abi::MICA_SCHED_SMP_MAX_CORES]{};
+    uint32_t nCores = 0u;
+    if (!QueryProcessorPerfMica(perCpu, micant::abi::MICA_SCHED_SMP_MAX_CORES, &nCores) || nCores == 0u) {
+        return 0;
+    }
+    uint64_t totalIdle = 0ULL, totalKernel = 0ULL, totalUser = 0ULL;
+    for (uint32_t i = 0; i < nCores && i < micant::abi::MICA_SCHED_SMP_MAX_CORES; ++i) {
+        totalIdle   += perCpu[i].idleTime100ns;
+        totalKernel += perCpu[i].kernelTime100ns;
+        totalUser   += perCpu[i].userTime100ns;
+    }
+    if (lpIdleTime)   *lpIdleTime   = totalIdle;
+    if (lpKernelTime) *lpKernelTime = totalKernel;
+    if (lpUserTime)   *lpUserTime   = totalUser;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetProcessTimes(
+    void* hProcess,
+    uint64_t* lpCreationTime,
+    uint64_t* lpExitTime,
+    uint64_t* lpKernelTime,
+    uint64_t* lpUserTime
+) noexcept {
+    micant::abi::MicaProcessTimes pt{};
+    uint64_t st = NtQueryInformationProcess(
+        hProcess, micant::abi::MICA_PROCESS_INFO_TIMES, &pt, sizeof(pt), nullptr
+    );
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    if (lpCreationTime) *lpCreationTime = pt.creationTime100ns;
+    if (lpExitTime)     *lpExitTime     = pt.exitTime100ns;
+    if (lpKernelTime)   *lpKernelTime   = pt.kernelTime100ns;
+    if (lpUserTime)     *lpUserTime     = pt.userTime100ns;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryProcessCycleTime(void* hProcess, uint64_t* cycleTime) noexcept {
+    if (!cycleTime) { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaProcessTimes pt{};
+    uint64_t st = NtQueryInformationProcess(
+        hProcess, micant::abi::MICA_PROCESS_INFO_TIMES, &pt, sizeof(pt), nullptr
+    );
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    *cycleTime = pt.cycleTimeTsc;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetLogicalProcessorInformationMica(
+    micant::abi::MicaLogicalProcessorInfo* outInfo
+) noexcept {
+    if (!outInfo) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQuerySystemInformation(
+        micant::abi::MICA_SYSINFO_LOGICAL_PROCESSOR, outInfo, sizeof(*outInfo), nullptr
+    );
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QuerySchedulerSmpMica(micant::abi::MicaSchedulerSmpTelemetry* outTel) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQuerySchedulerSmpTelemetry(outTel);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;
 }

@@ -36,6 +36,7 @@
 #include "micant/shared/abi/boot_hal_sec.hpp"
 #include "micant/shared/abi/hal_full.hpp"
 #include "micant/shared/abi/cpu_sec.hpp"
+#include "micant/shared/abi/sched_smp.hpp"
 
 extern "C" {
 
@@ -2666,7 +2667,7 @@ __declspec(dllexport) uint64_t NtSetInformationProcess(
     const void* processInfoBuf,
     uint32_t processInfoLen
 ) noexcept {
-    if (!processInfoBuf || processInfoLen < sizeof(uint64_t)) {
+    if (!processInfoBuf || processInfoLen < sizeof(uint32_t)) {
         return NT_STATUS_INVALID_PARAMETER;
     }
     return NtSyscall3(
@@ -2712,6 +2713,15 @@ __declspec(dllexport) uint64_t NtQueryHalTelemetry(micant::abi::MicaHalFullTelem
 __declspec(dllexport) uint64_t NtQueryCpuSecurityTelemetry(micant::abi::MicaCpuSecurityTelemetry* outTel) noexcept {
     if (!outTel) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0xB6, reinterpret_cast<uint64_t>(outTel), 0, 0);
+}
+
+// ============================================================================
+// 15. Milestone 47: Full Clean-Room Windows NT x64 Scheduler & SMP Telemetry (0xB7)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtQuerySchedulerSmpTelemetry(micant::abi::MicaSchedulerSmpTelemetry* outTel) noexcept {
+    if (!outTel) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xB7, reinterpret_cast<uint64_t>(outTel), 0, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

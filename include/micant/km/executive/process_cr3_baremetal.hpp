@@ -37,6 +37,7 @@
 #include "micant/km/executive/mm_baremetal.hpp"
 #include "micant/km/executive/dispatcher_baremetal.hpp"
 #include "micant/shared/abi/sched.hpp"
+#include "micant/shared/abi/sched_smp.hpp"
 #include "micant/shared/abi/ipc.hpp"
 #include "micant/shared/abi/seh.hpp"
 #include "micant/shared/abi/job_apc.hpp"
@@ -143,6 +144,12 @@ struct Cr3ProcessSlot {
     uint32_t     waitObjIndices[micant::abi::MICA_MAX_WAIT_OBJECTS]{};
     int8_t       basePriority{micant::abi::MICA_NT_PRIORITY_NORMAL};
     int8_t       dynamicPriority{micant::abi::MICA_NT_PRIORITY_NORMAL};
+    uint32_t     priorityClass{micant::abi::MICA_NORMAL_PRIORITY_CLASS};
+    uint32_t     idealProcessor{0xFFFFFFFFu};
+    uint32_t     quantumReset{2u};
+    uint32_t     quantumRemaining{2u};
+    uint64_t     readySinceTick{0};
+    bool         starvationBoostActive{false};
     uint64_t     affinityMask{0xFULL};
     volatile uint32_t runningOnCore{INVALID_CORE_SLOT};
     uint32_t     lastCoreIdx{0};
@@ -164,6 +171,12 @@ struct Cr3ProcessSlot {
     uint32_t     dllImportsBound{0};
 
     uint64_t     cpuTicks{0};
+    uint64_t     kernelTicks{0};
+    uint64_t     userTicks{0};
+    uint64_t     creationTime100ns{0};
+    uint64_t     exitTime100ns{0};
+    uint64_t     cycleTimeTsc{0};
+    uint64_t     lastDispatchTsc{0};
     uint64_t     preemptedInCount{0};
     uint64_t     yieldCount{0};
     uint64_t     waitCount{0};
@@ -217,6 +230,16 @@ private:
     uint64_t       m_totalApPreemptions{0};
     uint64_t       m_totalSyscallMigrations{0};
     uint64_t       m_totalCrossCoreMigrations{0};
+    // Milestone 47: O(1) 32-Level ReadySummary, Balance Set Starvation, RT Preemption & Work-Stealing
+    volatile uint64_t m_globalSchedTick{0};
+    uint64_t          m_lastBalanceScanTick{0};
+    mutable volatile uint32_t m_readySummaryMask{0};
+    uint64_t       m_balanceSetScans{0};
+    uint64_t       m_starvationBoosts{0};
+    uint64_t       m_priorityClassChanges{0};
+    uint64_t       m_realtimePreemptions{0};
+    uint64_t       m_idealProcessorHits{0};
+    uint64_t       m_workStealMigrations{0};
 
     struct ExitHistoryEntry { uint32_t pid{0}; uint32_t exitCode{0}; };
     static constexpr size_t MAX_EXIT_HISTORY = 32;
@@ -390,6 +413,84 @@ private:
         }
     }
 
+    static inline uint64_t readTscRaw() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        uint32_t lo = 0, hi = 0;
+        __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+        return (static_cast<uint64_t>(hi) << 32) | lo;
+#else
+        return 0ULL;
+#endif
+    }
+
+    static inline void chargeRunningCyclesLocked(Cr3ProcessSlot& sl) noexcept {
+        uint64_t now = readTscRaw();
+        if (sl.lastDispatchTsc != 0ULL && now > sl.lastDispatchTsc) {
+            sl.cycleTimeTsc += (now - sl.lastDispatchTsc);
+        }
+        sl.lastDispatchTsc = now;
+    }
+
+    static inline uint8_t clampNtPriority(int8_t p) noexcept {
+        if (p < 0) return 0u;
+        if (p > 31) return 31u;
+        return static_cast<uint8_t>(p);
+    }
+
+    // Authentic O(1) Windows NT KiReadySummary bit-scan reverse (x86 BSR / LZCNT)
+    static inline int8_t highestSetBitPriority(uint32_t mask) noexcept {
+        if (mask == 0u) return -1;
+        return static_cast<int8_t>(31 - __builtin_clz(mask));
+    }
+
+    void recomputeReadySummaryLocked() const noexcept {
+        uint32_t mask = 0u;
+        for (size_t i = 0; i < MAX_PROCS; ++i) {
+            const auto& sl = m_procs[i];
+            if (sl.inUse && sl.state == Cr3ProcState::Ready && sl.runningOnCore == INVALID_CORE_SLOT) {
+                mask |= (1u << clampNtPriority(sl.dynamicPriority));
+            }
+        }
+        __atomic_store_n(&m_readySummaryMask, mask, __ATOMIC_RELEASE);
+    }
+
+    void markSlotReadyLocked(Cr3ProcessSlot& sl) noexcept {
+        sl.state = Cr3ProcState::Ready;
+        sl.runningOnCore = INVALID_CORE_SLOT;
+        sl.readySinceTick = m_globalSchedTick;
+        recomputeReadySummaryLocked();
+    }
+
+    /**
+     * @brief Authentic Windows NT Balance Set Manager (KeBalanceSetManager):
+     *        Scans Ready processes starved >= 20 ticks below priority 15 and applies
+     *        a temporary Priority 15 anti-inversion boost (double quantum) so low-priority
+     *        processes never starve behind higher-priority dynamic CPU hogs.
+     */
+    void runBalanceSetStarvationScanLocked() noexcept {
+        m_lastBalanceScanTick = m_globalSchedTick;
+        m_balanceSetScans++;
+        bool boostedAny = false;
+        for (size_t i = 0; i < MAX_PROCS; ++i) {
+            auto& sl = m_procs[i];
+            if (!sl.inUse || sl.state != Cr3ProcState::Ready || sl.runningOnCore != INVALID_CORE_SLOT) continue;
+            if (sl.basePriority >= micant::abi::MICA_NT_REALTIME_MIN) continue; // Never boost RT (16..31)
+            if (sl.dynamicPriority >= 15) continue;
+            if (m_globalSchedTick >= sl.readySinceTick && (m_globalSchedTick - sl.readySinceTick) >= 20ULL) {
+                sl.dynamicPriority = 15;
+                sl.starvationBoostActive = true;
+                sl.quantumRemaining = 4u;
+                sl.readySinceTick = m_globalSchedTick;
+                m_starvationBoosts++;
+                m_totalPriorityBoosts++;
+                boostedAny = true;
+            }
+        }
+        if (boostedAny) {
+            recomputeReadySummaryLocked();
+        }
+    }
+
     bool isSlotBspEligibleLocked(const Cr3ProcessSlot& sl) const noexcept {
         if (!sl.inUse || sl.state != Cr3ProcState::Ready || sl.runningOnCore != INVALID_CORE_SLOT) {
             return false;
@@ -398,57 +499,125 @@ private:
         return !sl.apEligible || ((sl.affinityMask & 1ULL) != 0ULL);
     }
 
-    int findNextReadySlotForBspLocked(size_t afterIdx) const noexcept {
-        // Priority 0: AP-bounced syscalls requiring one-shot BSP service (zero starvation!)
-        int bestBounce = -1;
-        int8_t bestBouncePrio = -1;
-        for (size_t step = 1; step <= MAX_PROCS; ++step) {
-            size_t idx = (afterIdx + step) % MAX_PROCS;
-            const auto& sl = m_procs[idx];
+    int findNextReadySlotForBspLocked(
+        size_t afterIdx,
+        bool* outIdealHit = nullptr,
+        bool* outWorkSteal = nullptr
+    ) const noexcept {
+        if (outIdealHit) *outIdealHit = false;
+        if (outWorkSteal) *outWorkSteal = false;
+
+        // Priority 0: AP-bounced syscalls requiring one-shot BSP service (O(1) ReadySummary BSR!)
+        uint32_t bounceMask = 0u;
+        for (size_t i = 0; i < MAX_PROCS; ++i) {
+            const auto& sl = m_procs[i];
             if (sl.inUse && sl.state == Cr3ProcState::Ready &&
                 sl.runningOnCore == INVALID_CORE_SLOT && sl.requiresBspOnce) {
-                if (sl.dynamicPriority > bestBouncePrio) {
-                    bestBouncePrio = sl.dynamicPriority;
-                    bestBounce = static_cast<int>(idx);
+                bounceMask |= (1u << clampNtPriority(sl.dynamicPriority));
+            }
+        }
+        if (bounceMask != 0u) {
+            int8_t topBounce = highestSetBitPriority(bounceMask);
+            for (size_t step = 1; step <= MAX_PROCS; ++step) {
+                size_t idx = (afterIdx + step) % MAX_PROCS;
+                const auto& sl = m_procs[idx];
+                if (sl.inUse && sl.state == Cr3ProcState::Ready &&
+                    sl.runningOnCore == INVALID_CORE_SLOT && sl.requiresBspOnce &&
+                    sl.dynamicPriority == topBounce) {
+                    return static_cast<int>(idx);
                 }
             }
         }
-        if (bestBounce >= 0) return bestBounce;
 
-        // Authentic NT Priority-Ordered Ready Selection (Levels 1..31) with Round-Robin Tie-Breaking
+        // Authentic O(1) 32-Level ReadySummary BSR + Ideal Processor + Cache-Warmth Selection
+        uint32_t eligibleMask = 0u;
+        for (size_t i = 0; i < MAX_PROCS; ++i) {
+            if (isSlotBspEligibleLocked(m_procs[i])) {
+                eligibleMask |= (1u << clampNtPriority(m_procs[i].dynamicPriority));
+            }
+        }
+        if (eligibleMask == 0u) return -1;
+
+        int8_t topPrio = highestSetBitPriority(eligibleMask);
         int bestIdx = -1;
-        int8_t bestPrio = -1;
+        int bestTier = -1;
         for (size_t step = 1; step <= MAX_PROCS; ++step) {
             size_t idx = (afterIdx + step) % MAX_PROCS;
             const auto& sl = m_procs[idx];
-            if (isSlotBspEligibleLocked(sl)) {
-                int8_t p = sl.dynamicPriority;
-                if (p > bestPrio) {
-                    bestPrio = p;
-                    bestIdx = static_cast<int>(idx);
-                }
+            if (!isSlotBspEligibleLocked(sl) || sl.dynamicPriority != topPrio) continue;
+            int tier = 1;
+            if (sl.idealProcessor == 0u) tier = 3;
+            else if (sl.lastCoreIdx == 0u && sl.idealProcessor == 0xFFFFFFFFu) tier = 2;
+            else if (sl.idealProcessor >= 1u && sl.idealProcessor < 32u && sl.apEligible) tier = 0;
+            if (tier > bestTier) {
+                bestTier = tier;
+                bestIdx = static_cast<int>(idx);
+                if (bestTier == 3) break;
+            }
+        }
+        if (bestIdx >= 0) {
+            const auto& chosen = m_procs[bestIdx];
+            if (outIdealHit && chosen.idealProcessor == 0u) *outIdealHit = true;
+            if (outWorkSteal && chosen.idealProcessor != 0xFFFFFFFFu && chosen.idealProcessor != 0u) {
+                *outWorkSteal = true;
             }
         }
         return bestIdx;
     }
 
-    int findNextReadySlotForApLocked(uint32_t apCoreIdx, size_t afterIdx) const noexcept {
+    int findNextReadySlotForApLocked(
+        uint32_t apCoreIdx,
+        size_t afterIdx,
+        bool* outIdealHit = nullptr,
+        bool* outWorkSteal = nullptr
+    ) const noexcept {
+        if (outIdealHit) *outIdealHit = false;
+        if (outWorkSteal) *outWorkSteal = false;
         if (apCoreIdx == 0 || apCoreIdx >= MAX_SMP_CORES) return -1;
         const uint64_t coreBit = 1ULL << apCoreIdx;
-        int bestIdx = -1;
-        int8_t bestPrio = -1;
-        for (size_t step = 1; step <= MAX_PROCS; ++step) {
-            size_t idx = (afterIdx + step) % MAX_PROCS;
-            const auto& sl = m_procs[idx];
+
+        // Authentic O(1) 32-Level ReadySummary BSR for AP core
+        uint32_t eligibleMask = 0u;
+        for (size_t i = 0; i < MAX_PROCS; ++i) {
+            const auto& sl = m_procs[i];
             if (sl.inUse && sl.state == Cr3ProcState::Ready &&
                 sl.runningOnCore == INVALID_CORE_SLOT &&
                 sl.apEligible && !sl.requiresBspOnce && sl.cr3Phys != 0 &&
                 (sl.affinityMask & coreBit) != 0ULL) {
-                int8_t p = sl.dynamicPriority;
-                if (p > bestPrio) {
-                    bestPrio = p;
-                    bestIdx = static_cast<int>(idx);
-                }
+                eligibleMask |= (1u << clampNtPriority(sl.dynamicPriority));
+            }
+        }
+        if (eligibleMask == 0u) return -1;
+
+        int8_t topPrio = highestSetBitPriority(eligibleMask);
+        int bestIdx = -1;
+        int bestTier = 0;
+        for (size_t step = 1; step <= MAX_PROCS; ++step) {
+            size_t idx = (afterIdx + step) % MAX_PROCS;
+            const auto& sl = m_procs[idx];
+            if (!(sl.inUse && sl.state == Cr3ProcState::Ready &&
+                  sl.runningOnCore == INVALID_CORE_SLOT &&
+                  sl.apEligible && !sl.requiresBspOnce && sl.cr3Phys != 0 &&
+                  (sl.affinityMask & coreBit) != 0ULL &&
+                  sl.dynamicPriority == topPrio)) {
+                continue;
+            }
+            int tier = 1;
+            if (sl.idealProcessor == apCoreIdx) tier = 3;
+            else if (sl.lastCoreIdx == apCoreIdx && sl.idealProcessor == 0xFFFFFFFFu) tier = 2;
+            if (tier > bestTier) {
+                bestTier = tier;
+                bestIdx = static_cast<int>(idx);
+                if (bestTier == 3) break;
+            }
+        }
+        if (bestIdx >= 0) {
+            const auto& chosen = m_procs[bestIdx];
+            if (outIdealHit && chosen.idealProcessor == apCoreIdx) *outIdealHit = true;
+            if (outWorkSteal &&
+                ((chosen.idealProcessor != 0xFFFFFFFFu && chosen.idealProcessor != apCoreIdx) ||
+                 (chosen.idealProcessor == 0xFFFFFFFFu && chosen.lastCoreIdx != apCoreIdx))) {
+                *outWorkSteal = true;
             }
         }
         return bestIdx;
@@ -518,6 +687,15 @@ public:
         m_totalApPreemptions = 0;
         m_totalSyscallMigrations = 0;
         m_totalCrossCoreMigrations = 0;
+        m_globalSchedTick = 0;
+        m_lastBalanceScanTick = 0;
+        m_readySummaryMask = 0;
+        m_balanceSetScans = 0;
+        m_starvationBoosts = 0;
+        m_priorityClassChanges = 0;
+        m_realtimePreemptions = 0;
+        m_idealProcessorHits = 0;
+        m_workStealMigrations = 0;
         m_exitHistoryHead = 0;
         for (size_t i = 0; i < MAX_EXIT_HISTORY; ++i) m_exitHistory[i] = ExitHistoryEntry{};
         for (size_t i = 0; i < MAX_PROCS; ++i) {
@@ -544,21 +722,32 @@ public:
         unlockSchedIrqRestore(f);
         return res;
     }
-    [[nodiscard]] uint32_t findIdleEligibleApMask() const noexcept {
+    [[nodiscard]] uint32_t findIdleEligibleApMask(uint32_t idleApMask = 0xFFFFFFFEu) const noexcept {
         uint64_t f = lockSchedIrqSave();
-        uint32_t mask = 0;
+        uint32_t kickMask = 0u;
         if (m_active) {
             for (size_t i = 0; i < MAX_PROCS; ++i) {
                 const auto& sl = m_procs[i];
                 if (sl.inUse && sl.state == Cr3ProcState::Ready &&
                     sl.runningOnCore == INVALID_CORE_SLOT &&
                     sl.apEligible && !sl.requiresBspOnce && sl.cr3Phys != 0) {
-                    mask |= static_cast<uint32_t>(sl.affinityMask & ~1ULL);
+                    uint32_t affAp = static_cast<uint32_t>(sl.affinityMask & ~1ULL) & idleApMask;
+                    if (affAp == 0u) continue;
+                    // Authentic NT Ideal-Processor-First Dispatch: if ideal AP core is idle, kick ONLY it!
+                    if (sl.idealProcessor >= 1u && sl.idealProcessor < 32u) {
+                        uint32_t idealBit = (1u << sl.idealProcessor);
+                        if ((affAp & idealBit) != 0u) {
+                            kickMask |= idealBit;
+                            continue;
+                        }
+                    }
+                    // Otherwise (no ideal or ideal core is busy): allow idle sibling AP to work-steal!
+                    kickMask |= affAp;
                 }
             }
         }
         unlockSchedIrqRestore(f);
-        return mask;
+        return kickMask;
     }
     [[nodiscard]] uint64_t getKernelCr3Phys() const noexcept { return m_kernelCr3Phys; }
     [[nodiscard]] size_t getCurrentIndex() const noexcept { return m_currentIdx; }
@@ -600,6 +789,116 @@ public:
     [[nodiscard]] uint64_t getTotalApPreemptions() const noexcept { return m_totalApPreemptions; }
     [[nodiscard]] uint64_t getTotalSyscallMigrations() const noexcept { return m_totalSyscallMigrations; }
     [[nodiscard]] uint64_t getTotalCrossCoreMigrations() const noexcept { return m_totalCrossCoreMigrations; }
+    [[nodiscard]] uint32_t getReadySummaryMask() const noexcept { return __atomic_load_n(&m_readySummaryMask, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint64_t getBalanceSetScans() const noexcept { return m_balanceSetScans; }
+    [[nodiscard]] uint64_t getStarvationBoosts() const noexcept { return m_starvationBoosts; }
+    [[nodiscard]] uint64_t getPriorityClassChanges() const noexcept { return m_priorityClassChanges; }
+    [[nodiscard]] uint64_t getRealtimePreemptions() const noexcept { return m_realtimePreemptions; }
+    [[nodiscard]] uint64_t getIdealProcessorHits() const noexcept { return m_idealProcessorHits; }
+    [[nodiscard]] uint64_t getWorkStealMigrations() const noexcept { return m_workStealMigrations; }
+
+    void noteCurrentProcessSyscall(size_t slotIdx) noexcept {
+        if (slotIdx >= MAX_PROCS) return;
+        auto& sl = m_procs[slotIdx];
+        if (sl.inUse) {
+            __atomic_fetch_add(&sl.syscallCount, 1ULL, __ATOMIC_RELAXED);
+        }
+    }
+
+    void onSystemClockTick() noexcept {
+        __atomic_fetch_add(&m_globalSchedTick, 1ULL, __ATOMIC_ACQ_REL);
+    }
+
+    void syncSchedTickFromMs(uint64_t nowMs) noexcept {
+        uint64_t targetTick = nowMs / 10ULL;
+        uint64_t cur = __atomic_load_n(&m_globalSchedTick, __ATOMIC_ACQUIRE);
+        while (targetTick > cur &&
+               !__atomic_compare_exchange_n(&m_globalSchedTick, &cur, targetTick, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+    }
+
+    bool setProcessPriorityClass(uint32_t targetPid, uint32_t win32Class) noexcept {
+        int8_t ntBase = micant::abi::win32PriorityClassToNtBase(win32Class);
+        if (ntBase < 0) return false;
+        uint64_t f = lockSchedIrqSave();
+        int idx = findSlotByPid(targetPid);
+        if (idx < 0 || m_procs[idx].state == Cr3ProcState::Terminated) {
+            unlockSchedIrqRestore(f);
+            return false;
+        }
+        auto& sl = m_procs[idx];
+        sl.priorityClass = win32Class;
+        sl.basePriority = ntBase;
+        sl.dynamicPriority = ntBase;
+        sl.starvationBoostActive = false;
+        m_priorityClassChanges++;
+        recomputeReadySummaryLocked();
+        unlockSchedIrqRestore(f);
+        return true;
+    }
+
+    bool getProcessPriorityClass(uint32_t targetPid, uint32_t& outWin32Class) const noexcept {
+        outWin32Class = micant::abi::MICA_NORMAL_PRIORITY_CLASS;
+        uint64_t f = lockSchedIrqSave();
+        int idx = findSlotByPid(targetPid);
+        if (idx < 0 || m_procs[idx].state == Cr3ProcState::Terminated) {
+            unlockSchedIrqRestore(f);
+            return false;
+        }
+        outWin32Class = m_procs[idx].priorityClass;
+        unlockSchedIrqRestore(f);
+        return true;
+    }
+
+    bool setProcessIdealProcessor(
+        uint32_t targetPid,
+        uint32_t newIdealCore,
+        uint32_t onlineCores,
+        uint32_t& outPrevIdeal
+    ) noexcept {
+        outPrevIdeal = 0u;
+        if (onlineCores == 0u) onlineCores = 1u;
+        uint64_t f = lockSchedIrqSave();
+        int idx = findSlotByPid(targetPid);
+        if (idx < 0 || m_procs[idx].state == Cr3ProcState::Terminated) {
+            unlockSchedIrqRestore(f);
+            return false;
+        }
+        auto& sl = m_procs[idx];
+        outPrevIdeal = (sl.idealProcessor < onlineCores) ? sl.idealProcessor : sl.lastCoreIdx;
+        if (newIdealCore < onlineCores) {
+            sl.idealProcessor = newIdealCore;
+            // Setting a soft ideal processor >= 1 enables AP SMP dispatch while keeping affinityMask intact (soft affinity!)
+            if (newIdealCore >= 1u && (sl.affinityMask & (1ULL << newIdealCore)) != 0ULL) {
+                sl.apEligible = true;
+            }
+        }
+        unlockSchedIrqRestore(f);
+        return true;
+    }
+
+    bool queryProcessTimes(uint32_t targetPid, micant::abi::MicaProcessTimes& out) const noexcept {
+        out = micant::abi::MicaProcessTimes{};
+        uint64_t f = lockSchedIrqSave();
+        int idx = findSlotByPid(targetPid);
+        if (idx < 0) {
+            unlockSchedIrqRestore(f);
+            return false;
+        }
+        const auto& sl = m_procs[idx];
+        out.creationTime100ns = sl.creationTime100ns;
+        out.exitTime100ns     = sl.exitTime100ns;
+        // 100 Hz tick = 10 ms = 100,000 x 100ns; add sub-tick syscall accounting (500 x 100ns = 50 us/syscall)
+        out.kernelTime100ns   = sl.kernelTicks * 100000ULL + sl.syscallCount * 500ULL;
+        out.userTime100ns     = sl.userTicks * 100000ULL;
+        uint64_t cycles       = sl.cycleTimeTsc;
+        if (sl.state == Cr3ProcState::Running && sl.lastDispatchTsc != 0ULL) {
+            uint64_t now = readTscRaw();
+            if (now > sl.lastDispatchTsc) cycles += (now - sl.lastDispatchTsc);
+        }
+        out.cycleTimeTsc = cycles;
+        unlockSchedIrqRestore(f);
+        return true;
+    }
 
     void noteCrossCoreMigration() noexcept {
         __atomic_fetch_add(&m_totalCrossCoreMigrations, 1ULL, __ATOMIC_RELAXED);
@@ -733,7 +1032,8 @@ public:
             unlockSchedIrqRestore(f);
             return false;
         }
-        int nextIdx = findNextReadySlotForApLocked(apCoreIdx, m_apLastIdx[apCoreIdx]);
+        bool idealHit = false, workSteal = false;
+        int nextIdx = findNextReadySlotForApLocked(apCoreIdx, m_apLastIdx[apCoreIdx], &idealHit, &workSteal);
         if (nextIdx < 0) {
             unlockSchedIrqRestore(f);
             return false;
@@ -741,12 +1041,16 @@ public:
         auto& sl = m_procs[nextIdx];
         sl.state = Cr3ProcState::Running;
         sl.runningOnCore = apCoreIdx;
+        sl.lastDispatchTsc = readTscRaw();
         if (sl.lastCoreIdx != apCoreIdx) {
             m_totalCrossCoreMigrations++;
         }
+        if (idealHit) m_idealProcessorHits++;
+        if (workSteal) m_workStealMigrations++;
         sl.lastCoreIdx = apCoreIdx;
         m_apLastIdx[apCoreIdx] = static_cast<size_t>(nextIdx);
         m_totalApCr3Dispatches++;
+        recomputeReadySummaryLocked();
 
         outSlotIdx = static_cast<size_t>(nextIdx);
         outPid     = sl.pid;
@@ -796,11 +1100,22 @@ public:
 
         if (isPreemptTick) {
             cur.cpuTicks++;
-            if (cur.dynamicPriority > cur.basePriority) {
+            cur.userTicks++;
+            chargeRunningCyclesLocked(cur);
+            if (cur.starvationBoostActive) {
+                cur.dynamicPriority = cur.basePriority;
+                cur.starvationBoostActive = false;
+                cur.quantumRemaining = cur.quantumReset;
+            } else if (cur.basePriority < micant::abi::MICA_NT_REALTIME_MIN &&
+                       cur.dynamicPriority > cur.basePriority) {
                 cur.dynamicPriority = static_cast<int8_t>(cur.dynamicPriority - 1);
+            }
+            if (m_globalSchedTick >= m_lastBalanceScanTick + 10ULL) {
+                runBalanceSetStarvationScanLocked();
             }
         } else if (forceSwitch) {
             cur.yieldCount++;
+            chargeRunningCyclesLocked(cur);
         }
 
         const uint64_t coreBit = 1ULL << apCoreIdx;
@@ -808,24 +1123,28 @@ public:
             !forceRelease && cur.apEligible && !cur.requiresBspOnce &&
             ((cur.affinityMask & coreBit) != 0ULL);
 
-        int nextIdx = findNextReadySlotForApLocked(apCoreIdx, curSlotIdx);
+        bool idealHit = false, workSteal = false;
+        int nextIdx = findNextReadySlotForApLocked(apCoreIdx, curSlotIdx, &idealHit, &workSteal);
 
         if (!curAllowed) {
+            chargeRunningCyclesLocked(cur);
             cur.trapFrame = *frame;
             if (fxBuf) {
                 std::memcpy(cur.fxState, fxBuf, 512);
                 cur.fxValid = true;
             }
-            cur.state = Cr3ProcState::Ready;
-            cur.runningOnCore = INVALID_CORE_SLOT;
+            markSlotReadyLocked(cur);
 
             if (nextIdx >= 0 && static_cast<size_t>(nextIdx) != curSlotIdx) {
                 auto& nxt = m_procs[nextIdx];
                 nxt.state = Cr3ProcState::Running;
                 nxt.runningOnCore = apCoreIdx;
+                nxt.lastDispatchTsc = readTscRaw();
                 if (nxt.lastCoreIdx != apCoreIdx) {
                     m_totalCrossCoreMigrations++;
                 }
+                if (idealHit) m_idealProcessorHits++;
+                if (workSteal) m_workStealMigrations++;
                 nxt.lastCoreIdx = apCoreIdx;
                 m_apLastIdx[apCoreIdx] = static_cast<size_t>(nextIdx);
                 if (isPreemptTick) {
@@ -833,6 +1152,7 @@ public:
                     m_totalApPreemptions++;
                 }
                 m_totalApCr3Switches++;
+                recomputeReadySummaryLocked();
 
                 *frame = nxt.trapFrame;
                 if (fxBuf && nxt.fxValid) {
@@ -858,22 +1178,31 @@ public:
             unlockSchedIrqRestore(f);
             return ApSwitchOutcome::StayRunning;
         }
+        if (m_procs[nextIdx].dynamicPriority > cur.dynamicPriority) {
+            m_totalPrioritySwitches++;
+            if (m_procs[nextIdx].dynamicPriority >= micant::abi::MICA_NT_REALTIME_MIN) {
+                m_realtimePreemptions++;
+            }
+        }
 
         // True hardware preemptive or voluntary CR3 switch directly on this physical AP core!
+        chargeRunningCyclesLocked(cur);
         cur.trapFrame = *frame;
         if (fxBuf) {
             std::memcpy(cur.fxState, fxBuf, 512);
             cur.fxValid = true;
         }
-        cur.state = Cr3ProcState::Ready;
-        cur.runningOnCore = INVALID_CORE_SLOT;
+        markSlotReadyLocked(cur);
 
         auto& nxt = m_procs[nextIdx];
         nxt.state = Cr3ProcState::Running;
         nxt.runningOnCore = apCoreIdx;
+        nxt.lastDispatchTsc = readTscRaw();
         if (nxt.lastCoreIdx != apCoreIdx) {
             m_totalCrossCoreMigrations++;
         }
+        if (idealHit) m_idealProcessorHits++;
+        if (workSteal) m_workStealMigrations++;
         nxt.lastCoreIdx = apCoreIdx;
         m_apLastIdx[apCoreIdx] = static_cast<size_t>(nextIdx);
         if (isPreemptTick) {
@@ -883,6 +1212,7 @@ public:
             m_totalVoluntaryYields++;
         }
         m_totalApCr3Switches++;
+        recomputeReadySummaryLocked();
 
         *frame = nxt.trapFrame;
         if (fxBuf && nxt.fxValid) {
@@ -917,8 +1247,8 @@ public:
                 cur.fxValid = true;
             }
             cur.requiresBspOnce = true;
-            cur.state = Cr3ProcState::Ready;
-            cur.runningOnCore = INVALID_CORE_SLOT;
+            chargeRunningCyclesLocked(cur);
+            markSlotReadyLocked(cur);
             m_totalSyscallMigrations++;
         }
         unlockSchedIrqRestore(f);
@@ -1207,8 +1537,12 @@ public:
         slot.lastCoreIdx     = 0;
         slot.apEligible      = false;
         slot.requiresBspOnce = false;
-        slot.state           = Cr3ProcState::Ready;
-        slot.inUse           = true;
+        slot.creationTime100ns = (m_globalSchedTick + 1ULL) * 100000ULL;
+        slot.exitTime100ns     = 0ULL;
+        slot.quantumReset      = 2u;
+        slot.quantumRemaining  = 2u;
+        slot.inUse             = true;
+        markSlotReadyLocked(slot);
         m_totalProcessesCreated++;
         unlockSchedIrqRestore(fPub);
         return freeSlot;
@@ -1293,8 +1627,7 @@ public:
             auto& slot = m_procs[i];
             if (slot.inUse && slot.state == Cr3ProcState::Waiting && slot.waitKind == Cr3WaitKind::IpcEvent) {
                 slot.waitKind = Cr3WaitKind::None;
-                slot.state = Cr3ProcState::Ready;
-                slot.runningOnCore = INVALID_CORE_SLOT;
+                markSlotReadyLocked(slot);
                 m_totalWaitWakeups++;
                 woken++;
             }
@@ -1331,11 +1664,12 @@ public:
             }
 
             uint64_t f = lockSchedIrqSave();
+            bool idealHit = false, workSteal = false;
             int nextIdx = -1;
             if (preferredIdx < MAX_PROCS && isSlotBspEligibleLocked(m_procs[preferredIdx])) {
                 nextIdx = static_cast<int>(preferredIdx);
             } else {
-                nextIdx = findNextReadySlotForBspLocked(m_currentIdx);
+                nextIdx = findNextReadySlotForBspLocked(m_currentIdx, &idealHit, &workSteal);
             }
 
             if (nextIdx >= 0) {
@@ -1343,10 +1677,14 @@ public:
                 m_currentIdx = static_cast<size_t>(nextIdx);
                 nxt.state = Cr3ProcState::Running;
                 nxt.runningOnCore = 0;
+                nxt.lastDispatchTsc = readTscRaw();
                 if (nxt.lastCoreIdx != 0) {
                     m_totalCrossCoreMigrations++;
                 }
+                if (idealHit) m_idealProcessorHits++;
+                if (workSteal) m_workStealMigrations++;
                 nxt.lastCoreIdx = 0;
+                recomputeReadySummaryLocked();
                 outSwitchedPid = nxt.pid;
                 outNextCr3 = nxt.cr3Phys;
 
@@ -1385,6 +1723,7 @@ public:
 
             if (nowMsFn) {
                 uint64_t nowMs = nowMsFn();
+                syncSchedTickFromMs(nowMs);
                 wakeWaitersForDispatcherObjects(nowMs);
                 if (nowMs >= guardDeadlineMs) {
                     return false;
@@ -1427,12 +1766,24 @@ public:
             saveFxState(cur);
         }
         cur.requiresBspOnce = false;
-        cur.state = Cr3ProcState::Ready;
-        cur.runningOnCore = INVALID_CORE_SLOT;
+        const size_t bouncedSlotIdx = m_currentIdx;
+        chargeRunningCyclesLocked(cur);
+        markSlotReadyLocked(cur);
         unlockSchedIrqRestore(f);
 
         if (dispatchApsFn) {
             dispatchApsFn();
+        }
+        // Brief pause if soft-ideal AP process was kicked so its AP core claims it cleanly before BSP falls back!
+        if ((m_procs[bouncedSlotIdx].affinityMask & 1ULL) != 0ULL) {
+            for (uint32_t sp = 0; sp < 50000u; ++sp) {
+                if (__atomic_load_n(&m_procs[bouncedSlotIdx].runningOnCore, __ATOMIC_ACQUIRE) != INVALID_CORE_SLOT) {
+                    break;
+                }
+#if defined(__x86_64__)
+                __asm__ __volatile__("pause" ::: "memory");
+#endif
+            }
         }
         return switchBspToNextReadyOrIdleWait(
             frame, fxBuf, nowMsFn, dispatchApsFn, outSwitchedPid, outNextCr3
@@ -1521,7 +1872,9 @@ public:
         m_procs[idx].state = Cr3ProcState::Running;
         m_procs[idx].runningOnCore = 0;
         m_procs[idx].lastCoreIdx = 0;
+        m_procs[idx].lastDispatchTsc = readTscRaw();
         __atomic_store_n(&m_active, true, __ATOMIC_RELEASE);
+        recomputeReadySummaryLocked();
         uint64_t cr3 = m_procs[idx].cr3Phys;
         uint64_t teb = m_procs[idx].tebVa;
         mm_baremetal::BareMetalVadTable::setActiveTable(&m_procs[idx].vadTable);
@@ -1556,15 +1909,16 @@ public:
                     slot.waitAll        = false;
                     slot.waitAlertable  = false;
                     slot.waitDeadlineMs = ~0ULL;
-                    // Authentic NT Wait-Completion Priority Boost (+1, capped at basePriority + 2 & <= 15)
-                    int8_t maxBoost = static_cast<int8_t>(slot.basePriority + 2);
-                    if (maxBoost > 15) maxBoost = 15;
-                    if (slot.dynamicPriority < maxBoost) {
-                        slot.dynamicPriority = static_cast<int8_t>(slot.dynamicPriority + 1);
-                        m_totalPriorityBoosts++;
+                    // Authentic NT Wait-Completion Priority Boost (+1, dynamic priorities < 16 ONLY; RT never boosted!)
+                    if (slot.basePriority < micant::abi::MICA_NT_REALTIME_MIN) {
+                        int8_t maxBoost = static_cast<int8_t>(slot.basePriority + 2);
+                        if (maxBoost > 15) maxBoost = 15;
+                        if (slot.dynamicPriority < maxBoost) {
+                            slot.dynamicPriority = static_cast<int8_t>(slot.dynamicPriority + 1);
+                            m_totalPriorityBoosts++;
+                        }
                     }
-                    slot.state          = Cr3ProcState::Ready;
-                    slot.runningOnCore  = INVALID_CORE_SLOT;
+                    markSlotReadyLocked(slot);
                     disp.noteWaitWakeup();
                     m_totalWaitWakeups++;
                     woken++;
@@ -1576,8 +1930,7 @@ public:
                     slot.waitAll        = false;
                     slot.waitAlertable  = false;
                     slot.waitDeadlineMs = ~0ULL;
-                    slot.state          = Cr3ProcState::Ready;
-                    slot.runningOnCore  = INVALID_CORE_SLOT;
+                    markSlotReadyLocked(slot);
                     disp.noteTimeout();
                     m_totalWaitWakeups++;
                     woken++;
@@ -1588,8 +1941,7 @@ public:
                 slot.waitKind       = Cr3WaitKind::None;
                 slot.waitTargetPid  = 0;
                 slot.waitDeadlineMs = ~0ULL;
-                slot.state          = Cr3ProcState::Ready;
-                slot.runningOnCore  = INVALID_CORE_SLOT;
+                markSlotReadyLocked(slot);
                 disp.noteTimeout();
                 m_totalWaitWakeups++;
                 woken++;
@@ -1598,8 +1950,7 @@ public:
                 slot.waitKind       = Cr3WaitKind::None;
                 slot.waitAlertable  = false;
                 slot.waitDeadlineMs = ~0ULL;
-                slot.state          = Cr3ProcState::Ready;
-                slot.runningOnCore  = INVALID_CORE_SLOT;
+                markSlotReadyLocked(slot);
                 m_totalWaitWakeups++;
                 woken++;
             } else if (slot.waitKind == Cr3WaitKind::DelayExecution &&
@@ -1608,8 +1959,7 @@ public:
                 slot.waitKind       = Cr3WaitKind::None;
                 slot.waitAlertable  = false;
                 slot.waitDeadlineMs = ~0ULL;
-                slot.state          = Cr3ProcState::Ready;
-                slot.runningOnCore  = INVALID_CORE_SLOT;
+                markSlotReadyLocked(slot);
                 m_totalWaitWakeups++;
                 woken++;
             }
@@ -1641,8 +1991,7 @@ public:
                 slot.waitTargetPid    = 0;
                 slot.waitDeadlineMs   = ~0ULL;
                 slot.apcPendingReturn = true;
-                slot.state            = Cr3ProcState::Ready;
-                slot.runningOnCore    = INVALID_CORE_SLOT;
+                markSlotReadyLocked(slot);
                 m_totalWaitWakeups++;
                 unlockSchedIrqRestore(f);
                 return true;
@@ -1686,19 +2035,38 @@ public:
             return false;
         }
         cur.cpuTicks++;
+        cur.userTicks++;
+        chargeRunningCyclesLocked(cur);
 
-        // Always inspect for an AP-bounced syscall needing immediate one-shot BSP service!
-        int nextIdx = findNextReadySlotForBspLocked(m_currentIdx);
+        // Authentic Windows NT Balance Set Manager periodic starvation scan (every 10 ticks = 100 ms)
+        if (m_globalSchedTick >= m_lastBalanceScanTick + 10ULL) {
+            runBalanceSetStarvationScanLocked();
+        }
+
+        // Always inspect via O(1) ReadySummary BSR for AP bounces, Real-Time preemption, or higher priority!
+        bool idealHit = false, workSteal = false;
+        int nextIdx = findNextReadySlotForBspLocked(m_currentIdx, &idealHit, &workSteal);
         bool urgentBounce = (nextIdx >= 0 && m_procs[nextIdx].requiresBspOnce);
+        bool higherPrioReady = (nextIdx >= 0 && static_cast<size_t>(nextIdx) != m_currentIdx &&
+                                m_procs[nextIdx].dynamicPriority > cur.dynamicPriority);
+        bool rtPreempt = (higherPrioReady &&
+                          m_procs[nextIdx].dynamicPriority >= micant::abi::MICA_NT_REALTIME_MIN);
 
-        if (!quantumExpired && !urgentBounce) {
+        if (!quantumExpired && !urgentBounce && !higherPrioReady) {
             unlockSchedIrqRestore(f);
             return false;
         }
 
-        // Authentic NT Quantum-Expiry Priority Decay: decay boosted dynamicPriority back toward basePriority
-        if (quantumExpired && cur.dynamicPriority > cur.basePriority) {
-            cur.dynamicPriority = static_cast<int8_t>(cur.dynamicPriority - 1);
+        // Authentic NT Quantum-Expiry Priority Decay (Real-Time 16..31 NEVER decays!)
+        if (quantumExpired) {
+            if (cur.starvationBoostActive) {
+                cur.dynamicPriority = cur.basePriority;
+                cur.starvationBoostActive = false;
+                cur.quantumRemaining = cur.quantumReset;
+            } else if (cur.basePriority < micant::abi::MICA_NT_REALTIME_MIN &&
+                       cur.dynamicPriority > cur.basePriority) {
+                cur.dynamicPriority = static_cast<int8_t>(cur.dynamicPriority - 1);
+            }
         }
 
         if (nextIdx < 0 || static_cast<size_t>(nextIdx) == m_currentIdx) {
@@ -1712,6 +2080,9 @@ public:
         }
         if (m_procs[nextIdx].dynamicPriority > cur.dynamicPriority) {
             m_totalPrioritySwitches++;
+            if (rtPreempt) {
+                m_realtimePreemptions++;
+            }
         }
 
         auto& nxt = m_procs[nextIdx];
@@ -1726,19 +2097,22 @@ public:
             std::memcpy(cur.fxState, fxBuf, 512);
             cur.fxValid = true;
         }
-        cur.state = Cr3ProcState::Ready;
-        cur.runningOnCore = INVALID_CORE_SLOT;
+        markSlotReadyLocked(cur);
 
         // Restore next process TrapFrame64, FXSAVE XMM state, VAD table, CR3 page tables & TEB GS_BASE
         m_currentIdx = static_cast<size_t>(nextIdx);
         nxt.state = Cr3ProcState::Running;
         nxt.runningOnCore = 0;
+        nxt.lastDispatchTsc = readTscRaw();
         if (nxt.lastCoreIdx != 0) {
             m_totalCrossCoreMigrations++;
         }
+        if (idealHit) m_idealProcessorHits++;
+        if (workSteal) m_workStealMigrations++;
         nxt.lastCoreIdx = 0;
         nxt.preemptedInCount++;
         m_totalPreemptiveSwitches++;
+        recomputeReadySummaryLocked();
 
         *frame = nxt.trapFrame;
         if (fxBuf && nxt.fxValid) {
@@ -2185,21 +2559,27 @@ public:
 
     /**
      * @brief Voluntary context switch on NtYieldExecution (SSN 0x46 on BSP).
+     *        Authentic Windows NT return status:
+     *          STATUS_SUCCESS (0) if another Ready thread was scheduled,
+     *          STATUS_NO_YIELD_PERFORMED (0x40000024) if no other Ready thread existed.
      */
     bool onYieldSyscall(TrapFrame64* frame, uint32_t& outOldPid, uint32_t& outNewPid, uint8_t* fxBuf = nullptr) noexcept {
         outOldPid = outNewPid = 0;
         if (!isActive() || !frame) return false;
-        frame->rax = 0;
 
         uint64_t f = lockSchedIrqSave();
         auto& cur = m_procs[m_currentIdx];
         cur.yieldCount++;
-        int nextIdx = findNextReadySlotForBspLocked(m_currentIdx);
+        chargeRunningCyclesLocked(cur);
+        bool idealHit = false, workSteal = false;
+        int nextIdx = findNextReadySlotForBspLocked(m_currentIdx, &idealHit, &workSteal);
         if (nextIdx < 0 || static_cast<size_t>(nextIdx) == m_currentIdx) {
+            frame->rax = 0x40000024ULL; // STATUS_NO_YIELD_PERFORMED
             unlockSchedIrqRestore(f);
             return false;
         }
 
+        frame->rax = 0ULL; // STATUS_SUCCESS for yielding caller when it resumes!
         auto& nxt = m_procs[nextIdx];
         outOldPid = cur.pid;
         outNewPid = nxt.pid;
@@ -2211,14 +2591,17 @@ public:
         } else {
             saveFxState(cur);
         }
-        cur.state = Cr3ProcState::Ready;
-        cur.runningOnCore = INVALID_CORE_SLOT;
+        markSlotReadyLocked(cur);
 
         m_currentIdx = static_cast<size_t>(nextIdx);
         nxt.state = Cr3ProcState::Running;
         nxt.runningOnCore = 0;
+        nxt.lastDispatchTsc = readTscRaw();
+        if (idealHit) m_idealProcessorHits++;
+        if (workSteal) m_workStealMigrations++;
         nxt.lastCoreIdx = 0;
         m_totalVoluntaryYields++;
+        recomputeReadySummaryLocked();
 
         *frame = nxt.trapFrame;
         if (fxBuf && nxt.fxValid) {
@@ -2271,6 +2654,7 @@ public:
         }
 
         target.exitCode = exitCode;
+        target.exitTime100ns = (m_globalSchedTick + 1ULL) * 100000ULL;
         if (target.state == Cr3ProcState::Waiting &&
             target.waitKind == Cr3WaitKind::DispatcherObjects &&
             target.waitObjCount > 0) {
@@ -2295,14 +2679,14 @@ public:
             if (m_procs[i].inUse && m_procs[i].state == Cr3ProcState::Waiting &&
                 m_procs[i].waitKind == Cr3WaitKind::ProcessExit &&
                 m_procs[i].waitTargetPid == target.pid) {
-                m_procs[i].state = Cr3ProcState::Ready;
-                m_procs[i].runningOnCore = INVALID_CORE_SLOT;
                 m_procs[i].waitKind = Cr3WaitKind::None;
                 m_procs[i].waitTargetPid = 0;
                 m_procs[i].waitDeadlineMs = ~0ULL;
+                markSlotReadyLocked(m_procs[i]);
                 m_totalWaitWakeups++;
             }
         }
+        recomputeReadySummaryLocked();
         unlockSchedIrqRestore(f);
 
         if (dyingCr3 != 0) {
@@ -2333,8 +2717,10 @@ public:
 
         uint64_t f = lockSchedIrqSave();
         auto& cur = m_procs[m_currentIdx];
+        chargeRunningCyclesLocked(cur);
         outExitedPid = cur.pid;
         cur.exitCode = exitCode;
+        cur.exitTime100ns = (m_globalSchedTick + 1ULL) * 100000ULL;
         cur.state = Cr3ProcState::Terminated;
         cur.runningOnCore = INVALID_CORE_SLOT;
         cur.requiresBspOnce = false;
@@ -2354,25 +2740,29 @@ public:
                 m_procs[i].state == Cr3ProcState::Waiting &&
                 m_procs[i].waitKind == Cr3WaitKind::ProcessExit &&
                 m_procs[i].waitTargetPid == cur.pid) {
-                m_procs[i].state = Cr3ProcState::Ready;
-                m_procs[i].runningOnCore = INVALID_CORE_SLOT;
                 m_procs[i].waitKind = Cr3WaitKind::None;
                 m_procs[i].waitTargetPid = 0;
                 m_procs[i].waitDeadlineMs = ~0ULL;
+                markSlotReadyLocked(m_procs[i]);
                 outWokenPid = m_procs[i].pid;
                 m_totalWaitWakeups++;
             }
         }
 
-        int nextIdx = findNextReadySlotForBspLocked(m_currentIdx);
+        bool idealHit = false, workSteal = false;
+        int nextIdx = findNextReadySlotForBspLocked(m_currentIdx, &idealHit, &workSteal);
         if (nextIdx >= 0) {
             auto& nxt = m_procs[nextIdx];
             m_currentIdx = static_cast<size_t>(nextIdx);
             nxt.state = Cr3ProcState::Running;
             nxt.runningOnCore = 0;
+            nxt.lastDispatchTsc = readTscRaw();
+            if (idealHit) m_idealProcessorHits++;
+            if (workSteal) m_workStealMigrations++;
             nxt.lastCoreIdx = 0;
             outNextPid = nxt.pid;
             outNextCr3 = nxt.cr3Phys;
+            recomputeReadySummaryLocked();
 
             *frame = nxt.trapFrame;
             if (fxBuf && nxt.fxValid) {

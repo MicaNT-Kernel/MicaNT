@@ -28,11 +28,14 @@
 #include <cstring>
 #include "micant/km/hal/cpu.hpp"
 #include "micant/km/hal/idt.hpp"
+#include "micant/km/hal/irql_dpc_baremetal.hpp"
 #include "micant/km/hal/smap_uaccess.hpp"
 #include "micant/km/executive/mm_baremetal.hpp"
 #include "micant/shared/abi/sched.hpp"
+#include "micant/shared/abi/sched_smp.hpp"
 #include "micant/shared/abi/kprcb.hpp"
 #include "micant/shared/abi/cpu_sec.hpp"
+#include "micant/shared/abi/ddk.hpp"
 
 namespace micant::km::smp_baremetal {
 
@@ -98,6 +101,14 @@ struct alignas(64) KprcbBareMetal64 {
     volatile uint64_t apPreemptions{0};
     volatile uint64_t syscallMigrationsToBsp{0};
     volatile uint64_t crossCoreMigrations{0};
+    // Milestone 47: Per-CPU Time Accounting, KeIpiGenericCall & Verified TLB Shootdowns
+    volatile uint64_t idleTicks{0};
+    volatile uint64_t kernelTicks{0};
+    volatile uint64_t userTicks{0};
+    volatile uint64_t ipiGenericCount{0};
+    volatile uint64_t tlbFlushCount{0};
+    volatile uint64_t lastIpiCallSeq{0};
+    volatile uint64_t lastTlbGen{0};
 };
 
 struct alignas(64) KpcrBareMetal64 {
@@ -175,6 +186,7 @@ struct alignas(64) SmpThreadSlot {
     int8_t            dynamicPriority{micant::abi::MICA_NT_PRIORITY_NORMAL};
     uint16_t          padPrio{0};
     volatile uint32_t suspendCount{0};
+    uint32_t          idealCoreIdx{0xFFFFFFFFu};
     uint64_t          affinityMask{0xFULL};
 };
 
@@ -272,6 +284,16 @@ private:
     using KptiUserCr3ResolverFn = uint64_t (*)(uint64_t kernelCr3Phys) noexcept;
     KptiUserCr3ResolverFn m_kptiUserCr3Resolver{nullptr};
     volatile uint32_t m_tlbShootdownCount{0};
+    volatile uint64_t m_tlbGen{0};
+    volatile uint64_t m_tlbShootdownCoreAcks{0};
+    // Milestone 47: All-Cores Synchronized KeIpiGenericCall Barrier State (IPI_LEVEL 14)
+    TicketSpinLock                     m_ipiCallLock{};
+    micant::abi::MicaIpiBroadcastFn    m_ipiCallFn{nullptr};
+    uint64_t                           m_ipiCallCtx{0};
+    volatile uint64_t                  m_ipiCallSeq{0};
+    volatile uint32_t                  m_ipiCallDoneMask{0};
+    volatile uint64_t                  m_ipiGenericCallsTotal{0};
+    volatile uint64_t                  m_ipiGenericCoreExecs{0};
     bool            m_isX2Apic{false};
     bool            m_madtParsed{false};
     bool            m_trampolineInstalled{false};
@@ -949,7 +971,24 @@ public:
 
         spinDelayCycles(5000000ULL);
         broadcastIpiToAps();
+        micant::km::irql_dpc::BareMetalIrqlDpcEngine::get().setDpcIpiKickCallback(&sendDpcIpiStatic);
         return m_onlineCoreCount;
+    }
+
+    static void sendDpcIpiStatic(uint32_t targetCore) noexcept {
+        BareMetalSmpEngine::get().sendDpcIpiToCore(targetCore);
+    }
+
+    /**
+     * @brief Fire a real hardware Vector 0x3E DPC-IPI to targetCore so it wakes and
+     *        retires cross-core KDPCs at DISPATCH_LEVEL (CR8 == 2).
+     */
+    bool sendDpcIpiToCore(uint32_t targetCore) noexcept {
+        if (targetCore >= m_madtCoreCount || targetCore >= MAX_HW_CORES) return false;
+        auto& cpu = m_kpcrs[targetCore];
+        if (__atomic_load_n(&cpu.onlineFlag, __ATOMIC_ACQUIRE) == 0u) return false;
+        sendIpiRaw(cpu.hardwareApicId, 0x00004000u | VECTOR_SMP_IPI);
+        return true;
     }
 
     uint32_t broadcastIpiToAps() noexcept {
@@ -975,12 +1014,105 @@ public:
     }
 
     /**
-     * @brief Broadcast a cross-core IPI TLB shootdown across all online APs
-     *        after unmapping high-half kernel pages (e.g. NtUnloadDriver).
+     * @brief Broadcast a verified cross-core hardware TLB shootdown IPI across EVERY
+     *        online core != caller (INCLUDING busy Ring-3 AP cores!) and wait for
+     *        hardware CR3 flush acknowledgment on every target core.
      */
     uint32_t broadcastTlbShootdownToAps() noexcept {
         __atomic_fetch_add(&m_tlbShootdownCount, 1u, __ATOMIC_ACQ_REL);
-        return broadcastIpiToAps();
+        if (m_onlineCoreCount <= 1u) return 0u;
+
+        uint32_t callerCore = getCurrentLogicalCoreIdx();
+        uint64_t targetGen = __atomic_add_fetch(&m_tlbGen, 1ULL, __ATOMIC_ACQ_REL);
+        uint32_t targetMask = 0u;
+
+        for (uint32_t i = 0; i < m_madtCoreCount && i < MAX_HW_CORES; ++i) {
+            if (i == callerCore) continue;
+            auto& cpu = m_kpcrs[i];
+            if (__atomic_load_n(&cpu.onlineFlag, __ATOMIC_ACQUIRE) == 0u) continue;
+            targetMask |= (1u << i);
+            sendIpiRaw(cpu.hardwareApicId, 0x00004000u | VECTOR_SMP_IPI);
+        }
+
+        if (targetMask == 0u) return 0u;
+
+        uint32_t ackedMask = 0u;
+        for (uint32_t spin = 0; spin < 25000000u; ++spin) {
+            for (uint32_t i = 0; i < m_madtCoreCount && i < MAX_HW_CORES; ++i) {
+                uint32_t bit = (1u << i);
+                if ((targetMask & bit) == 0u || (ackedMask & bit) != 0u) continue;
+                if (__atomic_load_n(&m_kpcrs[i].prcb.lastTlbGen, __ATOMIC_ACQUIRE) >= targetGen) {
+                    ackedMask |= bit;
+                }
+            }
+            if (ackedMask == targetMask) break;
+#if defined(__x86_64__)
+            __asm__ __volatile__("pause" ::: "memory");
+#endif
+        }
+
+        uint32_t acked = 0u;
+        for (uint32_t i = 0; i < m_madtCoreCount && i < MAX_HW_CORES; ++i) {
+            if (ackedMask & (1u << i)) acked++;
+        }
+        return acked;
+    }
+
+    /**
+     * @brief Authentic Windows NT KeIpiGenericCall:
+     *        Executes fn(ctx) synchronously on ALL online physical cores at hardware
+     *        IRQL == IPI_LEVEL (CR8 = 14) with an all-cores completion barrier.
+     */
+    uint64_t executeIpiGenericCall(micant::abi::MicaIpiBroadcastFn fn, uint64_t ctx) noexcept {
+        if (!fn) return 0ULL;
+        uint32_t callerCore = getCurrentLogicalCoreIdx();
+        auto& irql = micant::km::irql_dpc::BareMetalIrqlDpcEngine::get();
+
+        m_ipiCallLock.lock();
+        __atomic_fetch_add(&m_ipiGenericCallsTotal, 1ULL, __ATOMIC_RELAXED);
+
+        uint32_t targetMask = 0u;
+        for (uint32_t i = 0; i < m_madtCoreCount && i < MAX_HW_CORES; ++i) {
+            if (i == callerCore) continue;
+            if (__atomic_load_n(&m_kpcrs[i].onlineFlag, __ATOMIC_ACQUIRE) != 0u) {
+                targetMask |= (1u << i);
+            }
+        }
+
+        __atomic_store_n(&m_ipiCallFn, fn, __ATOMIC_RELEASE);
+        __atomic_store_n(&m_ipiCallCtx, ctx, __ATOMIC_RELEASE);
+        __atomic_store_n(&m_ipiCallDoneMask, 0u, __ATOMIC_RELEASE);
+        uint64_t seq = __atomic_add_fetch(&m_ipiCallSeq, 1ULL, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&m_kpcrs[callerCore].prcb.lastIpiCallSeq, seq, __ATOMIC_RELEASE);
+
+        for (uint32_t i = 0; i < m_madtCoreCount && i < MAX_HW_CORES; ++i) {
+            if (targetMask & (1u << i)) {
+                sendIpiRaw(m_kpcrs[i].hardwareApicId, 0x00004000u | VECTOR_SMP_IPI);
+            }
+        }
+
+        // Execute fn(ctx) on the initiating core at hardware CR8 == IPI_LEVEL (14)
+        uint8_t savedIrql = irql.raiseIrql(micant::abi::MICA_IPI_LEVEL, callerCore);
+        uint64_t selfResult = fn(ctx);
+        __atomic_fetch_add(&m_kpcrs[callerCore].prcb.ipiGenericCount, 1ULL, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&m_ipiGenericCoreExecs, 1ULL, __ATOMIC_RELAXED);
+
+        // Wait for all target online cores to complete fn(ctx) at IPI_LEVEL (14)
+        if (targetMask != 0u) {
+            for (uint32_t spin = 0; spin < 25000000u; ++spin) {
+                if ((__atomic_load_n(&m_ipiCallDoneMask, __ATOMIC_ACQUIRE) & targetMask) == targetMask) {
+                    break;
+                }
+#if defined(__x86_64__)
+                __asm__ __volatile__("pause" ::: "memory");
+#endif
+            }
+        }
+
+        irql.lowerIrql(savedIrql, callerCore);
+        __atomic_store_n(&m_ipiCallFn, static_cast<micant::abi::MicaIpiBroadcastFn>(nullptr), __ATOMIC_RELEASE);
+        m_ipiCallLock.unlock();
+        return selfResult;
     }
 
     /**
@@ -1296,6 +1428,9 @@ public:
         th.tebVa = tebVa;
         th.basePriority = micant::abi::MICA_NT_PRIORITY_NORMAL;
         th.dynamicPriority = micant::abi::MICA_NT_PRIORITY_NORMAL;
+        th.idealCoreIdx = (preferredCoreIdx >= 1 && preferredCoreIdx < m_madtCoreCount)
+            ? preferredCoreIdx
+            : 0xFFFFFFFFu;
         th.affinityMask = (preferredCoreIdx >= 1 && preferredCoreIdx < m_madtCoreCount)
             ? (1ULL << preferredCoreIdx)
             : ((1ULL << m_madtCoreCount) - 1ULL);
@@ -1366,18 +1501,31 @@ public:
         __atomic_fetch_add(&m_totalThreadsResumed, 1ULL, __ATOMIC_RELAXED);
 
         if (nextCnt == 0 && st == static_cast<uint32_t>(SmpThreadState::Suspended)) {
-            // Select an idle online AP core matching th.affinityMask!
+            // Select an idle online AP core: prefer Ideal Processor first, then affinityMask!
             uint32_t chosenCore = 0;
-            for (uint32_t idx = 1; idx < m_madtCoreCount; ++idx) {
-                if ((th.affinityMask & (1ULL << idx)) == 0) continue;
-                auto& cand = m_kpcrs[idx];
+            if (th.idealCoreIdx >= 1 && th.idealCoreIdx < m_madtCoreCount &&
+                (th.affinityMask & (1ULL << th.idealCoreIdx)) != 0) {
+                auto& cand = m_kpcrs[th.idealCoreIdx];
                 if (__atomic_load_n(&cand.onlineFlag, __ATOMIC_ACQUIRE) != 0 &&
                     __atomic_load_n(&cand.r3Armed, __ATOMIC_ACQUIRE) != 0 &&
                     __atomic_load_n(&cand.activeThreadSlot, __ATOMIC_ACQUIRE) == INVALID_THREAD_SLOT &&
                     __atomic_load_n(&cand.pendingThreadSlot, __ATOMIC_ACQUIRE) == INVALID_THREAD_SLOT &&
                     __atomic_load_n(&cand.prcb.activeProcessSlot, __ATOMIC_ACQUIRE) == INVALID_PROC_SLOT) {
-                    chosenCore = idx;
-                    break;
+                    chosenCore = th.idealCoreIdx;
+                }
+            }
+            if (chosenCore == 0) {
+                for (uint32_t idx = 1; idx < m_madtCoreCount; ++idx) {
+                    if ((th.affinityMask & (1ULL << idx)) == 0) continue;
+                    auto& cand = m_kpcrs[idx];
+                    if (__atomic_load_n(&cand.onlineFlag, __ATOMIC_ACQUIRE) != 0 &&
+                        __atomic_load_n(&cand.r3Armed, __ATOMIC_ACQUIRE) != 0 &&
+                        __atomic_load_n(&cand.activeThreadSlot, __ATOMIC_ACQUIRE) == INVALID_THREAD_SLOT &&
+                        __atomic_load_n(&cand.pendingThreadSlot, __ATOMIC_ACQUIRE) == INVALID_THREAD_SLOT &&
+                        __atomic_load_n(&cand.prcb.activeProcessSlot, __ATOMIC_ACQUIRE) == INVALID_PROC_SLOT) {
+                        chosenCore = idx;
+                        break;
+                    }
                 }
             }
             if (chosenCore == 0) {
@@ -1441,6 +1589,20 @@ public:
         if (__atomic_load_n(&th.state, __ATOMIC_ACQUIRE) == static_cast<uint32_t>(SmpThreadState::Free)) return false;
         outPrevMask = th.affinityMask;
         th.affinityMask = newMask;
+        return true;
+    }
+
+    bool setThreadIdealProcessorHandle(uint64_t hThread, uint32_t newIdeal, uint32_t& outPrevIdeal) noexcept {
+        outPrevIdeal = 0u;
+        if ((hThread & 0xFF000000ULL) != SMP_THREAD_HANDLE_TAG) return false;
+        size_t slotIdx = static_cast<size_t>(hThread & ~SMP_THREAD_HANDLE_TAG);
+        if (slotIdx == 0 || slotIdx >= MAX_SMP_THREADS) return false;
+        auto& th = m_threads[slotIdx];
+        if (__atomic_load_n(&th.state, __ATOMIC_ACQUIRE) == static_cast<uint32_t>(SmpThreadState::Free)) return false;
+        outPrevIdeal = (th.idealCoreIdx < m_madtCoreCount) ? th.idealCoreIdx : th.targetCoreIdx;
+        if (newIdeal < m_madtCoreCount) {
+            th.idealCoreIdx = newIdeal;
+        }
         return true;
     }
 
@@ -1601,8 +1763,9 @@ public:
         kpcr.hardwareApicId = hwApic;
         kpcr.bootTsc = readTsc();
 
-        // 3. Arm private per-AP GDT64 (Ring 0 + Ring 3), TSS64, SYSCALL MSRs, & full CPU security controls
+        // 3. Arm private per-AP GDT64 (Ring 0 + Ring 3), TSS64, SYSCALL MSRs, IRQL CR8=0, & full CPU security controls
         armApForRing3(kpcr);
+        micant::km::irql_dpc::BareMetalIrqlDpcEngine::get().initializeCore(static_cast<uint32_t>(logicalCoreIdx));
         armCoreSecurityControls(static_cast<uint32_t>(logicalCoreIdx));
         uint32_t gsReadBack = 0;
 #if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
@@ -1644,32 +1807,128 @@ public:
             if (runner && runner(kpcr)) {
                 continue;
             }
+            __atomic_fetch_add(&kpcr.prcb.idleTicks, 1ULL, __ATOMIC_RELAXED);
             __asm__ __volatile__("sti; hlt" ::: "memory");
         }
 #endif
     }
 
     /**
-     * @brief Invoked by KiApIpiStub when Vector 0x3E hardware IPI arrives on an AP core
-     *        (handles both TLB shootdowns and Reschedule IPIs safely from Ring 0 OR Ring 3!).
+     * @brief Invoked by KiApIpiStub when Vector 0x3E hardware IPI arrives on ANY core:
+     *        1. Verified hardware CR3 TLB shootdown (even on busy Ring-3 AP cores!)
+     *        2. Synchronized KeIpiGenericCall execution at hardware CR8 == IPI_LEVEL (14)
+     *        3. Reschedule IPI accounting + LAPIC EOI
+     *        4. Cross-core KDPC retirement at hardware CR8 == DISPATCH_LEVEL (2)
      */
     void onApIpiInterrupt() noexcept {
         micant::km::smap::clacIfSmap();
-        uint64_t kpcrPtr = 0;
+        uint32_t coreIdx = getCurrentLogicalCoreIdx();
+        KpcrBareMetal64* kpcr = (coreIdx < MAX_HW_CORES) ? &m_kpcrs[coreIdx] : nullptr;
+
 #if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
-        __asm__ __volatile__("movq %%gs:0x00, %0" : "=r"(kpcrPtr));
-        // Flush this AP's local TLB on cross-core shootdown IPIs
+        // 1. Flush this core's local TLB on every Vector 0x3E shootdown IPI
         uint64_t cr3Cur = 0;
         __asm__ __volatile__("mov %%cr3, %0; mov %0, %%cr3" : "=&r"(cr3Cur) :: "memory");
 #endif
-        if (kpcrPtr != 0) {
-            auto* kpcr = reinterpret_cast<KpcrBareMetal64*>(kpcrPtr);
+
+        auto& irql = micant::km::irql_dpc::BareMetalIrqlDpcEngine::get();
+
+        if (kpcr) {
             __atomic_fetch_add(&kpcr->ipiReceived, 1u, __ATOMIC_ACQ_REL);
+
+            // Acknowledge verified hardware TLB shootdown generation
+            uint64_t curTlbGen = __atomic_load_n(&m_tlbGen, __ATOMIC_ACQUIRE);
+            if (curTlbGen > __atomic_load_n(&kpcr->prcb.lastTlbGen, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&kpcr->prcb.lastTlbGen, curTlbGen, __ATOMIC_RELEASE);
+                __atomic_fetch_add(&kpcr->prcb.tlbFlushCount, 1ULL, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&m_tlbShootdownCoreAcks, 1ULL, __ATOMIC_RELAXED);
+            }
+
             if (__atomic_load_n(&kpcr->prcb.reschedulePending, __ATOMIC_ACQUIRE) != 0u) {
                 __atomic_fetch_add(&kpcr->prcb.rescheduleIpisReceived, 1ULL, __ATOMIC_RELAXED);
             }
+
+            // 2. Service pending all-cores KeIpiGenericCall at hardware CR8 == IPI_LEVEL (14)
+            uint64_t curIpiSeq = __atomic_load_n(&m_ipiCallSeq, __ATOMIC_ACQUIRE);
+            if (curIpiSeq != 0ULL && curIpiSeq > __atomic_load_n(&kpcr->prcb.lastIpiCallSeq, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&kpcr->prcb.lastIpiCallSeq, curIpiSeq, __ATOMIC_RELEASE);
+                auto fn = __atomic_load_n(&m_ipiCallFn, __ATOMIC_ACQUIRE);
+                uint64_t ctx = __atomic_load_n(&m_ipiCallCtx, __ATOMIC_ACQUIRE);
+                uint8_t savedIrql = irql.raiseIrql(micant::abi::MICA_IPI_LEVEL, coreIdx);
+                if (fn) {
+                    (void)fn(ctx);
+                }
+                __atomic_fetch_add(&kpcr->prcb.ipiGenericCount, 1ULL, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&m_ipiGenericCoreExecs, 1ULL, __ATOMIC_RELAXED);
+                irql.restoreIrqlNoDpc(savedIrql, coreIdx);
+                __atomic_fetch_or(&m_ipiCallDoneMask, (1u << coreIdx), __ATOMIC_ACQ_REL);
+            }
         }
+
+        // 3. Clear LAPIC In-Service Register BEFORE retiring cross-core DPCs
         sendSelfEoi();
+
+        // 4. Retire any cross-core KDPCs queued onto THIS core at DISPATCH_LEVEL (CR8 == 2)
+        if (irql.hasPendingDpcs(coreIdx) && irql.getCurrentIrql(coreIdx) < micant::abi::MICA_DISPATCH_LEVEL) {
+            irql.retireDpcList(coreIdx);
+        }
+    }
+
+    /**
+     * @brief Probe real hardware logical processor, cache (CPUID Leaf 0x04 / 0x80000005-6),
+     *        ACPI MADT APIC IDs, and SRAT NUMA topology.
+     */
+    void probeLogicalProcessorTopology(uint32_t sratNumaNodes, micant::abi::MicaLogicalProcessorInfo& out) const noexcept {
+        out = micant::abi::MicaLogicalProcessorInfo{};
+        out.logicalCoreCount  = m_onlineCoreCount;
+        out.physicalCoreCount = m_onlineCoreCount;
+        out.packageCount      = 1u;
+        out.numaNodeCount     = (sratNumaNodes > 0u) ? sratNumaNodes : 1u;
+        out.activeProcessorMask = getActiveProcessorMask();
+        out.cacheLineBytes    = 64u;
+        out.apicModeX2        = m_isX2Apic ? 1u : 0u;
+        for (uint32_t i = 0; i < m_madtCoreCount && i < micant::abi::MICA_SCHED_SMP_MAX_CORES; ++i) {
+            out.apicIds[i] = m_kpcrs[i].hardwareApicId;
+        }
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+        __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0u), "c"(0u));
+        uint32_t maxBasic = eax;
+        if (maxBasic >= 4u) {
+            for (uint32_t sub = 0; sub < 16u; ++sub) {
+                __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(4u), "c"(sub));
+                uint32_t cType = eax & 0x1Fu;
+                if (cType == 0u) break;
+                uint32_t level = (eax >> 5) & 0x7u;
+                uint32_t lineSz = (ebx & 0xFFFu) + 1u;
+                uint32_t parts  = ((ebx >> 12) & 0x3FFu) + 1u;
+                uint32_t ways   = ((ebx >> 22) & 0x3FFu) + 1u;
+                uint32_t sets   = ecx + 1u;
+                uint32_t bytes  = lineSz * parts * ways * sets;
+                if (lineSz >= 16u) out.cacheLineBytes = lineSz;
+                if (level == 1u && cType == 1u) out.l1dCacheBytes = bytes;
+                else if (level == 1u && cType == 2u) out.l1iCacheBytes = bytes;
+                else if (level == 2u && cType == 3u) out.l2CacheBytes  = bytes;
+                else if (level == 3u && cType == 3u) out.l3CacheBytes  = bytes;
+            }
+        }
+        if (out.l1dCacheBytes == 0u || out.l2CacheBytes == 0u) {
+            __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0x80000000u), "c"(0u));
+            uint32_t maxExt = eax;
+            if (maxExt >= 0x80000005u) {
+                __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0x80000005u), "c"(0u));
+                if (out.l1dCacheBytes == 0u) out.l1dCacheBytes = ((ecx >> 24) & 0xFFu) * 1024u;
+                if (out.l1iCacheBytes == 0u) out.l1iCacheBytes = ((edx >> 24) & 0xFFu) * 1024u;
+                uint32_t cl = ecx & 0xFFu;
+                if (cl >= 16u) out.cacheLineBytes = cl;
+            }
+            if (maxExt >= 0x80000006u) {
+                __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0x80000006u), "c"(0u));
+                if (out.l2CacheBytes == 0u) out.l2CacheBytes = ((ecx >> 16) & 0xFFFFu) * 1024u;
+                if (out.l3CacheBytes == 0u) out.l3CacheBytes = ((edx >> 18) & 0x3FFFu) * 512u * 1024u;
+            }
+        }
+#endif
     }
 
     // Telemetry Accessors
@@ -1713,6 +1972,18 @@ public:
         __atomic_store_n(&m_kptiUserCr3Resolver, fn, __ATOMIC_RELEASE);
     }
     [[nodiscard]] uint32_t getTotalTlbShootdowns() const noexcept { return __atomic_load_n(&m_tlbShootdownCount, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint64_t getTlbShootdownCoreAcks() const noexcept { return __atomic_load_n(&m_tlbShootdownCoreAcks, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint64_t getIpiGenericCallsTotal() const noexcept { return __atomic_load_n(&m_ipiGenericCallsTotal, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint64_t getIpiGenericCoreExecs() const noexcept { return __atomic_load_n(&m_ipiGenericCoreExecs, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint64_t getActiveProcessorMask() const noexcept {
+        uint64_t mask = 0ULL;
+        for (uint32_t i = 0; i < m_madtCoreCount && i < MAX_HW_CORES; ++i) {
+            if (__atomic_load_n(&m_kpcrs[i].onlineFlag, __ATOMIC_ACQUIRE) != 0u) {
+                mask |= (1ULL << i);
+            }
+        }
+        return mask ? mask : 1ULL;
+    }
     [[nodiscard]] uint64_t getTotalRescheduleIpisSent() const noexcept { return __atomic_load_n(&m_totalRescheduleIpisSent, __ATOMIC_ACQUIRE); }
     [[nodiscard]] const KpcrBareMetal64* getKpcr(uint32_t idx) const noexcept {
         return (idx < m_madtCoreCount) ? &m_kpcrs[idx] : nullptr;

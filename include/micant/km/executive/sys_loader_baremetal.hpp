@@ -76,6 +76,13 @@ public:
     using IoConnectIntSinkFn = int32_t (*)(void** outObj, micant::abi::MicaDriverIsrFn isr, void* ctx, uint32_t reqVec, uint32_t* outVec) noexcept;
     using IoDisconnIntSinkFn = void (*)(void* intObj) noexcept;
     using HalReqIpiSinkFn    = void (*)(uint32_t vector) noexcept;
+    using QueryActiveCntFn   = uint32_t (*)(uint64_t* activeMask) noexcept;
+    using QueryActiveMaskFn  = uint64_t (*)() noexcept;
+    using GetCurProcNumFn    = uint32_t (*)() noexcept;
+    using AcqSpinLockDpcFn   = uint8_t (*)(volatile uint64_t* spinLock) noexcept;
+    using RelSpinLockFn      = void (*)(volatile uint64_t* spinLock, uint8_t oldIrql) noexcept;
+    using TargetDpcQueueFn   = bool (*)(micant::abi::MicaWdkDpcRoutineFn fn, void* ctx, void* arg1, void* arg2, uint32_t targetCore) noexcept;
+    using IpiGenericCallFn   = uint64_t (*)(micant::abi::MicaIpiBroadcastFn fn, uint64_t ctx) noexcept;
 
 private:
     LoadedSysDriver               m_drivers[MAX_SYS_DRIVERS]{};
@@ -106,6 +113,13 @@ private:
     IoConnectIntSinkFn            m_ioConnectIntSink{nullptr};
     IoDisconnIntSinkFn            m_ioDisconnIntSink{nullptr};
     HalReqIpiSinkFn               m_halReqIpiSink{nullptr};
+    QueryActiveCntFn              m_queryActiveCntSink{nullptr};
+    QueryActiveMaskFn             m_queryActiveMaskSink{nullptr};
+    GetCurProcNumFn               m_getCurProcNumSink{nullptr};
+    AcqSpinLockDpcFn              m_acqSpinLockDpcSink{nullptr};
+    RelSpinLockFn                 m_relSpinLockSink{nullptr};
+    TargetDpcQueueFn              m_targetDpcQueueSink{nullptr};
+    IpiGenericCallFn              m_ipiGenericCallSink{nullptr};
 
     static inline char toLowerAscii(char c) noexcept {
         return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
@@ -372,6 +386,51 @@ private:
         if (self.m_halReqIpiSink) self.m_halReqIpiSink(vector);
     }
 
+    static uint32_t kKeQueryActiveProcessorCount(uint64_t* activeMask) noexcept {
+        auto& self = get();
+        if (self.m_queryActiveCntSink) return self.m_queryActiveCntSink(activeMask);
+        if (activeMask) *activeMask = 1ULL;
+        return 1u;
+    }
+
+    static uint64_t kKeQueryActiveProcessors() noexcept {
+        auto& self = get();
+        return self.m_queryActiveMaskSink ? self.m_queryActiveMaskSink() : 1ULL;
+    }
+
+    static uint32_t kKeGetCurrentProcessorNumber() noexcept {
+        auto& self = get();
+        return self.m_getCurProcNumSink ? self.m_getCurProcNumSink() : 0u;
+    }
+
+    static uint8_t kKeAcquireSpinLockRaiseToDpc(volatile uint64_t* spinLock) noexcept {
+        auto& self = get();
+        return self.m_acqSpinLockDpcSink ? self.m_acqSpinLockDpcSink(spinLock) : 0u;
+    }
+
+    static void kKeReleaseSpinLock(volatile uint64_t* spinLock, uint8_t oldIrql) noexcept {
+        auto& self = get();
+        if (self.m_relSpinLockSink) self.m_relSpinLockSink(spinLock, oldIrql);
+    }
+
+    static int32_t kKeSetTargetProcessorDpc(
+        micant::abi::MicaWdkDpcRoutineFn routine,
+        void* deferredContext,
+        void* sysArg1,
+        void* sysArg2,
+        uint32_t targetProcessor
+    ) noexcept {
+        auto& self = get();
+        if (!self.m_targetDpcQueueSink || !routine) return 0;
+        return self.m_targetDpcQueueSink(routine, deferredContext, sysArg1, sysArg2, targetProcessor) ? 1 : 0;
+    }
+
+    static uint64_t kKeIpiGenericCall(micant::abi::MicaIpiBroadcastFn fn, uint64_t ctx) noexcept {
+        auto& self = get();
+        if (!self.m_ipiGenericCallSink || !fn) return 0ULL;
+        return self.m_ipiGenericCallSink(fn, ctx);
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -402,6 +461,13 @@ private:
         if (equalExact(funcName, "IoConnectInterrupt"))        return reinterpret_cast<uint64_t>(&kIoConnectInterrupt);
         if (equalExact(funcName, "IoDisconnectInterrupt"))     return reinterpret_cast<uint64_t>(&kIoDisconnectInterrupt);
         if (equalExact(funcName, "HalRequestIpi"))             return reinterpret_cast<uint64_t>(&kHalRequestIpi);
+        if (equalExact(funcName, "KeQueryActiveProcessorCount")) return reinterpret_cast<uint64_t>(&kKeQueryActiveProcessorCount);
+        if (equalExact(funcName, "KeQueryActiveProcessors"))   return reinterpret_cast<uint64_t>(&kKeQueryActiveProcessors);
+        if (equalExact(funcName, "KeGetCurrentProcessorNumber")) return reinterpret_cast<uint64_t>(&kKeGetCurrentProcessorNumber);
+        if (equalExact(funcName, "KeAcquireSpinLockRaiseToDpc")) return reinterpret_cast<uint64_t>(&kKeAcquireSpinLockRaiseToDpc);
+        if (equalExact(funcName, "KeReleaseSpinLock"))         return reinterpret_cast<uint64_t>(&kKeReleaseSpinLock);
+        if (equalExact(funcName, "KeSetTargetProcessorDpc"))   return reinterpret_cast<uint64_t>(&kKeSetTargetProcessorDpc);
+        if (equalExact(funcName, "KeIpiGenericCall"))          return reinterpret_cast<uint64_t>(&kKeIpiGenericCall);
         return 0;
     }
 
@@ -513,6 +579,24 @@ public:
         m_ioConnectIntSink = ioConnectInt;
         m_ioDisconnIntSink = ioDisconnInt;
         m_halReqIpiSink    = halReqIpi;
+    }
+
+    void setSmpSchedSinks(
+        QueryActiveCntFn queryActiveCnt,
+        QueryActiveMaskFn queryActiveMask,
+        GetCurProcNumFn getCurProcNum,
+        AcqSpinLockDpcFn acqSpinLockDpc,
+        RelSpinLockFn relSpinLock,
+        TargetDpcQueueFn targetDpcQueue,
+        IpiGenericCallFn ipiGenericCall
+    ) noexcept {
+        m_queryActiveCntSink  = queryActiveCnt;
+        m_queryActiveMaskSink = queryActiveMask;
+        m_getCurProcNumSink   = getCurProcNum;
+        m_acqSpinLockDpcSink  = acqSpinLockDpc;
+        m_relSpinLockSink     = relSpinLock;
+        m_targetDpcQueueSink  = targetDpcQueue;
+        m_ipiGenericCallSink  = ipiGenericCall;
     }
 
     const LoadedSysDriver* findDriverByName(const char* name) const noexcept {
