@@ -31,6 +31,7 @@
 #include "micant/shared/abi/security.hpp"
 #include "micant/shared/abi/io.hpp"
 #include "micant/shared/abi/seh.hpp"
+#include "micant/shared/abi/job_apc.hpp"
 
 extern "C" {
 
@@ -511,11 +512,11 @@ __declspec(dllexport) uint64_t NtYieldExecution() noexcept {
 
 __declspec(dllexport) uint64_t NtWaitForSingleObject(
     void* handle,
-    bool /*alertable*/,
+    bool alertable,
     uint64_t* timeoutMs
 ) noexcept {
     uint64_t t = timeoutMs ? *timeoutMs : 0xFFFFFFFFULL;
-    return NtSyscall3(0x04, reinterpret_cast<uint64_t>(handle), t, 0);
+    return NtSyscall3(0x04, reinterpret_cast<uint64_t>(handle), t, alertable ? 1ULL : 0ULL);
 }
 
 __declspec(dllexport) uint64_t NtQueryInformationProcess(
@@ -2381,7 +2382,7 @@ __declspec(dllexport) uint64_t NtWaitForMultipleObjects(
     uint32_t count,
     void* const* handles,
     uint32_t waitType,
-    bool /*alertable*/,
+    bool alertable,
     uint64_t* timeoutMs
 ) noexcept {
     if (!handles || count == 0 || count > micant::abi::MICA_MAX_WAIT_OBJECTS) {
@@ -2394,7 +2395,7 @@ __declspec(dllexport) uint64_t NtWaitForMultipleObjects(
     for (uint32_t i = 0; i < count; ++i) {
         req.handles[i] = reinterpret_cast<uint64_t>(handles[i]);
     }
-    return NtSyscall3(0x5D, reinterpret_cast<uint64_t>(&req), 0, 0);
+    return NtSyscall3(0x5D, reinterpret_cast<uint64_t>(&req), alertable ? 1ULL : 0ULL, 0);
 }
 
 // ============================================================================
@@ -2566,6 +2567,100 @@ __declspec(dllexport) uint64_t NtCancelIoFileEx(micant::abi::MicaCancelIoReq* re
 __declspec(dllexport) uint64_t NtQueryIoTelemetry(micant::abi::MicaIoTelemetry* outTel) noexcept {
     if (!outTel) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0xA7, reinterpret_cast<uint64_t>(outTel), 0, 0);
+}
+
+// ============================================================================
+// 13. Milestone 41: Authentic NT Job Objects (PsJob) & User-Mode APCs (KeApc)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtCreateJobObject(micant::abi::MicaCreateJobReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xA8, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtAssignProcessToJobObject(void* jobHandle, void* processHandle) noexcept {
+    return NtSyscall3(0xA9, reinterpret_cast<uint64_t>(jobHandle), reinterpret_cast<uint64_t>(processHandle), 0);
+}
+
+__declspec(dllexport) uint64_t NtSetInformationJobObject(
+    void* jobHandle,
+    uint32_t infoClass,
+    const void* buf,
+    uint32_t bufLen
+) noexcept {
+    if (!buf || bufLen == 0) return NT_STATUS_INVALID_PARAMETER;
+    micant::abi::MicaJobInfoReq req{};
+    req.jobHandle = reinterpret_cast<uint64_t>(jobHandle);
+    req.infoClass = infoClass;
+    req.bufLen    = bufLen;
+    req.bufVa     = reinterpret_cast<uint64_t>(buf);
+    return NtSyscall3(0xAA, reinterpret_cast<uint64_t>(&req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryInformationJobObject(
+    void* jobHandle,
+    uint32_t infoClass,
+    void* buf,
+    uint32_t bufLen,
+    uint32_t* returnLength
+) noexcept {
+    if (!buf || bufLen == 0) return NT_STATUS_INVALID_PARAMETER;
+    micant::abi::MicaJobInfoReq req{};
+    req.jobHandle = reinterpret_cast<uint64_t>(jobHandle);
+    req.infoClass = infoClass;
+    req.bufLen    = bufLen;
+    req.bufVa     = reinterpret_cast<uint64_t>(buf);
+    uint64_t st = NtSyscall3(0xAB, reinterpret_cast<uint64_t>(&req), 0, 0);
+    if (returnLength) *returnLength = req.outReturnLen;
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtTerminateJobObject(void* jobHandle, uint32_t exitStatus) noexcept {
+    return NtSyscall3(0xAC, reinterpret_cast<uint64_t>(jobHandle), exitStatus, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueueApcThread(
+    void* threadHandle,
+    void* apcRoutine,
+    uint64_t arg1,
+    uint64_t arg2,
+    uint64_t arg3
+) noexcept {
+    if (!apcRoutine) return NT_STATUS_INVALID_PARAMETER;
+    micant::abi::MicaQueueApcReq req{};
+    req.threadHandle = reinterpret_cast<uint64_t>(threadHandle);
+    req.apcRoutineVa = reinterpret_cast<uint64_t>(apcRoutine);
+    req.arg1         = arg1;
+    req.arg2         = arg2;
+    req.arg3         = arg3;
+    return NtSyscall3(0xAD, reinterpret_cast<uint64_t>(&req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtTestAlert() noexcept {
+    return NtSyscall3(0xAE, 0, 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtDelayExecution(uint32_t alertable, uint64_t delayMs) noexcept {
+    return NtSyscall3(0xAF, alertable ? 1ULL : 0ULL, delayMs, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryJobApcTelemetry(micant::abi::MicaJobApcTelemetry* outTel) noexcept {
+    if (!outTel) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xB1, reinterpret_cast<uint64_t>(outTel), 0, 0);
+}
+
+// Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).
+// Chains all queued FIFO user-mode APCs with O(1) stack depth via NtContinue(ctx, testAlert=1).
+__declspec(dllexport) void KiUserApcDispatcher(
+    const micant::abi::MicaApcCallFrame* apc,
+    micant::abi::MicaContext64* ctx
+) noexcept {
+    using UserApcRoutineFn = void (*)(uint64_t, uint64_t, uint64_t);
+    if (apc && apc->routineVa != 0) {
+        auto fn = reinterpret_cast<UserApcRoutineFn>(apc->routineVa);
+        fn(apc->arg1, apc->arg2, apc->arg3);
+    }
+    NtContinue(ctx, 1u); // testAlert = 1 -> deliver next queued FIFO APC or restore saved context!
 }
 
 } // extern "C"

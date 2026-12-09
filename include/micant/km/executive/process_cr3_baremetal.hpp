@@ -39,6 +39,7 @@
 #include "micant/shared/abi/sched.hpp"
 #include "micant/shared/abi/ipc.hpp"
 #include "micant/shared/abi/seh.hpp"
+#include "micant/shared/abi/job_apc.hpp"
 #include "micant/km/executive/srm_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
@@ -111,7 +112,8 @@ enum class Cr3WaitKind : uint8_t {
     None              = 0,
     ProcessExit       = 1,
     DispatcherObjects = 2,
-    IpcEvent          = 3
+    IpcEvent          = 3,
+    DelayExecution    = 4
 };
 
 struct Cr3ProcessSlot {
@@ -125,6 +127,8 @@ struct Cr3ProcessSlot {
     uint32_t     waitTargetPid{0};
     uint32_t     waitObjCount{0};
     bool         waitAll{false};
+    bool         waitAlertable{false};
+    bool         apcPendingReturn{false};
     uint64_t     waitDeadlineMs{~0ULL};
     uint32_t     waitObjIndices[micant::abi::MICA_MAX_WAIT_OBJECTS]{};
     int8_t       basePriority{micant::abi::MICA_NT_PRIORITY_NORMAL};
@@ -155,6 +159,7 @@ struct Cr3ProcessSlot {
     alignas(16) uint8_t fxState[512]{};
     bool         fxValid{false};
     uint64_t     userExceptionDispatcher{0}; // Ring-3 ntdll!KiUserExceptionDispatcher VA
+    uint64_t     userApcDispatcher{0};       // Ring-3 ntdll!KiUserApcDispatcher VA
     bool         inUserException{false};     // Reentrancy guard against nested fatal faults
     mm_baremetal::BareMetalVadTable vadTable{};
     pe_baremetal::BareMetalPeLoader peLoader{};
@@ -406,6 +411,15 @@ public:
         int idx = findSlotByPid(pid);
         return (idx >= 0) ? &m_procs[idx] : nullptr;
     }
+    [[nodiscard]] Cr3ProcessSlot* findProcessByTid(uint32_t tid) noexcept {
+        if (tid == 0) return nullptr;
+        for (size_t i = 0; i < MAX_PROCS; ++i) {
+            if (m_procs[i].inUse && m_procs[i].state != Cr3ProcState::Terminated && m_procs[i].tid == tid) {
+                return &m_procs[i];
+            }
+        }
+        return nullptr;
+    }
     [[nodiscard]] const Cr3ProcessSlot* getSlot(size_t idx) const noexcept {
         return (idx < MAX_PROCS && m_procs[idx].inUse) ? &m_procs[idx] : nullptr;
     }
@@ -547,6 +561,7 @@ public:
         uint32_t pid = 0;
         uint32_t tid = 0;
         uint64_t autoExceptionDispatcherVa = 0;
+        uint64_t autoApcDispatcherVa = 0;
         pe_baremetal::LoadedPeModule exeMod{};
         {
             micant::km::smap::SmapUserAccessGuard uac;
@@ -590,11 +605,13 @@ public:
                     exeMod.exceptionDirRva, exeMod.exceptionDirSize, exeMod.entryPointVa
                 );
 
-                // Authentic NT auto-arming: resolve ntdll.dll!KiUserExceptionDispatcher automatically
-                // so compiler-emitted .pdata SEH (__try/__except/__finally) works without needing VEH!
+                // Authentic NT auto-arming: resolve ntdll.dll!KiUserExceptionDispatcher &
+                // ntdll.dll!KiUserApcDispatcher automatically so SEH and User-Mode APCs work out of the box!
                 if (const auto* ntdllMod = slot.peLoader.findModule("ntdll.dll")) {
                     autoExceptionDispatcherVa =
                         pe_baremetal::BareMetalPeLoader::resolveExportByName(*ntdllMod, "KiUserExceptionDispatcher");
+                    autoApcDispatcherVa =
+                        pe_baremetal::BareMetalPeLoader::resolveExportByName(*ntdllMod, "KiUserApcDispatcher");
                 }
 
                 const char* effectiveCmd = (cmdLineAscii && cmdLineAscii[0]) ? cmdLineAscii : ntfsExePath;
@@ -663,6 +680,7 @@ public:
         slot.exePdataRva = exeMod.exceptionDirRva;
         slot.exePdataSize = exeMod.exceptionDirSize;
         slot.userExceptionDispatcher = autoExceptionDispatcherVa;
+        slot.userApcDispatcher = autoApcDispatcherVa;
         slot.dllCount = dllCount;
         slot.dllImportsBound = dllImports;
 
@@ -871,6 +889,7 @@ public:
                     slot.waitKind       = Cr3WaitKind::None;
                     slot.waitObjCount   = 0;
                     slot.waitAll        = false;
+                    slot.waitAlertable  = false;
                     slot.waitDeadlineMs = ~0ULL;
                     // Authentic NT Wait-Completion Priority Boost (+1, capped at basePriority + 2 & <= 15)
                     int8_t maxBoost = static_cast<int8_t>(slot.basePriority + 2);
@@ -889,6 +908,7 @@ public:
                     slot.waitKind       = Cr3WaitKind::None;
                     slot.waitObjCount   = 0;
                     slot.waitAll        = false;
+                    slot.waitAlertable  = false;
                     slot.waitDeadlineMs = ~0ULL;
                     slot.state          = Cr3ProcState::Ready;
                     disp.noteTimeout();
@@ -908,6 +928,16 @@ public:
             } else if (slot.waitKind == Cr3WaitKind::IpcEvent &&
                        slot.waitDeadlineMs != ~0ULL && nowMs >= slot.waitDeadlineMs) {
                 slot.waitKind       = Cr3WaitKind::None;
+                slot.waitAlertable  = false;
+                slot.waitDeadlineMs = ~0ULL;
+                slot.state          = Cr3ProcState::Ready;
+                m_totalWaitWakeups++;
+                woken++;
+            } else if (slot.waitKind == Cr3WaitKind::DelayExecution &&
+                       slot.waitDeadlineMs != ~0ULL && nowMs >= slot.waitDeadlineMs) {
+                slot.trapFrame.rax  = micant::abi::MICA_STATUS_SUCCESS;
+                slot.waitKind       = Cr3WaitKind::None;
+                slot.waitAlertable  = false;
                 slot.waitDeadlineMs = ~0ULL;
                 slot.state          = Cr3ProcState::Ready;
                 m_totalWaitWakeups++;
@@ -915,6 +945,36 @@ public:
             }
         }
         return woken;
+    }
+
+    /**
+     * @brief Wake a Waiting process whose thread is blocked in an alertable wait/sleep
+     *        when a user-mode APC is queued onto its TID (STATUS_USER_APC = 0xC0).
+     */
+    bool wakeWaiterForUserApc(uint32_t targetTid) noexcept {
+        if (targetTid == 0) return false;
+        auto& disp = micant::km::ob_sync::BareMetalDispatcherManager::get();
+        for (size_t i = 0; i < MAX_PROCS; ++i) {
+            auto& slot = m_procs[i];
+            if (!slot.inUse || slot.tid != targetTid) continue;
+            if (slot.state == Cr3ProcState::Waiting && slot.waitAlertable) {
+                if (slot.waitKind == Cr3WaitKind::DispatcherObjects && slot.waitObjCount > 0) {
+                    disp.unpinWaitObjects(slot.waitObjIndices, slot.waitObjCount);
+                }
+                slot.trapFrame.rax    = micant::abi::MICA_STATUS_USER_APC;
+                slot.waitKind         = Cr3WaitKind::None;
+                slot.waitObjCount     = 0;
+                slot.waitAll          = false;
+                slot.waitAlertable    = false;
+                slot.waitTargetPid    = 0;
+                slot.waitDeadlineMs   = ~0ULL;
+                slot.apcPendingReturn = true;
+                slot.state            = Cr3ProcState::Ready;
+                m_totalWaitWakeups++;
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -1092,7 +1152,9 @@ public:
         uint32_t& outSwitchedPid,
         uint64_t& outNextCr3,
         uint8_t* fxBuf = nullptr,
-        bool (*hasActivePeersFn)(uint32_t) = nullptr
+        bool (*hasActivePeersFn)(uint32_t) = nullptr,
+        bool alertable = false,
+        bool (*hasPendingApcFn)(uint32_t) = nullptr
     ) noexcept {
         outCallerPid = outSwitchedPid = 0;
         outNextCr3 = 0;
@@ -1111,6 +1173,12 @@ public:
 
         uint64_t nowMs = nowMsFn ? nowMsFn() : 0;
         wakeWaitersForDispatcherObjects(nowMs);
+
+        if (alertable && hasPendingApcFn && hasPendingApcFn(cur.tid)) {
+            disp.unpinWaitObjects(objIndices, count);
+            frame->rax = micant::abi::MICA_STATUS_USER_APC;
+            return false;
+        }
 
         uint32_t waitStatus = micant::abi::MICA_STATUS_TIMEOUT;
         if (disp.trySatisfyWait(cur.pid, objIndices, count, waitAll, waitStatus, cur.tid)) {
@@ -1144,6 +1212,7 @@ public:
             cur.waitTargetPid  = 0;
             cur.waitObjCount   = count;
             cur.waitAll        = waitAll;
+            cur.waitAlertable  = alertable;
             cur.waitDeadlineMs = deadlineMs;
             for (uint32_t i = 0; i < count; ++i) cur.waitObjIndices[i] = objIndices[i];
             cur.waitCount++;
@@ -1178,6 +1247,13 @@ public:
             while (true) {
                 uint64_t t = nowMsFn();
                 wakeWaitersForDispatcherObjects(t);
+                if (alertable && hasPendingApcFn && hasPendingApcFn(cur.tid)) {
+                    disp.unpinWaitObjects(objIndices, count);
+                    disp.noteWaitWakeup();
+                    m_totalWaitWakeups++;
+                    frame->rax = micant::abi::MICA_STATUS_USER_APC;
+                    return false;
+                }
                 if (disp.trySatisfyWait(cur.pid, objIndices, count, waitAll, waitStatus, cur.tid)) {
                     disp.unpinWaitObjects(objIndices, count);
                     disp.noteWaitWakeup();
@@ -1206,6 +1282,7 @@ public:
                     cur.waitTargetPid  = 0;
                     cur.waitObjCount   = count;
                     cur.waitAll        = waitAll;
+                    cur.waitAlertable  = alertable;
                     cur.waitDeadlineMs = deadlineMs;
                     for (uint32_t i = 0; i < count; ++i) cur.waitObjIndices[i] = objIndices[i];
 
@@ -1239,6 +1316,135 @@ public:
         disp.unpinWaitObjects(objIndices, count);
         disp.noteTimeout();
         frame->rax = micant::abi::MICA_STATUS_TIMEOUT;
+        return false;
+    }
+
+    /**
+     * @brief Authentic NT NtDelayExecution (SSN 0xAF): HPET-timed Sleep / alertable SleepEx!
+     * @return true if caller blocked & switched CR3 to another Ready process; false if returning to caller.
+     */
+    bool onDelayExecutionSyscall(
+        TrapFrame64* frame,
+        bool alertable,
+        uint64_t delayMs,
+        uint64_t (*nowMsFn)(),
+        bool (*hasPendingApcFn)(uint32_t),
+        uint32_t& outCallerPid,
+        uint32_t& outSwitchedPid,
+        uint8_t* fxBuf = nullptr
+    ) noexcept {
+        outCallerPid = outSwitchedPid = 0;
+        if (!m_active || !frame) return false;
+
+        auto& cur = m_procs[m_currentIdx];
+        outCallerPid = cur.pid;
+
+        if (alertable && hasPendingApcFn && hasPendingApcFn(cur.tid)) {
+            frame->rax = micant::abi::MICA_STATUS_USER_APC;
+            return false;
+        }
+        if (delayMs == 0) {
+            frame->rax = micant::abi::MICA_STATUS_SUCCESS;
+            uint32_t oldP = 0, newP = 0;
+            if (onYieldSyscall(frame, oldP, newP, fxBuf)) {
+                outSwitchedPid = newP;
+                return true;
+            }
+            return false;
+        }
+
+        uint64_t nowMs = nowMsFn ? nowMsFn() : 0;
+        uint64_t deadlineMs = (delayMs == 0xFFFFFFFFULL || delayMs == ~0ULL) ? ~0ULL : (nowMs + delayMs);
+        wakeWaitersForDispatcherObjects(nowMs);
+
+        int nextIdx = findNextReadySlot(m_currentIdx);
+        if (nextIdx >= 0 && static_cast<size_t>(nextIdx) != m_currentIdx) {
+            frame->rax = micant::abi::MICA_STATUS_SUCCESS;
+            cur.trapFrame = *frame;
+            if (fxBuf) {
+                std::memcpy(cur.fxState, fxBuf, 512);
+                cur.fxValid = true;
+            } else {
+                saveFxState(cur);
+            }
+            cur.state          = Cr3ProcState::Waiting;
+            cur.waitKind       = Cr3WaitKind::DelayExecution;
+            cur.waitAlertable  = alertable;
+            cur.waitDeadlineMs = deadlineMs;
+            cur.waitCount++;
+            m_totalBlockingWaits++;
+
+            auto& nxt = m_procs[nextIdx];
+            m_currentIdx = static_cast<size_t>(nextIdx);
+            nxt.state = Cr3ProcState::Running;
+            outSwitchedPid = nxt.pid;
+
+            *frame = nxt.trapFrame;
+            if (fxBuf) {
+                if (nxt.fxValid) std::memcpy(fxBuf, nxt.fxState, 512);
+            } else {
+                restoreFxState(nxt);
+            }
+            mm_baremetal::BareMetalVadTable::setActiveTable(&nxt.vadTable);
+            writeCr3(nxt.cr3Phys);
+            writeGsBase(nxt.tebVa);
+            return true;
+        }
+
+        // Single-runnable-process HPET sleep (still checks alertable APCs & wakes peer timers!)
+        if (nowMsFn && deadlineMs != ~0ULL) {
+            cur.waitCount++;
+            m_totalBlockingWaits++;
+            while (true) {
+                uint64_t t = nowMsFn();
+                wakeWaitersForDispatcherObjects(t);
+                if (alertable && hasPendingApcFn && hasPendingApcFn(cur.tid)) {
+                    m_totalWaitWakeups++;
+                    frame->rax = micant::abi::MICA_STATUS_USER_APC;
+                    return false;
+                }
+                if (t >= deadlineMs) {
+                    m_totalWaitWakeups++;
+                    frame->rax = micant::abi::MICA_STATUS_SUCCESS;
+                    return false;
+                }
+                int wokenIdx = findNextReadySlot(m_currentIdx);
+                if (wokenIdx >= 0 && static_cast<size_t>(wokenIdx) != m_currentIdx) {
+                    frame->rax = micant::abi::MICA_STATUS_SUCCESS;
+                    cur.trapFrame = *frame;
+                    if (fxBuf) {
+                        std::memcpy(cur.fxState, fxBuf, 512);
+                        cur.fxValid = true;
+                    } else {
+                        saveFxState(cur);
+                    }
+                    cur.state          = Cr3ProcState::Waiting;
+                    cur.waitKind       = Cr3WaitKind::DelayExecution;
+                    cur.waitAlertable  = alertable;
+                    cur.waitDeadlineMs = deadlineMs;
+
+                    auto& nxt = m_procs[wokenIdx];
+                    m_currentIdx = static_cast<size_t>(wokenIdx);
+                    nxt.state = Cr3ProcState::Running;
+                    outSwitchedPid = nxt.pid;
+
+                    *frame = nxt.trapFrame;
+                    if (fxBuf) {
+                        if (nxt.fxValid) std::memcpy(fxBuf, nxt.fxState, 512);
+                    } else {
+                        restoreFxState(nxt);
+                    }
+                    mm_baremetal::BareMetalVadTable::setActiveTable(&nxt.vadTable);
+                    writeCr3(nxt.cr3Phys);
+                    writeGsBase(nxt.tebVa);
+                    return true;
+                }
+#if defined(__x86_64__)
+                __asm__ __volatile__("pause" ::: "memory");
+#endif
+            }
+        }
+        frame->rax = micant::abi::MICA_STATUS_SUCCESS;
         return false;
     }
 

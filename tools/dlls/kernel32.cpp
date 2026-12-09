@@ -19,6 +19,7 @@
 #include "micant/shared/abi/security.hpp"
 #include "micant/shared/abi/io.hpp"
 #include "micant/shared/abi/seh.hpp"
+#include "micant/shared/abi/job_apc.hpp"
 
 extern "C" {
 
@@ -208,6 +209,15 @@ __declspec(dllimport) uint64_t NtRemoveIoCompletion(micant::abi::MicaRemoveIocpR
 __declspec(dllimport) uint64_t NtAsyncIoFile(micant::abi::MicaAsyncIoReq* req) noexcept;
 __declspec(dllimport) uint64_t NtCancelIoFileEx(micant::abi::MicaCancelIoReq* req) noexcept;
 __declspec(dllimport) uint64_t NtQueryIoTelemetry(micant::abi::MicaIoTelemetry* outTel) noexcept;
+__declspec(dllimport) uint64_t NtCreateJobObject(micant::abi::MicaCreateJobReq* req) noexcept;
+__declspec(dllimport) uint64_t NtAssignProcessToJobObject(void* jobHandle, void* processHandle) noexcept;
+__declspec(dllimport) uint64_t NtSetInformationJobObject(void* jobHandle, uint32_t infoClass, const void* buf, uint32_t bufLen) noexcept;
+__declspec(dllimport) uint64_t NtQueryInformationJobObject(void* jobHandle, uint32_t infoClass, void* buf, uint32_t bufLen, uint32_t* returnLength) noexcept;
+__declspec(dllimport) uint64_t NtTerminateJobObject(void* jobHandle, uint32_t exitStatus) noexcept;
+__declspec(dllimport) uint64_t NtQueueApcThread(void* threadHandle, void* apcRoutine, uint64_t arg1, uint64_t arg2, uint64_t arg3) noexcept;
+__declspec(dllimport) uint64_t NtTestAlert() noexcept;
+__declspec(dllimport) uint64_t NtDelayExecution(uint32_t alertable, uint64_t delayMs) noexcept;
+__declspec(dllimport) uint64_t NtQueryJobApcTelemetry(micant::abi::MicaJobApcTelemetry* outTel) noexcept;
 __declspec(dllimport) void     RtlRaiseException(micant::abi::MicaExceptionRecord* excRec) noexcept;
 __declspec(dllimport) void     MicaNtCaptureContext(micant::abi::MicaContext64* ctx) noexcept;
 __declspec(dllimport) void     MicaNtRestoreContext(micant::abi::MicaContext64* ctx, micant::abi::MicaExceptionRecord* excRec) noexcept;
@@ -300,6 +310,9 @@ static inline uint32_t K32NtStatusToWin32(uint64_t status) noexcept {
         case micant::abi::MICA_STATUS_CANCELLED:                return 995u;  // ERROR_OPERATION_ABORTED
         case micant::abi::MICA_STATUS_NOT_FOUND:                return 1168u; // ERROR_NOT_FOUND
         case micant::abi::MICA_STATUS_TIMEOUT:                  return 258u;  // WAIT_TIMEOUT
+        case micant::abi::MICA_STATUS_USER_APC:                 return 192u;  // WAIT_IO_COMPLETION
+        case micant::abi::MICA_STATUS_QUOTA_EXCEEDED:           return 1816u; // ERROR_NOT_ENOUGH_QUOTA
+        case micant::abi::MICA_STATUS_COMMITMENT_LIMIT:         return 1455u; // ERROR_COMMITMENT_LIMIT
         default:                                                return 31u;   // ERROR_GEN_FAILURE
     }
 }
@@ -350,18 +363,51 @@ __declspec(dllexport) uint32_t GetCurrentThreadId() noexcept {
     return 1025;
 }
 
-__declspec(dllexport) void Sleep(uint32_t /*dwMilliseconds*/) noexcept {
-    NtYieldExecution();
+__declspec(dllexport) void Sleep(uint32_t dwMilliseconds) noexcept {
+    NtDelayExecution(0u, dwMilliseconds);
 }
 
-__declspec(dllexport) uint32_t WaitForSingleObject(void* hHandle, uint32_t dwMilliseconds) noexcept {
+__declspec(dllexport) uint32_t SleepEx(uint32_t dwMilliseconds, int32_t bAlertable) noexcept {
+    uint64_t st = NtDelayExecution(bAlertable ? 1u : 0u, dwMilliseconds);
+    if (static_cast<uint32_t>(st) == micant::abi::MICA_STATUS_USER_APC) {
+        return 192u; // WAIT_IO_COMPLETION
+    }
+    return 0u;
+}
+
+__declspec(dllexport) uint32_t WaitForSingleObjectEx(
+    void* hHandle,
+    uint32_t dwMilliseconds,
+    int32_t bAlertable
+) noexcept {
     uint64_t timeout = dwMilliseconds;
-    uint64_t st = NtWaitForSingleObject(hHandle, false, &timeout);
+    uint64_t st = NtWaitForSingleObject(hHandle, bAlertable != 0, &timeout);
     if (!NtSucceeded(st)) {
         K32SetLastErrorRaw(K32NtStatusToWin32(st));
         return 0xFFFFFFFFu; // WAIT_FAILED
     }
-    return static_cast<uint32_t>(st); // Exact WAIT_OBJECT_0 (0), WAIT_ABANDONED (0x80), or WAIT_TIMEOUT (0x102)
+    return static_cast<uint32_t>(st); // WAIT_OBJECT_0 (0), WAIT_ABANDONED (0x80), WAIT_IO_COMPLETION (0xC0), WAIT_TIMEOUT (0x102)
+}
+
+__declspec(dllexport) uint32_t WaitForSingleObject(void* hHandle, uint32_t dwMilliseconds) noexcept {
+    return WaitForSingleObjectEx(hHandle, dwMilliseconds, 0);
+}
+
+__declspec(dllexport) uint32_t WaitForMultipleObjectsEx(
+    uint32_t nCount,
+    void* const* lpHandles,
+    int32_t bWaitAll,
+    uint32_t dwMilliseconds,
+    int32_t bAlertable
+) noexcept {
+    uint64_t timeout = dwMilliseconds;
+    uint32_t waitType = bWaitAll ? micant::abi::MICA_WAIT_ALL : micant::abi::MICA_WAIT_ANY;
+    uint64_t st = NtWaitForMultipleObjects(nCount, lpHandles, waitType, bAlertable != 0, &timeout);
+    if (!NtSucceeded(st)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(st));
+        return 0xFFFFFFFFu;
+    }
+    return static_cast<uint32_t>(st);
 }
 
 __declspec(dllexport) uint32_t WaitForMultipleObjects(
@@ -370,14 +416,7 @@ __declspec(dllexport) uint32_t WaitForMultipleObjects(
     int32_t bWaitAll,
     uint32_t dwMilliseconds
 ) noexcept {
-    uint64_t timeout = dwMilliseconds;
-    uint32_t waitType = bWaitAll ? micant::abi::MICA_WAIT_ALL : micant::abi::MICA_WAIT_ANY;
-    uint64_t st = NtWaitForMultipleObjects(nCount, lpHandles, waitType, false, &timeout);
-    if (!NtSucceeded(st)) {
-        K32SetLastErrorRaw(K32NtStatusToWin32(st));
-        return 0xFFFFFFFFu;
-    }
-    return static_cast<uint32_t>(st);
+    return WaitForMultipleObjectsEx(nCount, lpHandles, bWaitAll, dwMilliseconds, 0);
 }
 
 __declspec(dllexport) int32_t GetExitCodeProcess(void* hProcess, uint32_t* lpExitCode) noexcept {
@@ -532,13 +571,13 @@ __declspec(dllexport) int32_t CreateProcessW(
     void* /*lpProcessAttributes*/,
     void* /*lpThreadAttributes*/,
     int32_t /*bInheritHandles*/,
-    uint32_t /*dwCreationFlags*/,
+    uint32_t dwCreationFlags,
     void* /*lpEnvironment*/,
     const wchar_t* /*lpCurrentDirectory*/,
     void* lpStartupInfo,
     ProcessInformation* lpProcessInformation
 ) noexcept {
-    if (!lpApplicationName) return 0;
+    if (!lpApplicationName) { K32SetLastErrorRaw(87u); return 0; }
 
     UnicodeString uPath{0, 0, nullptr};
     RtlInitUnicodeString(&uPath, lpApplicationName);
@@ -548,12 +587,16 @@ __declspec(dllexport) int32_t CreateProcessW(
     if (lpStartupInfo) {
         const auto* si = static_cast<const Win32StartupInfoW*>(lpStartupInfo);
         if ((si->dwFlags & micant::abi::MICA_STARTF_USESTDHANDLES) != 0) {
-            stdio.flags      = micant::abi::MICA_STARTF_USESTDHANDLES;
-            stdio.hStdInput  = reinterpret_cast<uint64_t>(si->hStdInput);
-            stdio.hStdOutput = reinterpret_cast<uint64_t>(si->hStdOutput);
-            stdio.hStdError  = reinterpret_cast<uint64_t>(si->hStdError);
+            stdio.flags      |= micant::abi::MICA_STARTF_USESTDHANDLES;
+            stdio.hStdInput   = reinterpret_cast<uint64_t>(si->hStdInput);
+            stdio.hStdOutput  = reinterpret_cast<uint64_t>(si->hStdOutput);
+            stdio.hStdError   = reinterpret_cast<uint64_t>(si->hStdError);
             stdioPtr = &stdio;
         }
+    }
+    if ((dwCreationFlags & 0x01000000u) != 0u) { // CREATE_BREAKAWAY_FROM_JOB
+        stdio.flags |= micant::abi::MICA_STARTF_BREAKAWAY_JOB;
+        stdioPtr = &stdio;
     }
 
     ObjectAttributes oa{};
@@ -568,8 +611,10 @@ __declspec(dllexport) int32_t CreateProcessW(
     uint64_t childPid = 0;
     uint64_t st = NtCreateUserProcess(&hProc, &hThread, &oa, &childPid);
     if (!NtSucceeded(st) || childPid == 0) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(st));
         return 0;
     }
+    K32SetLastErrorRaw(0u);
     if (lpProcessInformation) {
         lpProcessInformation->hProcess = hProc;
         lpProcessInformation->hThread = hThread;
@@ -2106,6 +2151,109 @@ __declspec(dllexport) uint32_t __C_specific_handler(
     micant::abi::MicaDispatcherContext* dispCtx
 ) noexcept {
     return MicaNtCSpecificHandler(excRec, establisherFrame, ctx, dispCtx);
+}
+
+// ============================================================================
+// 13. Milestone 41: Win32 Job Objects & User-Mode APC APIs (0 direct syscalls)
+// ============================================================================
+
+__declspec(dllexport) void* CreateJobObjectW(void* /*lpJobAttributes*/, const wchar_t* lpName) noexcept {
+    micant::abi::MicaCreateJobReq req{};
+    if (lpName) K32CopyWideToAscii(req.name, sizeof(req.name), lpName);
+    req.desiredAccess    = micant::abi::MICA_JOB_OBJECT_ALL_ACCESS;
+    req.openExistingOnly = 0u;
+    uint64_t st = NtCreateJobObject(&req);
+    if (!NtSucceeded(st) || req.outJobHandle == 0ULL) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(st));
+        return nullptr;
+    }
+    K32SetLastErrorRaw(
+        (static_cast<uint32_t>(st) == micant::abi::MICA_STATUS_OBJECT_NAME_EXISTS) ? 183u : 0u
+    );
+    return reinterpret_cast<void*>(req.outJobHandle);
+}
+
+__declspec(dllexport) void* OpenJobObjectW(
+    uint32_t dwDesiredAccess,
+    int32_t /*bInheritHandles*/,
+    const wchar_t* lpName
+) noexcept {
+    if (!lpName || lpName[0] == 0) { K32SetLastErrorRaw(87u); return nullptr; }
+    micant::abi::MicaCreateJobReq req{};
+    K32CopyWideToAscii(req.name, sizeof(req.name), lpName);
+    req.desiredAccess    = dwDesiredAccess ? dwDesiredAccess : micant::abi::MICA_JOB_OBJECT_ALL_ACCESS;
+    req.openExistingOnly = 1u;
+    uint64_t st = NtCreateJobObject(&req);
+    if (!NtSucceeded(st) || req.outJobHandle == 0ULL) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(st));
+        return nullptr;
+    }
+    K32SetLastErrorRaw(0u);
+    return reinterpret_cast<void*>(req.outJobHandle);
+}
+
+__declspec(dllexport) int32_t AssignProcessToJobObject(void* hJob, void* hProcess) noexcept {
+    uint64_t st = NtAssignProcessToJobObject(hJob, hProcess);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t SetInformationJobObject(
+    void* hJob,
+    uint32_t jobInfoClass,
+    const void* lpJobInfo,
+    uint32_t cbJobInfoLength
+) noexcept {
+    uint64_t st = NtSetInformationJobObject(hJob, jobInfoClass, lpJobInfo, cbJobInfoLength);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryInformationJobObject(
+    void* hJob,
+    uint32_t jobInfoClass,
+    void* lpJobInfo,
+    uint32_t cbJobInfoLength,
+    uint32_t* lpReturnLength
+) noexcept {
+    uint64_t st = NtQueryInformationJobObject(hJob, jobInfoClass, lpJobInfo, cbJobInfoLength, lpReturnLength);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t TerminateJobObject(void* hJob, uint32_t uExitCode) noexcept {
+    uint64_t st = NtTerminateJobObject(hJob, uExitCode);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) uint32_t QueueUserAPC(
+    void (*pfnAPC)(uint64_t),
+    void* hThread,
+    uint64_t dwData
+) noexcept {
+    if (!pfnAPC) { K32SetLastErrorRaw(87u); return 0u; }
+    uint64_t st = NtQueueApcThread(hThread, reinterpret_cast<void*>(pfnAPC), dwData, 0ULL, 0ULL);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0u; }
+    K32SetLastErrorRaw(0u);
+    return 1u;
+}
+
+__declspec(dllexport) int32_t TestAlertMica() noexcept {
+    uint64_t st = NtTestAlert();
+    return (static_cast<uint32_t>(st) == micant::abi::MICA_STATUS_ALERTED) ? 1 : 0;
+}
+
+__declspec(dllexport) int32_t QueryJobApcTelemetryMica(micant::abi::MicaJobApcTelemetry* outTel) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryJobApcTelemetry(outTel);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
 }
 
 } // extern "C"

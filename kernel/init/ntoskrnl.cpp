@@ -62,6 +62,7 @@
 #include "micant/km/executive/dispatcher_baremetal.hpp"
 #include "micant/km/executive/ipc_baremetal.hpp"
 #include "micant/km/executive/iocp_baremetal.hpp"
+#include "micant/km/executive/job_apc_baremetal.hpp"
 #include "micant/km/executive/cm_baremetal.hpp"
 
 #include "micant/km/executive/win32k_baremetal.hpp"
@@ -991,6 +992,188 @@ static void PumpPendingAsyncPipeIrps() noexcept {
 
 static uint64_t s_pendingIpcBlockDeadlineMs = ~0ULL;
 
+// ============================================================================
+// Milestone 41: Authentic NT Job Objects (PsJob) & User-Mode APC (KeApc) Helpers
+// ============================================================================
+
+static bool HalpHasPendingApc(uint32_t tid) noexcept {
+    return micant::km::job_apc_baremetal::BareMetalApcManager::get().hasPendingApc(tid);
+}
+
+static void HalpDispatchJobIocpBatch(const micant::km::job_apc_baremetal::JobIocpBatch& batch) noexcept {
+    if (batch.count == 0u) return;
+    auto& iocp = micant::km::io_baremetal::BareMetalIoCompletionManager::get();
+    for (uint32_t i = 0; i < batch.count; ++i) {
+        const auto& ev = batch.events[i];
+        iocp.postCompletion(ev.iocpOwnerPid, ev.iocpHandle, ev.completionKey, ev.pidValue, 0u, ev.msgId);
+    }
+    micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().wakeWaitersForIpc();
+}
+
+static bool HalpResolveApcTargetThread(
+    uint64_t threadHandle,
+    uint32_t callerPid,
+    uint32_t callerTid,
+    uint32_t& outTargetTid,
+    uint32_t& outTargetPid
+) noexcept {
+    outTargetTid = 0;
+    outTargetPid = 0;
+    if (threadHandle == 0ULL || threadHandle == static_cast<uint64_t>(-2LL)) {
+        outTargetTid = callerTid;
+        outTargetPid = callerPid;
+        return outTargetTid != 0;
+    }
+    if ((threadHandle & 0xFF000000ULL) == micant::km::smp_baremetal::SMP_THREAD_HANDLE_TAG) {
+        size_t slotIdx = static_cast<size_t>(threadHandle & ~micant::km::smp_baremetal::SMP_THREAD_HANDLE_TAG);
+        auto* th = micant::km::smp_baremetal::BareMetalSmpEngine::get().getThreadSlot(slotIdx);
+        if (!th) return false;
+        uint32_t st = __atomic_load_n(&th->state, __ATOMIC_ACQUIRE);
+        if (st == static_cast<uint32_t>(micant::km::smp_baremetal::SmpThreadState::Free) ||
+            st == static_cast<uint32_t>(micant::km::smp_baremetal::SmpThreadState::Terminated)) {
+            return false;
+        }
+        outTargetTid = th->threadId;
+        outTargetPid = th->ownerPid;
+        return outTargetTid != 0;
+    }
+    auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+    if (auto* p = mp.findProcessByTid(static_cast<uint32_t>(threadHandle))) {
+        outTargetTid = p->tid;
+        outTargetPid = p->pid;
+        return true;
+    }
+    if (const auto* p = mp.findProcessByPid(static_cast<uint32_t>(threadHandle))) {
+        if (p->state != micant::km::ps_baremetal::Cr3ProcState::Terminated &&
+            p->state != micant::km::ps_baremetal::Cr3ProcState::Free) {
+            outTargetTid = p->tid;
+            outTargetPid = p->pid;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool HalpTryDeliverUserApcBsp(
+    micant::km::ps_baremetal::TrapFrame64* frame,
+    micant::km::ps_baremetal::Cr3ProcessSlot* proc
+) noexcept {
+    if (!frame || !proc || proc->userApcDispatcher == 0 || proc->cr3Phys == 0) return false;
+    auto& apcMgr = micant::km::job_apc_baremetal::BareMetalApcManager::get();
+    if (!apcMgr.hasPendingApc(proc->tid)) return false;
+
+    uint64_t newRsp   = (frame->rsp - 128ULL) & ~0xFULL;
+    uint64_t ctxVa    = newRsp - sizeof(micant::abi::MicaContext64);
+    uint64_t apcVa    = ctxVa  - sizeof(micant::abi::MicaApcCallFrame);
+    uint64_t entryRsp = apcVa  - 40ULL; // 32B Win64 shadow space + 8B ret addr -> entryRsp % 16 == 8
+    if (entryRsp < 0x10000ULL || newRsp >= 0x00007FFFFFFF0000ULL || entryRsp >= newRsp) return false;
+
+    const uint64_t needFlags = micant::km::mm_baremetal::PTE_PRESENT |
+                               micant::km::mm_baremetal::PTE_WRITABLE |
+                               micant::km::mm_baremetal::PTE_USER;
+    for (uint64_t pg = entryRsp & ~0xFFFULL; pg <= ((newRsp - 1ULL) & ~0xFFFULL); pg += 4096ULL) {
+        uint64_t pte = micant::km::mm_baremetal::BareMetalPaging::getRawPte(proc->cr3Phys, pg);
+        if ((pte & needFlags) != needFlags) return false;
+    }
+
+    micant::abi::MicaApcCallFrame apc{};
+    if (!apcMgr.dequeueApc(proc->tid, apc, false)) return false;
+
+    micant::abi::MicaContext64 kCtx{};
+    kCtx.contextFlags = 0x0010001Fu;
+    kCtx.rax    = frame->rax; kCtx.rbx = frame->rbx; kCtx.rcx = frame->rcx; kCtx.rdx = frame->rdx;
+    kCtx.rsi    = frame->rsi; kCtx.rdi = frame->rdi; kCtx.rbp = frame->rbp; kCtx.rsp = frame->rsp;
+    kCtx.r8     = frame->r8;  kCtx.r9  = frame->r9;  kCtx.r10 = frame->r10; kCtx.r11 = frame->r11;
+    kCtx.r12    = frame->r12; kCtx.r13 = frame->r13; kCtx.r14 = frame->r14; kCtx.r15 = frame->r15;
+    kCtx.rip    = frame->rip;
+    kCtx.rflags = frame->rflags;
+    kCtx.segCs  = frame->cs;
+    kCtx.segSs  = frame->ss;
+
+    uint64_t dummyRet = 0;
+    if (!micant::km::smap::copyToUser(ctxVa, &kCtx, sizeof(kCtx)) ||
+        !micant::km::smap::copyToUser(apcVa, &apc, sizeof(apc)) ||
+        !micant::km::smap::copyToUser(entryRsp, &dummyRet, sizeof(dummyRet))) {
+        return false;
+    }
+
+    frame->rip    = proc->userApcDispatcher;
+    frame->rsp    = entryRsp;
+    frame->rcx    = apcVa;
+    frame->rdx    = ctxVa;
+    frame->r8     = 0;
+    frame->r9     = 0;
+    frame->rflags = micant::km::exc_baremetal::sanitizeUserRflags(frame->rflags);
+    frame->cs     = micant::cpu::SELECTOR_UCODE64;
+    frame->ss     = micant::cpu::SELECTOR_UDATA64;
+    return true;
+}
+
+static void HalpMaybeDeliverDeferredApc(micant::km::ps_baremetal::TrapFrame64* frame) noexcept {
+    auto* p = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().getCurrentProcess();
+    if (p && p->apcPendingReturn) {
+        p->apcPendingReturn = false;
+        HalpTryDeliverUserApcBsp(frame, p);
+    }
+}
+
+static bool HalpTerminateNonCurrentProcessFull(uint32_t targetPid, uint32_t exitCode, bool forceAbnormal, uint32_t depth = 0) noexcept {
+    if (targetPid <= 4u || depth > 4u) return false;
+    auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+    const auto* curP = mp.getCurrentProcess();
+    if (curP && curP->pid == targetPid) return false;
+
+    const auto* targetSlot = mp.findProcessByPid(targetPid);
+    if (!targetSlot || targetSlot->state == micant::km::ps_baremetal::Cr3ProcState::Terminated ||
+        targetSlot->state == micant::km::ps_baremetal::Cr3ProcState::Free) {
+        return false;
+    }
+    uint64_t targetCr3 = targetSlot->cr3Phys;
+
+    micant::km::win32k_baremetal::BareMetalWin32kCompositor::get().destroyWindowsForPid(targetPid);
+    micant::km::smp_baremetal::BareMetalSmpEngine::get().waitAllThreadsForProcess(targetPid);
+    micant::km::job_apc_baremetal::BareMetalApcManager::get().cleanupProcessApcs(targetPid);
+    {
+        micant::km::job_apc_baremetal::JobIocpBatch jobBatch{};
+        micant::km::job_apc_baremetal::BareMetalJobManager::get().notifyProcessExit(targetPid, exitCode, forceAbnormal, jobBatch);
+        HalpDispatchJobIocpBatch(jobBatch);
+    }
+    uint32_t cascadePids[16]{};
+    size_t cascadeCnt = 0;
+    micant::km::job_apc_baremetal::BareMetalJobManager::get().cleanupProcessJobHandles(targetPid, cascadePids, cascadeCnt, 16);
+
+    micant::km::section_baremetal::BareMetalSectionManager::get().cleanupProcessObjects(targetPid, targetCr3);
+    {
+        uint32_t abIds[8]{};
+        size_t abCnt = micant::km::ob_sync::BareMetalDispatcherManager::get().cleanupProcessObjects(targetPid, abIds, 8);
+        if (abCnt > 0) {
+            UartSerial::print("[Ob] Abandoned ");
+            UartSerial::printDec(static_cast<uint32_t>(abCnt));
+            UartSerial::print(" Mutant(s) on PID=");
+            UartSerial::printDec(targetPid);
+            UartSerial::print(" termination!\r\n");
+        }
+        mp.wakeWaitersForDispatcherObjects(HalpQueryMonotonicMs());
+    }
+    micant::km::ipc_baremetal::BareMetalPipeManager::get().cleanupProcessPipes(targetPid);
+    micant::km::ipc_baremetal::BareMetalAlpcManager::get().cleanupProcessPorts(targetPid);
+    micant::km::srm_baremetal::BareMetalSecurityMonitor::get().cleanupProcessTokens(targetPid);
+    micant::km::io_baremetal::BareMetalIoCompletionManager::get().cleanupProcessIo(targetPid);
+    PumpPendingAsyncPipeIrps();
+    mp.wakeWaitersForIpc();
+    for (size_t fh = 0; fh < MAX_KERNEL_FILE_HANDLES; ++fh) {
+        if (s_kernelFileHandles[fh].inUse && s_kernelFileHandles[fh].ownerPid == targetPid) {
+            s_kernelFileHandles[fh].inUse = false;
+            s_kernelFileHandles[fh].ownerPid = 0;
+        }
+    }
+    bool killed = mp.terminateTargetPid(targetPid, exitCode);
+    for (size_t i = 0; i < cascadeCnt; ++i) {
+        HalpTerminateNonCurrentProcessFull(cascadePids[i], 1u, false, depth + 1u);
+    }
+    return killed;
+}
+
 // Fast Syscall Dispatcher (RAX=ssn -> RCX, RDX=arg1, R8=arg2, R9=arg3)
 extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint64_t arg3) {
     s_ring3Telemetry.syscallDispatchCount++;
@@ -1011,7 +1194,9 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
          ssn == 0x65 || ssn == 0x66 || ssn == 0x67 || ssn == 0x68 || ssn == 0x69 ||
          ssn == 0x6A || ssn == 0x6B || ssn == 0x6C || ssn == 0x6D || ssn == 0x6E ||
          ssn == 0x6F || ssn == 0x78 || ssn == 0x79 || ssn == 0x7D || ssn == 0x7E ||
-         ssn == 0x7F || ssn == 0xA4 || ssn == 0xA5 || ssn == 0xA6 || ssn == 0xA7);
+         ssn == 0x7F || ssn == 0xA4 || ssn == 0xA5 || ssn == 0xA6 || ssn == 0xA7 ||
+         ssn == 0xA8 || ssn == 0xA9 || ssn == 0xAA || ssn == 0xAB || ssn == 0xAC ||
+         ssn == 0xAD || ssn == 0xAE || ssn == 0xAF || ssn == 0xB1);
     if (!isBareMetalSmapSsn) {
         micant::km::smap::SmapUserAccessGuard pmUac;
         pm.dispatchSyscall(ssn, arg1, arg2, arg3, 0, s_ring3Telemetry.verifiedCpl, s_ring3Telemetry.verifiedUserCs);
@@ -2367,6 +2552,128 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         return micant::km::smap::copyToUser(arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
     }
 
+    // --- Milestone 41: Authentic NT Job Objects (PsJob) & User-Mode APCs (KeApc) (0xA8..0xAD, 0xB1) ---
+    if (ssn == 0xA8) { // NtCreateJobObject / OpenJobObject
+        micant::abi::MicaCreateJobReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.name[sizeof(req.name) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint64_t outH = 0;
+        uint32_t st = micant::km::job_apc_baremetal::BareMetalJobManager::get().createOrOpenJob(
+            callerPid, req.name, req.desiredAccess, (req.openExistingOnly != 0u), outH
+        );
+        req.outJobHandle = outH;
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return st;
+    }
+    if (ssn == 0xA9) { // NtAssignProcessToJobObject
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t targetPid = (arg2 == 0ULL || arg2 == ~0ULL) ? callerPid : static_cast<uint32_t>(arg2);
+        const auto* tp = mp.findProcessByPid(targetPid);
+        if (!tp || tp->state == micant::km::ps_baremetal::Cr3ProcState::Terminated ||
+            tp->state == micant::km::ps_baremetal::Cr3ProcState::Free) {
+            return micant::abi::MICA_STATUS_INVALID_HANDLE;
+        }
+        micant::km::job_apc_baremetal::JobIocpBatch batch{};
+        uint32_t st = micant::km::job_apc_baremetal::BareMetalJobManager::get().assignProcessToJob(
+            callerPid, arg1, targetPid, batch
+        );
+        HalpDispatchJobIocpBatch(batch);
+        return st;
+    }
+    if (ssn == 0xAA) { // NtSetInformationJobObject
+        micant::abi::MicaJobInfoReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        if (req.bufVa == 0 || req.bufLen == 0 || req.bufLen > 256u) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        uint8_t kBuf[256]{};
+        if (!micant::km::smap::copyFromUser(kBuf, req.bufVa, req.bufLen)) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        if (req.infoClass == micant::abi::MICA_JobObjectAssociateCompletionPortInformation) {
+            if (req.bufLen < sizeof(micant::abi::MicaJobAssociateCompletionPort)) {
+                return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            }
+            micant::abi::MicaJobAssociateCompletionPort assoc{};
+            std::memcpy(&assoc, kBuf, sizeof(assoc));
+            if (assoc.completionPort != 0ULL &&
+                !micant::km::io_baremetal::BareMetalIoCompletionManager::isIocpHandle(assoc.completionPort)) {
+                return micant::abi::MICA_STATUS_INVALID_HANDLE;
+            }
+        }
+        return micant::km::job_apc_baremetal::BareMetalJobManager::get().setInformation(
+            callerPid, req.jobHandle, req.infoClass, kBuf, req.bufLen
+        );
+    }
+    if (ssn == 0xAB) { // NtQueryInformationJobObject
+        micant::abi::MicaJobInfoReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        if (req.bufVa == 0 || req.bufLen == 0 || req.bufLen > 256u) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        uint8_t kBuf[256]{};
+        uint32_t retLen = 0;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t st = micant::km::job_apc_baremetal::BareMetalJobManager::get().queryInformation(
+            callerPid, req.jobHandle, req.infoClass, kBuf, req.bufLen, retLen
+        );
+        if (st == 0u && retLen > 0u) {
+            if (!micant::km::smap::copyToUser(req.bufVa, kBuf, retLen)) return 0xC0000005ULL;
+        }
+        req.outReturnLen = retLen;
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return st;
+    }
+    if (ssn == 0xAC) { // NtTerminateJobObject
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t killPids[16]{};
+        size_t killCnt = 0;
+        uint32_t st = micant::km::job_apc_baremetal::BareMetalJobManager::get().collectMembersForTerminate(
+            callerPid, arg1, killPids, killCnt, 16
+        );
+        if (st != 0u) return st;
+        uint32_t killed = 0;
+        for (size_t i = 0; i < killCnt; ++i) {
+            if (killPids[i] != callerPid &&
+                HalpTerminateNonCurrentProcessFull(killPids[i], static_cast<uint32_t>(arg2), false)) {
+                ++killed;
+            }
+        }
+        UartSerial::print("  -> [PsJob] NtTerminateJobObject (0xAC): Terminated ");
+        UartSerial::printDec(killed);
+        UartSerial::print(" member process(es) with ExitCode=");
+        UartSerial::printDec(static_cast<uint32_t>(arg2));
+        UartSerial::print("\r\n");
+        return 0ULL;
+    }
+    if (ssn == 0xAD) { // NtQueueApcThread (Queue FIFO User-Mode APC onto BSP or Physical AP Thread!)
+        micant::abi::MicaQueueApcReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        const auto* curP = mp.getCurrentProcess();
+        uint32_t callerPid = curP ? curP->pid : 4u;
+        uint32_t callerTid = curP ? curP->tid : 4u;
+        uint32_t targetTid = 0, targetPid = 0;
+        if (!HalpResolveApcTargetThread(req.threadHandle, callerPid, callerTid, targetTid, targetPid)) {
+            return micant::abi::MICA_STATUS_INVALID_HANDLE;
+        }
+        uint32_t st = micant::km::job_apc_baremetal::BareMetalApcManager::get().queueApc(
+            targetTid, targetPid, req.apcRoutineVa, req.arg1, req.arg2, req.arg3
+        );
+        if (st == 0u) {
+            mp.wakeWaiterForUserApc(targetTid);
+        }
+        return st;
+    }
+    if (ssn == 0xB1) { // NtQueryJobApcTelemetry
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaJobApcTelemetry tel{};
+        micant::km::job_apc_baremetal::BareMetalJobManager::get().fillTelemetry(tel);
+        micant::km::job_apc_baremetal::BareMetalApcManager::get().fillTelemetry(tel);
+        return micant::km::smap::copyToUser(arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+    }
+
     // Scoped STAC/CLAC guard for legacy user-buffer syscalls; CLAC automatically executes on return!
     micant::km::smap::SmapUserAccessGuard legacyUac;
 
@@ -2513,6 +2820,24 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 }
             }
 
+            // Milestone 41 (PsJob): Pre-spawn ACTIVE_PROCESS_LIMIT check BEFORE allocating any child PFNs!
+            bool breakawayReq = hasStartupInfo && ((startupInfo.flags & micant::abi::MICA_STARTF_BREAKAWAY_JOB) != 0u);
+            {
+                micant::km::job_apc_baremetal::JobIocpBatch spawnBatch{};
+                uint32_t jst = micant::km::job_apc_baremetal::BareMetalJobManager::get().checkCanSpawnChild(
+                    parentPid, breakawayReq, spawnBatch
+                );
+                HalpDispatchJobIocpBatch(spawnBatch);
+                if (jst != 0u) {
+                    UartSerial::print("  -> [PsJob] NtCreateUserProcess DENIED for PID=");
+                    UartSerial::printDec(parentPid);
+                    UartSerial::print(" (JOB_OBJECT_LIMIT_ACTIVE_PROCESS -> STATUS_QUOTA_EXCEEDED 0x");
+                    UartSerial::printHex32(jst);
+                    UartSerial::print(")\r\n");
+                    return 0xFFFFFFFF00000000ULL | static_cast<uint64_t>(jst);
+                }
+            }
+
             int childSlot = -1;
             bool spawnedFromExt4 = false;
             const char* ext4ExecRel = nullptr;
@@ -2554,6 +2879,14 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                     if (pmgr.isPipeHandle(startupInfo.hStdError))  pmgr.inheritSpecificHandleToChild(parentPid, child->pid, startupInfo.hStdError);
                     mp.setProcessStdioHandles(static_cast<size_t>(childSlot), startupInfo.hStdInput, startupInfo.hStdOutput, startupInfo.hStdError);
                 }
+            }
+            // Milestone 41 (PsJob): Automatic Child Process Job Inheritance + IOCP NEW_PROCESS notification!
+            {
+                micant::km::job_apc_baremetal::JobIocpBatch inhBatch{};
+                micant::km::job_apc_baremetal::BareMetalJobManager::get().inheritParentJob(
+                    parentPid, child->pid, breakawayReq, inhBatch
+                );
+                HalpDispatchJobIocpBatch(inhBatch);
             }
             UartSerial::print(spawnedFromExt4 ? "  -> NtCreateUserProcess (SSN 0x58 Ext4 E:\\ LSW180): Spawned '"
                                               : "  -> NtCreateUserProcess (SSN 0x58): Spawned '");
@@ -3245,6 +3578,26 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
                 return micant::km::io_baremetal::BareMetalIoCompletionManager::get().closeIocpHandle(callerPid, arg1);
             }
+            if (tag == micant::abi::MICA_JOB_HANDLE_TAG) {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                uint32_t killPids[16]{};
+                size_t killCnt = 0;
+                uint32_t st = micant::km::job_apc_baremetal::BareMetalJobManager::get().closeJobHandle(
+                    callerPid, arg1, killPids, killCnt, 16
+                );
+                if (st == 0u && killCnt > 0u) {
+                    UartSerial::print("  -> [PsJob] KILL_ON_JOB_CLOSE triggered on final NtClose -> terminating ");
+                    UartSerial::printDec(static_cast<uint32_t>(killCnt));
+                    UartSerial::print(" member process(es)!\r\n");
+                    for (size_t i = 0; i < killCnt; ++i) {
+                        if (killPids[i] != callerPid) {
+                            HalpTerminateNonCurrentProcessFull(killPids[i], 1u, false);
+                        }
+                    }
+                }
+                return st;
+            }
             if (tag == micant::abi::MICA_OB_HANDLE_TAG) {
                 auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
                 uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
@@ -3362,8 +3715,37 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             uint32_t prot      = static_cast<uint32_t>((arg3 >> 32) & 0xFFFFFFFFULL);
             if (allocType == 0) allocType = micant::km::mm_baremetal::MEM_COMMIT | micant::km::mm_baremetal::MEM_RESERVE;
             if (prot == 0)      prot      = micant::km::mm_baremetal::PAGE_READWRITE;
+            // Milestone 41 (PsJob): Live Process/Job Memory Quota Enforcement on MEM_COMMIT!
+            uint32_t jobAllocPid = 0;
+            uint64_t jobChargedBytes = 0;
+            if ((allocType & micant::km::mm_baremetal::MEM_COMMIT) != 0u) {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                jobAllocPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 0u;
+                uint64_t alignedBytes = (static_cast<uint64_t>(regionSize) + 4095ULL) & ~4095ULL;
+                if (jobAllocPid > 4u) {
+                    micant::km::job_apc_baremetal::JobIocpBatch memBatch{};
+                    uint32_t qst = micant::km::job_apc_baremetal::BareMetalJobManager::get().checkAndChargeMemory(
+                        jobAllocPid, alignedBytes, memBatch
+                    );
+                    HalpDispatchJobIocpBatch(memBatch);
+                    if (qst != 0u) {
+                        UartSerial::print("  -> [PsJob] NtAllocateVirtualMemory DENIED for PID=");
+                        UartSerial::printDec(jobAllocPid);
+                        UartSerial::print(" Size=");
+                        UartSerial::printDec(static_cast<uint32_t>(alignedBytes));
+                        UartSerial::print(" (STATUS_COMMITMENT_LIMIT 0x");
+                        UartSerial::printHex32(qst);
+                        UartSerial::print(")\r\n");
+                        return 0;
+                    }
+                    jobChargedBytes = alignedBytes;
+                }
+            }
             auto& mm = micant::km::mm_baremetal::BareMetalMemoryManager::get();
             micant::NtStatus st = mm.allocateVirtualMemory(baseVa, regionSize, allocType, prot);
+            if (!NT_SUCCESS(st) && jobChargedBytes > 0u) {
+                micant::km::job_apc_baremetal::BareMetalJobManager::get().releaseMemory(jobAllocPid, jobChargedBytes);
+            }
             uint64_t activeCr3 = 0;
 #if defined(__x86_64__)
             __asm__ __volatile__("mov %%cr3, %0" : "=r"(activeCr3));
@@ -3399,8 +3781,21 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             uint64_t baseVa = arg1;
             size_t regionSize = static_cast<size_t>(arg2);
             uint32_t freeType = arg3 ? static_cast<uint32_t>(arg3) : micant::km::mm_baremetal::MEM_RELEASE;
+            uint64_t jobCreditBytes = (static_cast<uint64_t>(regionSize) + 4095ULL) & ~4095ULL;
+            if (jobCreditBytes == 0u) {
+                if (const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(baseVa)) {
+                    if (vad->endVa > vad->startVa) jobCreditBytes = vad->endVa - vad->startVa;
+                }
+            }
             auto& mm = micant::km::mm_baremetal::BareMetalMemoryManager::get();
             micant::NtStatus st = mm.freeVirtualMemory(baseVa, regionSize, freeType);
+            if (NT_SUCCESS(st) && jobCreditBytes > 0u) {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                uint32_t pid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 0u;
+                if (pid > 4u) {
+                    micant::km::job_apc_baremetal::BareMetalJobManager::get().releaseMemory(pid, jobCreditBytes);
+                }
+            }
             UartSerial::print("  -> NtFreeVirtualMemory: Base=0x");
             UartSerial::printHex64(baseVa);
             UartSerial::print(" Type=0x");
@@ -4371,6 +4766,34 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
             if (wasHardwareExc) {
                 __atomic_fetch_add(&micant::km::exc_baremetal::g_userExceptionsRecovered, 1u, __ATOMIC_RELAXED);
             }
+            // Authentic NT NtContinue(ctx, TestAlert=TRUE): chain next queued FIFO user-mode APC!
+            if (arg2 != 0ULL) {
+                HalpTryDeliverUserApcBsp(frame, curP);
+            }
+            return 0;
+        }
+        if (ssn == 0xAE) { // NtTestAlert (Deliver Pending FIFO User-Mode APCs via KiUserApcDispatcher!)
+            auto* curP = mp.getCurrentProcess();
+            if (curP && HalpHasPendingApc(curP->tid)) {
+                frame->rax = micant::abi::MICA_STATUS_ALERTED;
+                HalpTryDeliverUserApcBsp(frame, curP);
+            } else {
+                frame->rax = micant::abi::MICA_STATUS_SUCCESS;
+            }
+            return 0;
+        }
+        if (ssn == 0xAF) { // NtDelayExecution (Real HPET-Timed Sleep + Alertable SleepEx with User-Mode APC!)
+            bool alertable = (arg1 != 0ULL);
+            uint64_t delayMs = arg2;
+            uint32_t callerPid = 0, switchedPid = 0;
+            bool switched = mp.onDelayExecutionSyscall(
+                frame, alertable, delayMs, &HalpQueryMonotonicMs, &HalpHasPendingApc, callerPid, switchedPid, fxBuf
+            );
+            if (!switched && alertable && frame->rax == micant::abi::MICA_STATUS_USER_APC) {
+                HalpTryDeliverUserApcBsp(frame, mp.getCurrentProcess());
+            } else if (switched) {
+                HalpMaybeDeliverDeferredApc(frame);
+            }
             return 0;
         }
         if (ssn == 0x45) { // NtRaiseException (Milestone 40: Second-Chance Unhandled VEH/SEH Crash Isolation!)
@@ -4400,6 +4823,20 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
 
             micant::km::win32k_baremetal::BareMetalWin32kCompositor::get().destroyWindowsForPid(dyingPid);
             micant::km::smp_baremetal::BareMetalSmpEngine::get().waitAllThreadsForProcess(dyingPid);
+            micant::km::job_apc_baremetal::BareMetalApcManager::get().cleanupProcessApcs(dyingPid);
+            {
+                micant::km::job_apc_baremetal::JobIocpBatch jobBatch{};
+                micant::km::job_apc_baremetal::BareMetalJobManager::get().notifyProcessExit(dyingPid, ntCode, true, jobBatch);
+                HalpDispatchJobIocpBatch(jobBatch);
+            }
+            {
+                uint32_t killPids[16]{};
+                size_t killCnt = 0;
+                micant::km::job_apc_baremetal::BareMetalJobManager::get().cleanupProcessJobHandles(dyingPid, killPids, killCnt, 16);
+                for (size_t ki = 0; ki < killCnt; ++ki) {
+                    if (killPids[ki] != dyingPid) HalpTerminateNonCurrentProcessFull(killPids[ki], 1u, false);
+                }
+            }
             micant::km::section_baremetal::BareMetalSectionManager::get().cleanupProcessObjects(dyingPid, curP->cr3Phys);
             {
                 uint32_t abIds[8]{};
@@ -4446,6 +4883,7 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
                 s_ring3Telemetry.userProcessExitedCleanly = true;
                 return 1;
             }
+            HalpMaybeDeliverDeferredApc(frame);
             return 0;
         }
 
@@ -4454,42 +4892,7 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
             auto* curP = mp.getCurrentProcess();
             if (arg1 != 0 && arg1 != ~0ULL && (!curP || static_cast<uint32_t>(arg1) != curP->pid)) {
                 uint32_t targetPid = static_cast<uint32_t>(arg1);
-                bool killed = false;
-                if (targetPid > 4) {
-                    micant::km::win32k_baremetal::BareMetalWin32kCompositor::get().destroyWindowsForPid(targetPid);
-                    micant::km::smp_baremetal::BareMetalSmpEngine::get().waitAllThreadsForProcess(targetPid);
-                    uint64_t targetCr3 = 0;
-                    for (size_t ps = 0; ps < micant::km::ps_baremetal::BareMetalCr3ProcessManager::MAX_PROCS; ++ps) {
-                        const auto* sl = mp.getSlot(ps);
-                        if (sl && sl->inUse && sl->pid == targetPid) { targetCr3 = sl->cr3Phys; break; }
-                    }
-                    micant::km::section_baremetal::BareMetalSectionManager::get().cleanupProcessObjects(targetPid, targetCr3);
-                    {
-                        uint32_t abIds[8]{};
-                        size_t abCnt = micant::km::ob_sync::BareMetalDispatcherManager::get().cleanupProcessObjects(targetPid, abIds, 8);
-                        if (abCnt > 0) {
-                            UartSerial::print("[Ob] Abandoned ");
-                            UartSerial::printDec(static_cast<uint32_t>(abCnt));
-                            UartSerial::print(" Mutant(s) on PID=");
-                            UartSerial::printDec(targetPid);
-                            UartSerial::print(" termination!\r\n");
-                        }
-                        mp.wakeWaitersForDispatcherObjects(HalpQueryMonotonicMs());
-                    }
-                    micant::km::ipc_baremetal::BareMetalPipeManager::get().cleanupProcessPipes(targetPid);
-                    micant::km::ipc_baremetal::BareMetalAlpcManager::get().cleanupProcessPorts(targetPid);
-                    micant::km::srm_baremetal::BareMetalSecurityMonitor::get().cleanupProcessTokens(targetPid);
-                    micant::km::io_baremetal::BareMetalIoCompletionManager::get().cleanupProcessIo(targetPid);
-                    PumpPendingAsyncPipeIrps();
-                    mp.wakeWaitersForIpc();
-                    for (size_t fh = 0; fh < MAX_KERNEL_FILE_HANDLES; ++fh) {
-                        if (s_kernelFileHandles[fh].inUse && s_kernelFileHandles[fh].ownerPid == targetPid) {
-                            s_kernelFileHandles[fh].inUse = false;
-                            s_kernelFileHandles[fh].ownerPid = 0;
-                        }
-                    }
-                    killed = mp.terminateTargetPid(targetPid, static_cast<uint32_t>(arg2));
-                }
+                bool killed = HalpTerminateNonCurrentProcessFull(targetPid, static_cast<uint32_t>(arg2), false);
                 frame->rax = killed ? 0ULL : 0xC000000DULL;
                 return 0;
             }
@@ -4497,6 +4900,22 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
                 uint32_t dyingPid = curP->pid;
                 micant::km::win32k_baremetal::BareMetalWin32kCompositor::get().destroyWindowsForPid(dyingPid);
                 micant::km::smp_baremetal::BareMetalSmpEngine::get().waitAllThreadsForProcess(dyingPid);
+                micant::km::job_apc_baremetal::BareMetalApcManager::get().cleanupProcessApcs(dyingPid);
+                {
+                    micant::km::job_apc_baremetal::JobIocpBatch jobBatch{};
+                    micant::km::job_apc_baremetal::BareMetalJobManager::get().notifyProcessExit(
+                        dyingPid, static_cast<uint32_t>(arg2), false, jobBatch
+                    );
+                    HalpDispatchJobIocpBatch(jobBatch);
+                }
+                {
+                    uint32_t killPids[16]{};
+                    size_t killCnt = 0;
+                    micant::km::job_apc_baremetal::BareMetalJobManager::get().cleanupProcessJobHandles(dyingPid, killPids, killCnt, 16);
+                    for (size_t ki = 0; ki < killCnt; ++ki) {
+                        if (killPids[ki] != dyingPid) HalpTerminateNonCurrentProcessFull(killPids[ki], 1u, false);
+                    }
+                }
                 micant::km::section_baremetal::BareMetalSectionManager::get().cleanupProcessObjects(dyingPid, curP->cr3Phys);
                 {
                     uint32_t abIds[8]{};
@@ -4582,6 +5001,19 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
                 UartSerial::printDec(iot.activeIocps);
                 UartSerial::print("/");
                 UartSerial::printDec(iot.pendingAsyncIrps);
+            }
+            {
+                micant::abi::MicaJobApcTelemetry jat{};
+                micant::km::job_apc_baremetal::BareMetalJobManager::get().fillTelemetry(jat);
+                micant::km::job_apc_baremetal::BareMetalApcManager::get().fillTelemetry(jat);
+                UartSerial::print(" Job=");
+                UartSerial::printDec(jat.activeJobs);
+                UartSerial::print("/");
+                UartSerial::printDec(jat.activeJobHandles);
+                UartSerial::print(" Apc=");
+                UartSerial::printDec(static_cast<uint32_t>(jat.totalApcsDelivered));
+                UartSerial::print("/");
+                UartSerial::printDec(static_cast<uint32_t>(jat.totalApcsQueued));
             }
             UartSerial::print(" RecycledSlots=");
             UartSerial::printDec(static_cast<uint32_t>(mp.getTotalSlotsRecycled()));
@@ -4671,6 +5103,7 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
                 UartSerial::print(" (CR3=0x");
                 UartSerial::printHex64(nextCr3);
                 UartSerial::print(")\r\n");
+                HalpMaybeDeliverDeferredApc(frame);
                 return 0; // IRETQ straight into surviving/woken Ring-3 process!
             }
             UartSerial::print(" -> ALL isolated CR3 processes exited cleanly! Restoring Kernel CR3.\r\n");
@@ -4678,13 +5111,17 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
             return 1; // Return to Ring 0 caller!
         }
 
-        if (ssn == 0x04) { // NtWaitForSingleObject (Dispatcher Objects / SMP AP Thread / Blocking Process Sync)
+        if (ssn == 0x04) { // NtWaitForSingleObject (Dispatcher Objects / SMP AP Thread / Blocking Process Sync + Alertable APC!)
+            bool alertable = (arg3 != 0ULL);
             if ((arg1 & 0xFF000000ULL) == micant::abi::MICA_OB_HANDLE_TAG) {
                 uint32_t callerPid = 0, switchedPid = 0;
                 uint64_t nextCr3 = 0;
                 uint64_t hSingle = arg1;
-                if (mp.onWaitForDispatcherSyscall(frame, &hSingle, 1u, false, arg2, &HalpQueryMonotonicMs,
-                                                  callerPid, switchedPid, nextCr3, fxBuf, &HalpHasActiveSmpPeers)) {
+                bool switched = mp.onWaitForDispatcherSyscall(
+                    frame, &hSingle, 1u, false, arg2, &HalpQueryMonotonicMs,
+                    callerPid, switchedPid, nextCr3, fxBuf, &HalpHasActiveSmpPeers, alertable, &HalpHasPendingApc
+                );
+                if (switched) {
                     UartSerial::print("[Ke] NtWaitForSingleObject (0x04): PID=");
                     UartSerial::printDec(callerPid);
                     UartSerial::print(" BLOCKED on Handle=0x");
@@ -4692,8 +5129,19 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
                     UartSerial::print(" -> Switched CR3 to PID=");
                     UartSerial::printDec(switchedPid);
                     UartSerial::print("\r\n");
+                    HalpMaybeDeliverDeferredApc(frame);
+                } else if (alertable && frame->rax == micant::abi::MICA_STATUS_USER_APC) {
+                    HalpTryDeliverUserApcBsp(frame, mp.getCurrentProcess());
                 }
                 return 0;
+            }
+            if (alertable) {
+                auto* curP = mp.getCurrentProcess();
+                if (curP && HalpHasPendingApc(curP->tid)) {
+                    frame->rax = micant::abi::MICA_STATUS_USER_APC;
+                    HalpTryDeliverUserApcBsp(frame, curP);
+                    return 0;
+                }
             }
             if ((arg1 & 0xFF000000ULL) == micant::km::smp_baremetal::SMP_THREAD_HANDLE_TAG) {
                 bool joined = micant::km::smp_baremetal::BareMetalSmpEngine::get().waitForThreadHandle(arg1);
@@ -4713,6 +5161,7 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
                 UartSerial::printHex64(nextCr3);
                 UartSerial::print(")\r\n");
                 LogKernel("[Ps] NtWaitForSingleObject (0x04): Parent Blocked -> Child CR3 Scheduled");
+                HalpMaybeDeliverDeferredApc(frame);
             } else {
                 UartSerial::print("[Ps] NtWaitForSingleObject (0x04): Target PID=");
                 UartSerial::printDec(static_cast<uint32_t>(arg1));
@@ -4721,7 +5170,8 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
             return 0;
         }
 
-        if (ssn == 0x5D) { // NtWaitForMultipleObjects (WaitAny / WaitAll across Per-Process Ob Handles!)
+        if (ssn == 0x5D) { // NtWaitForMultipleObjects (WaitAny / WaitAll across Per-Process Ob Handles + Alertable APC!)
+            bool alertable = (arg2 != 0ULL);
             micant::abi::MicaWaitMultipleReq req{};
             if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) {
                 frame->rax = 0xC0000005ULL;
@@ -4734,10 +5184,13 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
             }
             uint32_t callerPid = 0, switchedPid = 0;
             uint64_t nextCr3 = 0;
-            if (mp.onWaitForDispatcherSyscall(frame, req.handles, req.count,
-                                              (req.waitType == micant::abi::MICA_WAIT_ALL),
-                                              req.timeoutMs, &HalpQueryMonotonicMs,
-                                              callerPid, switchedPid, nextCr3, fxBuf, &HalpHasActiveSmpPeers)) {
+            bool switched = mp.onWaitForDispatcherSyscall(
+                frame, req.handles, req.count,
+                (req.waitType == micant::abi::MICA_WAIT_ALL),
+                req.timeoutMs, &HalpQueryMonotonicMs,
+                callerPid, switchedPid, nextCr3, fxBuf, &HalpHasActiveSmpPeers, alertable, &HalpHasPendingApc
+            );
+            if (switched) {
                 UartSerial::print("[Ke] NtWaitForMultipleObjects (0x5D): PID=");
                 UartSerial::printDec(callerPid);
                 UartSerial::print(req.waitType == micant::abi::MICA_WAIT_ALL ? " BLOCKED (WaitAll x" : " BLOCKED (WaitAny x");
@@ -4745,6 +5198,9 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
                 UartSerial::print(") -> Switched CR3 to PID=");
                 UartSerial::printDec(switchedPid);
                 UartSerial::print("\r\n");
+                HalpMaybeDeliverDeferredApc(frame);
+            } else if (alertable && frame->rax == micant::abi::MICA_STATUS_USER_APC) {
+                HalpTryDeliverUserApcBsp(frame, mp.getCurrentProcess());
             }
             return 0;
         }
@@ -4763,6 +5219,7 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
                     UartSerial::printDec(newPid);
                     UartSerial::print("\r\n");
                 }
+                HalpMaybeDeliverDeferredApc(frame);
             }
             return 0;
         }
@@ -4773,6 +5230,7 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
             s_pendingIpcBlockDeadlineMs = ~0ULL;
             uint32_t cPid = 0, sPid = 0;
             if (mp.onBlockForIpcSyscall(frame, cPid, sPid, fxBuf, &HalpHasActiveSmpPeers, ipcDeadline)) {
+                HalpMaybeDeliverDeferredApc(frame);
                 return 0; // RIP rewound by 2 bytes; IRETQ switches into peer CR3!
             }
             frame->rax = (ssn == 0x24 || ssn == 0x25)
@@ -5144,6 +5602,20 @@ extern "C" uint64_t KiDispatchHardwareException(
 
                 micant::km::win32k_baremetal::BareMetalWin32kCompositor::get().destroyWindowsForPid(dyingPid);
                 micant::km::smp_baremetal::BareMetalSmpEngine::get().waitAllThreadsForProcess(dyingPid);
+                micant::km::job_apc_baremetal::BareMetalApcManager::get().cleanupProcessApcs(dyingPid);
+                {
+                    micant::km::job_apc_baremetal::JobIocpBatch jobBatch{};
+                    micant::km::job_apc_baremetal::BareMetalJobManager::get().notifyProcessExit(dyingPid, ntCode, true, jobBatch);
+                    HalpDispatchJobIocpBatch(jobBatch);
+                }
+                {
+                    uint32_t killPids[16]{};
+                    size_t killCnt = 0;
+                    micant::km::job_apc_baremetal::BareMetalJobManager::get().cleanupProcessJobHandles(dyingPid, killPids, killCnt, 16);
+                    for (size_t ki = 0; ki < killCnt; ++ki) {
+                        if (killPids[ki] != dyingPid) HalpTerminateNonCurrentProcessFull(killPids[ki], 1u, false);
+                    }
+                }
                 micant::km::section_baremetal::BareMetalSectionManager::get().cleanupProcessObjects(dyingPid, curP->cr3Phys);
                 {
                     uint32_t abIds[8]{};
@@ -5175,6 +5647,7 @@ extern "C" uint64_t KiDispatchHardwareException(
             uint32_t exitedPid = 0, nextPid = 0, wokenPid = 0;
             uint64_t nextCr3 = 0;
             bool allDone = mp.onTerminateSyscall(&tf, ntCode, exitedPid, nextPid, nextCr3, wokenPid, fxBuf);
+            if (!allDone) HalpMaybeDeliverDeferredApc(&tf);
             micant::km::exc_baremetal::trapFrameToRawFrame(tf, *raw);
             UartSerial::print("[Ps] Crash-Isolated Process Exit: PID=");
             UartSerial::printDec(exitedPid);
@@ -5312,6 +5785,7 @@ extern "C" void KiClockPreemptHandler(micant::km::ps_baremetal::TrapFrame64* fra
                 UartSerial::printHex64(frame->rip);
                 UartSerial::print(")\r\n");
             }
+            HalpMaybeDeliverDeferredApc(frame);
         }
     }
 }
@@ -5533,6 +6007,63 @@ static bool ApCopyToUser(
     return true;
 }
 
+static bool HalpTryDeliverUserApcAp(
+    micant::km::ps_baremetal::TrapFrame64* frame,
+    const micant::km::smp_baremetal::SmpThreadSlot* th,
+    const micant::km::ps_baremetal::Cr3ProcessSlot* ownerProc
+) noexcept {
+    if (!frame || !th || !ownerProc || ownerProc->userApcDispatcher == 0 || ownerProc->cr3Phys == 0) return false;
+    auto& apcMgr = micant::km::job_apc_baremetal::BareMetalApcManager::get();
+    if (!apcMgr.hasPendingApc(th->threadId)) return false;
+
+    uint64_t newRsp   = (frame->rsp - 128ULL) & ~0xFULL;
+    uint64_t ctxVa    = newRsp - sizeof(micant::abi::MicaContext64);
+    uint64_t apcVa    = ctxVa  - sizeof(micant::abi::MicaApcCallFrame);
+    uint64_t entryRsp = apcVa  - 40ULL; // 32B Win64 shadow space + 8B ret addr -> entryRsp % 16 == 8
+    if (entryRsp < 0x10000ULL || newRsp >= 0x00007FFFFFFF0000ULL || entryRsp >= newRsp) return false;
+    if (!ApProbeUserRange(th, ownerProc, entryRsp, static_cast<size_t>(newRsp - entryRsp), true)) return false;
+
+    const uint64_t needFlags = micant::km::mm_baremetal::PTE_PRESENT |
+                               micant::km::mm_baremetal::PTE_WRITABLE |
+                               micant::km::mm_baremetal::PTE_USER;
+    for (uint64_t pg = entryRsp & ~0xFFFULL; pg <= ((newRsp - 1ULL) & ~0xFFFULL); pg += 4096ULL) {
+        uint64_t pte = micant::km::mm_baremetal::BareMetalPaging::getRawPte(ownerProc->cr3Phys, pg);
+        if ((pte & needFlags) != needFlags) return false;
+    }
+
+    micant::abi::MicaApcCallFrame apc{};
+    if (!apcMgr.dequeueApc(th->threadId, apc, true)) return false;
+
+    micant::abi::MicaContext64 kCtx{};
+    kCtx.contextFlags = 0x0010001Fu;
+    kCtx.rax    = frame->rax; kCtx.rbx = frame->rbx; kCtx.rcx = frame->rcx; kCtx.rdx = frame->rdx;
+    kCtx.rsi    = frame->rsi; kCtx.rdi = frame->rdi; kCtx.rbp = frame->rbp; kCtx.rsp = frame->rsp;
+    kCtx.r8     = frame->r8;  kCtx.r9  = frame->r9;  kCtx.r10 = frame->r10; kCtx.r11 = frame->r11;
+    kCtx.r12    = frame->r12; kCtx.r13 = frame->r13; kCtx.r14 = frame->r14; kCtx.r15 = frame->r15;
+    kCtx.rip    = frame->rip;
+    kCtx.rflags = frame->rflags;
+    kCtx.segCs  = frame->cs;
+    kCtx.segSs  = frame->ss;
+
+    uint64_t dummyRet = 0;
+    if (!ApCopyToUser(th, ownerProc, ctxVa, &kCtx, sizeof(kCtx)) ||
+        !ApCopyToUser(th, ownerProc, apcVa, &apc, sizeof(apc)) ||
+        !ApCopyToUser(th, ownerProc, entryRsp, &dummyRet, sizeof(dummyRet))) {
+        return false;
+    }
+
+    frame->rip    = ownerProc->userApcDispatcher;
+    frame->rsp    = entryRsp;
+    frame->rcx    = apcVa;
+    frame->rdx    = ctxVa;
+    frame->r8     = 0;
+    frame->r9     = 0;
+    frame->rflags = micant::km::exc_baremetal::sanitizeUserRflags(frame->rflags);
+    frame->cs     = micant::cpu::SELECTOR_UCODE64;
+    frame->ss     = micant::cpu::SELECTOR_UDATA64;
+    return true;
+}
+
 extern "C" __attribute__((used)) uint64_t KiApSyscallDispatch(
     micant::km::smp_baremetal::KpcrBareMetal64* kpcr,
     micant::km::ps_baremetal::TrapFrame64* frame
@@ -5558,8 +6089,9 @@ extern "C" __attribute__((used)) uint64_t KiApSyscallDispatch(
         frame->rax = kpcr->hardwareApicId;
         return 0;
     }
-    if (ssn == 0x5B) { // NtTerminateThread (abandon any owned Mutexes + exit cleanly back to AP HLT loop!)
+    if (ssn == 0x5B) { // NtTerminateThread (abandon any owned Mutexes + clean APCs + exit cleanly back to AP HLT loop!)
         if (th && th->threadId != 0) {
+            micant::km::job_apc_baremetal::BareMetalApcManager::get().cleanupThreadApcs(th->threadId);
             auto& disp = micant::km::ob_sync::BareMetalDispatcherManager::get();
             size_t ab = disp.abandonMutantsForThread(th->threadId);
             if (ab > 0) {
@@ -5581,12 +6113,83 @@ extern "C" __attribute__((used)) uint64_t KiApSyscallDispatch(
         frame->rax = ApCopyToUser(th, ownerProc, arg1, &out, sizeof(out)) ? 0ULL : 0xC0000005ULL;
         return 0;
     }
-    // --- Milestone 36: Full SMP-Safe Ob/Ke Dispatcher Synchronization Directly from Physical AP Cores! ---
+    // --- Milestone 36 & 41: Full SMP-Safe Ob/Ke Dispatcher Synchronization + Alertable APCs Directly from Physical AP Cores! ---
+    if (ssn == 0x43) { // NtContinue on AP Core (Chaining FIFO User-Mode APCs on Physical AP Cores 1..3!)
+        micant::abi::MicaContext64 kCtx{};
+        if (arg1 == 0 || !ApCopyFromUser(th, ownerProc, &kCtx, arg1, sizeof(kCtx))) {
+            frame->rax = 0xC0000005ULL;
+            return 0;
+        }
+        if (kCtx.rip < 0x10000ULL || kCtx.rip >= 0x00007FFFFFFF0000ULL ||
+            kCtx.rsp < 0x10000ULL || kCtx.rsp >= 0x00007FFFFFFF0000ULL) {
+            frame->rax = 0xC0000005ULL;
+            return 0;
+        }
+        frame->rax    = kCtx.rax; frame->rbx = kCtx.rbx; frame->rcx = kCtx.rcx; frame->rdx = kCtx.rdx;
+        frame->rsi    = kCtx.rsi; frame->rdi = kCtx.rdi; frame->rbp = kCtx.rbp; frame->rsp = kCtx.rsp;
+        frame->r8     = kCtx.r8;  frame->r9  = kCtx.r9;  frame->r10 = kCtx.r10; frame->r11 = kCtx.r11;
+        frame->r12    = kCtx.r12; frame->r13 = kCtx.r13; frame->r14 = kCtx.r14; frame->r15 = kCtx.r15;
+        frame->rip    = kCtx.rip;
+        frame->rflags = micant::km::exc_baremetal::sanitizeUserRflags(kCtx.rflags);
+        frame->cs     = micant::cpu::SELECTOR_UCODE64;
+        frame->ss     = micant::cpu::SELECTOR_UDATA64;
+        if (arg2 != 0ULL) {
+            HalpTryDeliverUserApcAp(frame, th, ownerProc);
+        }
+        return 0;
+    }
+    if (ssn == 0xAD) { // NtQueueApcThread from Physical AP Core
+        micant::abi::MicaQueueApcReq req{};
+        if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }
+        uint32_t targetTid = 0, targetPid = 0;
+        if (!HalpResolveApcTargetThread(req.threadHandle, apPid, apTid, targetTid, targetPid)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_HANDLE;
+            return 0;
+        }
+        uint32_t st = micant::km::job_apc_baremetal::BareMetalApcManager::get().queueApc(
+            targetTid, targetPid, req.apcRoutineVa, req.arg1, req.arg2, req.arg3
+        );
+        if (st == 0u) {
+            micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().wakeWaiterForUserApc(targetTid);
+        }
+        frame->rax = st;
+        return 0;
+    }
+    if (ssn == 0xAE) { // NtTestAlert from Physical AP Core
+        if (HalpHasPendingApc(apTid)) {
+            frame->rax = micant::abi::MICA_STATUS_ALERTED;
+            HalpTryDeliverUserApcAp(frame, th, ownerProc);
+        } else {
+            frame->rax = micant::abi::MICA_STATUS_SUCCESS;
+        }
+        return 0;
+    }
+    if (ssn == 0xAF) { // NtDelayExecution (Sleep / Alertable SleepEx on Physical AP Cores 1..3!)
+        bool alertable = (arg1 != 0ULL);
+        uint64_t delayMs = arg2;
+        uint64_t startMs = HalpQueryMonotonicMs();
+        uint64_t deadlineMs = (delayMs == 0xFFFFFFFFULL || delayMs == ~0ULL) ? ~0ULL : (startMs + delayMs);
+        while (true) {
+            if (alertable && HalpHasPendingApc(apTid)) {
+                frame->rax = micant::abi::MICA_STATUS_USER_APC;
+                HalpTryDeliverUserApcAp(frame, th, ownerProc);
+                return 0;
+            }
+            if (delayMs == 0ULL || (deadlineMs != ~0ULL && HalpQueryMonotonicMs() >= deadlineMs)) {
+                frame->rax = micant::abi::MICA_STATUS_SUCCESS;
+                return 0;
+            }
+#if defined(__x86_64__)
+            __asm__ __volatile__("pause" ::: "memory");
+#endif
+        }
+    }
     if (ssn == 0x04 || ssn == 0x5D) { // NtWaitForSingleObject / NtWaitForMultipleObjects on AP Core
         auto& disp = micant::km::ob_sync::BareMetalDispatcherManager::get();
         uint64_t handles[micant::abi::MICA_MAX_WAIT_OBJECTS]{};
         uint32_t count = 1u;
         bool waitAll = false;
+        bool alertable = (ssn == 0x04) ? (arg3 != 0ULL) : (arg2 != 0ULL);
         uint64_t timeoutMs = arg2;
         if (ssn == 0x04) {
             if (!disp.isObHandle(arg1)) {
@@ -5609,6 +6212,11 @@ extern "C" __attribute__((used)) uint64_t KiApSyscallDispatch(
             timeoutMs = req.timeoutMs;
             for (uint32_t i = 0; i < count; ++i) handles[i] = req.handles[i];
         }
+        if (alertable && HalpHasPendingApc(apTid)) {
+            frame->rax = micant::abi::MICA_STATUS_USER_APC;
+            HalpTryDeliverUserApcAp(frame, th, ownerProc);
+            return 0;
+        }
         uint32_t objIndices[micant::abi::MICA_MAX_WAIT_OBJECTS]{};
         uint32_t pinSt = disp.resolveAndPinWaitObjects(apPid, handles, count, waitAll, objIndices);
         if (pinSt != 0) {
@@ -5622,6 +6230,12 @@ extern "C" __attribute__((used)) uint64_t KiApSyscallDispatch(
         if (!satisfied && timeoutMs > 0) {
             disp.noteWaitBlock();
             while (true) {
+                if (alertable && HalpHasPendingApc(apTid)) {
+                    disp.noteWaitWakeup();
+                    waitSt = micant::abi::MICA_STATUS_USER_APC;
+                    satisfied = true;
+                    break;
+                }
                 uint64_t nowMs = HalpQueryMonotonicMs();
                 uint32_t fired[4]{};
                 disp.pollTimers(nowMs, fired, 4);
@@ -5645,6 +6259,9 @@ extern "C" __attribute__((used)) uint64_t KiApSyscallDispatch(
         }
         disp.unpinWaitObjects(objIndices, count);
         frame->rax = waitSt;
+        if (alertable && waitSt == micant::abi::MICA_STATUS_USER_APC) {
+            HalpTryDeliverUserApcAp(frame, th, ownerProc);
+        }
         return 0;
     }
     if (ssn == 0x0E) { // NtSetEvent from AP Core
