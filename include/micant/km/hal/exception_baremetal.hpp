@@ -196,6 +196,23 @@ inline bool deliverExceptionToUserDispatcher(
     sp -= 40ULL;                                    // 32 B shadow space + 8 B return address -> sp % 16 == 8!
     uint64_t zeroRetAddr = 0;
 
+    // Hardware safety check: verify every 4 KiB page of the target user stack frame is
+    // committed, present, user-writable, and NOT a guard page before writing under STAC!
+    // (Prevents Ring-0 #PF on STATUS_STACK_OVERFLOW or corrupted Ring-3 RSP.)
+    if (proc->cr3Phys != 0) {
+        uint64_t firstPage = sp & ~micant::km::mm_baremetal::PAGE_MASK_4KB;
+        uint64_t lastPage  = (userCtxVa + sizeof(ctx) - 1ULL) & ~micant::km::mm_baremetal::PAGE_MASK_4KB;
+        const uint64_t reqFlags = micant::km::mm_baremetal::PTE_PRESENT |
+                                  micant::km::mm_baremetal::PTE_WRITABLE |
+                                  micant::km::mm_baremetal::PTE_USER;
+        for (uint64_t p = firstPage; p <= lastPage; p += micant::km::mm_baremetal::PAGE_SIZE_4KB) {
+            uint64_t pte = micant::km::mm_baremetal::BareMetalPaging::getRawPte(proc->cr3Phys, p);
+            if ((pte & reqFlags) != reqFlags || (pte & micant::km::mm_baremetal::PTE_GUARD) != 0) {
+                return false;
+            }
+        }
+    }
+
     if (!micant::km::smap::copyToUser(userCtxVa, &ctx, sizeof(ctx))) return false;
     if (!micant::km::smap::copyToUser(userExcVa, &exc, sizeof(exc))) return false;
     if (!micant::km::smap::copyToUser(sp, &zeroRetAddr, sizeof(zeroRetAddr))) return false;

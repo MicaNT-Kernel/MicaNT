@@ -35,7 +35,7 @@ namespace micant::km::ob_sync {
 class BareMetalDispatcherManager {
 public:
     static constexpr size_t MAX_OBJECTS      = 64;
-    static constexpr size_t MAX_PROC_TABLES  = 8;
+    static constexpr size_t MAX_PROC_TABLES  = 16;
     static constexpr size_t HANDLES_PER_PROC = 32;
 
 private:

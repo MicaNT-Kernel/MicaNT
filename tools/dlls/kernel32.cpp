@@ -18,6 +18,7 @@
 #include "micant/shared/abi/ipc.hpp"
 #include "micant/shared/abi/security.hpp"
 #include "micant/shared/abi/io.hpp"
+#include "micant/shared/abi/seh.hpp"
 
 extern "C" {
 
@@ -207,6 +208,15 @@ __declspec(dllimport) uint64_t NtRemoveIoCompletion(micant::abi::MicaRemoveIocpR
 __declspec(dllimport) uint64_t NtAsyncIoFile(micant::abi::MicaAsyncIoReq* req) noexcept;
 __declspec(dllimport) uint64_t NtCancelIoFileEx(micant::abi::MicaCancelIoReq* req) noexcept;
 __declspec(dllimport) uint64_t NtQueryIoTelemetry(micant::abi::MicaIoTelemetry* outTel) noexcept;
+__declspec(dllimport) void     RtlRaiseException(micant::abi::MicaExceptionRecord* excRec) noexcept;
+__declspec(dllimport) void     MicaNtCaptureContext(micant::abi::MicaContext64* ctx) noexcept;
+__declspec(dllimport) void     MicaNtRestoreContext(micant::abi::MicaContext64* ctx, micant::abi::MicaExceptionRecord* excRec) noexcept;
+__declspec(dllimport) uint32_t MicaNtAddFunctionTable(const micant::abi::MicaRuntimeFunction* table, uint32_t count, uint64_t baseAddr) noexcept;
+__declspec(dllimport) uint32_t MicaNtDeleteFunctionTable(const micant::abi::MicaRuntimeFunction* table) noexcept;
+__declspec(dllimport) const micant::abi::MicaRuntimeFunction* MicaNtLookupFunctionEntry(uint64_t controlPc, uint64_t* imageBase, void* historyTable) noexcept;
+__declspec(dllimport) void*    MicaNtVirtualUnwind(uint32_t handlerType, uint64_t imageBase, uint64_t controlPc, const micant::abi::MicaRuntimeFunction* fn, micant::abi::MicaContext64* ctx, void** handlerData, uint64_t* establisherFrame, void* ctxPtrs) noexcept;
+__declspec(dllimport) void     MicaNtUnwindEx(void* targetFrame, void* targetIp, micant::abi::MicaExceptionRecord* excRec, void* returnValue, micant::abi::MicaContext64* ctx, void* historyTable) noexcept;
+__declspec(dllimport) uint32_t MicaNtCSpecificHandler(micant::abi::MicaExceptionRecord* excRec, void* establisherFrame, micant::abi::MicaContext64* ctx, micant::abi::MicaDispatcherContext* dispCtx) noexcept;
 
 struct Win32StartupInfoW {
     uint32_t cb;
@@ -2007,6 +2017,95 @@ __declspec(dllexport) int32_t QueryIoTelemetryMica(micant::abi::MicaIoTelemetry*
     uint64_t st = NtQueryIoTelemetry(outTel);
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     return 1;
+}
+
+// ============================================================================
+// 11. Milestone 40: Authentic Win32 x64 SEH (.pdata/.xdata) & RaiseException
+// ============================================================================
+
+__declspec(dllexport) void RaiseException(
+    uint32_t dwExceptionCode,
+    uint32_t dwExceptionFlags,
+    uint32_t nNumberOfArguments,
+    const uint64_t* lpArguments
+) noexcept {
+    micant::abi::MicaExceptionRecord rec{};
+    rec.exceptionCode   = dwExceptionCode;
+    rec.exceptionFlags  = dwExceptionFlags & micant::abi::MICA_EH_NONCONTINUABLE;
+    rec.exceptionRecord = 0;
+    rec.exceptionAddress = 0;
+    if (lpArguments && nNumberOfArguments > 0) {
+        uint32_t n = (nNumberOfArguments > 15u) ? 15u : nNumberOfArguments;
+        rec.numberParameters = n;
+        for (uint32_t i = 0; i < n; ++i) rec.exceptionInformation[i] = lpArguments[i];
+    }
+    RtlRaiseException(&rec);
+}
+
+__declspec(dllexport) void RtlCaptureContext(micant::abi::MicaContext64* ctx) noexcept {
+    MicaNtCaptureContext(ctx);
+}
+
+__declspec(dllexport) void RtlRestoreContext(
+    micant::abi::MicaContext64* ctx,
+    micant::abi::MicaExceptionRecord* excRec
+) noexcept {
+    MicaNtRestoreContext(ctx, excRec);
+}
+
+__declspec(dllexport) uint32_t RtlAddFunctionTable(
+    const micant::abi::MicaRuntimeFunction* functionTable,
+    uint32_t entryCount,
+    uint64_t baseAddress
+) noexcept {
+    return MicaNtAddFunctionTable(functionTable, entryCount, baseAddress);
+}
+
+__declspec(dllexport) uint32_t RtlDeleteFunctionTable(
+    const micant::abi::MicaRuntimeFunction* functionTable
+) noexcept {
+    return MicaNtDeleteFunctionTable(functionTable);
+}
+
+__declspec(dllexport) const micant::abi::MicaRuntimeFunction* RtlLookupFunctionEntry(
+    uint64_t controlPc,
+    uint64_t* imageBase,
+    void* historyTable
+) noexcept {
+    return MicaNtLookupFunctionEntry(controlPc, imageBase, historyTable);
+}
+
+__declspec(dllexport) void* RtlVirtualUnwind(
+    uint32_t handlerType,
+    uint64_t imageBase,
+    uint64_t controlPc,
+    const micant::abi::MicaRuntimeFunction* fn,
+    micant::abi::MicaContext64* ctx,
+    void** handlerData,
+    uint64_t* establisherFrame,
+    void* ctxPtrs
+) noexcept {
+    return MicaNtVirtualUnwind(handlerType, imageBase, controlPc, fn, ctx, handlerData, establisherFrame, ctxPtrs);
+}
+
+__declspec(dllexport) void RtlUnwindEx(
+    void* targetFrame,
+    void* targetIp,
+    micant::abi::MicaExceptionRecord* excRec,
+    void* returnValue,
+    micant::abi::MicaContext64* ctx,
+    void* historyTable
+) noexcept {
+    MicaNtUnwindEx(targetFrame, targetIp, excRec, returnValue, ctx, historyTable);
+}
+
+__declspec(dllexport) uint32_t __C_specific_handler(
+    micant::abi::MicaExceptionRecord* excRec,
+    void* establisherFrame,
+    micant::abi::MicaContext64* ctx,
+    micant::abi::MicaDispatcherContext* dispCtx
+) noexcept {
+    return MicaNtCSpecificHandler(excRec, establisherFrame, ctx, dispCtx);
 }
 
 } // extern "C"

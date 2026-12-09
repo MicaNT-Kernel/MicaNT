@@ -1004,7 +1004,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
     const bool isBareMetalSmapSsn =
         (ssn == 0x0E || ssn == 0x10 || ssn == 0x23 || ssn == 0x28 || ssn == 0x2A ||
          ssn == 0x31 || ssn == 0x3A || ssn == 0x3C || ssn == 0x40 || ssn == 0x43 ||
-         ssn == 0x44 || ssn == 0x48 || ssn == 0x49 || ssn == 0x4A || ssn == 0x4B ||
+         ssn == 0x44 || ssn == 0x45 || ssn == 0x48 || ssn == 0x49 || ssn == 0x4A || ssn == 0x4B ||
          ssn == 0x4C || ssn == 0x4D || ssn == 0x4E || ssn == 0x4F || ssn == 0x50 ||
          ssn == 0x51 || ssn == 0x53 || ssn == 0x54 || ssn == 0x56 || ssn == 0x57 ||
          ssn == 0x5D || ssn == 0x61 || ssn == 0x62 || ssn == 0x63 || ssn == 0x64 ||
@@ -4366,8 +4366,86 @@ extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFram
             frame->rflags = micant::km::exc_baremetal::sanitizeUserRflags(kCtx.rflags);
             frame->cs     = micant::cpu::SELECTOR_UCODE64;
             frame->ss     = micant::cpu::SELECTOR_UDATA64;
+            bool wasHardwareExc = curP->inUserException;
             curP->inUserException = false;
-            __atomic_fetch_add(&micant::km::exc_baremetal::g_userExceptionsRecovered, 1u, __ATOMIC_RELAXED);
+            if (wasHardwareExc) {
+                __atomic_fetch_add(&micant::km::exc_baremetal::g_userExceptionsRecovered, 1u, __ATOMIC_RELAXED);
+            }
+            return 0;
+        }
+        if (ssn == 0x45) { // NtRaiseException (Milestone 40: Second-Chance Unhandled VEH/SEH Crash Isolation!)
+            auto* curP = mp.getCurrentProcess();
+            if (!curP) { frame->rax = 0xC000000DULL; return 0; }
+            micant::abi::MicaRaiseExceptionReq kReq{};
+            micant::abi::MicaExceptionRecord   kExc{};
+            uint32_t ntCode = micant::abi::MICA_STATUS_ACCESS_VIOLATION;
+            uint64_t excAddr = frame->rip;
+            if (arg1 != 0 && micant::km::smap::copyFromUser(&kReq, arg1, sizeof(kReq))) {
+                if (kReq.exceptionRecordVa != 0 &&
+                    micant::km::smap::copyFromUser(&kExc, kReq.exceptionRecordVa, sizeof(kExc))) {
+                    if (kExc.exceptionCode != 0) ntCode = kExc.exceptionCode;
+                    if (kExc.exceptionAddress != 0) excAddr = kExc.exceptionAddress;
+                }
+            }
+            curP->inUserException = false;
+            __atomic_fetch_add(&micant::km::exc_baremetal::g_userCrashesIsolated, 1u, __ATOMIC_RELAXED);
+            uint32_t dyingPid = curP->pid;
+            UartSerial::print("[Ke] Unhandled Ring-3 Exception (NtRaiseException 0x45) in PID=");
+            UartSerial::printDec(dyingPid);
+            UartSerial::print(" Addr=0x");
+            UartSerial::printHex64(excAddr);
+            UartSerial::print(" -> Isolating & Terminating Process (NTSTATUS=0x");
+            UartSerial::printHex32(ntCode);
+            UartSerial::print(")\r\n");
+
+            micant::km::win32k_baremetal::BareMetalWin32kCompositor::get().destroyWindowsForPid(dyingPid);
+            micant::km::smp_baremetal::BareMetalSmpEngine::get().waitAllThreadsForProcess(dyingPid);
+            micant::km::section_baremetal::BareMetalSectionManager::get().cleanupProcessObjects(dyingPid, curP->cr3Phys);
+            {
+                uint32_t abIds[8]{};
+                size_t abCnt = micant::km::ob_sync::BareMetalDispatcherManager::get().cleanupProcessObjects(dyingPid, abIds, 8);
+                if (abCnt > 0) {
+                    UartSerial::print("[Ob] Crash-Isolated Abandoned ");
+                    UartSerial::printDec(static_cast<uint32_t>(abCnt));
+                    UartSerial::print(" Mutant(s) from PID=");
+                    UartSerial::printDec(dyingPid);
+                    UartSerial::print(" -> waking blocked waiters with STATUS_ABANDONED_WAIT_0 (0x80)!\r\n");
+                }
+                mp.wakeWaitersForDispatcherObjects(HalpQueryMonotonicMs());
+            }
+            micant::km::ipc_baremetal::BareMetalPipeManager::get().cleanupProcessPipes(dyingPid);
+            micant::km::ipc_baremetal::BareMetalAlpcManager::get().cleanupProcessPorts(dyingPid);
+            micant::km::srm_baremetal::BareMetalSecurityMonitor::get().cleanupProcessTokens(dyingPid);
+            micant::km::io_baremetal::BareMetalIoCompletionManager::get().cleanupProcessIo(dyingPid);
+            PumpPendingAsyncPipeIrps();
+            mp.wakeWaitersForIpc();
+            for (size_t fh = 0; fh < MAX_KERNEL_FILE_HANDLES; ++fh) {
+                if (s_kernelFileHandles[fh].inUse && s_kernelFileHandles[fh].ownerPid == dyingPid) {
+                    s_kernelFileHandles[fh].inUse = false;
+                    s_kernelFileHandles[fh].ownerPid = 0;
+                }
+            }
+            uint32_t exitedPid = 0, nextPid = 0, wokenPid = 0;
+            uint64_t nextCr3 = 0;
+            bool allDone = mp.onTerminateSyscall(frame, ntCode, exitedPid, nextPid, nextCr3, wokenPid, fxBuf);
+            UartSerial::print("[Ps] Crash-Isolated Process Exit: PID=");
+            UartSerial::printDec(exitedPid);
+            UartSerial::print(" ExitCode=0x");
+            UartSerial::printHex32(ntCode);
+            UartSerial::print(" [ReclaimedPFN=");
+            UartSerial::printDec(static_cast<uint32_t>(mp.getTotalPagesReclaimed()));
+            UartSerial::print(" FreePFN=");
+            UartSerial::printDec(static_cast<uint32_t>(micant::km::mm_baremetal::BareMetalPfnAllocator::get().getFreePages()));
+            UartSerial::print(" SecPFN=");
+            UartSerial::printDec(static_cast<uint32_t>(micant::km::section_baremetal::BareMetalSectionManager::get().getTotalPagesReclaimed()));
+            UartSerial::print("/");
+            UartSerial::printDec(static_cast<uint32_t>(micant::km::section_baremetal::BareMetalSectionManager::get().getTotalPagesAllocated()));
+            UartSerial::print("]\r\n");
+            LogKernel("[Ke] Ring-3 Unhandled SEH/VEH Fault Isolated -> Process Terminated Cleanly!");
+            if (allDone) {
+                s_ring3Telemetry.userProcessExitedCleanly = true;
+                return 1;
+            }
             return 0;
         }
 
@@ -5040,7 +5118,7 @@ extern "C" uint64_t KiDispatchHardwareException(
                 UartSerial::printHex64(faultCr2);
                 UartSerial::print(", Err=0x");
                 UartSerial::printHex32(static_cast<uint32_t>(raw->errorCode));
-                UartSerial::print(") -> Dispatched to Ring-3 VEH (PID=");
+                UartSerial::print(") -> Dispatched to Ring-3 VEH/SEH (PID=");
                 UartSerial::printDec(curP->pid);
                 UartSerial::print(")\r\n");
                 return 0;
@@ -8623,6 +8701,15 @@ extern "C" micant::NtStatus KiSystemStartup(
                 ShellAddLine("Returned from Ring-3 Win32 GUI Application cleanly.", micant::bootvid::Color{100, 240, 160});
             } else {
                 ShellAddLine("NTFS 3.1 volume not mounted.", micant::bootvid::Color{255, 100, 100});
+            }
+        } else if (cmd[0] == 'b' && cmd[1] == 'o' && cmd[2] == 'o' && cmd[3] == 't' && (cmd[4] == '\0' || cmd[4] == ' ')) {
+            ShellClearOutput();
+            if (s_ntfsMounted) {
+                LogKernel("Shell: Booting Authentic NT User-Mode Session Chain (smss -> csrss -> services -> winlogon)...");
+                executeMultiProcessCr3FromNtfs("\\Windows\\System32\\smss.exe");
+                ShellAddLine("Returned from NT Session Boot Chain (smss.exe) cleanly.", micant::bootvid::Color{100, 240, 160});
+            } else {
+                ShellAddLine("NTFS 3.1 volume not mounted; cannot boot smss.exe.", micant::bootvid::Color{255, 100, 100});
             }
         } else if (cmd[0] == 'c' && cmd[1] == 'm' && cmd[2] == 'd' && (cmd[3] == '\0' || cmd[3] == ' ' || cmd[3] == '.')) {
             ShellClearOutput();

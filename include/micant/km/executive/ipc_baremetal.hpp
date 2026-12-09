@@ -43,7 +43,7 @@ public:
     static constexpr size_t MAX_PIPES        = 16;
     static constexpr size_t PIPE_BUF_CAP     = 4096;
     static constexpr size_t MAX_MSG_FRAMES   = 32;
-    static constexpr size_t MAX_PROC_TABLES  = 8;
+    static constexpr size_t MAX_PROC_TABLES  = 16;
     static constexpr size_t HANDLES_PER_PROC = 24;
 
 private:
@@ -106,6 +106,7 @@ private:
         uint32_t      openMode{0};
         uint32_t      serverRefCount{0}; // For anonymous: read-end refcount; for named: server-end refcount
         uint32_t      clientRefCount{0}; // For anonymous: write-end refcount; for named: client-end refcount
+        uint32_t      disconnectGen{0};  // Incremented on DisconnectNamedPipe to invalidate stale client handles
         PipeStreamBuf s2c{};             // Server -> Client (unused for anonymous)
         PipeStreamBuf c2s{};             // Client -> Server (primary stream for anonymous: writer -> reader)
     };
@@ -115,6 +116,7 @@ private:
         bool     isServerSide{false}; // Named: true=server, false=client; Anon: true=read-end, false=write-end
         uint32_t pipeIdx{0};
         uint32_t attributes{0};       // MICA_OBJ_INHERIT | MICA_OBJ_PROTECT_FROM_CLOSE
+        uint32_t disconnectGen{0};    // Generation snapshot when handle was created
     };
 
     struct ProcPipeTable {
@@ -236,10 +238,11 @@ private:
         }
         if (chosen < 0) return 0;
         auto& e = tbl.entries[chosen];
-        e.inUse        = true;
-        e.isServerSide = serverSide;
-        e.pipeIdx      = pipeIdx;
-        e.attributes   = attrs & (micant::abi::MICA_OBJ_INHERIT | micant::abi::MICA_OBJ_PROTECT_FROM_CLOSE);
+        e.inUse         = true;
+        e.isServerSide  = serverSide;
+        e.pipeIdx       = pipeIdx;
+        e.attributes    = attrs & (micant::abi::MICA_OBJ_INHERIT | micant::abi::MICA_OBJ_PROTECT_FROM_CLOSE);
+        e.disconnectGen = m_pipes[pipeIdx].disconnectGen;
         if (serverSide) m_pipes[pipeIdx].serverRefCount++;
         else            m_pipes[pipeIdx].clientRefCount++;
         m_activeHandles++;
@@ -425,6 +428,12 @@ public:
             outStatus = micant::abi::MICA_STATUS_ACCESS_DENIED;
             return 0;
         }
+        if (!e->isServerSide && e->disconnectGen != p.disconnectGen) {
+            m_totalBroken++;
+            unlockIrqRestore(flags);
+            outStatus = micant::abi::MICA_STATUS_PIPE_BROKEN;
+            return 0;
+        }
         PipeStreamBuf& stream = e->isServerSide ? p.c2s : p.s2c;
         uint32_t peerRefs     = e->isServerSide ? p.clientRefCount : p.serverRefCount;
 
@@ -479,6 +488,12 @@ public:
             // Cannot write to read-only end of an anonymous pipe!
             unlockIrqRestore(flags);
             outStatus = micant::abi::MICA_STATUS_ACCESS_DENIED;
+            return 0;
+        }
+        if (!e->isServerSide && e->disconnectGen != p.disconnectGen) {
+            m_totalBroken++;
+            unlockIrqRestore(flags);
+            outStatus = micant::abi::MICA_STATUS_PIPE_BROKEN;
             return 0;
         }
         PipeStreamBuf& stream = e->isServerSide ? p.s2c : p.c2s;
@@ -569,6 +584,8 @@ public:
                 return micant::abi::MICA_STATUS_INVALID_PARAMETER;
             }
             p.state = PipeState::Disconnected;
+            p.disconnectGen++;
+            e->disconnectGen = p.disconnectGen;
             p.s2c.clear();
             p.c2s.clear();
             unlockIrqRestore(flags);
@@ -713,7 +730,7 @@ class BareMetalAlpcManager {
 public:
     static constexpr size_t MAX_PORTS        = 16;
     static constexpr size_t MAX_QUEUE_DEPTH  = 8;
-    static constexpr size_t MAX_PROC_TABLES  = 8;
+    static constexpr size_t MAX_PROC_TABLES  = 16;
     static constexpr size_t HANDLES_PER_PROC = 16;
 
 private:

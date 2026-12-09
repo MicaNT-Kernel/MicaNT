@@ -30,6 +30,7 @@
 #include "micant/shared/abi/ipc.hpp"
 #include "micant/shared/abi/security.hpp"
 #include "micant/shared/abi/io.hpp"
+#include "micant/shared/abi/seh.hpp"
 
 extern "C" {
 
@@ -1277,22 +1278,824 @@ __declspec(dllexport) uint64_t NtContinue(void* contextRecord, uint32_t testAler
     return NtSyscall3(0x43, reinterpret_cast<uint64_t>(contextRecord), testAlert, 0);
 }
 
+__declspec(dllexport) uint64_t NtRaiseException(
+    micant::abi::MicaExceptionRecord* excRec,
+    micant::abi::MicaContext64* ctxRec,
+    uint32_t firstChance
+) noexcept {
+    micant::abi::MicaRaiseExceptionReq req{};
+    req.exceptionRecordVa = reinterpret_cast<uint64_t>(excRec);
+    req.contextRecordVa   = reinterpret_cast<uint64_t>(ctxRec);
+    req.firstChance       = firstChance;
+    return NtSyscall3(0x45, reinterpret_cast<uint64_t>(&req), 0, 0);
+}
+
+// ============================================================================
+// 5b. Milestone 40: Authentic PE32+ .pdata / .xdata x64 SEH Unwind Engine
+//     (RtlCaptureContext, RtlRestoreContext, RtlAddFunctionTable,
+//      RtlLookupFunctionEntry, RtlVirtualUnwind, RtlUnwindEx,
+//      __C_specific_handler, RtlDispatchException, RtlRaiseException)
+// ============================================================================
+
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, rax)    == 0x18);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, rbx)    == 0x20);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, rcx)    == 0x28);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, rdx)    == 0x30);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, rsi)    == 0x38);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, rdi)    == 0x40);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, rbp)    == 0x48);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, rsp)    == 0x50);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, r8)     == 0x58);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, r9)     == 0x60);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, r10)    == 0x68);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, r11)    == 0x70);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, r12)    == 0x78);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, r13)    == 0x80);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, r14)    == 0x88);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, r15)    == 0x90);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, rip)    == 0x98);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, rflags) == 0xA0);
+
+static inline uint64_t* SehContextRegPtr(micant::abi::MicaContext64* ctx, uint8_t regIdx) noexcept {
+    switch (regIdx & 0x0Fu) {
+        case 0:  return &ctx->rax;
+        case 1:  return &ctx->rcx;
+        case 2:  return &ctx->rdx;
+        case 3:  return &ctx->rbx;
+        case 4:  return &ctx->rsp;
+        case 5:  return &ctx->rbp;
+        case 6:  return &ctx->rsi;
+        case 7:  return &ctx->rdi;
+        case 8:  return &ctx->r8;
+        case 9:  return &ctx->r9;
+        case 10: return &ctx->r10;
+        case 11: return &ctx->r11;
+        case 12: return &ctx->r12;
+        case 13: return &ctx->r13;
+        case 14: return &ctx->r14;
+        case 15: return &ctx->r15;
+        default: return &ctx->rax;
+    }
+}
+
+static inline uint64_t SehReadPebVa() noexcept {
+#if defined(__x86_64__)
+    uint64_t peb = 0;
+    __asm__ __volatile__("movq %%gs:0x60, %0" : "=r"(peb));
+    return peb;
+#else
+    return 0;
+#endif
+}
+
+struct DynamicFuncTableSlot {
+    bool                                    inUse;
+    const micant::abi::MicaRuntimeFunction* funcTable;
+    uint32_t                                entryCount;
+    uint64_t                                baseAddress;
+};
+
+static constexpr size_t MAX_DYNAMIC_FUNC_TABLES = 16;
+static DynamicFuncTableSlot s_dynFuncTables[MAX_DYNAMIC_FUNC_TABLES]{};
+
+__declspec(dllexport) __attribute__((naked)) void RtlCaptureContext(micant::abi::MicaContext64* /*ctx*/) noexcept {
+#if defined(__x86_64__)
+    __asm__ __volatile__(
+        "movq %rax, 0x18(%rcx)\n\t"
+        "movq %rbx, 0x20(%rcx)\n\t"
+        "movq %rcx, 0x28(%rcx)\n\t"
+        "movq %rdx, 0x30(%rcx)\n\t"
+        "movq %rsi, 0x38(%rcx)\n\t"
+        "movq %rdi, 0x40(%rcx)\n\t"
+        "movq %rbp, 0x48(%rcx)\n\t"
+        "leaq 8(%rsp), %rax\n\t"
+        "movq %rax, 0x50(%rcx)\n\t"
+        "movq %r8,  0x58(%rcx)\n\t"
+        "movq %r9,  0x60(%rcx)\n\t"
+        "movq %r10, 0x68(%rcx)\n\t"
+        "movq %r11, 0x70(%rcx)\n\t"
+        "movq %r12, 0x78(%rcx)\n\t"
+        "movq %r13, 0x80(%rcx)\n\t"
+        "movq %r14, 0x88(%rcx)\n\t"
+        "movq %r15, 0x90(%rcx)\n\t"
+        "movq (%rsp), %rax\n\t"
+        "movq %rax, 0x98(%rcx)\n\t"
+        "pushfq\n\t"
+        "popq %rax\n\t"
+        "movq %rax, 0xA0(%rcx)\n\t"
+        "movl $0x00100003, (%rcx)\n\t"
+        "movl $0, 0x04(%rcx)\n\t"
+        "movq $0, 0x08(%rcx)\n\t"
+        "movq $0, 0x10(%rcx)\n\t"
+        "movq $0x33, 0xA8(%rcx)\n\t"
+        "movq $0x2B, 0xB0(%rcx)\n\t"
+        "movq 0x18(%rcx), %rax\n\t"
+        "retq\n\t"
+    );
+#endif
+}
+
+__declspec(dllexport) void RtlRestoreContext(
+    micant::abi::MicaContext64* ctx,
+    micant::abi::MicaExceptionRecord* /*excRec*/
+) noexcept {
+    if (!ctx) return;
+    // Restore atomically through Ring-0 NtContinue (0x43) so inUserException is cleared
+    // on hardware exception recoveries and all 16 GPRs + RSP + RIP + RFLAGS are restored cleanly.
+    NtContinue(ctx, 0);
+}
+
+__declspec(dllexport) uint32_t RtlAddFunctionTable(
+    const micant::abi::MicaRuntimeFunction* functionTable,
+    uint32_t entryCount,
+    uint64_t baseAddress
+) noexcept {
+    if (!functionTable || entryCount == 0 || baseAddress == 0) return 0u;
+    for (size_t i = 0; i < MAX_DYNAMIC_FUNC_TABLES; ++i) {
+        if (!s_dynFuncTables[i].inUse) {
+            s_dynFuncTables[i].inUse       = true;
+            s_dynFuncTables[i].funcTable   = functionTable;
+            s_dynFuncTables[i].entryCount  = entryCount;
+            s_dynFuncTables[i].baseAddress = baseAddress;
+            return 1u;
+        }
+    }
+    return 0u;
+}
+
+__declspec(dllexport) uint32_t RtlDeleteFunctionTable(
+    const micant::abi::MicaRuntimeFunction* functionTable
+) noexcept {
+    if (!functionTable) return 0u;
+    for (size_t i = 0; i < MAX_DYNAMIC_FUNC_TABLES; ++i) {
+        if (s_dynFuncTables[i].inUse && s_dynFuncTables[i].funcTable == functionTable) {
+            s_dynFuncTables[i] = DynamicFuncTableSlot{};
+            return 1u;
+        }
+    }
+    return 0u;
+}
+
+__declspec(dllexport) const micant::abi::MicaRuntimeFunction* RtlLookupFunctionEntry(
+    uint64_t controlPc,
+    uint64_t* imageBase,
+    void* /*historyTable*/
+) noexcept {
+    if (imageBase) *imageBase = 0;
+    if (controlPc < 0x10000ULL) return nullptr;
+
+    // 1. Check dynamically registered .pdata function tables first (RtlAddFunctionTable)
+    for (size_t i = 0; i < MAX_DYNAMIC_FUNC_TABLES; ++i) {
+        if (!s_dynFuncTables[i].inUse) continue;
+        uint64_t base = s_dynFuncTables[i].baseAddress;
+        if (controlPc < base || (controlPc - base) > 0xFFFFFFFFULL) continue;
+        uint32_t rva = static_cast<uint32_t>(controlPc - base);
+        for (uint32_t k = 0; k < s_dynFuncTables[i].entryCount; ++k) {
+            const auto& rf = s_dynFuncTables[i].funcTable[k];
+            if (rva >= rf.beginAddress && rva < rf.endAddress) {
+                if (imageBase) *imageBase = base;
+                return &s_dynFuncTables[i].funcTable[k];
+            }
+        }
+    }
+
+    // 2. Zero-syscall binary search over PEB->LdrTable PE32+ .pdata tables (PEB + 0x1800)
+    uint64_t pebVa = SehReadPebVa();
+    if (pebVa < 0x10000ULL) return nullptr;
+    const auto* tbl = reinterpret_cast<const micant::abi::MicaPebLdrTable*>(
+        pebVa + micant::abi::MICA_PEB_LDR_TABLE_OFFSET
+    );
+    if (tbl->magic != micant::abi::MICA_PEB_LDR_MAGIC) return nullptr;
+
+    uint32_t modCount = tbl->count;
+    if (modCount > micant::abi::MICA_PEB_LDR_MAX_MODULES) modCount = micant::abi::MICA_PEB_LDR_MAX_MODULES;
+
+    for (uint32_t m = 0; m < modCount; ++m) {
+        const auto& mod = tbl->entries[m];
+        if (mod.imageBase == 0 || mod.sizeOfImage == 0) continue;
+        if (controlPc >= mod.imageBase && controlPc < mod.imageBase + mod.sizeOfImage) {
+            if (imageBase) *imageBase = mod.imageBase;
+            if (mod.pdataRva == 0 || mod.pdataSize < sizeof(micant::abi::MicaRuntimeFunction)) {
+                return nullptr;
+            }
+            if (static_cast<uint64_t>(mod.pdataRva) + mod.pdataSize > mod.sizeOfImage) {
+                return nullptr;
+            }
+            uint32_t rva = static_cast<uint32_t>(controlPc - mod.imageBase);
+            const auto* funcs = reinterpret_cast<const micant::abi::MicaRuntimeFunction*>(
+                mod.imageBase + mod.pdataRva
+            );
+            uint32_t lo = 0;
+            uint32_t hi = mod.pdataSize / sizeof(micant::abi::MicaRuntimeFunction);
+            while (lo < hi) {
+                uint32_t mid = lo + ((hi - lo) >> 1);
+                const auto& rf = funcs[mid];
+                if (rva < rf.beginAddress) {
+                    hi = mid;
+                } else if (rva >= rf.endAddress) {
+                    lo = mid + 1;
+                } else {
+                    return &funcs[mid];
+                }
+            }
+            return nullptr;
+        }
+    }
+    return nullptr;
+}
+
+static bool SehTryUnwindEpilog(
+    uint64_t controlPc,
+    uint64_t fnEndVa,
+    micant::abi::MicaContext64* ctx
+) noexcept {
+    if (controlPc >= fnEndVa) return false;
+    const auto* p = reinterpret_cast<const uint8_t*>(controlPc);
+    const auto* end = reinterpret_cast<const uint8_t*>(fnEndVa);
+    if (end - p > 64) end = p + 64;
+
+    // Probe ahead first: only simulate if the instruction sequence ends cleanly at RET (0xC3 / F3 C3 / C2).
+    const uint8_t* scan = p;
+    // Optional stack deallocation at start of epilog
+    if (scan + 4 <= end && scan[0] == 0x48 && scan[1] == 0x83 && scan[2] == 0xC4) {
+        scan += 4; // add rsp, imm8
+    } else if (scan + 7 <= end && scan[0] == 0x48 && scan[1] == 0x81 && scan[2] == 0xC4) {
+        scan += 7; // add rsp, imm32
+    } else if (scan + 4 <= end && (scan[0] == 0x48 || scan[0] == 0x49) && scan[1] == 0x8D &&
+               (scan[2] & 0x38u) == 0x20u && (scan[2] & 0xC0u) != 0xC0u) {
+        uint8_t mod = scan[2] >> 6;
+        uint8_t rm  = scan[2] & 7u;
+        size_t instLen = 3 + (rm == 4 ? 1 : 0) + (mod == 1 ? 1 : (mod == 2 ? 4 : 0));
+        if (scan + instLen <= end) scan += instLen;
+    }
+    // Zero or more pop r64
+    while (scan < end) {
+        if (scan[0] >= 0x58 && scan[0] <= 0x5F) {
+            scan += 1;
+        } else if (scan + 2 <= end && scan[0] == 0x41 && scan[1] >= 0x58 && scan[1] <= 0x5F) {
+            scan += 2;
+        } else {
+            break;
+        }
+    }
+    bool isRet = false;
+    if (scan < end && scan[0] == 0xC3) isRet = true;
+    else if (scan + 2 <= end && scan[0] == 0xF3 && scan[1] == 0xC3) isRet = true;
+    else if (scan + 3 <= end && scan[0] == 0xC2) isRet = true;
+    if (!isRet) return false;
+
+    // Confirmed inside epilog — replay remaining epilog instructions onto ctx!
+    const uint8_t* cur = p;
+    if (cur + 4 <= end && cur[0] == 0x48 && cur[1] == 0x83 && cur[2] == 0xC4) {
+        ctx->rsp += static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(cur[3])));
+        cur += 4;
+    } else if (cur + 7 <= end && cur[0] == 0x48 && cur[1] == 0x81 && cur[2] == 0xC4) {
+        int32_t disp32 = 0;
+        memcpy(&disp32, cur + 3, 4);
+        ctx->rsp += static_cast<uint64_t>(static_cast<int64_t>(disp32));
+        cur += 7;
+    } else if (cur + 4 <= end && (cur[0] == 0x48 || cur[0] == 0x49) && cur[1] == 0x8D &&
+               (cur[2] & 0x38u) == 0x20u && (cur[2] & 0xC0u) != 0xC0u) {
+        uint8_t rexB = cur[0] & 1u;
+        uint8_t mod  = cur[2] >> 6;
+        uint8_t rm   = cur[2] & 7u;
+        uint8_t reg  = static_cast<uint8_t>(rm | (rexB << 3));
+        size_t offPos = 3 + (rm == 4 ? 1 : 0);
+        int64_t disp = 0;
+        if (mod == 1) {
+            disp = static_cast<int8_t>(cur[offPos]);
+            cur += offPos + 1;
+        } else if (mod == 2) {
+            int32_t d32 = 0;
+            memcpy(&d32, cur + offPos, 4);
+            disp = d32;
+            cur += offPos + 4;
+        } else {
+            cur += offPos;
+        }
+        ctx->rsp = *SehContextRegPtr(ctx, reg) + static_cast<uint64_t>(disp);
+    }
+    while (cur < scan) {
+        if (cur[0] >= 0x58 && cur[0] <= 0x5F) {
+            uint8_t reg = static_cast<uint8_t>(cur[0] - 0x58);
+            *SehContextRegPtr(ctx, reg) = *reinterpret_cast<const uint64_t*>(ctx->rsp);
+            ctx->rsp += 8ULL;
+            cur += 1;
+        } else if (cur + 2 <= scan && cur[0] == 0x41 && cur[1] >= 0x58 && cur[1] <= 0x5F) {
+            uint8_t reg = static_cast<uint8_t>(8u + (cur[1] - 0x58));
+            *SehContextRegPtr(ctx, reg) = *reinterpret_cast<const uint64_t*>(ctx->rsp);
+            ctx->rsp += 8ULL;
+            cur += 2;
+        } else {
+            break;
+        }
+    }
+    ctx->rip = *reinterpret_cast<const uint64_t*>(ctx->rsp);
+    ctx->rsp += 8ULL;
+    return true;
+}
+
+__declspec(dllexport) void* RtlVirtualUnwind(
+    uint32_t handlerType,
+    uint64_t imageBase,
+    uint64_t controlPc,
+    const micant::abi::MicaRuntimeFunction* functionEntry,
+    micant::abi::MicaContext64* contextRecord,
+    void** handlerData,
+    uint64_t* establisherFrame,
+    void* /*contextPointers*/
+) noexcept {
+    if (handlerData) *handlerData = nullptr;
+    if (!functionEntry || !contextRecord) {
+        if (establisherFrame && contextRecord) *establisherFrame = contextRecord->rsp;
+        return nullptr;
+    }
+
+    // Follow unwind info (and any UNW_FLAG_CHAININFO chain)
+    const micant::abi::MicaRuntimeFunction* curFn = functionEntry;
+    const auto* primaryInfo = reinterpret_cast<const micant::abi::MicaUnwindInfoHeader*>(
+        imageBase + (curFn->unwindData & ~1u)
+    );
+    uint32_t prologOff = (controlPc >= imageBase + curFn->beginAddress)
+        ? static_cast<uint32_t>(controlPc - (imageBase + curFn->beginAddress))
+        : 0u;
+
+    uint8_t frameReg = primaryInfo->frameRegAndOff & 0x0Fu;
+    uint8_t frameOff = (primaryInfo->frameRegAndOff >> 4) & 0x0Fu;
+
+    // Determine EstablisherFrame BEFORE modifying contextRecord
+    if (establisherFrame) {
+        if (frameReg == 0) {
+            *establisherFrame = contextRecord->rsp;
+        } else {
+            // Check whether SET_FPREG has executed yet (if inside prolog)
+            bool fpSet = (prologOff >= primaryInfo->sizeOfProlog);
+            if (!fpSet) {
+                const auto* pCodes = reinterpret_cast<const micant::abi::MicaUnwindCode*>(primaryInfo + 1);
+                for (uint32_t idx = 0; idx < primaryInfo->countOfCodes; ) {
+                    uint8_t op   = pCodes[idx].unwindOpAndInfo & 0x0Fu;
+                    uint8_t info = (pCodes[idx].unwindOpAndInfo >> 4) & 0x0Fu;
+                    if (op == micant::abi::MICA_UWOP_SET_FPREG && pCodes[idx].codeOffset <= prologOff) {
+                        fpSet = true;
+                        break;
+                    }
+                    uint32_t step = 1;
+                    if (op == micant::abi::MICA_UWOP_ALLOC_LARGE) step = (info == 0) ? 2u : 3u;
+                    else if (op == micant::abi::MICA_UWOP_SAVE_NONVOL || op == micant::abi::MICA_UWOP_SAVE_XMM128 ||
+                             op == micant::abi::MICA_UWOP_SPARE_CODE) step = 2u;
+                    else if (op == micant::abi::MICA_UWOP_SAVE_NONVOL_FAR || op == micant::abi::MICA_UWOP_SAVE_XMM128_FAR) step = 3u;
+                    idx += step;
+                }
+            }
+            if (fpSet) {
+                *establisherFrame = *SehContextRegPtr(contextRecord, frameReg) - static_cast<uint64_t>(frameOff) * 16ULL;
+            } else {
+                *establisherFrame = contextRecord->rsp;
+            }
+        }
+    }
+
+    // If controlPc is inside an epilog (past prolog), simulate remaining epilog directly (no handler invoked)
+    if (prologOff >= primaryInfo->sizeOfProlog &&
+        SehTryUnwindEpilog(controlPc, imageBase + curFn->endAddress, contextRecord)) {
+        return nullptr;
+    }
+
+    bool machineFrameUnwound = false;
+    bool isChained = false;
+    uint32_t chainGuard = 0;
+    const micant::abi::MicaUnwindInfoHeader* info = primaryInfo;
+    uint32_t curPrologOff = prologOff;
+
+    while (info && chainGuard++ < 16u) {
+        const auto* codes = reinterpret_cast<const micant::abi::MicaUnwindCode*>(info + 1);
+        uint8_t curFrameReg = info->frameRegAndOff & 0x0Fu;
+        uint8_t curFrameOff = (info->frameRegAndOff >> 4) & 0x0Fu;
+
+        for (uint32_t i = 0; i < info->countOfCodes; ) {
+            uint8_t op     = codes[i].unwindOpAndInfo & 0x0Fu;
+            uint8_t opInfo = (codes[i].unwindOpAndInfo >> 4) & 0x0Fu;
+            uint32_t step = 1u;
+            if (op == micant::abi::MICA_UWOP_ALLOC_LARGE) step = (opInfo == 0) ? 2u : 3u;
+            else if (op == micant::abi::MICA_UWOP_SAVE_NONVOL || op == micant::abi::MICA_UWOP_SAVE_XMM128 ||
+                     op == micant::abi::MICA_UWOP_SPARE_CODE) step = 2u;
+            else if (op == micant::abi::MICA_UWOP_SAVE_NONVOL_FAR || op == micant::abi::MICA_UWOP_SAVE_XMM128_FAR) step = 3u;
+
+            if (i + step > info->countOfCodes) break;
+
+            if (!isChained && codes[i].codeOffset > curPrologOff) {
+                i += step;
+                continue;
+            }
+
+            switch (op) {
+                case micant::abi::MICA_UWOP_PUSH_NONVOL: {
+                    *SehContextRegPtr(contextRecord, opInfo) =
+                        *reinterpret_cast<const uint64_t*>(contextRecord->rsp);
+                    contextRecord->rsp += 8ULL;
+                    break;
+                }
+                case micant::abi::MICA_UWOP_ALLOC_LARGE: {
+                    uint64_t allocSz = 0;
+                    if (opInfo == 0) {
+                        uint16_t raw16 = 0;
+                        memcpy(&raw16, &codes[i + 1], 2);
+                        allocSz = static_cast<uint64_t>(raw16) * 8ULL;
+                    } else {
+                        uint32_t raw32 = 0;
+                        memcpy(&raw32, &codes[i + 1], 4);
+                        allocSz = static_cast<uint64_t>(raw32);
+                    }
+                    contextRecord->rsp += allocSz;
+                    break;
+                }
+                case micant::abi::MICA_UWOP_ALLOC_SMALL: {
+                    contextRecord->rsp += (static_cast<uint64_t>(opInfo) + 1ULL) * 8ULL;
+                    break;
+                }
+                case micant::abi::MICA_UWOP_SET_FPREG: {
+                    contextRecord->rsp = *SehContextRegPtr(contextRecord, curFrameReg) -
+                                         static_cast<uint64_t>(curFrameOff) * 16ULL;
+                    break;
+                }
+                case micant::abi::MICA_UWOP_SAVE_NONVOL: {
+                    uint16_t raw16 = 0;
+                    memcpy(&raw16, &codes[i + 1], 2);
+                    uint64_t off = static_cast<uint64_t>(raw16) * 8ULL;
+                    *SehContextRegPtr(contextRecord, opInfo) =
+                        *reinterpret_cast<const uint64_t*>(contextRecord->rsp + off);
+                    break;
+                }
+                case micant::abi::MICA_UWOP_SAVE_NONVOL_FAR: {
+                    uint32_t raw32 = 0;
+                    memcpy(&raw32, &codes[i + 1], 4);
+                    *SehContextRegPtr(contextRecord, opInfo) =
+                        *reinterpret_cast<const uint64_t*>(contextRecord->rsp + raw32);
+                    break;
+                }
+                case micant::abi::MICA_UWOP_PUSH_MACHFRAME: {
+                    uint64_t frameBase = contextRecord->rsp + (opInfo != 0 ? 8ULL : 0ULL);
+                    contextRecord->rip = *reinterpret_cast<const uint64_t*>(frameBase);
+                    contextRecord->rsp = *reinterpret_cast<const uint64_t*>(frameBase + 24ULL);
+                    machineFrameUnwound = true;
+                    break;
+                }
+                default:
+                    // UWOP_EPILOG, UWOP_SPARE_CODE, UWOP_SAVE_XMM128(_FAR)
+                    break;
+            }
+            i += step;
+        }
+
+        uint8_t flags = (info->versionAndFlags >> 3) & 0x1Fu;
+        if ((flags & micant::abi::MICA_UNW_FLAG_CHAININFO) != 0) {
+            uint32_t alignedCodes = (static_cast<uint32_t>(info->countOfCodes) + 1u) & ~1u;
+            const auto* chainedFn = reinterpret_cast<const micant::abi::MicaRuntimeFunction*>(codes + alignedCodes);
+            if (chainedFn->unwindData == 0) break;
+            info = reinterpret_cast<const micant::abi::MicaUnwindInfoHeader*>(
+                imageBase + (chainedFn->unwindData & ~1u)
+            );
+            isChained = true;
+            curPrologOff = 0xFFFFFFFFu;
+        } else {
+            break;
+        }
+    }
+
+    if (!machineFrameUnwound) {
+        contextRecord->rip = *reinterpret_cast<const uint64_t*>(contextRecord->rsp);
+        contextRecord->rsp += 8ULL;
+    }
+
+    // Resolve language-specific exception/termination handler on primary UNWIND_INFO
+    uint8_t primaryFlags = (primaryInfo->versionAndFlags >> 3) & 0x1Fu;
+    if (prologOff >= primaryInfo->sizeOfProlog &&
+        (primaryFlags & micant::abi::MICA_UNW_FLAG_CHAININFO) == 0 &&
+        (primaryFlags & static_cast<uint8_t>(handlerType)) != 0) {
+        const auto* pCodes = reinterpret_cast<const micant::abi::MicaUnwindCode*>(primaryInfo + 1);
+        uint32_t alignedCodes = (static_cast<uint32_t>(primaryInfo->countOfCodes) + 1u) & ~1u;
+        const auto* tail = reinterpret_cast<const uint8_t*>(pCodes + alignedCodes);
+        uint32_t handlerRva = 0;
+        memcpy(&handlerRva, tail, 4);
+        if (handlerData) *handlerData = const_cast<uint8_t*>(tail + 4);
+        if (handlerRva != 0) {
+            return reinterpret_cast<void*>(imageBase + handlerRva);
+        }
+    }
+    return nullptr;
+}
+
+using SehLanguageHandlerFn = uint32_t (*)(
+    micant::abi::MicaExceptionRecord*,
+    void*,
+    micant::abi::MicaContext64*,
+    micant::abi::MicaDispatcherContext*
+);
+
+__declspec(dllexport) void RtlUnwindEx(
+    void* targetFrame,
+    void* targetIp,
+    micant::abi::MicaExceptionRecord* excRec,
+    void* returnValue,
+    micant::abi::MicaContext64* ctxRec,
+    void* historyTable
+) noexcept {
+    micant::abi::MicaExceptionRecord localExc{};
+    if (!excRec) {
+        localExc.exceptionCode  = 0xC0000027u; // STATUS_UNWIND
+        localExc.exceptionFlags = 0u;
+        excRec = &localExc;
+    }
+    micant::abi::MicaContext64 localCtx{};
+    if (!ctxRec) ctxRec = &localCtx;
+
+    // Start unwinding from the provided faulting/exception context if populated (from RtlDispatchException),
+    // or capture current live context for direct user-initiated unwinds.
+    micant::abi::MicaContext64 unwindCtx{};
+    bool isFaultFrame = false;
+    if ((ctxRec->contextFlags & micant::abi::MICA_CONTEXT_CONTROL) != 0 &&
+        ctxRec->rip >= 0x10000ULL && ctxRec->rsp >= 0x10000ULL) {
+        unwindCtx = *ctxRec;
+        isFaultFrame = true;
+    } else {
+        RtlCaptureContext(&unwindCtx);
+        isFaultFrame = false;
+    }
+
+    excRec->exceptionFlags |= micant::abi::MICA_EH_UNWINDING;
+    if (targetFrame == nullptr) {
+        excRec->exceptionFlags |= micant::abi::MICA_EH_EXIT_UNWIND;
+    }
+
+    const uint64_t targetFrameVal = reinterpret_cast<uint64_t>(targetFrame);
+    const uint64_t targetIpVal    = reinterpret_cast<uint64_t>(targetIp);
+
+    for (uint32_t depth = 0; depth < 64u; ++depth) {
+        uint64_t origPc   = unwindCtx.rip;
+        if (origPc < 0x10000ULL) break;
+        uint64_t lookupPc = isFaultFrame ? origPc : (origPc - 1ULL);
+        uint64_t imageBase = 0;
+        const auto* fn = RtlLookupFunctionEntry(lookupPc, &imageBase, historyTable);
+
+        if (!fn) {
+            // Leaf frame — pop return address from [RSP]
+            uint64_t ef = unwindCtx.rsp;
+            if (targetFrameVal != 0 && ef == targetFrameVal) {
+                *ctxRec = unwindCtx;
+                ctxRec->rip = targetIpVal;
+                ctxRec->rax = reinterpret_cast<uint64_t>(returnValue);
+                RtlRestoreContext(ctxRec, excRec);
+            }
+            if (unwindCtx.rsp < 0x10000ULL || unwindCtx.rsp >= 0x00007FFFFFFF0000ULL) break;
+            unwindCtx.rip = *reinterpret_cast<const uint64_t*>(unwindCtx.rsp);
+            unwindCtx.rsp += 8ULL;
+            isFaultFrame = false;
+            continue;
+        }
+
+        // Preserve THIS frame's exact register state before unwinding to its caller!
+        micant::abi::MicaContext64 frameCtx = unwindCtx;
+        void* handlerData = nullptr;
+        uint64_t establisherFrame = 0;
+        void* handler = RtlVirtualUnwind(
+            micant::abi::MICA_UNW_FLAG_UHANDLER,
+            imageBase,
+            lookupPc,
+            fn,
+            &unwindCtx,
+            &handlerData,
+            &establisherFrame,
+            nullptr
+        );
+
+        bool reachedTarget = (targetFrameVal != 0 && establisherFrame == targetFrameVal);
+        if (reachedTarget) {
+            excRec->exceptionFlags |= micant::abi::MICA_EH_TARGET_UNWIND;
+        }
+
+        if (handler != nullptr) {
+            micant::abi::MicaDispatcherContext dispCtx{};
+            dispCtx.controlPc        = lookupPc;
+            dispCtx.imageBase        = imageBase;
+            dispCtx.functionEntry    = fn;
+            dispCtx.establisherFrame = establisherFrame;
+            dispCtx.targetIp         = targetIpVal;
+            dispCtx.contextRecord    = &frameCtx;
+            dispCtx.languageHandler  = handler;
+            dispCtx.handlerData      = handlerData;
+            dispCtx.historyTable     = historyTable;
+            dispCtx.scopeIndex       = 0;
+
+            auto langFn = reinterpret_cast<SehLanguageHandlerFn>(handler);
+            langFn(excRec, reinterpret_cast<void*>(establisherFrame), &frameCtx, &dispCtx);
+        }
+
+        if (reachedTarget) {
+            *ctxRec = frameCtx;
+            ctxRec->rip = targetIpVal;
+            ctxRec->rax = reinterpret_cast<uint64_t>(returnValue);
+            RtlRestoreContext(ctxRec, excRec);
+        }
+        isFaultFrame = false;
+    }
+
+    // Exit unwind or target not reached -> restore targetIp if specified
+    if (targetIpVal >= 0x10000ULL) {
+        *ctxRec = unwindCtx;
+        ctxRec->rip = targetIpVal;
+        ctxRec->rax = reinterpret_cast<uint64_t>(returnValue);
+        RtlRestoreContext(ctxRec, excRec);
+    }
+}
+
+__declspec(dllexport) uint32_t __C_specific_handler(
+    micant::abi::MicaExceptionRecord* excRec,
+    void* establisherFrame,
+    micant::abi::MicaContext64* ctxRec,
+    micant::abi::MicaDispatcherContext* dispCtx
+) noexcept {
+    if (!excRec || !dispCtx || !dispCtx->handlerData) {
+        return micant::abi::MICA_DISP_CONTINUE_SEARCH;
+    }
+    const auto* scopeTable = reinterpret_cast<const micant::abi::MicaScopeTable*>(dispCtx->handlerData);
+    const uint64_t imageBase = dispCtx->imageBase;
+    const uint32_t controlRva = static_cast<uint32_t>(dispCtx->controlPc - imageBase);
+    const uint32_t targetRva  = (dispCtx->targetIp >= imageBase)
+        ? static_cast<uint32_t>(dispCtx->targetIp - imageBase) : 0u;
+
+    if ((excRec->exceptionFlags & micant::abi::MICA_EH_UNWIND_MASK) == 0u) {
+        // Phase 1: Exception Search — evaluate __except filters
+        micant::abi::MicaExceptionPointers ep{excRec, ctxRec};
+        for (uint32_t i = dispCtx->scopeIndex; i < scopeTable->count; ++i) {
+            const auto& rec = scopeTable->scopeRecord[i];
+            if (controlRva < rec.beginAddress || controlRva >= rec.endAddress) continue;
+            if (rec.jumpTarget == 0u) continue; // __finally (termination handler) — runs in Phase 2!
+
+            int32_t filterRes = 0;
+            if (rec.handlerAddress == 1u) {
+                filterRes = 1; // Constant __except(EXCEPTION_EXECUTE_HANDLER)
+            } else if (rec.handlerAddress != 0u) {
+                using SehFilterFn = int32_t (*)(micant::abi::MicaExceptionPointers*, void*);
+                auto filt = reinterpret_cast<SehFilterFn>(imageBase + rec.handlerAddress);
+                filterRes = filt(&ep, establisherFrame);
+            }
+
+            if (filterRes < 0) {
+                return micant::abi::MICA_DISP_CONTINUE_EXECUTION;
+            }
+            if (filterRes > 0) {
+                RtlUnwindEx(
+                    establisherFrame,
+                    reinterpret_cast<void*>(imageBase + rec.jumpTarget),
+                    excRec,
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(excRec->exceptionCode)),
+                    ctxRec,
+                    dispCtx->historyTable
+                );
+                return micant::abi::MICA_DISP_CONTINUE_SEARCH;
+            }
+        }
+    } else {
+        // Phase 2: Unwind — invoke __finally termination handlers (abnormal_termination = 1)
+        const bool isTargetFrame = (excRec->exceptionFlags & micant::abi::MICA_EH_TARGET_UNWIND) != 0u;
+        for (uint32_t i = dispCtx->scopeIndex; i < scopeTable->count; ++i) {
+            const auto& rec = scopeTable->scopeRecord[i];
+            if (controlRva < rec.beginAddress || controlRva >= rec.endAddress) continue;
+
+            // In target frame, stop before any scope that encloses TargetIp!
+            if (isTargetFrame && targetRva >= rec.beginAddress && targetRva < rec.endAddress) {
+                break;
+            }
+
+            if (rec.jumpTarget == 0u && rec.handlerAddress != 0u) {
+                dispCtx->scopeIndex = i + 1u;
+                using SehFinallyFn = void (*)(uint8_t, void*);
+                auto fin = reinterpret_cast<SehFinallyFn>(imageBase + rec.handlerAddress);
+                fin(1u, establisherFrame);
+            }
+        }
+    }
+
+    return micant::abi::MICA_DISP_CONTINUE_SEARCH;
+}
+
+__declspec(dllexport) uint32_t RtlDispatchException(
+    micant::abi::MicaExceptionRecord* excRec,
+    micant::abi::MicaContext64* ctx
+) noexcept {
+    if (!excRec || !ctx) return 0u;
+
+    // 1. Vectored Exception Handlers (VEH) always execute BEFORE frame-based .pdata SEH!
+    micant::abi::MicaExceptionPointers ep{excRec, ctx};
+    for (size_t i = 0; i < MAX_VEH_HANDLERS; ++i) {
+        VectoredHandlerFn fn = s_vehHandlers[i];
+        if (fn) {
+            int32_t action = fn(&ep);
+            if (action == micant::abi::MICA_EXCEPTION_CONTINUE_EXECUTION) {
+                return 1u;
+            }
+        }
+    }
+
+    // 2. Walk x64 call stack via PE32+ .pdata / .xdata invoking UNW_FLAG_EHANDLER language handlers
+    micant::abi::MicaContext64 workCtx = *ctx;
+    bool isFaultFrame = true;
+    for (uint32_t depth = 0; depth < 64u; ++depth) {
+        uint64_t origPc = workCtx.rip;
+        if (origPc < 0x10000ULL) break;
+        uint64_t lookupPc = isFaultFrame ? origPc : (origPc - 1ULL);
+        uint64_t imageBase = 0;
+        const auto* fn = RtlLookupFunctionEntry(lookupPc, &imageBase, nullptr);
+        if (!fn) {
+            if (workCtx.rsp < 0x10000ULL || workCtx.rsp >= 0x00007FFFFFFF0000ULL) break;
+            workCtx.rip = *reinterpret_cast<const uint64_t*>(workCtx.rsp);
+            workCtx.rsp += 8ULL;
+            isFaultFrame = false;
+            continue;
+        }
+
+        void* handlerData = nullptr;
+        uint64_t establisherFrame = 0;
+        void* handler = RtlVirtualUnwind(
+            micant::abi::MICA_UNW_FLAG_EHANDLER,
+            imageBase,
+            lookupPc,
+            fn,
+            &workCtx,
+            &handlerData,
+            &establisherFrame,
+            nullptr
+        );
+
+        if (handler != nullptr) {
+            micant::abi::MicaDispatcherContext dispCtx{};
+            dispCtx.controlPc        = lookupPc;
+            dispCtx.imageBase        = imageBase;
+            dispCtx.functionEntry    = fn;
+            dispCtx.establisherFrame = establisherFrame;
+            dispCtx.targetIp         = 0;
+            dispCtx.contextRecord    = ctx;
+            dispCtx.languageHandler  = handler;
+            dispCtx.handlerData      = handlerData;
+            dispCtx.historyTable     = nullptr;
+            dispCtx.scopeIndex       = 0;
+
+            auto langFn = reinterpret_cast<SehLanguageHandlerFn>(handler);
+            uint32_t disp = langFn(excRec, reinterpret_cast<void*>(establisherFrame), ctx, &dispCtx);
+            if (disp == micant::abi::MICA_DISP_CONTINUE_EXECUTION) {
+                return 1u;
+            }
+        }
+        isFaultFrame = false;
+    }
+
+    return 0u;
+}
+
+__declspec(dllexport) void RtlRaiseException(micant::abi::MicaExceptionRecord* excRec) noexcept {
+    if (!excRec) return;
+    micant::abi::MicaContext64 ctx{};
+    RtlCaptureContext(&ctx);
+    // RtlCaptureContext captured RtlRaiseException's own return site; unwind 1 frame to caller of RtlRaiseException!
+    uint64_t imageBase = 0;
+    uint64_t lookupPc  = ctx.rip - 1ULL;
+    const auto* fn = RtlLookupFunctionEntry(lookupPc, &imageBase, nullptr);
+    if (fn) {
+        void* hd = nullptr;
+        uint64_t ef = 0;
+        RtlVirtualUnwind(0u, imageBase, lookupPc, fn, &ctx, &hd, &ef, nullptr);
+    }
+    if (excRec->exceptionAddress == 0) {
+        excRec->exceptionAddress = ctx.rip;
+    }
+    if (RtlDispatchException(excRec, &ctx) != 0u) {
+        RtlRestoreContext(&ctx, excRec);
+    }
+    NtRaiseException(excRec, &ctx, 0u);
+    NtTerminateProcess(nullptr, excRec->exceptionCode);
+}
+
+// Non-colliding forwarder aliases so kernel32.dll can import & re-export standard Win32 SEH names cleanly
+__declspec(dllexport) void MicaNtCaptureContext(micant::abi::MicaContext64* ctx) noexcept { RtlCaptureContext(ctx); }
+__declspec(dllexport) void MicaNtRestoreContext(micant::abi::MicaContext64* ctx, micant::abi::MicaExceptionRecord* e) noexcept { RtlRestoreContext(ctx, e); }
+__declspec(dllexport) uint32_t MicaNtAddFunctionTable(const micant::abi::MicaRuntimeFunction* t, uint32_t c, uint64_t b) noexcept { return RtlAddFunctionTable(t, c, b); }
+__declspec(dllexport) uint32_t MicaNtDeleteFunctionTable(const micant::abi::MicaRuntimeFunction* t) noexcept { return RtlDeleteFunctionTable(t); }
+__declspec(dllexport) const micant::abi::MicaRuntimeFunction* MicaNtLookupFunctionEntry(uint64_t pc, uint64_t* base, void* h) noexcept { return RtlLookupFunctionEntry(pc, base, h); }
+__declspec(dllexport) void* MicaNtVirtualUnwind(uint32_t ht, uint64_t b, uint64_t pc, const micant::abi::MicaRuntimeFunction* f, micant::abi::MicaContext64* c, void** hd, uint64_t* ef, void* cp) noexcept { return RtlVirtualUnwind(ht, b, pc, f, c, hd, ef, cp); }
+__declspec(dllexport) void MicaNtUnwindEx(void* tf, void* tip, micant::abi::MicaExceptionRecord* e, void* rv, micant::abi::MicaContext64* c, void* h) noexcept { RtlUnwindEx(tf, tip, e, rv, c, h); }
+__declspec(dllexport) uint32_t MicaNtCSpecificHandler(micant::abi::MicaExceptionRecord* e, void* ef, micant::abi::MicaContext64* c, micant::abi::MicaDispatcherContext* d) noexcept { return __C_specific_handler(e, ef, c, d); }
+
 __declspec(dllexport) void KiUserExceptionDispatcher(
     micant::abi::MicaExceptionRecord* excRec,
     micant::abi::MicaContext64* ctx
 ) noexcept {
     if (excRec && ctx) {
-        micant::abi::MicaExceptionPointers ep{excRec, ctx};
-        for (size_t i = 0; i < MAX_VEH_HANDLERS; ++i) {
-            VectoredHandlerFn fn = s_vehHandlers[i];
-            if (fn) {
-                int32_t action = fn(&ep);
-                if (action == micant::abi::MICA_EXCEPTION_CONTINUE_EXECUTION) {
-                    NtContinue(ctx, 0);
-                }
-            }
+        if (RtlDispatchException(excRec, ctx) != 0u) {
+            NtContinue(ctx, 0);
         }
     }
+    // Unhandled exception (second-chance): report to Ring-0 for clean crash isolation & g_userCrashesIsolated++!
+    NtRaiseException(excRec, ctx, 0u);
     uint32_t code = excRec ? excRec->exceptionCode : micant::abi::MICA_STATUS_ACCESS_VIOLATION;
     NtTerminateProcess(nullptr, code);
 }
@@ -1316,7 +2119,7 @@ __declspec(dllexport) void* RtlAddVectoredExceptionHandler(uint32_t first, void*
     }
     if (slot >= MAX_VEH_HANDLERS) return nullptr;
     s_vehHandlers[slot] = fn;
-    // Register ntdll!KiUserExceptionDispatcher in current process's Ring-0 slot (SSN 0x44)
+    // Ensure ntdll!KiUserExceptionDispatcher is registered in current process's Ring-0 slot (SSN 0x44)
     NtSyscall3(0x44, reinterpret_cast<uint64_t>(&KiUserExceptionDispatcher), 0, 0);
     return reinterpret_cast<void*>(slot + 1ULL);
 }
@@ -1327,13 +2130,7 @@ __declspec(dllexport) uint32_t RtlRemoveVectoredExceptionHandler(void* handle) n
     size_t slot = static_cast<size_t>(raw - 1ULL);
     if (!s_vehHandlers[slot]) return 0;
     s_vehHandlers[slot] = nullptr;
-    bool anyLeft = false;
-    for (size_t i = 0; i < MAX_VEH_HANDLERS; ++i) {
-        if (s_vehHandlers[i]) { anyLeft = true; break; }
-    }
-    if (!anyLeft) {
-        NtSyscall3(0x44, 0, 0, 0);
-    }
+    // Keep KiUserExceptionDispatcher permanently armed for PE32+ .pdata SEH frames!
     return 1;
 }
 

@@ -154,6 +154,7 @@ struct ImportByName {
 
 inline constexpr uint32_t DIR_EXPORT    = 0;
 inline constexpr uint32_t DIR_IMPORT    = 1;
+inline constexpr uint32_t DIR_EXCEPTION = 3;
 inline constexpr uint32_t DIR_BASERELOC = 5;
 
 inline constexpr uint16_t REL_ABSOLUTE = 0;
@@ -169,6 +170,8 @@ struct LoadedPeModule {
     uint64_t entryPointVa{0};
     uint32_t exportDirRva{0};
     uint32_t exportDirSize{0};
+    uint32_t exceptionDirRva{0};
+    uint32_t exceptionDirSize{0};
     uint32_t relocsApplied{0};
     uint32_t importsBound{0};
     uint32_t importsUnresolved{0};
@@ -367,6 +370,10 @@ public:
         if (nt->optionalHeader.numberOfRvaAndSizes > DIR_EXPORT) {
             outMod.exportDirRva  = nt->optionalHeader.dataDirectory[DIR_EXPORT].virtualAddress;
             outMod.exportDirSize = nt->optionalHeader.dataDirectory[DIR_EXPORT].size;
+        }
+        if (nt->optionalHeader.numberOfRvaAndSizes > DIR_EXCEPTION) {
+            outMod.exceptionDirRva  = nt->optionalHeader.dataDirectory[DIR_EXCEPTION].virtualAddress;
+            outMod.exceptionDirSize = nt->optionalHeader.dataDirectory[DIR_EXCEPTION].size;
         }
         outMod.relocsApplied = relocsApplied;
         return true;

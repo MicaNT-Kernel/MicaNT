@@ -136,7 +136,7 @@ def main():
         if src_path.exists():
             cmd = [
                 cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-ffreestanding",
-                "-fno-exceptions", "-fno-rtti", "-fno-stack-protector", "-mno-red-zone",
+                "-fno-exceptions", "-fno-rtti", "-funwind-tables", "-fno-stack-protector", "-mno-red-zone",
                 "-mno-stack-arg-probe", "-shared", "-nostdlib",
                 "-Wl,-e,DllMain", "-Wl,--subsystem,native", "-Wl,--dynamicbase", "-O2",
                 f"-I{include_dir}", str(src_path)
@@ -244,10 +244,6 @@ def main():
     # 6. Build Core System Services & Shell Tools
     print(f"{YELLOW}[5/6] Compiling System Services and Shell Tools...{RESET}")
     svc_list = [
-        ("tools/smss_app.cpp", "smss.exe"),
-        ("tools/csrss_app.cpp", "csrss.exe"),
-        ("tools/winlogon_app.cpp", "winlogon.exe"),
-        ("tools/services_app.cpp", "services.exe"),
         ("tools/lsass_app.cpp", "lsass.exe"),
         ("tools/svchost_app.cpp", "svchost.exe"),
         ("tools/conhost_app.cpp", "conhost.exe"),
@@ -292,6 +288,7 @@ def main():
         ("tools/win32_sched_irql_test.cpp","win32_sched_irql_test.exe"),
         ("tools/win32_ipc_pipe_alpc_test.cpp","win32_ipc_pipe_alpc_test.exe"),
         ("tools/win32_iocp_io_test.cpp",      "win32_iocp_io_test.exe"),
+        ("tools/csrss_app.cpp",               "csrss.exe"),
         ("tools/win32_smp_threads.cpp", "win32_smp_threads.exe"),
     ]
     if kernel32_implib.exists():
@@ -369,20 +366,34 @@ def main():
         run_command(cmd_reg, "reg.exe")
         print(f"      {GREEN}Compiled reg.exe ({reg_out.stat().st_size:,} bytes, dynamic KERNEL32+ADVAPI32 IAT){RESET}")
 
-    # Build authentic dynamic Ring-3 Milestone 38 SRM Security Test (imports KERNEL32.dll + ADVAPI32.dll -> NTDLL.dll)
-    srm_src = repo_root / "tools" / "win32_srm_security_test.cpp"
-    if kernel32_implib.exists() and advapi32_implib.exists() and srm_src.exists():
-        srm_out = system32 / "win32_srm_security_test.exe"
-        cmd_srm = [
-            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-ffreestanding",
-            "-fno-exceptions", "-fno-rtti", "-fno-stack-protector", "-mno-red-zone",
-            "-mno-stack-arg-probe", "-O2", f"-I{include_dir}",
-            "-Wl,--subsystem,console", "-Wl,-e,WinMainEntry", "-Wl,--dynamicbase",
-            "-nostdlib", str(srm_src), str(kernel32_implib), str(advapi32_implib),
-            "-o", str(srm_out)
-        ]
-        run_command(cmd_srm, "win32_srm_security_test.exe")
-        print(f"      {GREEN}Compiled win32_srm_security_test.exe ({srm_out.stat().st_size:,} bytes, dynamic KERNEL32+ADVAPI32 IAT){RESET}")
+    # Build authentic dynamic Ring-3 Milestone 38 SRM Security Test & Milestone 40 NT Session/SEH Binaries
+    # (import KERNEL32.dll + ADVAPI32.dll -> NTDLL.dll; 0 direct syscalls!)
+    if kernel32_implib.exists() and advapi32_implib.exists():
+        for rel_src, exe_name, use_seh in [
+            ("tools/win32_srm_security_test.cpp", "win32_srm_security_test.exe", False),
+            ("tools/smss_app.cpp",                "smss.exe",                    False),
+            ("tools/services_app.cpp",            "services.exe",                False),
+            ("tools/winlogon_app.cpp",            "winlogon.exe",                False),
+            ("tools/win32_seh_session_test.cpp",  "win32_seh_session_test.exe",  True),
+        ]:
+            src_f = repo_root / rel_src
+            if src_f.exists():
+                out_f = system32 / exe_name
+                cmd_adv = [
+                    cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-ffreestanding",
+                    "-fno-exceptions", "-fno-rtti", "-funwind-tables", "-fno-stack-protector", "-mno-red-zone",
+                    "-mno-stack-arg-probe", "-O2", f"-I{include_dir}",
+                ]
+                if use_seh:
+                    cmd_adv.append("-fms-extensions")
+                cmd_adv.extend([
+                    "-Wl,--subsystem,console", "-Wl,-e,WinMainEntry", "-Wl,--dynamicbase",
+                    "-nostdlib", str(src_f), str(kernel32_implib), str(advapi32_implib),
+                    "-o", str(out_f)
+                ])
+                run_command(cmd_adv, exe_name)
+                seh_tag = " + PE32+ .pdata SEH" if use_seh else ""
+                print(f"      {GREEN}Compiled {exe_name} ({out_f.stat().st_size:,} bytes, dynamic KERNEL32+ADVAPI32 IAT{seh_tag}){RESET}")
 
     # Build authentic dynamic Ring-3 Network Utilities (import KERNEL32.dll + WS2_32.dll -> NTDLL.dll)
     ws2_implib = repo_root / "build" / "libws2_32.a"

@@ -38,6 +38,7 @@
 #include "micant/km/executive/dispatcher_baremetal.hpp"
 #include "micant/shared/abi/sched.hpp"
 #include "micant/shared/abi/ipc.hpp"
+#include "micant/shared/abi/seh.hpp"
 #include "micant/km/executive/srm_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
@@ -138,6 +139,9 @@ struct Cr3ProcessSlot {
 
     uint32_t     exeRelocs{0};
     uint32_t     exeImportsBound{0};
+    uint32_t     exeSizeOfImage{0};
+    uint32_t     exePdataRva{0};
+    uint32_t     exePdataSize{0};
     uint32_t     dllCount{0};
     uint32_t     dllImportsBound{0};
 
@@ -165,7 +169,7 @@ alignas(4096) static uint8_t s_mpExeRawBuf[524288];
 
 class BareMetalCr3ProcessManager {
 public:
-    static constexpr size_t MAX_PROCS = 8;
+    static constexpr size_t MAX_PROCS = 16;
 
 private:
     Cr3ProcessSlot m_procs[MAX_PROCS]{};
@@ -242,6 +246,51 @@ private:
             ++i;
         }
         dst[i] = '\0';
+    }
+
+    static void writePebLdrTable(
+        const pe_baremetal::BareMetalPeLoader& loader,
+        const char* exeName,
+        uint64_t exeBaseVa,
+        uint32_t exeSizeOfImage,
+        uint32_t exePdataRva,
+        uint32_t exePdataSize,
+        uint64_t exeEntryVa
+    ) noexcept {
+        auto* tbl = reinterpret_cast<micant::abi::MicaPebLdrTable*>(
+            PROC_VA_PEB + micant::abi::MICA_PEB_LDR_TABLE_OFFSET
+        );
+        std::memset(tbl, 0, sizeof(*tbl));
+        tbl->magic = micant::abi::MICA_PEB_LDR_MAGIC;
+        uint32_t count = 0;
+
+        // Slot 0: Primary PE32+ Executable Image
+        if (exeBaseVa != 0 && exeSizeOfImage != 0 && count < micant::abi::MICA_PEB_LDR_MAX_MODULES) {
+            auto& e = tbl->entries[count++];
+            e.imageBase    = exeBaseVa;
+            e.sizeOfImage  = exeSizeOfImage;
+            e.pdataRva     = exePdataRva;
+            e.pdataSize    = exePdataSize;
+            e.flags        = 0x1u; // EXE
+            e.entryPointVa = exeEntryVa;
+            copyShortName(e.name, exeName, sizeof(e.name));
+        }
+
+        // Slots 1..N: All System32 DLLs loaded into this process's private CR3 arena
+        const size_t dllCnt = loader.getLoadedModuleCount();
+        for (size_t d = 0; d < dllCnt && count < micant::abi::MICA_PEB_LDR_MAX_MODULES; ++d) {
+            const auto* mod = loader.getModule(d);
+            if (!mod || !mod->inUse || mod->baseVa == 0) continue;
+            auto& e = tbl->entries[count++];
+            e.imageBase    = mod->baseVa;
+            e.sizeOfImage  = mod->sizeOfImage;
+            e.pdataRva     = mod->exceptionDirRva;
+            e.pdataSize    = mod->exceptionDirSize;
+            e.flags        = 0x2u; // DLL
+            e.entryPointVa = mod->entryPointVa;
+            copyShortName(e.name, mod->name, sizeof(e.name));
+        }
+        tbl->count = count;
     }
 
     static void applyPeSectionWxProtection(uint64_t procCr3, const pe_baremetal::LoadedPeModule& mod) noexcept {
@@ -497,6 +546,7 @@ public:
         uint32_t dllImports = 0;
         uint32_t pid = 0;
         uint32_t tid = 0;
+        uint64_t autoExceptionDispatcherVa = 0;
         pe_baremetal::LoadedPeModule exeMod{};
         {
             micant::km::smap::SmapUserAccessGuard uac;
@@ -533,6 +583,19 @@ public:
                 *reinterpret_cast<uint64_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_STDIN_OFFSET)  = 0x10ULL;
                 *reinterpret_cast<uint64_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_STDOUT_OFFSET) = 0x14ULL;
                 *reinterpret_cast<uint64_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_STDERR_OFFSET) = 0x18ULL;
+
+                // Populate zero-syscall PEB Loaded-Module Table (+0x1800) for x64 .pdata SEH lookup!
+                writePebLdrTable(
+                    slot.peLoader, ntfsExePath, exeMod.baseVa, exeMod.sizeOfImage,
+                    exeMod.exceptionDirRva, exeMod.exceptionDirSize, exeMod.entryPointVa
+                );
+
+                // Authentic NT auto-arming: resolve ntdll.dll!KiUserExceptionDispatcher automatically
+                // so compiler-emitted .pdata SEH (__try/__except/__finally) works without needing VEH!
+                if (const auto* ntdllMod = slot.peLoader.findModule("ntdll.dll")) {
+                    autoExceptionDispatcherVa =
+                        pe_baremetal::BareMetalPeLoader::resolveExportByName(*ntdllMod, "KiUserExceptionDispatcher");
+                }
 
                 const char* effectiveCmd = (cmdLineAscii && cmdLineAscii[0]) ? cmdLineAscii : ntfsExePath;
                 if (effectiveCmd) {
@@ -596,6 +659,10 @@ public:
         slot.tebVa = PROC_VA_TEB;
         slot.exeRelocs = exeMod.relocsApplied;
         slot.exeImportsBound = exeMod.importsBound;
+        slot.exeSizeOfImage = exeMod.sizeOfImage;
+        slot.exePdataRva = exeMod.exceptionDirRva;
+        slot.exePdataSize = exeMod.exceptionDirSize;
+        slot.userExceptionDispatcher = autoExceptionDispatcherVa;
         slot.dllCount = dllCount;
         slot.dllImportsBound = dllImports;
 
@@ -638,6 +705,10 @@ public:
         if (mod) {
             applyPeSectionWxProtection(cur->cr3Phys, *mod);
             cur->dllCount = static_cast<uint32_t>(cur->peLoader.getLoadedModuleCount());
+            writePebLdrTable(
+                cur->peLoader, cur->imageName, PROC_VA_IMAGE_BASE, cur->exeSizeOfImage,
+                cur->exePdataRva, cur->exePdataSize, cur->entryPointVa
+            );
         }
         return mod;
     }
