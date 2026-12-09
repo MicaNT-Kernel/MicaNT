@@ -41,6 +41,8 @@
 #include "micant/shared/abi/seh.hpp"
 #include "micant/shared/abi/job_apc.hpp"
 #include "micant/shared/abi/kprcb.hpp"
+#include "micant/shared/abi/cpu_sec.hpp"
+#include "micant/km/hal/cpu_sec_baremetal.hpp"
 #include "micant/km/executive/srm_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
@@ -173,6 +175,7 @@ struct Cr3ProcessSlot {
     uint64_t     userExceptionDispatcher{0}; // Ring-3 ntdll!KiUserExceptionDispatcher VA
     uint64_t     userApcDispatcher{0};       // Ring-3 ntdll!KiUserApcDispatcher VA
     bool         inUserException{false};     // Reentrancy guard against nested fatal faults
+    uint32_t     mitigationFlags{micant::abi::MICA_MITFLAG_DEP_PERMANENT};
     mm_baremetal::BareMetalVadTable vadTable{};
     pe_baremetal::BareMetalPeLoader peLoader{};
 };
@@ -271,6 +274,11 @@ private:
 
     static inline void writeCr3(uint64_t cr3Phys) noexcept {
 #if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        uint64_t prev = readCr3() & mm_baremetal::PTE_PHYS_MASK;
+        uint64_t next = cr3Phys & mm_baremetal::PTE_PHYS_MASK;
+        if (next != prev) {
+            micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().onCrossPidContextSwitch();
+        }
         __asm__ __volatile__("mov %0, %%cr3" : : "r"(cr3Phys) : "memory");
 #else
         (void)cr3Phys;
@@ -1009,6 +1017,7 @@ public:
                 m_procs[freeSlot].inUse = false;
                 uint64_t oldCr3 = m_procs[freeSlot].cr3Phys;
                 m_procs[freeSlot].cr3Phys = 0;
+                micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessShadow(static_cast<size_t>(freeSlot));
                 unlockSchedIrqRestore(fRec);
                 if (oldCr3 != 0) {
                     m_totalPagesReclaimed += mm_baremetal::BareMetalPaging::destroyProcessPml4(oldCr3);
@@ -1154,6 +1163,9 @@ public:
         copyShortName(slot.imageName, ntfsExePath, sizeof(slot.imageName));
 
         slot.cr3Phys = procCr3;
+        slot.mitigationFlags = micant::abi::MICA_MITFLAG_DEP_PERMANENT;
+        micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().bindProcessShadow(
+            static_cast<size_t>(freeSlot), procCr3);
         slot.entryPointVa = exeMod.entryPointVa;
         slot.pebVa = PROC_VA_PEB;
         slot.tebVa = PROC_VA_TEB;
@@ -2276,6 +2288,8 @@ public:
 
         uint64_t dyingCr3 = target.cr3Phys;
         target.cr3Phys = 0;
+        micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessShadow(
+            static_cast<size_t>(&target - m_procs));
 
         for (size_t i = 0; i < MAX_PROCS; ++i) {
             if (m_procs[i].inUse && m_procs[i].state == Cr3ProcState::Waiting &&
@@ -2332,6 +2346,7 @@ public:
 
         uint64_t dyingCr3 = cur.cr3Phys;
         cur.cr3Phys = 0;
+        micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessShadow(m_currentIdx);
 
         // Wake any parent process blocked in NtWaitForSingleObject(cur.pid)
         for (size_t i = 0; i < MAX_PROCS; ++i) {
@@ -2403,6 +2418,69 @@ public:
         // All isolated Ring-3 processes exited cleanly!
         __atomic_store_n(&m_active, false, __ATOMIC_RELEASE);
         return true;
+    }
+
+    /**
+     * @brief Authentic Windows NT SetProcessMitigationPolicy (Class 0x34): DEP Permanent, ACG, Strict Handles, NoRemote.
+     */
+    bool setProcessMitigationPolicy(uint32_t pid, uint32_t policyId, uint32_t reqFlags) noexcept {
+        uint64_t f = lockSchedIrqSave();
+        for (size_t i = 0; i < MAX_PROCS; ++i) {
+            if (m_procs[i].inUse && m_procs[i].pid == pid && m_procs[i].state != Cr3ProcState::Terminated) {
+                switch (policyId) {
+                    case micant::abi::MICA_MITIGATION_POLICY_DEP:
+                        m_procs[i].mitigationFlags |= micant::abi::MICA_MITFLAG_DEP_PERMANENT;
+                        break;
+                    case micant::abi::MICA_MITIGATION_POLICY_DYNAMIC_CODE:
+                        if (reqFlags & 1u) m_procs[i].mitigationFlags |= micant::abi::MICA_MITFLAG_DYNAMIC_CODE_PROHIBIT;
+                        break;
+                    case micant::abi::MICA_MITIGATION_POLICY_STRICT_HNDL:
+                        if (reqFlags & 1u) m_procs[i].mitigationFlags |= micant::abi::MICA_MITFLAG_STRICT_HANDLE_CHECK;
+                        break;
+                    case micant::abi::MICA_MITIGATION_POLICY_IMAGE_LOAD:
+                        if (reqFlags & 1u) m_procs[i].mitigationFlags |= micant::abi::MICA_MITFLAG_IMAGE_LOAD_NO_REMOTE;
+                        break;
+                    default:
+                        unlockSchedIrqRestore(f);
+                        return false;
+                }
+                unlockSchedIrqRestore(f);
+                return true;
+            }
+        }
+        unlockSchedIrqRestore(f);
+        return false;
+    }
+
+    bool getProcessMitigationPolicy(uint32_t pid, uint32_t policyId, uint32_t& outFlags) const noexcept {
+        outFlags = 0u;
+        uint64_t f = lockSchedIrqSave();
+        for (size_t i = 0; i < MAX_PROCS; ++i) {
+            if (m_procs[i].inUse && m_procs[i].pid == pid && m_procs[i].state != Cr3ProcState::Terminated) {
+                uint32_t mf = m_procs[i].mitigationFlags;
+                switch (policyId) {
+                    case micant::abi::MICA_MITIGATION_POLICY_DEP:
+                        outFlags = (mf & micant::abi::MICA_MITFLAG_DEP_PERMANENT) ? 3u : 0u; // Enable | Permanent
+                        break;
+                    case micant::abi::MICA_MITIGATION_POLICY_DYNAMIC_CODE:
+                        outFlags = (mf & micant::abi::MICA_MITFLAG_DYNAMIC_CODE_PROHIBIT) ? 1u : 0u;
+                        break;
+                    case micant::abi::MICA_MITIGATION_POLICY_STRICT_HNDL:
+                        outFlags = (mf & micant::abi::MICA_MITFLAG_STRICT_HANDLE_CHECK) ? 1u : 0u;
+                        break;
+                    case micant::abi::MICA_MITIGATION_POLICY_IMAGE_LOAD:
+                        outFlags = (mf & micant::abi::MICA_MITFLAG_IMAGE_LOAD_NO_REMOTE) ? 1u : 0u;
+                        break;
+                    default:
+                        unlockSchedIrqRestore(f);
+                        return false;
+                }
+                unlockSchedIrqRestore(f);
+                return true;
+            }
+        }
+        unlockSchedIrqRestore(f);
+        return false;
     }
 };
 

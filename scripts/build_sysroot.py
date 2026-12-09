@@ -367,6 +367,7 @@ def main():
         ("tools/win32_smp_kprcb_test.cpp",    "win32_smp_kprcb_test.exe"),
         ("tools/win32_boot_hal_sec_test.cpp", "win32_boot_hal_sec_test.exe"),
         ("tools/win32_hal_full_test.cpp",     "win32_hal_full_test.exe"),
+        ("tools/win32_cpu_sec_full_test.cpp", "win32_cpu_sec_full_test.exe"),
         ("tools/csrss_app.cpp",               "csrss.exe"),
         ("tools/win32_smp_threads.cpp", "win32_smp_threads.exe"),
     ]

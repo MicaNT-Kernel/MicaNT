@@ -23,6 +23,7 @@
 #include "micant/shared/abi/kprcb.hpp"
 #include "micant/shared/abi/boot_hal_sec.hpp"
 #include "micant/shared/abi/hal_full.hpp"
+#include "micant/shared/abi/cpu_sec.hpp"
 
 extern "C" {
 
@@ -228,6 +229,7 @@ __declspec(dllimport) uint64_t NtQueryKprcbTelemetry(micant::abi::MicaKprcbTelem
 __declspec(dllimport) uint64_t NtQueryBootHalSecurity(micant::abi::MicaBootHalSecTelemetry* outTel) noexcept;
 __declspec(dllimport) uint64_t NtGenRandom(void* outBuf, uint32_t byteLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryHalTelemetry(micant::abi::MicaHalFullTelemetry* outTel) noexcept;
+__declspec(dllimport) uint64_t NtQueryCpuSecurityTelemetry(micant::abi::MicaCpuSecurityTelemetry* outTel) noexcept;
 __declspec(dllimport) void     RtlRaiseException(micant::abi::MicaExceptionRecord* excRec) noexcept;
 __declspec(dllimport) void     MicaNtCaptureContext(micant::abi::MicaContext64* ctx) noexcept;
 __declspec(dllimport) void     MicaNtRestoreContext(micant::abi::MicaContext64* ctx, micant::abi::MicaExceptionRecord* excRec) noexcept;
@@ -323,6 +325,7 @@ static inline uint32_t K32NtStatusToWin32(uint64_t status) noexcept {
         case micant::abi::MICA_STATUS_USER_APC:                 return 192u;  // WAIT_IO_COMPLETION
         case micant::abi::MICA_STATUS_QUOTA_EXCEEDED:           return 1816u; // ERROR_NOT_ENOUGH_QUOTA
         case micant::abi::MICA_STATUS_COMMITMENT_LIMIT:         return 1455u; // ERROR_COMMITMENT_LIMIT
+        case micant::abi::MICA_STATUS_DYNAMIC_CODE_BLOCKED:     return micant::abi::MICA_ERROR_DYNAMIC_CODE_BLOCKED; // 1655u
         default:                                                return 31u;   // ERROR_GEN_FAILURE
     }
 }
@@ -653,7 +656,9 @@ __declspec(dllexport) void* VirtualAlloc(
     uint64_t st = NtAllocateVirtualMemory(
         GetCurrentProcess(), &base, 0, &regionSize, flAllocationType, flProtect
     );
-    return NtSucceeded(st) ? base : nullptr;
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return nullptr; }
+    K32SetLastErrorRaw(0u);
+    return base;
 }
 
 __declspec(dllexport) int32_t VirtualFree(
@@ -678,8 +683,9 @@ __declspec(dllexport) int32_t VirtualProtect(
     size_t sz = dwSize;
     uint32_t oldProt = 0;
     uint64_t st = NtProtectVirtualMemory(GetCurrentProcess(), &base, &sz, flNewProtect, &oldProt);
-    if (!NtSucceeded(st)) return 0;
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     *lpflOldProtect = oldProt;
+    K32SetLastErrorRaw(0u);
     return 1;
 }
 
@@ -2375,6 +2381,54 @@ __declspec(dllexport) int32_t QueryHalTelemetryMica(micant::abi::MicaHalFullTele
     if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
     uint64_t st = NtQueryHalTelemetry(outTel);
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// ============================================================================
+// 17. Milestone 46: 100% Clean-Room Windows NT x64 CPU Security APIs (0 syscalls)
+// ============================================================================
+
+__declspec(dllexport) int32_t QueryCpuSecurityMica(micant::abi::MicaCpuSecurityTelemetry* outTel) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryCpuSecurityTelemetry(outTel);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t SetProcessMitigationPolicy(
+    uint32_t mitigationPolicy,
+    const void* lpBuffer,
+    size_t dwLength
+) noexcept {
+    if (!lpBuffer || dwLength < sizeof(uint32_t)) { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaProcessMitigationPolicyReq req{};
+    req.policyId = mitigationPolicy;
+    req.flags    = *reinterpret_cast<const uint32_t*>(lpBuffer);
+    uint64_t st = NtSetInformationProcess(
+        GetCurrentProcess(), micant::abi::MICA_PROCESS_INFO_MITIGATION_POLICY, &req, sizeof(req)
+    );
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetProcessMitigationPolicy(
+    void* hProcess,
+    uint32_t mitigationPolicy,
+    void* lpBuffer,
+    size_t dwLength
+) noexcept {
+    if (!lpBuffer || dwLength < sizeof(uint32_t)) { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaProcessMitigationPolicyReq req{};
+    req.policyId = mitigationPolicy;
+    req.flags    = 0u;
+    uint64_t st = NtQueryInformationProcess(
+        hProcess, micant::abi::MICA_PROCESS_INFO_MITIGATION_POLICY, &req, sizeof(req), nullptr
+    );
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    *reinterpret_cast<uint32_t*>(lpBuffer) = req.flags;
     K32SetLastErrorRaw(0u);
     return 1;
 }

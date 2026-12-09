@@ -224,6 +224,10 @@ private:
     uint64_t m_idtBaseVa{0};
     uint64_t m_idtPteRaw{0};
 
+    bool     m_gdtReadOnlyLocked{false};
+    uint64_t m_gdtBaseVa{0};
+    uint64_t m_gdtPteRaw{0};
+
     bool     m_kuserSharedMapped{false};
     uint64_t m_kuserSharedPteRaw{0};
     uint64_t m_bootFileTime100ns{0};
@@ -471,6 +475,29 @@ public:
     }
 
     /**
+     * @brief Lock the exclusive page-aligned 4 KiB 64-bit GDT page strictly Read-Only + NX (RW=0, U=0, NX=1).
+     *        Must be called AFTER LGDT + LTR so hardware TSS busy-bit update has already completed.
+     */
+    bool lockGdtReadOnly(uint64_t cr3Phys, uint64_t gdtBaseVa) noexcept {
+        using namespace micant::km::mm_baremetal;
+        if (cr3Phys == 0 || gdtBaseVa == 0 || (gdtBaseVa & 0xFFFULL) != 0) return false;
+        uint64_t lockedPte = 0;
+        {
+            Cr0WpTempDisable wpGuard;
+            uint64_t* slot = ensure4KbPteSlot(cr3Phys, gdtBaseVa);
+            if (!slot || (*slot & PTE_PRESENT) == 0) return false;
+            uint64_t phys = *slot & PTE_PHYS_MASK;
+            lockedPte = phys | PTE_PRESENT | PTE_NO_EXECUTE; // RW=0, U=0, NX=1
+            *slot = lockedPte;
+        }
+        flushLocalTlb();
+        m_gdtBaseVa         = gdtBaseVa;
+        m_gdtPteRaw         = lockedPte;
+        m_gdtReadOnlyLocked = true;
+        return true;
+    }
+
+    /**
      * @brief Map canonical Windows NT KUSER_SHARED_DATA at 0x00000000'7FFE0000 Read-Only + NX (U=1, W=0, NX=1)
      *        while revoking U=1 across ALL other PML4[0] identity pages!
      */
@@ -617,6 +644,9 @@ public:
     [[nodiscard]] bool isIdtReadOnlyLocked() const noexcept { return m_idtReadOnlyLocked; }
     [[nodiscard]] uint64_t getIdtBaseVa() const noexcept { return m_idtBaseVa; }
     [[nodiscard]] uint64_t getIdtPteRaw() const noexcept { return m_idtPteRaw; }
+    [[nodiscard]] bool isGdtReadOnlyLocked() const noexcept { return m_gdtReadOnlyLocked; }
+    [[nodiscard]] uint64_t getGdtBaseVa() const noexcept { return m_gdtBaseVa; }
+    [[nodiscard]] uint64_t getGdtPteRaw() const noexcept { return m_gdtPteRaw; }
     [[nodiscard]] bool isKuserSharedMapped() const noexcept { return m_kuserSharedMapped; }
     [[nodiscard]] uint64_t getKuserSharedPteRaw() const noexcept { return m_kuserSharedPteRaw; }
     [[nodiscard]] uint32_t getCsprngBytesGenerated() const noexcept { return m_csprng.getBytesGenerated(); }

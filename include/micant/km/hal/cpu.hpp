@@ -22,6 +22,7 @@
 #include "micant/shared/ntdef.hpp"
 #include "micant/shared/ntstatus.hpp"
 #include "micant/shared/abi/boot_hal_sec.hpp"
+#include "micant/shared/abi/cpu_sec.hpp"
 
 namespace micant::cpu {
 
@@ -69,6 +70,7 @@ inline constexpr uint32_t MSR_IA32_APIC_BASE          = 0x0000001B;
 inline constexpr uint32_t MSR_IA32_SPEC_CTRL          = 0x00000048; // IBRS (0), STIBP (1), SSBD (2)
 inline constexpr uint32_t MSR_IA32_PRED_CMD           = 0x00000049; // IBPB (0)
 inline constexpr uint32_t MSR_IA32_ARCH_CAPABILITIES  = 0x0000010A;
+inline constexpr uint32_t MSR_IA32_FLUSH_CMD          = 0x0000010B; // L1D_FLUSH (0)
 inline constexpr uint32_t MSR_X2APIC_ID               = 0x00000802;
 inline constexpr uint32_t MSR_X2APIC_VERSION          = 0x00000803;
 inline constexpr uint32_t MSR_X2APIC_TPR              = 0x00000808;
@@ -180,7 +182,10 @@ struct IretFrame64 {
 
 class CpuHardwareEngine {
 private:
-    GdtTable64 m_gdt{};
+    // Isolated exclusive 4 KiB page for hardware Read-Only GDT locking (CR0.WP + RW=0 + NX=1)
+    alignas(4096) GdtTable64 m_gdt{};
+    [[maybe_unused]] uint8_t m_gdtPagePad[4096 - sizeof(GdtTable64)]{};
+    static_assert(sizeof(GdtTable64) < 4096, "GdtTable64 must fit within an exclusive 4 KiB page");
     TaskStateSegment64 m_tss{};
     Gdtr64 m_gdtr{};
     uint64_t m_msrStar{0};
@@ -543,6 +548,227 @@ inline uint32_t probeCpuSecurityCaps() noexcept {
     }
 #endif
     return caps;
+}
+
+/**
+ * @brief Query CPUID Leaf 1.0 ECX[26] (XSAVE), enable CR4.OSXSAVE (bit 18), and ensure XCR0 >= x87|SSE (0x3).
+ */
+inline bool enableOsXsaveIfSupported() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint32_t a1 = 1, b1 = 0, c1 = 0, d1 = 0;
+    __asm__ __volatile__("cpuid" : "+a"(a1), "=b"(b1), "=c"(c1), "=d"(d1));
+    if ((c1 & (1u << 26)) == 0) return false;
+    uint64_t cr4 = 0;
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    cr4 |= (1ULL << 18); // CR4.OSXSAVE
+    __asm__ __volatile__("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    if ((cr4 & (1ULL << 18)) == 0) return false;
+    // Ensure XCR0 has at least x87 (bit 0) and SSE (bit 1) enabled
+    uint32_t xlo = 0, xhi = 0;
+    __asm__ __volatile__("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0u));
+    uint64_t xcr0 = (static_cast<uint64_t>(xhi) << 32) | xlo;
+    if ((xcr0 & 0x3ULL) != 0x3ULL) {
+        xcr0 |= 0x3ULL;
+        __asm__ __volatile__("xsetbv" : : "c"(0u), "a"(static_cast<uint32_t>(xcr0)), "d"(static_cast<uint32_t>(xcr0 >> 32)) : "memory");
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+/**
+ * @brief Query CPUID Leaf 7.0 ECX[3] (PKU) and enable CR4.PKE (bit 22) for hardware Memory Protection Keys.
+ */
+inline bool enablePkeIfSupported() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint32_t maxLeaf = 0, b0 = 0, c0 = 0, d0 = 0;
+    __asm__ __volatile__("cpuid" : "=a"(maxLeaf), "=b"(b0), "=c"(c0), "=d"(d0) : "a"(0));
+    if (maxLeaf < 7) return false;
+    uint32_t a7 = 7, b7 = 0, c7 = 0, d7 = 0;
+    __asm__ __volatile__("cpuid" : "+a"(a7), "=b"(b7), "+c"(c7), "=d"(d7));
+    if ((c7 & (1u << 3)) == 0) return false;
+    uint64_t cr4 = 0;
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    cr4 |= (1ULL << 22); // CR4.PKE
+    __asm__ __volatile__("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    return (cr4 & (1ULL << 22)) != 0;
+#else
+    return false;
+#endif
+}
+
+/**
+ * @brief Query CPUID Leaf 1.0 ECX[17] (PCID) and enable CR4.PCIDE (bit 17) when CR3[11:0] == 0.
+ */
+inline bool enablePcideIfSupported() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint32_t a1 = 1, b1 = 0, c1 = 0, d1 = 0;
+    __asm__ __volatile__("cpuid" : "+a"(a1), "=b"(b1), "=c"(c1), "=d"(d1));
+    if ((c1 & (1u << 17)) == 0) return false;
+    uint64_t cr3 = 0;
+    __asm__ __volatile__("mov %%cr3, %0" : "=r"(cr3));
+    if ((cr3 & 0xFFFULL) != 0ULL) return false;
+    uint64_t cr4 = 0;
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    cr4 |= (1ULL << 17); // CR4.PCIDE
+    __asm__ __volatile__("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    return (cr4 & (1ULL << 17)) != 0;
+#else
+    return false;
+#endif
+}
+
+/**
+ * @brief Read XCR0 safely if CR4.OSXSAVE is active.
+ */
+inline uint64_t readXcr0Safe() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint64_t cr4 = 0;
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    if ((cr4 & (1ULL << 18)) == 0) return 0;
+    uint32_t lo = 0, hi = 0;
+    __asm__ __volatile__("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0u));
+    return (static_cast<uint64_t>(hi) << 32) | lo;
+#else
+    return 0;
+#endif
+}
+
+/**
+ * @brief Read IA32_ARCH_CAPABILITIES (MSR 0x10A) safely when CPUID 7.0 EDX[29] is set.
+ */
+inline uint64_t readArchCapabilitiesMsr() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint32_t maxLeaf = 0, b0 = 0, c0 = 0, d0 = 0;
+    __asm__ __volatile__("cpuid" : "=a"(maxLeaf), "=b"(b0), "=c"(c0), "=d"(d0) : "a"(0));
+    if (maxLeaf < 7) return 0;
+    uint32_t a7 = 7, b7 = 0, c7 = 0, d7 = 0;
+    __asm__ __volatile__("cpuid" : "+a"(a7), "=b"(b7), "+c"(c7), "=d"(d7));
+    if ((d7 & (1u << 29)) == 0) return 0;
+    return cpuRdmsr(MSR_IA32_ARCH_CAPABILITIES);
+#else
+    return 0;
+#endif
+}
+
+/**
+ * @brief Probe extended CPUID security capabilities (XSAVE/PKU/OSPKE/INVPCID/CET/MD_CLEAR/L1D_FLUSH/ARCH_CAP/PKS/LA57).
+ */
+inline uint32_t probeExtendedCpuSecurityCaps() noexcept {
+    uint32_t ext = 0;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint32_t maxLeaf = 0, b0 = 0, c0 = 0, d0 = 0;
+    __asm__ __volatile__("cpuid" : "=a"(maxLeaf), "=b"(b0), "=c"(c0), "=d"(d0) : "a"(0));
+    if (maxLeaf >= 1) {
+        uint32_t a1 = 1, b1 = 0, c1 = 0, d1 = 0;
+        __asm__ __volatile__("cpuid" : "+a"(a1), "=b"(b1), "=c"(c1), "=d"(d1));
+        if (c1 & (1u << 26)) ext |= micant::abi::MICA_EXTCAP_XSAVE;
+        if (c1 & (1u << 27)) ext |= micant::abi::MICA_EXTCAP_OSXSAVE;
+    }
+    if (maxLeaf >= 7) {
+        uint32_t a7 = 7, b7 = 0, c7 = 0, d7 = 0;
+        __asm__ __volatile__("cpuid" : "+a"(a7), "=b"(b7), "+c"(c7), "=d"(d7));
+        if (b7 & (1u << 10)) ext |= micant::abi::MICA_EXTCAP_INVPCID;
+        if (c7 & (1u << 3))  ext |= micant::abi::MICA_EXTCAP_PKU;
+        if (c7 & (1u << 4))  ext |= micant::abi::MICA_EXTCAP_OSPKE;
+        if (c7 & (1u << 7))  ext |= micant::abi::MICA_EXTCAP_CET_SS;
+        if (c7 & (1u << 16)) ext |= micant::abi::MICA_EXTCAP_LA57;
+        if (c7 & (1u << 31)) ext |= micant::abi::MICA_EXTCAP_PKS;
+        if (d7 & (1u << 9))  ext |= micant::abi::MICA_EXTCAP_SRBDS_CTRL;
+        if (d7 & (1u << 10)) ext |= micant::abi::MICA_EXTCAP_MD_CLEAR;
+        if (d7 & (1u << 20)) ext |= micant::abi::MICA_EXTCAP_CET_IBT;
+        if (d7 & (1u << 28)) ext |= micant::abi::MICA_EXTCAP_L1D_FLUSH;
+        if (d7 & (1u << 29)) ext |= micant::abi::MICA_EXTCAP_ARCH_CAP;
+        if (a7 >= 2) {
+            uint32_t a72 = 7, b72 = 0, c72 = 2, d72 = 0;
+            __asm__ __volatile__("cpuid" : "+a"(a72), "=b"(b72), "+c"(c72), "=d"(d72));
+            if (d72 & (1u << 4)) ext |= micant::abi::MICA_EXTCAP_BHI_CTRL;
+        }
+    }
+#endif
+    return ext;
+}
+
+/**
+ * @brief Authentic 32-deep Return Stack Buffer (RSB) stuffing to defeat Retbleed / RSB underflow
+ *        speculative execution attacks upon Ring-3 -> Ring-0 kernel transitions.
+ */
+inline void stuffReturnStackBuffer32() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    __asm__ __volatile__(
+        "movl $16, %%ecx\n\t"
+        "1:\n\t"
+        "call 2f\n\t"
+        "pause\n\t"
+        "lfence\n\t"
+        "jmp 1b\n\t"
+        "2:\n\t"
+        "call 3f\n\t"
+        "pause\n\t"
+        "lfence\n\t"
+        "jmp 2b\n\t"
+        "3:\n\t"
+        "addq $16, %%rsp\n\t"
+        "decl %%ecx\n\t"
+        "jnz 1b\n\t"
+        "lfence\n\t"
+        : : : "ecx", "cc", "memory"
+    );
+#endif
+}
+
+/**
+ * @brief Hardware MDS/TAA/RFDS microarchitectural buffer scrub via VERW on valid Ring-0 data selector.
+ */
+inline void scrubMdsBuffersVerw() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint16_t kds = SELECTOR_KDATA64;
+    __asm__ __volatile__("verw %0" : : "m"(kds) : "cc", "memory");
+#endif
+}
+
+/**
+ * @brief Issue hardware L1D cache flush (IA32_FLUSH_CMD MSR 0x10B) when supported.
+ */
+inline void issueL1dFlushIfSupported() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint32_t maxLeaf = 0, b0 = 0, c0 = 0, d0 = 0;
+    __asm__ __volatile__("cpuid" : "=a"(maxLeaf), "=b"(b0), "=c"(c0), "=d"(d0) : "a"(0));
+    if (maxLeaf < 7) return;
+    uint32_t a7 = 7, b7 = 0, c7 = 0, d7 = 0;
+    __asm__ __volatile__("cpuid" : "+a"(a7), "=b"(b7), "+c"(c7), "=d"(d7));
+    if (d7 & (1u << 28)) {
+        cpuWrmsr(MSR_IA32_FLUSH_CMD, 1ULL);
+    }
+#endif
+}
+
+/**
+ * @brief Capture live hardware CPU security control registers & MSRs on THIS physical core.
+ */
+inline void captureCoreSecuritySnapshot(uint32_t apicId, micant::abi::MicaCoreSecuritySnapshot& out) noexcept {
+    std::memset(&out, 0, sizeof(out));
+    out.apicId = apicId;
+    out.online = 1u;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    __asm__ __volatile__("mov %%cr0, %0" : "=r"(out.cr0));
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(out.cr4));
+    __asm__ __volatile__("mov %%dr7, %0" : "=r"(out.dr7));
+    out.efer      = cpuRdmsr(MSR_EFER);
+    out.msrStar   = cpuRdmsr(MSR_STAR);
+    out.msrLstar  = cpuRdmsr(MSR_LSTAR);
+    out.msrSfmask = cpuRdmsr(MSR_SFMASK);
+    out.xcr0      = readXcr0Safe();
+    out.archCaps  = readArchCapabilitiesMsr();
+    uint32_t caps = probeCpuSecurityCaps();
+    if (caps & (micant::abi::MICA_CPUCAP_IBRS_IBPB | micant::abi::MICA_CPUCAP_STIBP | micant::abi::MICA_CPUCAP_SSBD)) {
+        out.specCtrl = cpuRdmsr(MSR_IA32_SPEC_CTRL);
+    }
+#endif
 }
 
 /**

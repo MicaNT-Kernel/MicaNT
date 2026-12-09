@@ -32,6 +32,7 @@
 #include "micant/km/executive/mm_baremetal.hpp"
 #include "micant/shared/abi/sched.hpp"
 #include "micant/shared/abi/kprcb.hpp"
+#include "micant/shared/abi/cpu_sec.hpp"
 
 namespace micant::km::smp_baremetal {
 
@@ -261,7 +262,15 @@ private:
     volatile uint32_t m_dr7CleanCoresMask{0};
     volatile uint32_t m_ist123ArmedCoresMask{0};
     volatile uint32_t m_specCtrlCoresMask{0};
+    volatile uint32_t m_osxsaveCoresMask{0};
+    volatile uint32_t m_pkeCoresMask{0};
+    volatile uint32_t m_pcideCoresMask{0};
     uint32_t          m_cpuSecurityCaps{0};
+    uint32_t          m_extCpuSecurityCaps{0};
+    uint64_t          m_archCapabilitiesMsr{0};
+    micant::abi::MicaCoreSecuritySnapshot m_coreSecSnapshots[MAX_HW_CORES]{};
+    using KptiUserCr3ResolverFn = uint64_t (*)(uint64_t kernelCr3Phys) noexcept;
+    KptiUserCr3ResolverFn m_kptiUserCr3Resolver{nullptr};
     volatile uint32_t m_tlbShootdownCount{0};
     bool            m_isX2Apic{false};
     bool            m_madtParsed{false};
@@ -467,8 +476,9 @@ private:
         uint64_t kpcrAddr = kpcr.self;
 
 #if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
-        // Load parent process's private hardware CR3 on this AP core!
-        __asm__ __volatile__("mov %0, %%cr3" : : "r"(procCr3) : "memory");
+        // Load parent process's hardware KPTI shadow User CR3 (or kernelCr3 if KPTI inactive)!
+        uint64_t launchCr3 = m_kptiUserCr3Resolver ? m_kptiUserCr3Resolver(procCr3) : procCr3;
+        __asm__ __volatile__("mov %0, %%cr3" : : "r"(launchCr3) : "memory");
 
         struct ApLaunchArgs {
             uint64_t kpcrAddr;   // +0x00
@@ -742,10 +752,21 @@ private:
         if (micant::cpu::enableSpecCtrlMitigationsIfSupported()) {
             __atomic_fetch_or(&m_specCtrlCoresMask, bit, __ATOMIC_ACQ_REL);
         }
+        if (micant::cpu::enableOsXsaveIfSupported()) {
+            __atomic_fetch_or(&m_osxsaveCoresMask, bit, __ATOMIC_ACQ_REL);
+        }
+        if (micant::cpu::enablePkeIfSupported()) {
+            __atomic_fetch_or(&m_pkeCoresMask, bit, __ATOMIC_ACQ_REL);
+        }
+        if (micant::cpu::enablePcideIfSupported()) {
+            __atomic_fetch_or(&m_pcideCoresMask, bit, __ATOMIC_ACQ_REL);
+        }
         bool istOk = false;
         if (logicalCoreIdx == 0) {
             istOk = micant::cpu::CpuHardwareEngine::get().hasDisjointIst123();
-            m_cpuSecurityCaps = micant::cpu::probeCpuSecurityCaps();
+            m_cpuSecurityCaps    = micant::cpu::probeCpuSecurityCaps();
+            m_extCpuSecurityCaps = micant::cpu::probeExtendedCpuSecurityCaps();
+            m_archCapabilitiesMsr = micant::cpu::readArchCapabilitiesMsr();
         } else if (logicalCoreIdx < MAX_HW_CORES) {
             const auto& tss = m_kpcrs[logicalCoreIdx].tss;
             istOk = (tss.ist1 != 0 && tss.ist2 != 0 && tss.ist3 != 0 &&
@@ -754,6 +775,10 @@ private:
         }
         if (istOk) {
             __atomic_fetch_or(&m_ist123ArmedCoresMask, bit, __ATOMIC_ACQ_REL);
+        }
+        if (logicalCoreIdx < MAX_HW_CORES) {
+            uint32_t apicId = (logicalCoreIdx < m_madtCoreCount) ? m_kpcrs[logicalCoreIdx].hardwareApicId : logicalCoreIdx;
+            micant::cpu::captureCoreSecuritySnapshot(apicId, m_coreSecSnapshots[logicalCoreIdx]);
         }
     }
 
@@ -833,7 +858,12 @@ public:
         __atomic_store_n(&m_dr7CleanCoresMask, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&m_ist123ArmedCoresMask, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&m_specCtrlCoresMask, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&m_osxsaveCoresMask, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&m_pkeCoresMask, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&m_pcideCoresMask, 0u, __ATOMIC_RELAXED);
         m_cpuSecurityCaps = 0u;
+        m_extCpuSecurityCaps = 0u;
+        m_archCapabilitiesMsr = 0ULL;
         armCoreSecurityControls(0);
         __atomic_store_n(&bsp.onlineFlag, 1u, __ATOMIC_RELEASE);
 
@@ -1039,6 +1069,7 @@ public:
     ) noexcept {
         if (procCr3 == 0 || !trapFrame160) return;
 #if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        uint64_t launchCr3 = m_kptiUserCr3Resolver ? m_kptiUserCr3Resolver(procCr3) : procCr3;
         struct ApCr3LaunchArgs {
             uint64_t kpcrAddr;     // +0x00
             uint64_t tebVa;        // +0x08
@@ -1048,7 +1079,7 @@ public:
         } la{
             kpcr.self,
             tebVa,
-            procCr3,
+            launchCr3,
             reinterpret_cast<uint64_t>(trapFrame160),
             fxValid ? reinterpret_cast<uint64_t>(fxState512) : 0ULL
         };
@@ -1665,7 +1696,22 @@ public:
     [[nodiscard]] uint32_t getDr7CleanCoresMask() const noexcept { return __atomic_load_n(&m_dr7CleanCoresMask, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getIst123ArmedCoresMask() const noexcept { return __atomic_load_n(&m_ist123ArmedCoresMask, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getSpecCtrlCoresMask() const noexcept { return __atomic_load_n(&m_specCtrlCoresMask, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getOsXsaveCoresMask() const noexcept { return __atomic_load_n(&m_osxsaveCoresMask, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getPkeCoresMask() const noexcept { return __atomic_load_n(&m_pkeCoresMask, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getPcideCoresMask() const noexcept { return __atomic_load_n(&m_pcideCoresMask, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getCpuSecurityCaps() const noexcept { return m_cpuSecurityCaps; }
+    [[nodiscard]] uint32_t getExtCpuSecurityCaps() const noexcept { return m_extCpuSecurityCaps; }
+    [[nodiscard]] uint64_t getArchCapabilitiesMsr() const noexcept { return m_archCapabilitiesMsr; }
+    [[nodiscard]] const micant::abi::MicaCoreSecuritySnapshot* getCoreSecuritySnapshot(uint32_t idx) const noexcept {
+        return (idx < MAX_HW_CORES) ? &m_coreSecSnapshots[idx] : nullptr;
+    }
+    void refreshBspCoreSecuritySnapshot() noexcept {
+        m_extCpuSecurityCaps = micant::cpu::probeExtendedCpuSecurityCaps();
+        micant::cpu::captureCoreSecuritySnapshot(0u, m_coreSecSnapshots[0]);
+    }
+    void setKptiUserCr3Resolver(KptiUserCr3ResolverFn fn) noexcept {
+        __atomic_store_n(&m_kptiUserCr3Resolver, fn, __ATOMIC_RELEASE);
+    }
     [[nodiscard]] uint32_t getTotalTlbShootdowns() const noexcept { return __atomic_load_n(&m_tlbShootdownCount, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint64_t getTotalRescheduleIpisSent() const noexcept { return __atomic_load_n(&m_totalRescheduleIpisSent, __ATOMIC_ACQUIRE); }
     [[nodiscard]] const KpcrBareMetal64* getKpcr(uint32_t idx) const noexcept {

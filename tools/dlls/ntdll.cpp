@@ -35,6 +35,7 @@
 #include "micant/shared/abi/kprcb.hpp"
 #include "micant/shared/abi/boot_hal_sec.hpp"
 #include "micant/shared/abi/hal_full.hpp"
+#include "micant/shared/abi/cpu_sec.hpp"
 
 extern "C" {
 
@@ -192,6 +193,9 @@ __declspec(dllexport) uint64_t NtAllocateVirtualMemory(
     size_t reqSize = (*regionSize != 0) ? *regionSize : 4096;
     uint64_t packedFlags = (static_cast<uint64_t>(protect) << 32) | static_cast<uint64_t>(allocationType);
     uint64_t allocVa = NtSyscall3(0x18, reqBase, reqSize, packedFlags);
+    if (allocVa == static_cast<uint64_t>(micant::abi::MICA_STATUS_DYNAMIC_CODE_BLOCKED)) {
+        return micant::abi::MICA_STATUS_DYNAMIC_CODE_BLOCKED;
+    }
     if (allocVa == 0) {
         return NT_STATUS_NO_MEMORY;
     }
@@ -2699,6 +2703,15 @@ __declspec(dllexport) uint64_t NtGenRandom(void* outBuf, uint32_t byteLen) noexc
 __declspec(dllexport) uint64_t NtQueryHalTelemetry(micant::abi::MicaHalFullTelemetry* outTel) noexcept {
     if (!outTel) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0xB5, reinterpret_cast<uint64_t>(outTel), 0, 0);
+}
+
+// ============================================================================
+// 14. Milestone 46: Full Clean-Room Windows NT x64 CPU Security Telemetry (0xB6)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtQueryCpuSecurityTelemetry(micant::abi::MicaCpuSecurityTelemetry* outTel) noexcept {
+    if (!outTel) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xB6, reinterpret_cast<uint64_t>(outTel), 0, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).
