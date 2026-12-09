@@ -265,9 +265,9 @@ __attribute__((noinline)) static void triggerDepNxExecTrap(void* nonExecCodePage
 extern "C" void WinMainEntry() {
     g_hOut = GetStdHandle(STD_OUTPUT_HANDLE);
     printStr("=================================================================\r\n");
-    printStr("  MicaNT Milestone 43: 100% Clean-Room Boot, HAL & CPU Security\r\n");
-    printStr("  (0-Syscall PE32+ | KASLR + W^X + RO-IDT + I/O APIC/RTC/S5 +\r\n");
-    printStr("   KUSER_SHARED_DATA @ 0x7FFE0000 + AP Core 2 Hardware Exceptions)\r\n");
+    printStr("  MicaNT Milestone 44: 100% Clean-Room Boot, HAL & CPU Security\r\n");
+    printStr("  (0-Syscall PE32+ | High-Half 0xFFFFF800 + Ed25519 + BCD +\r\n");
+    printStr("   BootHive/Drivers + UEFI RT SetVirtualAddressMap + W^X/SMP)\r\n");
     printStr("=================================================================\r\n");
 
     uint32_t passed = 0u;
@@ -518,16 +518,102 @@ extern "C" void WinMainEntry() {
     printStr(t6 ? " -> PASS\r\n" : " -> FAIL\r\n");
     if (t6) passed++;
 
+    // ------------------------------------------------------------------------
+    // TEST 7: True High-Half Canonical NT Kernel (PML4[496] 0xFFFFF800'...) & Guarded Boot Stack
+    // ------------------------------------------------------------------------
+    constexpr uint64_t kHighHalfMin = 0xFFFFF80000000000ULL;
+    bool t7 = (telFinal.kernelHighHalfActive == 1u) &&
+              (telFinal.kernelImageBase >= kHighHalfMin) &&
+              (telFinal.kernelActualRip >= kHighHalfMin) &&
+              (telFinal.kernelActualRsp >= kHighHalfMin) &&
+              (telFinal.idtBaseVa >= kHighHalfMin) &&
+              (telFinal.kernelPhysBase != 0ULL && telFinal.kernelPhysBase < 0x0000008000000000ULL) &&
+              (telFinal.bootCr3Phys != 0ULL && (telFinal.bootCr3Phys & 0xFFFULL) == 0ULL) &&
+              (telFinal.bootStackGuardVa >= kHighHalfMin) &&
+              (telFinal.bootStackGuardActive == 1u);
+
+    printStr("[Test 7] High-Half Kernel (0xFFFFF800'...) & Guarded Boot Stack: ");
+    printStr("RIP="); printHex64(telFinal.kernelActualRip);
+    printStr(" RSP="); printHex64(telFinal.kernelActualRsp);
+    printStr(" IDT="); printHex64(telFinal.idtBaseVa);
+    printStr(" Guard="); printU64(telFinal.bootStackGuardActive);
+    printStr(t7 ? " -> PASS\r\n" : " -> FAIL\r\n");
+    if (t7) passed++;
+
+    // ------------------------------------------------------------------------
+    // TEST 8: Clean-Room RFC 8032 Ed25519 Kernel Signature & TPM 2.0 Probe
+    // ------------------------------------------------------------------------
+    bool t8 = (telFinal.manifestSha256Matched == 1u) &&
+              (telFinal.ed25519SigVerified == 1u);
+
+    printStr("[Test 8] RFC 8032 Ed25519 Kernel Signature & TPM 2.0 Probe: ");
+    printStr("ManifestSHA256="); printU64(telFinal.manifestSha256Matched);
+    printStr(" Ed25519="); printU64(telFinal.ed25519SigVerified);
+    printStr(" TPM2="); printU64(telFinal.tpm2Present);
+    printStr("/PCR8="); printU64(telFinal.tpm2PcrExtended);
+    printStr(t8 ? " -> PASS\r\n" : " -> FAIL\r\n");
+    if (t8) passed++;
+
+    // ------------------------------------------------------------------------
+    // TEST 9: Boot Configuration Data (BCD.ini) & Pre-ExitBootServices Boot-Start Hive/Drivers
+    // ------------------------------------------------------------------------
+    auto hasSubstr = [](const char* hay, const char* ned) noexcept -> bool {
+        if (!hay || !ned) return false;
+        for (size_t i = 0; hay[i]; ++i) {
+            size_t j = 0;
+            while (ned[j] && hay[i + j] == ned[j]) ++j;
+            if (ned[j] == '\0') return true;
+        }
+        return false;
+    };
+    bool optsOk = hasSubstr(telFinal.bootLoadOptions, "/HIGHHALF") &&
+                  hasSubstr(telFinal.bootLoadOptions, "/SIGNEDBOOT");
+    bool t9 = (telFinal.bcdLoaded == 1u) &&
+              optsOk &&
+              (telFinal.bootHivePreloaded == 1u) &&
+              (telFinal.bootHiveSize >= 4096u) &&
+              (telFinal.bootDriversPreloaded == 3u);
+
+    printStr("[Test 9] BCD.ini & Pre-ExitBootServices SYSTEM Hive + Boot Drivers: ");
+    printStr("BCD="); printU64(telFinal.bcdLoaded);
+    printStr(" Hive="); printU64(telFinal.bootHiveSize);
+    printStr("B Drvs="); printU64(telFinal.bootDriversPreloaded);
+    printStr("/3 Opts=\""); printStr(telFinal.bootLoadOptions); printStr("\"");
+    printStr(t9 ? " -> PASS\r\n" : " -> FAIL\r\n");
+    if (t9) passed++;
+
+    // ------------------------------------------------------------------------
+    // TEST 10: UEFI Runtime Services SetVirtualAddressMap (PML4[502]) & Live Post-Boot GetTime()
+    // ------------------------------------------------------------------------
+    constexpr uint64_t kUefiRtMin = 0xFFFFFB0000000000ULL;
+    bool t10 = (telFinal.uefiSetVirtualMapOk == 1u) &&
+               (telFinal.uefiRuntimeRegionsMapped > 0u) &&
+               (telFinal.uefiRuntimeServicesVa >= kUefiRtMin) &&
+               (telFinal.uefiPostBootGetTimeOk == 1u) &&
+               (telFinal.uefiRuntimeYear >= 2024u) &&
+               (telFinal.uefiRuntimeMonth >= 1u && telFinal.uefiRuntimeMonth <= 12u) &&
+               (telFinal.uefiRuntimeDay >= 1u && telFinal.uefiRuntimeDay <= 31u);
+
+    printStr("[Test 10] UEFI Runtime SetVirtualAddressMap & Live Ring-0 GetTime(): ");
+    printStr("SetVirt="); printU64(telFinal.uefiSetVirtualMapOk);
+    printStr(" Regions="); printU64(telFinal.uefiRuntimeRegionsMapped);
+    printStr(" VA="); printHex64(telFinal.uefiRuntimeServicesVa);
+    printStr(" Date="); printU64(telFinal.uefiRuntimeYear);
+    printStr("-"); printU64(telFinal.uefiRuntimeMonth);
+    printStr("-"); printU64(telFinal.uefiRuntimeDay);
+    printStr(t10 ? " -> PASS\r\n" : " -> FAIL\r\n");
+    if (t10) passed++;
+
     if (hVeh) RemoveVectoredExceptionHandler(hVeh);
 
     printStr("-----------------------------------------------------------------\r\n");
-    if (passed == 6u) {
-        printStr("[PASS] Milestone 43 Boot, HAL & CPU Security Suite: 6/6 PASSED!\r\n");
+    if (passed == 10u) {
+        printStr("[PASS] Milestone 44 100% Clean-Room Boot, HAL & CPU Security Suite: 10/10 PASSED!\r\n");
         ExitProcess(0u);
     } else {
-        printStr("[FAIL] Milestone 43 Suite failed: ");
+        printStr("[FAIL] Milestone 44 Suite failed: ");
         printU64(passed);
-        printStr("/6 passed\r\n");
+        printStr("/10 passed\r\n");
         ExitProcess(1u);
     }
 }

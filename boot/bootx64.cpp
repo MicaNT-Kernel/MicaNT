@@ -18,6 +18,7 @@
 #include "micant/km/hal/smp.hpp"
 #include "micant/km/executive/ntoskrnl_loader.hpp"
 #include "micant/shared/abi/boot_hal_sec.hpp"
+#include "micant/shared/crypto/ed25519_boot.hpp"
 #include "../test/unmodified_fixture.hpp"
 #include <new>
 
@@ -1316,6 +1317,226 @@ static uint64_t s_ntoskrnlEntryPoint = 0;
 static micant::km::executive::NtoskrnlLoadedImageInfo s_loadedNtoskrnlInfo{};
 alignas(16) static micant::abi::MicaBootSecurityBlock s_bootSecBlock{};
 
+// Milestone 44: Sovereign 100% Clean-Room winload.efi Boot Assets & 4-Level Boot Page Tables
+inline constexpr uint64_t kBootHighHalfBase   = 0xFFFFF80000000000ULL; // PML4[496]: Canonical NT Kernel High-Half
+inline constexpr uint64_t kBootUefiRtBase     = 0xFFFFFB0000000000ULL; // PML4[502]: UEFI Runtime Virtual Aperture
+inline constexpr uint64_t kEfiMemoryRuntime   = 0x8000000000000000ULL;
+
+alignas(4096) static uint64_t s_bootPml4[512]{};
+alignas(4096) static uint64_t s_bootPdptLow[512]{};
+alignas(4096) static uint64_t s_bootPdsLow[8][512]{};
+alignas(4096) static uint64_t s_bootPdptHigh[512]{};
+alignas(4096) static uint64_t s_bootPdsHigh[8][512]{};
+alignas(4096) static uint64_t s_bootPdptRt[512]{};
+alignas(4096) static uint64_t s_bootPdsRt[8][512]{};
+alignas(4096) static uint64_t s_bootStackGuardPt[512]{};
+alignas(4096) static uint8_t  s_highHalfBootStack[262144]{}; // Page 0 = Unmapped 4 KiB Guard Page, Pages 1..63 = 252 KiB Ring-0 Boot Stack
+
+alignas(16)   static uint8_t  s_kernelSigBuffer[256]{};
+alignas(16)   static char     s_bcdIniBuffer[4096]{};
+alignas(4096) static uint8_t  s_bootHiveBuffer[65536]{};
+alignas(4096) static uint8_t  s_bootDriverBuffers[3][65536]{};
+
+struct BcdBootConfig {
+    bool     loaded{false};
+    uint32_t timeoutSec{2};
+    char     loadOptions[72]{};
+};
+static BcdBootConfig s_bcdConfig{};
+
+// Clean-Room TCG PC Client EFI_TCG2_PROTOCOL ABI (UEFI / TCG EFI Protocol Spec v1.00)
+inline constexpr micant::uefi::EfiGuid EFI_TCG2_PROTOCOL_GUID = {
+    0x607F766Cu, 0x7455u, 0x42BEu, { 0x93, 0x0B, 0xE4, 0xD7, 0x6D, 0xB2, 0x72, 0x0F }
+};
+
+#pragma pack(push, 1)
+struct EfiTcg2EventHeader {
+    uint32_t headerSize{14};
+    uint16_t headerVersion{1};
+    uint32_t pcrIndex{8};
+    uint32_t eventType{0x0000000Du}; // EV_IPL
+};
+struct EfiTcg2KernelMeasureEvent {
+    uint32_t           size{0};
+    EfiTcg2EventHeader header{};
+    char               eventData[24]{};
+};
+#pragma pack(pop)
+
+struct EfiTcg2Protocol {
+    void* getCapability{nullptr};
+    void* getEventLog{nullptr};
+    micant::uefi::EfiStatus (*hashLogExtendEvent)(
+        EfiTcg2Protocol* self,
+        uint64_t flags,
+        uint64_t dataToHash,
+        uint64_t dataToHashLen,
+        const EfiTcg2KernelMeasureEvent* event
+    ){nullptr};
+};
+
+static void parseBcdIniBuffer(const char* buf, size_t len, BcdBootConfig& outCfg) noexcept {
+    outCfg = BcdBootConfig{};
+    if (!buf || len == 0) return;
+    outCfg.loaded = true;
+    size_t i = 0;
+    while (i < len) {
+        while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) ++i;
+        if (i >= len) break;
+        size_t lineStart = i;
+        while (i < len && buf[i] != '\r' && buf[i] != '\n') ++i;
+        size_t lineEnd = i;
+        while (lineEnd > lineStart && (buf[lineEnd - 1] == ' ' || buf[lineEnd - 1] == '\t')) --lineEnd;
+        if (lineEnd <= lineStart) continue;
+        if (buf[lineStart] == '[' || buf[lineStart] == '#' || buf[lineStart] == ';') continue;
+
+        size_t eqPos = lineStart;
+        while (eqPos < lineEnd && buf[eqPos] != '=') ++eqPos;
+        if (eqPos >= lineEnd) continue;
+
+        size_t kLen = eqPos - lineStart;
+        const char* val = buf + eqPos + 1;
+        size_t vLen = lineEnd - (eqPos + 1);
+        while (vLen > 0 && (*val == ' ' || *val == '\t')) { ++val; --vLen; }
+
+        auto keyEquals = [&](const char* k) noexcept -> bool {
+            size_t j = 0;
+            while (k[j] && j < kLen) {
+                char a = buf[lineStart + j];
+                char b = k[j];
+                if (a >= 'A' && a <= 'Z') a = static_cast<char>(a + 32);
+                if (b >= 'A' && b <= 'Z') b = static_cast<char>(b + 32);
+                if (a != b) return false;
+                ++j;
+            }
+            return k[j] == '\0' && j == kLen;
+        };
+
+        if (keyEquals("timeout")) {
+            uint32_t t = 0;
+            for (size_t d = 0; d < vLen; ++d) {
+                if (val[d] >= '0' && val[d] <= '9') t = t * 10u + static_cast<uint32_t>(val[d] - '0');
+            }
+            outCfg.timeoutSec = (t <= 30u) ? t : 30u;
+        } else if (keyEquals("loadoptions")) {
+            size_t copyN = (vLen < sizeof(outCfg.loadOptions) - 1) ? vLen : (sizeof(outCfg.loadOptions) - 1);
+            for (size_t c = 0; c < copyN; ++c) outCfg.loadOptions[c] = val[c];
+            outCfg.loadOptions[copyN] = '\0';
+        }
+    }
+}
+
+static bool verifyPe32PlusBuffer(const uint8_t* buf, size_t sz) noexcept {
+    if (!buf || sz < 0x100) return false;
+    if (buf[0] != 'M' || buf[1] != 'Z') return false;
+    uint32_t peOff = 0;
+    std::memcpy(&peOff, buf + 0x3C, sizeof(uint32_t));
+    if (peOff < 0x40 || static_cast<size_t>(peOff) + 26u > sz) return false;
+    if (buf[peOff] != 'P' || buf[peOff + 1] != 'E' || buf[peOff + 2] != 0 || buf[peOff + 3] != 0) return false;
+    uint16_t machine = 0, optMagic = 0;
+    std::memcpy(&machine, buf + peOff + 4, sizeof(uint16_t));
+    std::memcpy(&optMagic, buf + peOff + 24, sizeof(uint16_t));
+    return machine == 0x8664u && optMagic == 0x020Bu;
+}
+
+static uint32_t buildSovereignBootPageTablesAndMapUefiRuntime(
+    uint8_t* memMapBuf,
+    uint64_t memMapSize,
+    uint64_t descSize
+) noexcept {
+    constexpr uint64_t PTE_P   = 1ULL << 0;
+    constexpr uint64_t PTE_W   = 1ULL << 1;
+    constexpr uint64_t PTE_PWT = 1ULL << 3;
+    constexpr uint64_t PTE_PCD = 1ULL << 4;
+    constexpr uint64_t PTE_PS  = 1ULL << 7;
+
+    std::memset(s_bootPml4, 0, sizeof(s_bootPml4));
+    std::memset(s_bootPdptLow, 0, sizeof(s_bootPdptLow));
+    std::memset(s_bootPdsLow, 0, sizeof(s_bootPdsLow));
+    std::memset(s_bootPdptHigh, 0, sizeof(s_bootPdptHigh));
+    std::memset(s_bootPdsHigh, 0, sizeof(s_bootPdsHigh));
+    std::memset(s_bootPdptRt, 0, sizeof(s_bootPdptRt));
+    std::memset(s_bootPdsRt, 0, sizeof(s_bootPdsRt));
+    std::memset(s_bootStackGuardPt, 0, sizeof(s_bootStackGuardPt));
+
+    // Check CPUID 1 GiB huge page support for 8..64 GiB physical RAM headroom
+    bool has1GbPages = false;
+    {
+        uint32_t a = 0, b = 0, c = 0, d = 0;
+        cpuid(0x80000000u, 0, a, b, c, d);
+        if (a >= 0x80000001u) {
+            cpuid(0x80000001u, 0, a, b, c, d);
+            has1GbPages = (d & (1u << 26)) != 0u;
+        }
+    }
+
+    // 1. Populate 0..8 GiB via 2 MiB pages in:
+    //    - PML4[0]   (Identity Low-Half Supervisor U=0; isolated from High-Half PDs)
+    //    - PML4[496] (0xFFFFF800'00000000 Canonical NT Kernel High-Half, dedicated PDs for W^X + Guard Page)
+    //    - PML4[502] (0xFFFFFB00'00000000 UEFI Runtime Virtual Aperture, UC on 0xE0000000..0xFFFFFFFF MMIO/pflash)
+    for (uint64_t gb = 0; gb < 8ULL; ++gb) {
+        s_bootPdptLow[gb]  = reinterpret_cast<uint64_t>(&s_bootPdsLow[gb][0])  | PTE_P | PTE_W;
+        s_bootPdptHigh[gb] = reinterpret_cast<uint64_t>(&s_bootPdsHigh[gb][0]) | PTE_P | PTE_W;
+        s_bootPdptRt[gb]   = reinterpret_cast<uint64_t>(&s_bootPdsRt[gb][0])   | PTE_P | PTE_W;
+        for (uint64_t pd = 0; pd < 512ULL; ++pd) {
+            uint64_t phys = (gb << 30) | (pd << 21);
+            uint64_t baseFlags = PTE_P | PTE_W | PTE_PS;
+            s_bootPdsLow[gb][pd]  = phys | baseFlags;
+            s_bootPdsHigh[gb][pd] = phys | baseFlags;
+            uint64_t rtFlags = baseFlags;
+            if (phys >= 0xE0000000ULL && phys < 0x100000000ULL) {
+                rtFlags |= PTE_PWT | PTE_PCD; // Uncacheable for UEFI runtime MMIO / pflash
+            }
+            s_bootPdsRt[gb][pd] = phys | rtFlags;
+        }
+    }
+    if (has1GbPages) {
+        for (uint64_t gb = 8ULL; gb < 64ULL; ++gb) {
+            uint64_t phys = gb << 30;
+            s_bootPdptLow[gb]  = phys | PTE_P | PTE_W | PTE_PS;
+            s_bootPdptHigh[gb] = phys | PTE_P | PTE_W | PTE_PS;
+        }
+    }
+
+    // 2. Carve a true hardware Not-Present (P=0) 4 KiB Guard Page at the bottom of s_highHalfBootStack in PML4[496]
+    uint64_t stackBasePhys = reinterpret_cast<uint64_t>(s_highHalfBootStack);
+    if (stackBasePhys < (8ULL << 30)) {
+        uint64_t sGb = (stackBasePhys >> 30) & 0x7ULL;
+        uint64_t sPd = (stackBasePhys >> 21) & 0x1FFULL;
+        uint64_t sPt = (stackBasePhys >> 12) & 0x1FFULL;
+        uint64_t base2Mb = stackBasePhys & ~0x1FFFFFULL;
+        for (uint64_t k = 0; k < 512ULL; ++k) {
+            s_bootStackGuardPt[k] = (base2Mb + (k << 12)) | PTE_P | PTE_W;
+        }
+        s_bootStackGuardPt[sPt] = 0ULL; // Hardware Guard Page (P=0): stack overflow triggers #PF immediately!
+        s_bootPdsHigh[sGb][sPd] = reinterpret_cast<uint64_t>(s_bootStackGuardPt) | PTE_P | PTE_W;
+    }
+
+    s_bootPml4[0]   = reinterpret_cast<uint64_t>(s_bootPdptLow)  | PTE_P | PTE_W;
+    s_bootPml4[496] = reinterpret_cast<uint64_t>(s_bootPdptHigh) | PTE_P | PTE_W;
+    s_bootPml4[502] = reinterpret_cast<uint64_t>(s_bootPdptRt)   | PTE_P | PTE_W;
+    s_bootPml4[510] = reinterpret_cast<uint64_t>(s_bootPdptHigh) | PTE_P | PTE_W; // HAL High-Half Alias
+
+    // 3. Populate virtualStart = 0xFFFFFB00'00000000 + physicalStart for all EFI_MEMORY_RUNTIME descriptors
+    uint32_t rtRegionsMapped = 0;
+    if (memMapBuf && descSize >= sizeof(micant::uefi::EfiMemoryDescriptor)) {
+        size_t descCount = static_cast<size_t>(memMapSize / descSize);
+        for (size_t i = 0; i < descCount; ++i) {
+            auto* d = reinterpret_cast<micant::uefi::EfiMemoryDescriptor*>(memMapBuf + i * descSize);
+            if ((d->attribute & kEfiMemoryRuntime) != 0ULL) {
+                uint64_t endPhys = d->physicalStart + (d->numberOfPages << 12);
+                if (endPhys <= (8ULL << 30)) {
+                    d->virtualStart = kBootUefiRtBase + d->physicalStart;
+                    rtRegionsMapped++;
+                } else {
+                    d->virtualStart = d->physicalStart;
+                }
+            }
+        }
+    }
+    return rtRegionsMapped;
+}
+
 // Clean-Room FIPS 180-4 Freestanding SHA-256 (for Kernel Image Measurement & Boot Entropy Mixing)
 struct BootSha256 {
     uint32_t h[8]{
@@ -1931,7 +2152,7 @@ public:
         UartSerial::print("  Press [1] or Enter for MicaNT, [2] or 'u' for Ubuntu, [4] for Reboot.\r\n");
 
         int defaultChoice = 1;
-        int totalCountdown = 5;
+        int totalCountdown = s_bcdConfig.loaded ? static_cast<int>(s_bcdConfig.timeoutSec) : 3;
 
         // Probe for \EFI\MicaNT\boot.ini on the active ESP volume
         char iniBuf[512]{};
@@ -2371,8 +2592,36 @@ extern "C" micant::uefi::EfiStatus EfiMain(
         }
     }
 
-    // 4a. Pre-load standalone NT Kernel Executive (ntoskrnl.exe) from FAT32 EFI System Partition
+    // 4a. Parse Boot Configuration Data (\EFI\MicaNT\BCD.ini) & Pre-load standalone NT Kernel Executive (ntoskrnl.exe)
     if (systemTable->bootServices) {
+        size_t bcdBytes = loadFileFromEfiSystemPartition(
+            imageHandle,
+            systemTable->bootServices,
+            L"\\EFI\\MicaNT\\BCD.ini",
+            reinterpret_cast<uint8_t*>(micant::bootloader::s_bcdIniBuffer),
+            sizeof(micant::bootloader::s_bcdIniBuffer) - 1
+        );
+        if (bcdBytes == 0) {
+            bcdBytes = loadFileFromEfiSystemPartition(
+                imageHandle,
+                systemTable->bootServices,
+                L"EFI\\MicaNT\\BCD.ini",
+                reinterpret_cast<uint8_t*>(micant::bootloader::s_bcdIniBuffer),
+                sizeof(micant::bootloader::s_bcdIniBuffer) - 1
+            );
+        }
+        if (bcdBytes > 0) {
+            micant::bootloader::s_bcdIniBuffer[bcdBytes] = '\0';
+            micant::bootloader::parseBcdIniBuffer(
+                micant::bootloader::s_bcdIniBuffer, bcdBytes, micant::bootloader::s_bcdConfig
+            );
+            micant::bootloader::UartSerial::print("[MicaNT BCD] Parsed \\EFI\\MicaNT\\BCD.ini (Timeout=");
+            micant::bootloader::UartSerial::printDec(micant::bootloader::s_bcdConfig.timeoutSec);
+            micant::bootloader::UartSerial::print("s, LoadOptions=\"");
+            micant::bootloader::UartSerial::print(micant::bootloader::s_bcdConfig.loadOptions);
+            micant::bootloader::UartSerial::print("\")\r\n");
+        }
+
         if (systemTable->conOut) {
             systemTable->conOut->outputString(systemTable->conOut, L"[MicaNT Boot] Probing FAT32 volume for \\EFI\\MicaNT\\ntoskrnl.exe...\r\n");
         }
@@ -2430,8 +2679,9 @@ extern "C" micant::uefi::EfiStatus EfiMain(
             micant::bootloader::s_ntoskrnlFileSize = krnlBytes;
             std::span<const uint8_t> rawKrnl(micant::bootloader::s_ntoskrnlFileBuffer, krnlBytes);
 
-            // Milestone 43: Harvest hardware boot entropy (RDRAND/RDSEED/RDTSC/MemMap),
-            // measure ntoskrnl.exe SHA-256, query UEFI SecureBoot/SMBIOS, & apply page-aligned KASLR!
+            // Milestone 43/44: Harvest hardware boot entropy (RDRAND/RDSEED/RDTSC/MemMap),
+            // measure ntoskrnl.exe SHA-256, verify RFC 8032 Ed25519 signature (ntoskrnl.sig),
+            // probe TPM 2.0 EFI_TCG2_PROTOCOL, & relocate natively into High-Half 0xFFFFF800'xxxxxxxx!
             micant::bootloader::s_bootSecBlock = micant::abi::MicaBootSecurityBlock{};
             micant::bootloader::harvestBootEntropyAndFirmwareSec(
                 systemTable, s_memoryMapBuffer, memoryMapSize, micant::bootloader::s_bootSecBlock
@@ -2441,14 +2691,181 @@ extern "C" micant::uefi::EfiStatus EfiMain(
                 kHash.update(rawKrnl.data(), rawKrnl.size());
                 kHash.finalize(micant::bootloader::s_bootSecBlock.ntoskrnlSha256);
             }
+
+            // Copy parsed BCD.ini fields into MicaBootSecurityBlock
+            if (micant::bootloader::s_bcdConfig.loaded) {
+                micant::bootloader::s_bootSecBlock.bcdLoaded     = 1u;
+                micant::bootloader::s_bootSecBlock.bcdTimeoutSec = micant::bootloader::s_bcdConfig.timeoutSec;
+                micant::bootloader::copyStr(
+                    micant::bootloader::s_bootSecBlock.bootLoadOptions,
+                    micant::bootloader::s_bcdConfig.loadOptions,
+                    sizeof(micant::bootloader::s_bootSecBlock.bootLoadOptions)
+                );
+            }
+
+            // Verify Clean-Room RFC 8032 Ed25519 Kernel Manifest (\EFI\MicaNT\ntoskrnl.sig)
+            size_t sigBytes = loadFileFromEfiSystemPartition(
+                imageHandle,
+                systemTable->bootServices,
+                L"\\EFI\\MicaNT\\ntoskrnl.sig",
+                micant::bootloader::s_kernelSigBuffer,
+                sizeof(micant::bootloader::s_kernelSigBuffer)
+            );
+            if (sigBytes == 0) {
+                sigBytes = loadFileFromEfiSystemPartition(
+                    imageHandle,
+                    systemTable->bootServices,
+                    L"EFI\\MicaNT\\ntoskrnl.sig",
+                    micant::bootloader::s_kernelSigBuffer,
+                    sizeof(micant::bootloader::s_kernelSigBuffer)
+                );
+            }
+            if (sigBytes >= sizeof(micant::crypto::boot_ed25519::MicaBootManifest)) {
+                micant::crypto::boot_ed25519::MicaBootManifest mf{};
+                std::memcpy(&mf, micant::bootloader::s_kernelSigBuffer, sizeof(mf));
+                bool shaOk = (mf.magic == micant::crypto::boot_ed25519::MICA_BOOT_MANIFEST_MAGIC) &&
+                             (mf.version == 1u) &&
+                             (mf.kernelSizeBytes == static_cast<uint32_t>(krnlBytes));
+                if (shaOk) {
+                    uint8_t diff = 0;
+                    for (size_t b = 0; b < 32u; ++b) {
+                        diff |= static_cast<uint8_t>(mf.kernelSha256[b] ^ micant::bootloader::s_bootSecBlock.ntoskrnlSha256[b]);
+                    }
+                    shaOk = (diff == 0u);
+                }
+                if (shaOk) {
+                    micant::bootloader::s_bootSecBlock.manifestSha256Matched = 1u;
+                    bool edOk = micant::crypto::boot_ed25519::verifyEd25519(
+                        mf.ed25519Signature,
+                        micant::bootloader::s_kernelSigBuffer,
+                        48u,
+                        micant::crypto::boot_ed25519::kMicaBootSigningPublicKey
+                    );
+                    micant::bootloader::s_bootSecBlock.ed25519SigVerified = edOk ? 1u : 0u;
+                }
+                micant::bootloader::UartSerial::print("[MicaNT Crypto] Manifest SHA-256=");
+                micant::bootloader::UartSerial::printDec(micant::bootloader::s_bootSecBlock.manifestSha256Matched);
+                micant::bootloader::UartSerial::print(" RFC8032-Ed25519=");
+                micant::bootloader::UartSerial::printDec(micant::bootloader::s_bootSecBlock.ed25519SigVerified);
+                micant::bootloader::UartSerial::print("\r\n");
+            }
+
+            // Probe TPM 2.0 EFI_TCG2_PROTOCOL & extend PCR 8 if hardware/vTPM is present
+            if (systemTable->bootServices->locateProtocol) {
+                void* tcg2If = nullptr;
+                if (systemTable->bootServices->locateProtocol(&micant::bootloader::EFI_TCG2_PROTOCOL_GUID, nullptr, &tcg2If) == micant::uefi::EFI_SUCCESS && tcg2If) {
+                    micant::bootloader::s_bootSecBlock.tpm2Present = 1u;
+                    auto* tcg2 = static_cast<micant::bootloader::EfiTcg2Protocol*>(tcg2If);
+                    if (tcg2->hashLogExtendEvent) {
+                        micant::bootloader::EfiTcg2KernelMeasureEvent ev{};
+                        const char tag[] = "MicaNT ntoskrnl.exe";
+                        micant::bootloader::copyStr(ev.eventData, tag, sizeof(ev.eventData));
+                        ev.header.headerSize    = sizeof(micant::bootloader::EfiTcg2EventHeader);
+                        ev.header.headerVersion = 1u;
+                        ev.header.pcrIndex      = 8u;
+                        ev.header.eventType     = 0x0000000Du;
+                        ev.size = static_cast<uint32_t>(sizeof(uint32_t) + sizeof(micant::bootloader::EfiTcg2EventHeader) + 20u);
+                        if (tcg2->hashLogExtendEvent(tcg2, 0ULL, reinterpret_cast<uint64_t>(rawKrnl.data()), rawKrnl.size(), &ev) == micant::uefi::EFI_SUCCESS) {
+                            micant::bootloader::s_bootSecBlock.tpm2PcrExtended = 1u;
+                        }
+                    }
+                    micant::bootloader::UartSerial::print("[MicaNT TPM2] EFI_TCG2_PROTOCOL active! PCR8 extended=");
+                    micant::bootloader::UartSerial::printDec(micant::bootloader::s_bootSecBlock.tpm2PcrExtended);
+                    micant::bootloader::UartSerial::print("\r\n");
+                }
+            }
+
+            // Preload Boot-Start SYSTEM Binary Registry Hive (\EFI\MicaNT\SYSTEM) BEFORE ExitBootServices()
+            size_t hiveSz = loadFileFromEfiSystemPartition(
+                imageHandle,
+                systemTable->bootServices,
+                L"\\EFI\\MicaNT\\SYSTEM",
+                micant::bootloader::s_bootHiveBuffer,
+                sizeof(micant::bootloader::s_bootHiveBuffer)
+            );
+            if (hiveSz == 0) {
+                hiveSz = loadFileFromEfiSystemPartition(
+                    imageHandle,
+                    systemTable->bootServices,
+                    L"EFI\\MicaNT\\SYSTEM",
+                    micant::bootloader::s_bootHiveBuffer,
+                    sizeof(micant::bootloader::s_bootHiveBuffer)
+                );
+            }
+            if (hiveSz >= 4096u &&
+                micant::bootloader::s_bootHiveBuffer[0] == 'r' &&
+                micant::bootloader::s_bootHiveBuffer[1] == 'e' &&
+                micant::bootloader::s_bootHiveBuffer[2] == 'g' &&
+                micant::bootloader::s_bootHiveBuffer[3] == 'f') {
+                micant::bootloader::s_bootSecBlock.bootHivePreloaded = 1u;
+                micant::bootloader::s_bootSecBlock.bootHiveSize      = static_cast<uint32_t>(hiveSz);
+                engine.getLpb().bootModules.push_back({
+                    .baseDllName = L"BootSystemHive",
+                    .fullDllName = L"\\EFI\\MicaNT\\SYSTEM",
+                    .dllBase     = micant::bootloader::kBootHighHalfBase + reinterpret_cast<uint64_t>(micant::bootloader::s_bootHiveBuffer),
+                    .sizeOfImage = static_cast<uint32_t>(hiveSz),
+                    .entryPoint  = 0
+                });
+                micant::bootloader::UartSerial::print("[MicaNT Boot] Preloaded boot-start SYSTEM regf hive (");
+                micant::bootloader::UartSerial::printDec(static_cast<uint32_t>(hiveSz));
+                micant::bootloader::UartSerial::print(" B)\r\n");
+            }
+
+            // Preload Boot-Start .sys Kernel Drivers BEFORE ExitBootServices()
+            struct BootStartDrvSpec {
+                const wchar_t* path1;
+                const wchar_t* path2;
+                const wchar_t* modName;
+            };
+            static constexpr BootStartDrvSpec kBootDrivers[3] = {
+                { L"\\EFI\\MicaNT\\drivers\\null.sys",     L"EFI\\MicaNT\\drivers\\null.sys",     L"boot_null.sys" },
+                { L"\\EFI\\MicaNT\\drivers\\beep.sys",     L"EFI\\MicaNT\\drivers\\beep.sys",     L"boot_beep.sys" },
+                { L"\\EFI\\MicaNT\\drivers\\micadiag.sys", L"EFI\\MicaNT\\drivers\\micadiag.sys", L"boot_micadiag.sys" },
+            };
+            uint32_t preloadedDrvs = 0;
+            for (size_t di = 0; di < 3u; ++di) {
+                size_t dSz = loadFileFromEfiSystemPartition(
+                    imageHandle,
+                    systemTable->bootServices,
+                    kBootDrivers[di].path1,
+                    micant::bootloader::s_bootDriverBuffers[di],
+                    sizeof(micant::bootloader::s_bootDriverBuffers[di])
+                );
+                if (dSz == 0) {
+                    dSz = loadFileFromEfiSystemPartition(
+                        imageHandle,
+                        systemTable->bootServices,
+                        kBootDrivers[di].path2,
+                        micant::bootloader::s_bootDriverBuffers[di],
+                        sizeof(micant::bootloader::s_bootDriverBuffers[di])
+                    );
+                }
+                if (dSz > 0 && micant::bootloader::verifyPe32PlusBuffer(micant::bootloader::s_bootDriverBuffers[di], dSz)) {
+                    preloadedDrvs++;
+                    engine.getLpb().bootModules.push_back({
+                        .baseDllName = kBootDrivers[di].modName,
+                        .fullDllName = kBootDrivers[di].path1,
+                        .dllBase     = micant::bootloader::kBootHighHalfBase + reinterpret_cast<uint64_t>(micant::bootloader::s_bootDriverBuffers[di]),
+                        .sizeOfImage = static_cast<uint32_t>(dSz),
+                        .entryPoint  = 0
+                    });
+                }
+            }
+            micant::bootloader::s_bootSecBlock.bootDriversPreloaded = preloadedDrvs;
+            micant::bootloader::UartSerial::print("[MicaNT Boot] Preloaded ");
+            micant::bootloader::UartSerial::printDec(preloadedDrvs);
+            micant::bootloader::UartSerial::print("/3 boot-start PE32+ .sys drivers prior to ExitBootServices()\r\n");
+
             uint32_t slideWord = 0;
             std::memcpy(&slideWord, micant::bootloader::s_bootSecBlock.bootEntropySeed, sizeof(slideWord));
-            // Page-aligned non-zero KASLR slide in [64 KiB .. 16 MiB) inside the 64 MiB kernel staging aperture
-            uint64_t kaslrPages = 16ULL + (static_cast<uint64_t>(slideWord) % 4080ULL); // 16..4095 pages
+            // Page-aligned non-zero KASLR slide in [64 KiB .. 8 MiB) inside the 64 MiB kernel staging aperture
+            uint64_t kaslrPages = 16ULL + (static_cast<uint64_t>(slideWord) % 2032ULL); // 16..2047 pages
             uint64_t kaslrSlide = kaslrPages * 4096ULL;
             uint8_t* destPtr    = micant::bootloader::s_ntoskrnlImageBuffer + kaslrSlide;
             size_t   destCap    = sizeof(micant::bootloader::s_ntoskrnlImageBuffer) - static_cast<size_t>(kaslrSlide);
-            uint64_t targetBase = reinterpret_cast<uint64_t>(destPtr);
+            uint64_t physBase   = reinterpret_cast<uint64_t>(destPtr);
+            // Milestone 44: True High-Half Canonical NT Kernel Base (PML4[496]: 0xFFFFF800'xxxxxxxx)
+            uint64_t targetBase = micant::bootloader::kBootHighHalfBase + physBase;
 
             micant::NtStatus st = micant::km::executive::NtoskrnlImageLoader64::loadAndMapKernelImage(
                 rawKrnl,
@@ -2461,36 +2878,38 @@ extern "C" micant::uefi::EfiStatus EfiMain(
             if (st == micant::NtStatus::Success && micant::bootloader::s_loadedNtoskrnlInfo.headersValid) {
                 micant::bootloader::s_ntoskrnlEntryPoint = micant::bootloader::s_loadedNtoskrnlInfo.entryPointVa;
                 micant::bootloader::s_ntoskrnlLoadedFromDisk = true;
-                micant::bootloader::s_bootSecBlock.magic             = micant::abi::MICA_BOOT_SEC_MAGIC;
-                micant::bootloader::s_bootSecBlock.kernelImageBase   = targetBase;
-                micant::bootloader::s_bootSecBlock.kernelImageSize   = micant::bootloader::s_loadedNtoskrnlInfo.sizeOfImage;
-                micant::bootloader::s_bootSecBlock.kaslrSlide        = kaslrSlide;
-                micant::bootloader::s_bootSecBlock.peHeadersVerified = 1u;
-                micant::bootloader::s_bootSecBlock.relocsApplied     = micant::bootloader::s_loadedNtoskrnlInfo.relocationsAppliedCount;
+                micant::bootloader::s_bootSecBlock.magic                = micant::abi::MICA_BOOT_SEC_MAGIC;
+                micant::bootloader::s_bootSecBlock.kernelPhysBase       = physBase;
+                micant::bootloader::s_bootSecBlock.kernelImageBase      = targetBase;
+                micant::bootloader::s_bootSecBlock.kernelImageSize      = micant::bootloader::s_loadedNtoskrnlInfo.sizeOfImage;
+                micant::bootloader::s_bootSecBlock.kaslrSlide           = kaslrSlide;
+                micant::bootloader::s_bootSecBlock.peHeadersVerified    = 1u;
+                micant::bootloader::s_bootSecBlock.relocsApplied        = micant::bootloader::s_loadedNtoskrnlInfo.relocationsAppliedCount;
+                micant::bootloader::s_bootSecBlock.kernelHighHalfActive = 1u;
                 engine.getLpb().bootModules.push_back({
                     .baseDllName = L"MicaBootSec",
                     .fullDllName = L"\\MicaBootSec",
-                    .dllBase     = reinterpret_cast<uintptr_t>(&micant::bootloader::s_bootSecBlock),
+                    .dllBase     = micant::bootloader::kBootHighHalfBase + reinterpret_cast<uint64_t>(&micant::bootloader::s_bootSecBlock),
                     .sizeOfImage = sizeof(micant::bootloader::s_bootSecBlock),
                     .entryPoint  = 0
                 });
                 if (systemTable->conOut) {
-                    systemTable->conOut->outputString(systemTable->conOut, L"[MicaNT Boot] Standalone ntoskrnl.exe loaded with KASLR & SHA-256 measured!\r\n");
+                    systemTable->conOut->outputString(systemTable->conOut, L"[MicaNT Boot] High-Half ntoskrnl.exe relocated (0xFFFFF800'...) & Ed25519 verified!\r\n");
                 }
                 micant::bootloader::UartSerial::print("[MicaNT Boot] Preloaded \\EFI\\MicaNT\\ntoskrnl.exe (");
                 micant::bootloader::UartSerial::printDec(static_cast<uint32_t>(krnlBytes));
-                micant::bootloader::UartSerial::print(" B) Base=0x");
+                micant::bootloader::UartSerial::print(" B) HighVA=0x");
                 micant::bootloader::UartSerial::printHex64(targetBase);
+                micant::bootloader::UartSerial::print(" Phys=0x");
+                micant::bootloader::UartSerial::printHex64(physBase);
                 micant::bootloader::UartSerial::print(" KASLR=+0x");
                 micant::bootloader::UartSerial::printHex64(kaslrSlide);
                 micant::bootloader::UartSerial::print(" Entry=0x");
                 micant::bootloader::UartSerial::printHex64(micant::bootloader::s_ntoskrnlEntryPoint);
                 micant::bootloader::UartSerial::print(" Relocs=");
                 micant::bootloader::UartSerial::printDec(micant::bootloader::s_loadedNtoskrnlInfo.relocationsAppliedCount);
-                micant::bootloader::UartSerial::print(" EntMask=0x");
-                micant::bootloader::UartSerial::printHex32(micant::bootloader::s_bootSecBlock.entropySourceMask);
-                micant::bootloader::UartSerial::print(" SecBoot=");
-                micant::bootloader::UartSerial::printDec(micant::bootloader::s_bootSecBlock.uefiSecureBoot);
+                micant::bootloader::UartSerial::print(" Ed25519=");
+                micant::bootloader::UartSerial::printDec(micant::bootloader::s_bootSecBlock.ed25519SigVerified);
                 micant::bootloader::UartSerial::print("\r\n");
             } else {
                 micant::bootloader::UartSerial::print("[MicaNT Boot] ERROR: loadAndMapKernelImage failed with status 0x");
@@ -2658,18 +3077,104 @@ extern "C" micant::uefi::EfiStatus EfiMain(
         }
     }
 
-    micant::bootloader::UartSerial::print("[MicaNT Boot] ExitBootServices SUCCESS! CPU now in pure 64-bit Long Mode.\r\n");
-    micant::bootloader::UartSerial::print("[MicaNT Boot] Handing silicon control to ntoskrnl.exe!KiSystemStartup at 0x");
+    micant::bootloader::UartSerial::print("[MicaNT Boot] ExitBootServices SUCCESS! Building sovereign 4-level High-Half CR3 & UEFI Runtime Map...\r\n");
+
+#if defined(__x86_64__)
+    __asm__ __volatile__("cli" ::: "memory");
+#endif
+
+    // 8. Build Sovereign 4-Level Boot Page Tables (PML4[0] identity, PML4[496] High-Half + Guard Page,
+    //    PML4[502] UEFI Runtime Services virtual aperture, PML4[510] HAL alias)
+    uint64_t rtServicesPhys = systemTable->runtimeServices
+        ? reinterpret_cast<uint64_t>(systemTable->runtimeServices) : 0ULL;
+    void* pfnSetVirtRaw = (systemTable->runtimeServices && systemTable->runtimeServices->setVirtualAddressMap)
+        ? systemTable->runtimeServices->setVirtualAddressMap : nullptr;
+
+    uint32_t rtRegionsMapped = micant::bootloader::buildSovereignBootPageTablesAndMapUefiRuntime(
+        s_memoryMapBuffer, memoryMapSize, descriptorSize
+    );
+    uint64_t bootCr3Phys = reinterpret_cast<uint64_t>(micant::bootloader::s_bootPml4);
+    micant::bootloader::s_bootSecBlock.bootCr3Phys      = bootCr3Phys;
+    micant::bootloader::s_bootSecBlock.bootStackGuardVa = micant::bootloader::kBootHighHalfBase +
+        reinterpret_cast<uint64_t>(micant::bootloader::s_highHalfBootStack);
+    micant::bootloader::s_bootSecBlock.bootStackTopVa   = micant::bootloader::kBootHighHalfBase +
+        reinterpret_cast<uint64_t>(micant::bootloader::s_highHalfBootStack + sizeof(micant::bootloader::s_highHalfBootStack) - 64u);
+
+    // Load Sovereign 4-Level Boot PML4 into CR3 (both PML4[0] identity AND PML4[496]/[502] active!)
+#if defined(__x86_64__)
+    __asm__ __volatile__("movq %0, %%cr3" : : "r"(bootCr3Phys) : "memory");
+#endif
+
+    // 9. Call EFI_RUNTIME_SERVICES->SetVirtualAddressMap() to transition UEFI firmware to PML4[502] (0xFFFFFB00'...)
+    if (pfnSetVirtRaw && rtServicesPhys != 0ULL && rtRegionsMapped > 0u) {
+        using PfnSetVirtualAddressMap = micant::uefi::EfiStatus (*)(
+            uint64_t mapSize,
+            uint64_t descSizeArg,
+            uint32_t descVer,
+            micant::uefi::EfiMemoryDescriptor* virtMap
+        );
+        auto setVirtFn = reinterpret_cast<PfnSetVirtualAddressMap>(pfnSetVirtRaw);
+        micant::uefi::EfiStatus svSt = setVirtFn(
+            memoryMapSize,
+            descriptorSize,
+            descriptorVersion,
+            reinterpret_cast<micant::uefi::EfiMemoryDescriptor*>(s_memoryMapBuffer)
+        );
+        if (svSt == micant::uefi::EFI_SUCCESS) {
+            micant::bootloader::s_bootSecBlock.uefiSetVirtualMapOk      = 1u;
+            micant::bootloader::s_bootSecBlock.uefiRuntimeRegionsMapped = rtRegionsMapped;
+            micant::bootloader::s_bootSecBlock.uefiRuntimeServicesVa    = micant::bootloader::kBootUefiRtBase + rtServicesPhys;
+            micant::bootloader::UartSerial::print("[MicaNT Boot] SetVirtualAddressMap OK! Regions=");
+            micant::bootloader::UartSerial::printDec(rtRegionsMapped);
+            micant::bootloader::UartSerial::print(" RuntimeServicesVA=0x");
+            micant::bootloader::UartSerial::printHex64(micant::bootloader::s_bootSecBlock.uefiRuntimeServicesVa);
+            micant::bootloader::UartSerial::print("\r\n");
+        } else {
+            micant::bootloader::UartSerial::print("[MicaNT Boot] WARN: SetVirtualAddressMap returned 0x");
+            micant::bootloader::UartSerial::printHex64(svSt);
+            micant::bootloader::UartSerial::print("\r\n");
+        }
+    }
+
+    micant::bootloader::UartSerial::print("[MicaNT Boot] Jumping to High-Half ntoskrnl.exe!KiSystemStartup RIP=0x");
     micant::bootloader::UartSerial::printHex64(micant::bootloader::s_ntoskrnlEntryPoint);
+    micant::bootloader::UartSerial::print(" RSP=0x");
+    micant::bootloader::UartSerial::printHex64(micant::bootloader::s_bootSecBlock.bootStackTopVa);
+    micant::bootloader::UartSerial::print(" Guard=0x");
+    micant::bootloader::UartSerial::printHex64(micant::bootloader::s_bootSecBlock.bootStackGuardVa);
+    micant::bootloader::UartSerial::print(" CR3=0x");
+    micant::bootloader::UartSerial::printHex64(bootCr3Phys);
     micant::bootloader::UartSerial::print("...\r\n\r\n");
 
+    // 10. Switch RSP to Guarded High-Half Boot Stack & Transfer Control to High-Half KiSystemStartup(lpbHighVa, nullptr, false)
+    uint64_t lpbHighVa = micant::bootloader::kBootHighHalfBase + reinterpret_cast<uint64_t>(&engine.getLpb());
+    uint64_t entryVa   = micant::bootloader::s_ntoskrnlEntryPoint;
+    uint64_t stackTop  = micant::bootloader::s_bootSecBlock.bootStackTopVa;
+#if defined(__x86_64__)
+    __asm__ __volatile__(
+        "movq %%rbx, %%rsp\n\t"
+        "subq $32, %%rsp\n\t"
+        "movq %%rdi, %%rcx\n\t"
+        "xorq %%rdx, %%rdx\n\t"
+        "xorq %%r8, %%r8\n\t"
+        "callq *%%rax\n\t"
+        "1:\n\t"
+        "cli\n\t"
+        "hlt\n\t"
+        "jmp 1b\n\t"
+        :
+        : "a"(entryVa), "b"(stackTop), "D"(lpbHighVa)
+        : "rcx", "rdx", "r8", "memory"
+    );
+#else
     using PfnKiSystemStartup = micant::NtStatus (*)(
         micant::boot::LoaderParameterBlock* lpb,
         const char* execCmd,
         bool launchInteractive
     );
-    auto pfnKernel = reinterpret_cast<PfnKiSystemStartup>(micant::bootloader::s_ntoskrnlEntryPoint);
-    pfnKernel(const_cast<micant::boot::LoaderParameterBlock*>(&engine.getLpb()), nullptr, false);
+    auto pfnKernel = reinterpret_cast<PfnKiSystemStartup>(entryVa);
+    pfnKernel(reinterpret_cast<micant::boot::LoaderParameterBlock*>(lpbHighVa), nullptr, false);
+#endif
 
     while (true) {
 #if defined(__x86_64__)

@@ -292,7 +292,7 @@ private:
     bool     m_linkUp{false};
     uint8_t  m_mac[6]{0xA4, 0xBF, 0x01, 0x1E, 0xA3, 0xBE}; // Server Supermicro default MAC
     uint8_t  m_gatewayMac[6]{0x00, 0x00, 0x0C, 0x9F, 0xF0, 0x01}; // OVH Gateway Cisco HSRP MAC
-    uint32_t m_ip{0xE5018793}; // 147.135.1.229 in host byte order (0x938701E5 network byte order)
+    [[maybe_unused]] uint32_t m_ip{0xE5018793}; // 147.135.1.229 in host byte order (0x938701E5 network byte order)
     uint32_t m_rxTail{0};
     uint32_t m_txTail{0};
     uint32_t m_heartbeatCount{0};
@@ -577,7 +577,12 @@ public:
 
         // 8. Initialize Transmit Descriptors & Ring
         std::memset(s_txRing, 0, sizeof(s_txRing));
-        uint64_t txRingPhys = reinterpret_cast<uint64_t>(s_txRing);
+        auto dmaVirtToPhys = [](const void* p) noexcept -> uint64_t {
+            uint64_t va = reinterpret_cast<uint64_t>(p);
+            if ((va & 0xFFFFFF8000000000ULL) == 0xFFFFF80000000000ULL) return va & 0x0000007FFFFFFFFFULL;
+            return va;
+        };
+        uint64_t txRingPhys = dmaVirtToPhys(s_txRing);
         writeReg(I210_REG_TDBAL, static_cast<uint32_t>(txRingPhys & 0xFFFFFFFF));
         writeReg(I210_REG_TDBAH, static_cast<uint32_t>((txRingPhys >> 32) & 0xFFFFFFFF));
         writeReg(I210_REG_TDLEN, sizeof(s_txRing));
@@ -602,12 +607,12 @@ public:
         // 9. Initialize Receive Descriptors & Ring
         std::memset(s_rxRing, 0, sizeof(s_rxRing));
         for (size_t i = 0; i < NUM_RX_DESC; ++i) {
-            uint64_t bufPhys = reinterpret_cast<uint64_t>(&s_rxBuffers[i][0]);
+            uint64_t bufPhys = dmaVirtToPhys(&s_rxBuffers[i][0]);
             s_rxRing[i].buffer_addr = bufPhys;
             s_rxRing[i].status = 0;
         }
 
-        uint64_t rxRingPhys = reinterpret_cast<uint64_t>(s_rxRing);
+        uint64_t rxRingPhys = dmaVirtToPhys(s_rxRing);
         writeReg(I210_REG_RDBAL, static_cast<uint32_t>(rxRingPhys & 0xFFFFFFFF));
         writeReg(I210_REG_RDBAH, static_cast<uint32_t>((rxRingPhys >> 32) & 0xFFFFFFFF));
         writeReg(I210_REG_RDLEN, sizeof(s_rxRing));
@@ -737,7 +742,9 @@ public:
         }
         std::memcpy(s_txBuffers[cur], data, length);
 
-        s_txRing[cur].buffer_addr = reinterpret_cast<uint64_t>(s_txBuffers[cur]);
+        uint64_t txBufPhys = reinterpret_cast<uint64_t>(s_txBuffers[cur]);
+        if ((txBufPhys & 0xFFFFFF8000000000ULL) == 0xFFFFF80000000000ULL) txBufPhys &= 0x0000007FFFFFFFFFULL;
+        s_txRing[cur].buffer_addr = txBufPhys;
         s_txRing[cur].length = txLen;
         s_txRing[cur].cmd = (1 << 0) | (1 << 1) | (1 << 3); // EOP | IFCS | RS
         s_txRing[cur].status = 0;

@@ -228,7 +228,23 @@ private:
     uint64_t m_kuserSharedPteRaw{0};
     uint64_t m_bootFileTime100ns{0};
 
+    // Milestone 44: High-Half startup capture, Boot Stack Guard verification & Live Post-Boot UEFI RT GetTime
+    uint64_t m_kernelActualRip{0};
+    uint64_t m_kernelActualRsp{0};
+    bool     m_bootStackGuardActive{false};
+    bool     m_uefiPostBootGetTimeOk{false};
+    uint16_t m_uefiRuntimeYear{0};
+    uint8_t  m_uefiRuntimeMonth{0};
+    uint8_t  m_uefiRuntimeDay{0};
+
     BareMetalCsprng m_csprng{};
+
+    static inline uint64_t toPhys(uint64_t va) noexcept {
+        if ((va & 0xFFFFFF8000000000ULL) == 0xFFFFF80000000000ULL) {
+            return va & 0x0000007FFFFFFFFFULL;
+        }
+        return va;
+    }
 
     struct Cr0WpTempDisable {
         uint64_t savedFlags{0};
@@ -290,7 +306,7 @@ private:
                 newPd[i] = (base1Gb + (i * 0x200000ULL)) | lowFlags | nxFlag | PTE_LARGE_PAGE;
             }
             uint64_t parentFlags = PTE_PRESENT | PTE_WRITABLE | (orig & PTE_USER);
-            pdpt[pdptIdx] = (reinterpret_cast<uint64_t>(newPd) & PTE_PHYS_MASK) | parentFlags;
+            pdpt[pdptIdx] = (toPhys(reinterpret_cast<uint64_t>(newPd)) & PTE_PHYS_MASK) | parentFlags;
         }
 
         auto* pd = reinterpret_cast<uint64_t*>(pdpt[pdptIdx] & PTE_PHYS_MASK);
@@ -307,7 +323,7 @@ private:
                 newPt[i] = (base2Mb + (i * 0x1000ULL)) | lowFlags | nxFlag;
             }
             uint64_t parentFlags = PTE_PRESENT | PTE_WRITABLE | (orig & PTE_USER);
-            pd[pdIdx] = (reinterpret_cast<uint64_t>(newPt) & PTE_PHYS_MASK) | parentFlags;
+            pd[pdIdx] = (toPhys(reinterpret_cast<uint64_t>(newPt)) & PTE_PHYS_MASK) | parentFlags;
         }
 
         auto* pt = reinterpret_cast<uint64_t*>(pd[pdIdx] & PTE_PHYS_MASK);
@@ -504,7 +520,7 @@ public:
 
         uint64_t kusdVa = reinterpret_cast<uint64_t>(&s_kuserSharedData);
         uint64_t kusdPhys = BareMetalPaging::getPhysicalAddress(cr3Phys, kusdVa);
-        if (kusdPhys == 0) kusdPhys = kusdVa;
+        if (kusdPhys == 0) kusdPhys = toPhys(kusdVa);
 
         constexpr uint64_t targetVa = micant::abi::MICA_KUSER_SHARED_DATA_VA; // 0x00000000'7FFE0000
         constexpr uint64_t kPml4Idx = (targetVa >> 39) & 0x1FFULL; // 0
@@ -569,6 +585,29 @@ public:
         return m_csprng.fillRandom(dst, len);
     }
 
+    void recordStartupRegisters(uint64_t actualRip, uint64_t actualRsp) noexcept {
+        m_kernelActualRip = actualRip;
+        m_kernelActualRsp = actualRsp;
+    }
+
+    bool verifyBootStackGuard(uint64_t cr3Phys) noexcept {
+        using namespace micant::km::mm_baremetal;
+        if (cr3Phys == 0 || !m_bootSecValid || m_bootSec.bootStackGuardVa == 0) {
+            m_bootStackGuardActive = false;
+            return false;
+        }
+        uint64_t rawPte = BareMetalPaging::getRawPte(cr3Phys, m_bootSec.bootStackGuardVa);
+        m_bootStackGuardActive = ((rawPte & PTE_PRESENT) == 0ULL);
+        return m_bootStackGuardActive;
+    }
+
+    void recordUefiRuntimeGetTime(bool ok, uint16_t year, uint8_t month, uint8_t day) noexcept {
+        m_uefiPostBootGetTimeOk = ok;
+        m_uefiRuntimeYear       = year;
+        m_uefiRuntimeMonth      = month;
+        m_uefiRuntimeDay        = day;
+    }
+
     [[nodiscard]] bool isBootSecValid() const noexcept { return m_bootSecValid; }
     [[nodiscard]] const micant::abi::MicaBootSecurityBlock& getBootSec() const noexcept { return m_bootSec; }
     [[nodiscard]] bool isKernelWxActive() const noexcept { return m_kernelWxActive; }
@@ -581,6 +620,13 @@ public:
     [[nodiscard]] bool isKuserSharedMapped() const noexcept { return m_kuserSharedMapped; }
     [[nodiscard]] uint64_t getKuserSharedPteRaw() const noexcept { return m_kuserSharedPteRaw; }
     [[nodiscard]] uint32_t getCsprngBytesGenerated() const noexcept { return m_csprng.getBytesGenerated(); }
+    [[nodiscard]] uint64_t getKernelActualRip() const noexcept { return m_kernelActualRip; }
+    [[nodiscard]] uint64_t getKernelActualRsp() const noexcept { return m_kernelActualRsp; }
+    [[nodiscard]] bool isBootStackGuardActive() const noexcept { return m_bootStackGuardActive; }
+    [[nodiscard]] bool isUefiPostBootGetTimeOk() const noexcept { return m_uefiPostBootGetTimeOk; }
+    [[nodiscard]] uint16_t getUefiRuntimeYear() const noexcept { return m_uefiRuntimeYear; }
+    [[nodiscard]] uint8_t  getUefiRuntimeMonth() const noexcept { return m_uefiRuntimeMonth; }
+    [[nodiscard]] uint8_t  getUefiRuntimeDay() const noexcept { return m_uefiRuntimeDay; }
 };
 
 } // namespace micant::km::sec_baremetal

@@ -11,11 +11,83 @@ Assembles the authentic freestanding Windows NT operating system directory tree:
   - Windows/System32/drivers/etc/*(Network configuration databases)
 """
 
+import hashlib
 import os
+import struct
 import sys
 import shutil
 import subprocess
 from pathlib import Path
+
+# ============================================================================
+# Clean-Room RFC 8032 Ed25519 Kernel Manifest Signer (Zero third-party deps)
+# ============================================================================
+_ED_P = (1 << 255) - 19
+_ED_L = (1 << 252) + 27742317777372353535851937790883648493
+_ED_D = (-121665 * pow(121666, _ED_P - 2, _ED_P)) % _ED_P
+_ED_I = pow(2, (_ED_P - 1) // 4, _ED_P)
+_ED_BY = (4 * pow(5, _ED_P - 2, _ED_P)) % _ED_P
+_ED_BX_SQ = ((_ED_BY * _ED_BY - 1) * pow(_ED_D * _ED_BY * _ED_BY + 1, _ED_P - 2, _ED_P)) % _ED_P
+_ED_BX = pow(_ED_BX_SQ, (_ED_P + 3) // 8, _ED_P)
+if (_ED_BX * _ED_BX - _ED_BX_SQ) % _ED_P != 0:
+    _ED_BX = (_ED_BX * _ED_I) % _ED_P
+if _ED_BX % 2 != 0:
+    _ED_BX = _ED_P - _ED_BX
+_ED_B = (_ED_BX, _ED_BY, 1, (_ED_BX * _ED_BY) % _ED_P)
+
+def _ed_point_add(p1, p2):
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % _ED_P
+    b = ((y1 + x1) * (y2 + x2)) % _ED_P
+    c = (t1 * 2 * _ED_D * t2) % _ED_P
+    d = (z1 * 2 * z2) % _ED_P
+    e = (b - a) % _ED_P
+    f = (d - c) % _ED_P
+    g = (d + c) % _ED_P
+    h = (b + a) % _ED_P
+    return ((e * f) % _ED_P, (g * h) % _ED_P, (f * g) % _ED_P, (e * h) % _ED_P)
+
+def _ed_scalar_mul(pt, scalar):
+    q = (0, 1, 1, 0)
+    r = pt
+    while scalar > 0:
+        if scalar & 1:
+            q = _ed_point_add(q, r)
+        r = _ed_point_add(r, r)
+        scalar >>= 1
+    return q
+
+def _ed_encode_point(pt):
+    x, y, z, _ = pt
+    zi = pow(z, _ED_P - 2, _ED_P)
+    enc = bytearray(((y * zi) % _ED_P).to_bytes(32, "little"))
+    enc[31] |= (((x * zi) % _ED_P) & 1) << 7
+    return bytes(enc)
+
+def _ed25519_sign_manifest(kernel_bytes: bytes) -> bytes:
+    """Build and RFC 8032 Ed25519-sign the 128-byte MicaBootManifest for ntoskrnl.exe."""
+    seed32 = hashlib.sha256(b"MicaNT-CleanRoom-Boot-Signing-Key-v1").digest()
+    h = bytearray(hashlib.sha512(seed32).digest())
+    h[0] &= 248
+    h[31] &= 63
+    h[31] |= 64
+    a = int.from_bytes(h[:32], "little")
+    prefix = bytes(h[32:])
+    pub = _ed_encode_point(_ed_scalar_mul(_ED_B, a))
+
+    sha256_digest = hashlib.sha256(kernel_bytes).digest()
+    header48 = struct.pack("<QII", 0x4D49434153494731, 1, len(kernel_bytes)) + sha256_digest
+    assert len(header48) == 48
+
+    r = int.from_bytes(hashlib.sha512(prefix + header48).digest(), "little") % _ED_L
+    r_enc = _ed_encode_point(_ed_scalar_mul(_ED_B, r))
+    k = int.from_bytes(hashlib.sha512(r_enc + pub + header48).digest(), "little") % _ED_L
+    s = (r + k * a) % _ED_L
+    sig64 = r_enc + s.to_bytes(32, "little")
+    manifest = header48 + sig64 + (b"\x00" * 16)
+    assert len(manifest) == 128
+    return manifest
 
 # ANSI colors for status logging
 CYAN = "\033[96m"
@@ -106,11 +178,14 @@ def main():
     sz = krnl_out.stat().st_size
     print(f"      {GREEN}ntoskrnl.exe ready: {sz:,} bytes{RESET}")
 
-    # Also deploy to EFI/MicaNT for UEFI loader pre-boot resolution
+    # Also deploy to EFI/MicaNT for UEFI loader pre-boot resolution + RFC 8032 Ed25519 signing
     micant_efi_dir = sysroot / "EFI" / "MicaNT"
     micant_efi_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(krnl_out, micant_efi_dir / "ntoskrnl.exe")
-    print(f"      {GREEN}ntoskrnl.exe deployed to EFI/MicaNT/ntoskrnl.exe{RESET}")
+    manifest_bytes = _ed25519_sign_manifest(krnl_out.read_bytes())
+    sig_out = micant_efi_dir / "ntoskrnl.sig"
+    sig_out.write_bytes(manifest_bytes)
+    print(f"      {GREEN}ntoskrnl.exe deployed & RFC 8032 Ed25519-signed -> EFI/MicaNT/ntoskrnl.sig (128 B){RESET}")
 
     # 4. Build Known DLLs
     print(f"{YELLOW}[3/6] Compiling Known DLLs into System32...{RESET}")
@@ -462,6 +537,37 @@ def main():
         if nf_src.exists():
             shutil.copyfile(nf_src, etc_dir / nf)
             print(f"      {GRAY}Installed network database: {nf} ({nf_src.stat().st_size:,} bytes){RESET}")
+
+    # Stage authentic NT winload.efi pre-boot assets on ESP (\EFI\MicaNT\)
+    # so BOOTX64.EFI preloads BCD, SYSTEM regf hive, and boot-start .sys drivers BEFORE ExitBootServices()
+    efi_boot_drivers_dir = micant_efi_dir / "drivers"
+    efi_boot_drivers_dir.mkdir(parents=True, exist_ok=True)
+    system_hive_src = config_dir / "SYSTEM"
+    if system_hive_src.exists():
+        shutil.copyfile(system_hive_src, micant_efi_dir / "SYSTEM")
+        print(f"      {GREEN}Staged boot-start SYSTEM regf hive -> EFI/MicaNT/SYSTEM ({system_hive_src.stat().st_size:,} bytes){RESET}")
+
+    boot_start_drivers = ["null.sys", "beep.sys", "micadiag.sys"]
+    staged_drivers = []
+    for drv_name in boot_start_drivers:
+        drv_src = drivers_dir / drv_name
+        if drv_src.exists():
+            shutil.copyfile(drv_src, efi_boot_drivers_dir / drv_name)
+            staged_drivers.append(drv_name)
+    if staged_drivers:
+        print(f"      {GREEN}Staged {len(staged_drivers)} boot-start .sys drivers -> EFI/MicaNT/drivers/ ({', '.join(staged_drivers)}){RESET}")
+
+    bcd_ini_content = (
+        "[MicaNT.BCD]\r\n"
+        "Timeout=2\r\n"
+        "Kernel=\\EFI\\MicaNT\\ntoskrnl.exe\r\n"
+        "Manifest=\\EFI\\MicaNT\\ntoskrnl.sig\r\n"
+        "SystemHive=\\EFI\\MicaNT\\SYSTEM\r\n"
+        "BootDrivers=null.sys,beep.sys,micadiag.sys\r\n"
+        "LoadOptions=/NOEXECUTE=ALWAYSON /KASLR /HIGHHALF /SIGNEDBOOT\r\n"
+    )
+    (micant_efi_dir / "BCD.ini").write_text(bcd_ini_content, encoding="ascii")
+    print(f"      {GREEN}Generated Boot Configuration Data -> EFI/MicaNT/BCD.ini{RESET}")
 
     print(f"\n{GREEN}{BOLD}========================================================================{RESET}")
     print(f"{GREEN}{BOLD}       MicaNT Modular Sysroot Assembly Complete!                       {RESET}")

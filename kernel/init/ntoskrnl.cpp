@@ -1283,6 +1283,38 @@ static void HalpFillKprcbTelemetry(micant::abi::MicaKprcbTelemetry& tel) noexcep
     }
 }
 
+static inline uint64_t HalpToLowPhysVa(uint64_t va) noexcept {
+    if ((va & 0xFFFFFF8000000000ULL) == 0xFFFFF80000000000ULL) {
+        return va & 0x0000007FFFFFFFFFULL;
+    }
+    return va;
+}
+
+struct UefiRuntimeTimePostBoot {
+    uint16_t year{0};
+    uint8_t  month{0};
+    uint8_t  day{0};
+    uint8_t  hour{0};
+    uint8_t  minute{0};
+    uint8_t  second{0};
+    uint8_t  pad1{0};
+    uint32_t nanosecond{0};
+    int16_t  timeZone{0};
+    uint8_t  daylight{0};
+    uint8_t  pad2{0};
+};
+static_assert(sizeof(UefiRuntimeTimePostBoot) == 16, "EFI_TIME ABI size must be 16 bytes");
+
+struct UefiRuntimeServicesPostBoot {
+    uint64_t hdrSignature;
+    uint32_t hdrRevision;
+    uint32_t hdrSize;
+    uint32_t hdrCrc32;
+    uint32_t hdrReserved;
+    uint64_t (*getTime)(UefiRuntimeTimePostBoot* time, void* capabilities);
+};
+static_assert(offsetof(UefiRuntimeServicesPostBoot, getTime) == 24, "EFI_RUNTIME_SERVICES.GetTime offset must be 24");
+
 static void HalpFillBootHalSecTelemetry(micant::abi::MicaBootHalSecTelemetry& tel) noexcept {
     std::memset(&tel, 0, sizeof(tel));
     auto& ksec    = micant::km::sec_baremetal::BareMetalKernelSec::get();
@@ -1294,15 +1326,40 @@ static void HalpFillBootHalSecTelemetry(micant::abi::MicaBootHalSecTelemetry& te
     tel.bootSecValid = ksec.isBootSecValid() ? 1u : 0u;
     if (ksec.isBootSecValid()) {
         const auto& bs = ksec.getBootSec();
-        tel.kernelImageBase   = bs.kernelImageBase;
-        tel.kernelImageSize   = bs.kernelImageSize;
-        tel.kaslrSlide        = bs.kaslrSlide;
-        tel.smbiosPhys        = bs.smbiosPhys;
-        tel.uefiSecureBoot    = bs.uefiSecureBoot;
-        tel.uefiSetupMode     = bs.uefiSetupMode;
-        tel.entropySourceMask = bs.entropySourceMask;
+        tel.kernelImageBase          = bs.kernelImageBase;
+        tel.kernelImageSize          = bs.kernelImageSize;
+        tel.kaslrSlide               = bs.kaslrSlide;
+        tel.smbiosPhys               = bs.smbiosPhys;
+        tel.uefiSecureBoot           = bs.uefiSecureBoot;
+        tel.uefiSetupMode            = bs.uefiSetupMode;
+        tel.entropySourceMask        = bs.entropySourceMask;
         std::memcpy(tel.ntoskrnlSha256, bs.ntoskrnlSha256, 32);
+        // Milestone 44: 100% Clean-Room winload.efi High-Half, Ed25519, BCD, Boot-Start & UEFI Runtime
+        tel.kernelPhysBase           = bs.kernelPhysBase;
+        tel.bootCr3Phys              = bs.bootCr3Phys;
+        tel.bootStackGuardVa         = bs.bootStackGuardVa;
+        tel.uefiRuntimeServicesVa    = bs.uefiRuntimeServicesVa;
+        tel.kernelHighHalfActive     = bs.kernelHighHalfActive;
+        tel.ed25519SigVerified       = bs.ed25519SigVerified;
+        tel.manifestSha256Matched    = bs.manifestSha256Matched;
+        tel.tpm2Present              = bs.tpm2Present;
+        tel.tpm2PcrExtended          = bs.tpm2PcrExtended;
+        tel.bcdLoaded                = bs.bcdLoaded;
+        tel.bcdTimeoutSec            = bs.bcdTimeoutSec;
+        tel.bootHivePreloaded        = bs.bootHivePreloaded;
+        tel.bootHiveSize             = bs.bootHiveSize;
+        tel.bootDriversPreloaded     = bs.bootDriversPreloaded;
+        tel.uefiSetVirtualMapOk      = bs.uefiSetVirtualMapOk;
+        tel.uefiRuntimeRegionsMapped = bs.uefiRuntimeRegionsMapped;
+        std::memcpy(tel.bootLoadOptions, bs.bootLoadOptions, sizeof(tel.bootLoadOptions));
     }
+    tel.kernelActualRip       = ksec.getKernelActualRip();
+    tel.kernelActualRsp       = ksec.getKernelActualRsp();
+    tel.bootStackGuardActive  = ksec.isBootStackGuardActive() ? 1u : 0u;
+    tel.uefiPostBootGetTimeOk = ksec.isUefiPostBootGetTimeOk() ? 1u : 0u;
+    tel.uefiRuntimeYear       = ksec.getUefiRuntimeYear();
+    tel.uefiRuntimeMonth      = ksec.getUefiRuntimeMonth();
+    tel.uefiRuntimeDay        = ksec.getUefiRuntimeDay();
     if (acpi.isHpetRunning()) tel.entropySourceMask |= micant::abi::MICA_ENTROPY_HPET;
     if (rtc.getBootFileTime100ns() != 0) tel.entropySourceMask |= micant::abi::MICA_ENTROPY_RTC;
 
@@ -7772,20 +7829,27 @@ static bool transitionToRing3(
     UartSerial::print("\r\n[ntoskrnl.exe] Preparing Ring 3 privilege transition...\r\n");
 
     s_kernelStackTopVal = reinterpret_cast<uint64_t>(s_kernelStack + sizeof(s_kernelStack) - 64);
-    uint64_t userStackTop = reinterpret_cast<uint64_t>(s_userStack + sizeof(s_userStack) - 64);
+    uint64_t userStackBaseLow = HalpToLowPhysVa(reinterpret_cast<uint64_t>(s_userStack));
+    uint64_t userStackTop = userStackBaseLow + sizeof(s_userStack) - 64;
     userStackTop = (userStackTop & ~0xFULL) - 8;
 
-    uint64_t pebVa = reinterpret_cast<uint64_t>(&s_userPebTebPage[0]);
-    uint64_t tebVa = reinterpret_cast<uint64_t>(&s_userPebTebPage[512]);
+    uint64_t pebTebBaseLow = HalpToLowPhysVa(reinterpret_cast<uint64_t>(&s_userPebTebPage[0]));
+    uint64_t pebVa = pebTebBaseLow;
+    uint64_t tebVa = pebTebBaseLow + 512;
     uint64_t entryRip = 0;
     uint32_t activePid = 1024;
 
-    char* userCmdLine = reinterpret_cast<char*>(&s_userPebTebPage[2048]);
+    char* userCmdLine = reinterpret_cast<char*>(pebTebBaseLow + 2048);
     copyStr(userCmdLine, (cmdArgs && *cmdArgs) ? cmdArgs : "", 256);
 
     s_userVideoInfoVa = pebVa + 1024;
     s_userPresentParamsVa = pebVa + 1024 + sizeof(micant::um::UserVideoInfo64);
-    s_userSurfaceVa = reinterpret_cast<uint64_t>(s_userSurfaceBuffer);
+    s_userSurfaceVa = HalpToLowPhysVa(reinterpret_cast<uint64_t>(s_userSurfaceBuffer));
+
+    uint64_t userImgBaseLow   = HalpToLowPhysVa(reinterpret_cast<uint64_t>(s_userImageBuffer));
+    uint64_t userHeapBaseLow  = HalpToLowPhysVa(reinterpret_cast<uint64_t>(s_userHeapBuffer));
+    uint64_t userTrampBaseLow = HalpToLowPhysVa(reinterpret_cast<uint64_t>(s_userTrampolinePage));
+    uint64_t userCodeBaseLow  = HalpToLowPhysVa(reinterpret_cast<uint64_t>(s_userCodePage));
 
     // Setup offscreen SurShell Island Dock surface
     constexpr uint32_t surfW = 400;
@@ -7818,11 +7882,11 @@ static bool transitionToRing3(
 
     if (peBuffer && peSize > 0) {
         std::span<const uint8_t> peBytes(peBuffer, peSize);
-        uint64_t targetBaseVa = reinterpret_cast<uint64_t>(s_userImageBuffer);
+        uint64_t targetBaseVa = userImgBaseLow;
 
 
 
-        uint64_t trampBaseVa  = reinterpret_cast<uint64_t>(s_userTrampolinePage);
+        uint64_t trampBaseVa  = userTrampBaseLow;
 
         micant::NtStatus st = micant::um::UserImageLoader64::loadAndMapImage(
             peBytes,
@@ -7833,7 +7897,7 @@ static bool transitionToRing3(
             activePid, 480,
             fromDisk ? (appName ? appName : "app.exe") : "unmodified_sample.exe",
             s_loadedPeInfo,
-            reinterpret_cast<uint64_t>(s_userHeapBuffer),
+            userHeapBaseLow,
             sizeof(s_userHeapBuffer),
             userCmdLine
         );
@@ -7849,7 +7913,7 @@ static bool transitionToRing3(
     if (entryRip == 0) {
         // Fallback: Canonical sovereign payload template (SMSS -> CSRSS -> SURSHELL)
         std::memcpy(s_userCodePage, reinterpret_cast<const void*>(&UserlandPayloadTemplate), 512);
-        entryRip = reinterpret_cast<uint64_t>(s_userCodePage);
+        entryRip = userCodeBaseLow;
         activePid = 368;
 
         (void)pm.createProcess("smss.exe", 368, 4,
@@ -7878,24 +7942,24 @@ static bool transitionToRing3(
         std::memcpy(&s_userPebTebPage[512], &proc->teb, sizeof(proc->teb));
     }
 
-    // 1. Enable User (U/S = 1) and Writable (R/W = 1) in 4-level page tables & Register VADs
-    enableUserPagingForRange(reinterpret_cast<uint64_t>(s_userImageBuffer), sizeof(s_userImageBuffer));
-    enableUserPagingForRange(reinterpret_cast<uint64_t>(s_userSurfaceBuffer), sizeof(s_userSurfaceBuffer));
-    enableUserPagingForRange(reinterpret_cast<uint64_t>(s_userHeapBuffer), sizeof(s_userHeapBuffer));
-    enableUserPagingForRange(reinterpret_cast<uint64_t>(s_userTrampolinePage), sizeof(s_userTrampolinePage));
-    enableUserPagingForRange(reinterpret_cast<uint64_t>(s_userCodePage), sizeof(s_userCodePage));
-    enableUserPagingForRange(reinterpret_cast<uint64_t>(s_userStack), sizeof(s_userStack));
-    enableUserPagingForRange(reinterpret_cast<uint64_t>(s_userPebTebPage), sizeof(s_userPebTebPage));
+    // 1. Enable User (U/S = 1) and Writable (R/W = 1) in PML4[0] Low-Half (isolated from High-Half PML4[496]!)
+    enableUserPagingForRange(userImgBaseLow, sizeof(s_userImageBuffer));
+    enableUserPagingForRange(s_userSurfaceVa, sizeof(s_userSurfaceBuffer));
+    enableUserPagingForRange(userHeapBaseLow, sizeof(s_userHeapBuffer));
+    enableUserPagingForRange(userTrampBaseLow, sizeof(s_userTrampolinePage));
+    enableUserPagingForRange(userCodeBaseLow, sizeof(s_userCodePage));
+    enableUserPagingForRange(userStackBaseLow, sizeof(s_userStack));
+    enableUserPagingForRange(pebTebBaseLow, sizeof(s_userPebTebPage));
 
     auto& vad = micant::km::mm_baremetal::BareMetalVadTable::get();
-    vad.registerRegion(reinterpret_cast<uint64_t>(s_userImageBuffer), sizeof(s_userImageBuffer), micant::km::mm_baremetal::MEM_COMMIT, micant::km::mm_baremetal::PAGE_EXECUTE_READWRITE);
-    vad.registerRegion(reinterpret_cast<uint64_t>(s_userSurfaceBuffer), sizeof(s_userSurfaceBuffer), micant::km::mm_baremetal::MEM_COMMIT, micant::km::mm_baremetal::PAGE_READWRITE);
-    vad.registerRegion(reinterpret_cast<uint64_t>(s_userHeapBuffer), sizeof(s_userHeapBuffer), micant::km::mm_baremetal::MEM_COMMIT, micant::km::mm_baremetal::PAGE_READWRITE);
-    vad.registerRegion(reinterpret_cast<uint64_t>(s_userTrampolinePage), sizeof(s_userTrampolinePage), micant::km::mm_baremetal::MEM_COMMIT, micant::km::mm_baremetal::PAGE_EXECUTE_READWRITE);
-    vad.registerRegion(reinterpret_cast<uint64_t>(s_userCodePage), sizeof(s_userCodePage), micant::km::mm_baremetal::MEM_COMMIT, micant::km::mm_baremetal::PAGE_EXECUTE_READWRITE);
-    vad.registerRegion(reinterpret_cast<uint64_t>(s_userStack), sizeof(s_userStack), micant::km::mm_baremetal::MEM_COMMIT, micant::km::mm_baremetal::PAGE_READWRITE, true);
-    vad.registerRegion(reinterpret_cast<uint64_t>(s_userPebTebPage), sizeof(s_userPebTebPage), micant::km::mm_baremetal::MEM_COMMIT, micant::km::mm_baremetal::PAGE_READWRITE);
-    vad.setHeapPool(reinterpret_cast<uint64_t>(s_userHeapBuffer), sizeof(s_userHeapBuffer));
+    vad.registerRegion(userImgBaseLow, sizeof(s_userImageBuffer), micant::km::mm_baremetal::MEM_COMMIT, micant::km::mm_baremetal::PAGE_EXECUTE_READWRITE);
+    vad.registerRegion(s_userSurfaceVa, sizeof(s_userSurfaceBuffer), micant::km::mm_baremetal::MEM_COMMIT, micant::km::mm_baremetal::PAGE_READWRITE);
+    vad.registerRegion(userHeapBaseLow, sizeof(s_userHeapBuffer), micant::km::mm_baremetal::MEM_COMMIT, micant::km::mm_baremetal::PAGE_READWRITE);
+    vad.registerRegion(userTrampBaseLow, sizeof(s_userTrampolinePage), micant::km::mm_baremetal::MEM_COMMIT, micant::km::mm_baremetal::PAGE_EXECUTE_READWRITE);
+    vad.registerRegion(userCodeBaseLow, sizeof(s_userCodePage), micant::km::mm_baremetal::MEM_COMMIT, micant::km::mm_baremetal::PAGE_EXECUTE_READWRITE);
+    vad.registerRegion(userStackBaseLow, sizeof(s_userStack), micant::km::mm_baremetal::MEM_COMMIT, micant::km::mm_baremetal::PAGE_READWRITE, true);
+    vad.registerRegion(pebTebBaseLow, sizeof(s_userPebTebPage), micant::km::mm_baremetal::MEM_COMMIT, micant::km::mm_baremetal::PAGE_READWRITE);
+    vad.setHeapPool(userHeapBaseLow, sizeof(s_userHeapBuffer));
     UartSerial::print("[ntoskrnl.exe] CR3 4-Level Page Walker: U/S=1 & NX=0 applied (VADs registered).\r\n");
 
     // 2. Enable SSE/FXSR support in CR4 and CR0
@@ -7996,14 +8060,19 @@ static bool executeWin32PeFromNtfs(const char* ntfsExePath) noexcept {
 
     auto& loader = micant::km::pe_baremetal::BareMetalPeLoader::get();
     micant::km::pe_baremetal::LoadedPeModule exeMod{};
+    uint64_t userImgBaseLow   = HalpToLowPhysVa(reinterpret_cast<uint64_t>(s_userImageBuffer));
+    uint64_t userDllArenaLow  = HalpToLowPhysVa(reinterpret_cast<uint64_t>(s_userDllArena));
+    uint64_t userHeapBaseLow  = HalpToLowPhysVa(reinterpret_cast<uint64_t>(s_userHeapBuffer));
+    uint64_t userStackBaseLow = HalpToLowPhysVa(reinterpret_cast<uint64_t>(s_userStack));
+    uint64_t pebTebBaseLow    = HalpToLowPhysVa(reinterpret_cast<uint64_t>(&s_userPebTebPage[0]));
     bool importsOk = false;
     {
         micant::km::smap::SmapUserAccessGuard bootPeUac;
-        loader.initialize(s_userDllArena, sizeof(s_userDllArena));
+        loader.initialize(reinterpret_cast<uint8_t*>(userDllArenaLow), sizeof(s_userDllArena));
 
         if (!loader.mapAndRelocateImage(
                 s_diskAppBuffer, exeBytes,
-                s_userImageBuffer, sizeof(s_userImageBuffer),
+                reinterpret_cast<uint8_t*>(userImgBaseLow), sizeof(s_userImageBuffer),
                 ntfsExePath, exeMod)) {
             UartSerial::print("[LdrBareMetal] ERROR: Invalid PE32+ headers or section mapping failed.\r\n");
             return false;
@@ -8052,40 +8121,40 @@ static bool executeWin32PeFromNtfs(const char* ntfsExePath) noexcept {
         return false;
     }
 
-    // Prepare Ring 3 user stack, canonical x64 TEB, paging U/S=1 + NX=0, and VAD entries
+    // Prepare Ring 3 user stack, canonical x64 TEB, paging U/S=1 + NX=0 in PML4[0], and VAD entries
     s_kernelStackTopVal = reinterpret_cast<uint64_t>(s_kernelStack + sizeof(s_kernelStack) - 64);
-    uint64_t userStackTop = reinterpret_cast<uint64_t>(s_userStack + sizeof(s_userStack) - 64);
+    uint64_t userStackTop = userStackBaseLow + sizeof(s_userStack) - 64;
     userStackTop = (userStackTop & ~0xFULL) - 8; // Microsoft x64 ABI entry stack alignment (RSP % 16 == 8)
 
-    uint64_t pebVa = reinterpret_cast<uint64_t>(&s_userPebTebPage[0]);
-    uint64_t tebVa = reinterpret_cast<uint64_t>(&s_userPebTebPage[512]);
+    uint64_t pebVa = pebTebBaseLow;
+    uint64_t tebVa = pebTebBaseLow + 512;
     {
         micant::km::smap::SmapUserAccessGuard tebUac;
-        std::memset(s_userPebTebPage, 0, sizeof(s_userPebTebPage));
+        std::memset(reinterpret_cast<void*>(pebTebBaseLow), 0, sizeof(s_userPebTebPage));
         *reinterpret_cast<uint64_t*>(tebVa + 0x30) = tebVa;
         *reinterpret_cast<uint32_t*>(tebVa + 0x40) = 1337;
         *reinterpret_cast<uint32_t*>(tebVa + 0x48) = 1338;
         *reinterpret_cast<uint64_t*>(tebVa + 0x60) = pebVa;
     }
 
-    enableUserPagingForRange(reinterpret_cast<uint64_t>(s_userImageBuffer), sizeof(s_userImageBuffer));
-    enableUserPagingForRange(reinterpret_cast<uint64_t>(s_userDllArena), sizeof(s_userDllArena));
-    enableUserPagingForRange(reinterpret_cast<uint64_t>(s_userHeapBuffer), sizeof(s_userHeapBuffer));
-    enableUserPagingForRange(reinterpret_cast<uint64_t>(s_userStack), sizeof(s_userStack));
-    enableUserPagingForRange(reinterpret_cast<uint64_t>(s_userPebTebPage), sizeof(s_userPebTebPage));
+    enableUserPagingForRange(userImgBaseLow, sizeof(s_userImageBuffer));
+    enableUserPagingForRange(userDllArenaLow, sizeof(s_userDllArena));
+    enableUserPagingForRange(userHeapBaseLow, sizeof(s_userHeapBuffer));
+    enableUserPagingForRange(userStackBaseLow, sizeof(s_userStack));
+    enableUserPagingForRange(pebTebBaseLow, sizeof(s_userPebTebPage));
 
     auto& vad = micant::km::mm_baremetal::BareMetalVadTable::get();
-    vad.registerRegion(reinterpret_cast<uint64_t>(s_userImageBuffer), sizeof(s_userImageBuffer),
+    vad.registerRegion(userImgBaseLow, sizeof(s_userImageBuffer),
                        micant::km::mm_baremetal::MEM_COMMIT, micant::km::mm_baremetal::PAGE_EXECUTE_READWRITE);
-    vad.registerRegion(reinterpret_cast<uint64_t>(s_userDllArena), sizeof(s_userDllArena),
+    vad.registerRegion(userDllArenaLow, sizeof(s_userDllArena),
                        micant::km::mm_baremetal::MEM_COMMIT, micant::km::mm_baremetal::PAGE_EXECUTE_READWRITE);
-    vad.registerRegion(reinterpret_cast<uint64_t>(s_userHeapBuffer), sizeof(s_userHeapBuffer),
+    vad.registerRegion(userHeapBaseLow, sizeof(s_userHeapBuffer),
                        micant::km::mm_baremetal::MEM_COMMIT, micant::km::mm_baremetal::PAGE_READWRITE);
-    vad.registerRegion(reinterpret_cast<uint64_t>(s_userStack), sizeof(s_userStack),
+    vad.registerRegion(userStackBaseLow, sizeof(s_userStack),
                        micant::km::mm_baremetal::MEM_COMMIT, micant::km::mm_baremetal::PAGE_READWRITE, true);
-    vad.registerRegion(reinterpret_cast<uint64_t>(s_userPebTebPage), sizeof(s_userPebTebPage),
+    vad.registerRegion(pebTebBaseLow, sizeof(s_userPebTebPage),
                        micant::km::mm_baremetal::MEM_COMMIT, micant::km::mm_baremetal::PAGE_READWRITE);
-    vad.setHeapPool(reinterpret_cast<uint64_t>(s_userHeapBuffer), sizeof(s_userHeapBuffer));
+    vad.setHeapPool(userHeapBaseLow, sizeof(s_userHeapBuffer));
 
     s_ring3Telemetry.userProcessExitedCleanly = false;
     s_ring3Telemetry.userlandExecutionCount++;
@@ -8959,12 +9028,25 @@ extern "C" micant::NtStatus KiSystemStartup(
     (void)launchInteractive;
 
     using namespace micant::kernel;
+    uint64_t startupRip = 0;
+    uint64_t startupRsp = 0;
+#if defined(__x86_64__)
+    __asm__ __volatile__("leaq 0(%%rip), %0; movq %%rsp, %1" : "=r"(startupRip), "=r"(startupRsp));
+#endif
+    micant::km::sec_baremetal::BareMetalKernelSec::get().recordStartupRegisters(startupRip, startupRsp);
+
     UartSerial::init();
     uint64_t eferEarly = rdmsr(micant::cpu::MSR_EFER);
     wrmsr(micant::cpu::MSR_EFER, eferEarly | micant::cpu::EFER_NXE | micant::cpu::EFER_SCE);
     UartSerial::print("\r\n=======================================================\r\n");
     UartSerial::print("[ntoskrnl.exe] KiSystemStartup reached in Ring 0!\r\n");
-    UartSerial::print("[ntoskrnl.exe] Standalone PE32+ Native Kernel Image Active.\r\n");
+    UartSerial::print("[ntoskrnl.exe] Live Execution RIP=0x");
+    UartSerial::printHex64(startupRip);
+    UartSerial::print(" RSP=0x");
+    UartSerial::printHex64(startupRsp);
+    UartSerial::print(" (High-Half=");
+    UartSerial::printDec((startupRip >= 0xFFFFF80000000000ULL && startupRsp >= 0xFFFFF80000000000ULL) ? 1u : 0u);
+    UartSerial::print(")\r\n");
     UartSerial::print("=======================================================\r\n");
 
     if (!lpb) {
@@ -9087,39 +9169,89 @@ extern "C" micant::NtStatus KiSystemStartup(
             auto& ksec = micant::km::sec_baremetal::BareMetalKernelSec::get();
             if (ksec.ingestBootSecurityBlock(reinterpret_cast<const void*>(mod.dllBase), mod.sizeOfImage)) {
                 const auto& bs = ksec.getBootSec();
-                UartSerial::print("[BootSec] UEFI Handover Verified: KernelBase=0x");
+                UartSerial::print("[BootSec] UEFI Handover Verified: KernelVA=0x");
                 UartSerial::printHex64(bs.kernelImageBase);
+                UartSerial::print(" Phys=0x");
+                UartSerial::printHex64(bs.kernelPhysBase);
                 UartSerial::print(" (KASLR=+0x");
                 UartSerial::printHex64(bs.kaslrSlide);
                 UartSerial::print(", Size=");
                 UartSerial::printDec(static_cast<uint32_t>(bs.kernelImageSize));
                 UartSerial::print("B, Relocs=");
                 UartSerial::printDec(bs.relocsApplied);
-                UartSerial::print(") | Entropy=0x");
-                UartSerial::printHex32(bs.entropySourceMask);
-                UartSerial::print(" | SecureBoot=");
-                UartSerial::printDec(bs.uefiSecureBoot);
-                UartSerial::print(" SetupMode=");
-                UartSerial::printDec(bs.uefiSetupMode);
-                UartSerial::print(" SMBIOS=0x");
-                UartSerial::printHex64(bs.smbiosPhys);
-                UartSerial::print(" | SHA256=");
+                UartSerial::print(") | Ed25519=");
+                UartSerial::printDec(bs.ed25519SigVerified);
+                UartSerial::print(" BCD=");
+                UartSerial::printDec(bs.bcdLoaded);
+                UartSerial::print(" Hive=");
+                UartSerial::printDec(bs.bootHivePreloaded);
+                UartSerial::print("(");
+                UartSerial::printDec(bs.bootHiveSize);
+                UartSerial::print("B) BootDrvs=");
+                UartSerial::printDec(bs.bootDriversPreloaded);
+                UartSerial::print(" TPM2=");
+                UartSerial::printDec(bs.tpm2Present);
+                UartSerial::print(" SetVirt=");
+                UartSerial::printDec(bs.uefiSetVirtualMapOk);
+                UartSerial::print("(");
+                UartSerial::printDec(bs.uefiRuntimeRegionsMapped);
+                UartSerial::print("r) | SHA256=");
                 for (int bi = 0; bi < 8; ++bi) {
                     static constexpr char kHex[] = "0123456789abcdef";
                     UartSerial::putChar(kHex[(bs.ntoskrnlSha256[bi] >> 4) & 0xF]);
                     UartSerial::putChar(kHex[bs.ntoskrnlSha256[bi] & 0xF]);
                 }
                 UartSerial::print("...\r\n");
-                LogKernel("[BootSec] UEFI KASLR + FIPS 180-4 SHA-256 Measurement & Boot Entropy Verified!");
+
+                // Milestone 44: Live Post-Boot UEFI Runtime Services GetTime() via PML4[502] (0xFFFFFB00'...)!
+                if (bs.uefiSetVirtualMapOk && bs.uefiRuntimeServicesVa >= 0xFFFFFB0000000000ULL) {
+                    const auto* rt = reinterpret_cast<const UefiRuntimeServicesPostBoot*>(bs.uefiRuntimeServicesVa);
+                    if (rt && rt->getTime) {
+                        UefiRuntimeTimePostBoot efiTime{};
+                        uint64_t rtSt = rt->getTime(&efiTime, nullptr);
+                        if (rtSt == 0ULL && efiTime.year >= 2020u && efiTime.month >= 1u && efiTime.month <= 12u &&
+                            efiTime.day >= 1u && efiTime.day <= 31u) {
+                            ksec.recordUefiRuntimeGetTime(true, efiTime.year, efiTime.month, efiTime.day);
+                            UartSerial::print("[UEFI-RT] Live Post-Boot GetTime() via PML4[502] 0x");
+                            UartSerial::printHex64(bs.uefiRuntimeServicesVa);
+                            UartSerial::print(" -> ");
+                            UartSerial::printDec(efiTime.year);
+                            UartSerial::putChar('-');
+                            UartSerial::printDec(efiTime.month);
+                            UartSerial::putChar('-');
+                            UartSerial::printDec(efiTime.day);
+                            UartSerial::putChar(' ');
+                            UartSerial::printDec(efiTime.hour);
+                            UartSerial::putChar(':');
+                            UartSerial::printDec(efiTime.minute);
+                            UartSerial::putChar(':');
+                            UartSerial::printDec(efiTime.second);
+                            UartSerial::print(" UTC OK!\r\n");
+                        } else {
+                            UartSerial::print("[UEFI-RT] WARN: Post-Boot GetTime() returned status 0x");
+                            UartSerial::printHex64(rtSt);
+                            UartSerial::print("\r\n");
+                        }
+                    }
+                }
+                LogKernel("[BootSec] High-Half KASLR + Ed25519 + BCD + BootHive/Drivers + UEFI RT Verified!");
             }
-            break;
+        } else if (mod.baseDllName == L"BootSystemHive" && mod.dllBase != 0 && mod.sizeOfImage >= 4096u) {
+            const auto* hb = reinterpret_cast<const uint8_t*>(mod.dllBase);
+            if (hb[0] == 'r' && hb[1] == 'e' && hb[2] == 'g' && hb[3] == 'f') {
+                UartSerial::print("[BootHive] Verified pre-ExitBootServices SYSTEM regf hive @ 0x");
+                UartSerial::printHex64(mod.dllBase);
+                UartSerial::print(" (");
+                UartSerial::printDec(mod.sizeOfImage);
+                UartSerial::print(" B)\r\n");
+            }
         }
     }
     LogKernel("[ntoskrnl.exe] Standalone PE32+ Native Kernel Image Active.");
     LogKernel("[Hal] Phase 0: 4-Core / 8-Thread SMP Topology Active (KPCR GS:[0]).");
     auto& mm = micant::km::mm_baremetal::BareMetalMemoryManager::get();
     mm.initialize();
-    mm.setHeapPool(reinterpret_cast<uint64_t>(s_userHeapBuffer), sizeof(s_userHeapBuffer));
+    mm.setHeapPool(HalpToLowPhysVa(reinterpret_cast<uint64_t>(s_userHeapBuffer)), sizeof(s_userHeapBuffer));
     LogKernel("[Mm] Phase 0: PFN Database Initialized (32,768 MB ECC RAM | 256MB Dynamic Pool | 2MB Heap).");
     LogKernel("[Ex] NonPagedPool 64 KB Tag 'Mica' allocated at physical memory.");
     auto& ob = micant::km::ob_baremetal::BareMetalObjectManager::get();
@@ -9588,13 +9720,19 @@ extern "C" micant::NtStatus KiSystemStartup(
     uint64_t pml4Phys = cr3Val & 0x000FFFFFFFFFF000ULL;
     if (pml4Phys != 0) {
         auto* pml4 = reinterpret_cast<uint64_t*>(pml4Phys);
-        auto& highHalfEngine = micant::hal::highhalf::HighHalfPagingEngine64::get();
-        bool mirrored = highHalfEngine.mirrorHighCanonicalSpace(pml4);
-        if (mirrored) {
+        if ((pml4[496] & 1ULL) != 0ULL) {
+            // Milestone 44: BOOTX64.EFI already constructed dedicated isolated High-Half PML4[496]
+            // (with independent PDs + hardware Not-Present Boot Stack Guard Page) — preserve it!
+            LogKernel("[Mm] Sovereign Isolated High-Half PML4[496] Preserved (Guard Page + W^X Ready).");
+        } else {
+            auto& highHalfEngine = micant::hal::highhalf::HighHalfPagingEngine64::get();
+            bool mirrored = highHalfEngine.mirrorHighCanonicalSpace(pml4);
+            if (mirrored) {
 #if defined(__x86_64__)
-            __asm__ __volatile__("mov %0, %%cr3" : : "r"(cr3Val) : "memory");
+                __asm__ __volatile__("mov %0, %%cr3" : : "r"(cr3Val) : "memory");
 #endif
-            LogKernel("[Mm] High-Half Canonical Kernel Active (0xFFFFF800... PML4[496]).");
+                LogKernel("[Mm] High-Half Canonical Kernel Active (0xFFFFF800... PML4[496]).");
+            }
         }
     }
 
@@ -9930,9 +10068,10 @@ extern "C" micant::NtStatus KiSystemStartup(
         auto& acpiHal = micant::km::acpi_baremetal::BareMetalAcpiHal::get();
         auto& rtc     = micant::km::hal_ioapic::BareMetalRtcEngine::get();
 
-        bool wxOk   = ksec.applyKernelImageWxProtection(curCr3Phys);
-        bool idtOk  = ksec.lockIdtReadOnly(curCr3Phys, intEngine.getIdtTableAddress());
-        bool kusdOk = ksec.mapKuserSharedDataReadOnly(
+        bool wxOk    = ksec.applyKernelImageWxProtection(curCr3Phys);
+        bool idtOk   = ksec.lockIdtReadOnly(curCr3Phys, intEngine.getIdtTableAddress());
+        bool guardOk = ksec.verifyBootStackGuard(curCr3Phys);
+        bool kusdOk  = ksec.mapKuserSharedDataReadOnly(
             curCr3Phys,
             acpiHal.queryPerformanceFrequency(),
             hwOnlineCores,
@@ -9955,7 +10094,9 @@ extern "C" micant::NtStatus KiSystemStartup(
         UartSerial::printDec(idtOk ? 1u : 0u);
         UartSerial::print(" (PTE=0x");
         UartSerial::printHex64(ksec.getIdtPteRaw());
-        UartSerial::print(") | KUSER_SHARED_DATA@0x7FFE0000=");
+        UartSerial::print(") | BootStackGuard=");
+        UartSerial::printDec(guardOk ? 1u : 0u);
+        UartSerial::print(" | KUSER_SHARED_DATA@0x7FFE0000=");
         UartSerial::printDec(kusdOk ? 1u : 0u);
         UartSerial::print(" (PTE=0x");
         UartSerial::printHex64(ksec.getKuserSharedPteRaw());

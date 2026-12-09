@@ -67,7 +67,7 @@ inline constexpr uint32_t MICA_PF_RDRAND_AVAILABLE          = 28u;
 
 struct MicaBootSecurityBlock {
     uint64_t magic{0};
-    uint64_t kernelImageBase{0};
+    uint64_t kernelImageBase{0};        // High-Half Canonical VA (0xFFFFF800'xxxxxxxx)
     uint64_t kernelImageSize{0};
     uint64_t kaslrSlide{0};
     uint64_t smbiosPhys{0};
@@ -79,8 +79,27 @@ struct MicaBootSecurityBlock {
     uint32_t relocsApplied{0};
     uint8_t  ntoskrnlSha256[32]{};
     uint8_t  bootEntropySeed[32]{};
+    // Milestone 44: 100% Clean-Room winload.efi High-Half, Ed25519, BCD, Boot-Start & UEFI Runtime Fields
+    uint64_t kernelPhysBase{0};         // Underlying physical base of ntoskrnl.exe
+    uint64_t bootCr3Phys{0};            // Sovereign 4-level boot PML4 physical address built by BOOTX64.EFI
+    uint64_t bootStackTopVa{0};         // High-Half canonical boot kernel stack top
+    uint64_t bootStackGuardVa{0};       // Unmapped 4 KiB guard page at base of High-Half boot stack
+    uint64_t uefiRuntimeServicesVa{0};  // High-Half VA (PML4[502] 0xFFFFFB00'...) of EFI_RUNTIME_SERVICES
+    uint32_t kernelHighHalfActive{0};   // 1 if ntoskrnl.exe relocated & entered at 0xFFFFF800'...
+    uint32_t ed25519SigVerified{0};     // 1 if RFC 8032 Ed25519 signature over ntoskrnl.sig verified
+    uint32_t manifestSha256Matched{0};  // 1 if ntoskrnl.exe SHA-256 matched signed manifest
+    uint32_t tpm2Present{0};            // 1 if EFI_TCG2_PROTOCOL hardware/vTPM 2.0 discovered
+    uint32_t tpm2PcrExtended{0};        // 1 if PCR 8/9 extended via EFI_TCG2_PROTOCOL
+    uint32_t bcdLoaded{0};              // 1 if \EFI\MicaNT\BCD.ini parsed cleanly
+    uint32_t bcdTimeoutSec{0};
+    uint32_t bootHivePreloaded{0};      // 1 if SYSTEM binary regf hive preloaded pre-ExitBootServices
+    uint32_t bootHiveSize{0};
+    uint32_t bootDriversPreloaded{0};   // Count of boot-start .sys PE32+ images preloaded pre-ExitBootServices
+    uint32_t uefiSetVirtualMapOk{0};    // 1 if EFI_RUNTIME_SERVICES->SetVirtualAddressMap() succeeded
+    uint32_t uefiRuntimeRegionsMapped{0};
+    char     bootLoadOptions[72]{};     // Null-terminated NT LoadOptions from BCD.ini
 };
-static_assert(sizeof(MicaBootSecurityBlock) == 128, "MicaBootSecurityBlock must be exactly 128 bytes");
+static_assert(sizeof(MicaBootSecurityBlock) == 288, "MicaBootSecurityBlock must be exactly 288 bytes");
 
 struct MicaKSystemTime {
     volatile uint32_t lowPart{0};
@@ -190,6 +209,32 @@ struct MicaBootHalSecTelemetry {
     uint32_t csprngBytesGenerated{0};
     uint32_t apExceptionsDispatched{0};
     uint32_t apExceptionsRecovered{0};
+
+    // Milestone 44: 100% Clean-Room winload.efi High-Half, Ed25519, BCD, Boot-Start & UEFI Runtime Telemetry
+    uint64_t kernelPhysBase{0};
+    uint64_t kernelActualRip{0};        // Live RIP captured inside Ring-0 KiSystemStartup (0xFFFFF800'...)
+    uint64_t kernelActualRsp{0};        // Live RSP captured inside Ring-0 KiSystemStartup (0xFFFFF800'...)
+    uint64_t bootCr3Phys{0};
+    uint64_t bootStackGuardVa{0};
+    uint64_t uefiRuntimeServicesVa{0};
+    uint32_t kernelHighHalfActive{0};
+    uint32_t bootStackGuardActive{0};
+    uint32_t ed25519SigVerified{0};
+    uint32_t manifestSha256Matched{0};
+    uint32_t tpm2Present{0};
+    uint32_t tpm2PcrExtended{0};
+    uint32_t bcdLoaded{0};
+    uint32_t bcdTimeoutSec{0};
+    uint32_t bootHivePreloaded{0};
+    uint32_t bootHiveSize{0};
+    uint32_t bootDriversPreloaded{0};
+    uint32_t uefiSetVirtualMapOk{0};
+    uint32_t uefiRuntimeRegionsMapped{0};
+    uint32_t uefiPostBootGetTimeOk{0};
+    uint16_t uefiRuntimeYear{0};
+    uint8_t  uefiRuntimeMonth{0};
+    uint8_t  uefiRuntimeDay{0};
+    char     bootLoadOptions[72]{};
 };
 
 } // namespace micant::abi
