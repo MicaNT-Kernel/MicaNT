@@ -22,6 +22,7 @@
 #include "micant/shared/abi/job_apc.hpp"
 #include "micant/shared/abi/kprcb.hpp"
 #include "micant/shared/abi/boot_hal_sec.hpp"
+#include "micant/shared/abi/hal_full.hpp"
 
 extern "C" {
 
@@ -226,6 +227,7 @@ __declspec(dllimport) uint64_t NtSetInformationProcess(
 __declspec(dllimport) uint64_t NtQueryKprcbTelemetry(micant::abi::MicaKprcbTelemetry* outTel) noexcept;
 __declspec(dllimport) uint64_t NtQueryBootHalSecurity(micant::abi::MicaBootHalSecTelemetry* outTel) noexcept;
 __declspec(dllimport) uint64_t NtGenRandom(void* outBuf, uint32_t byteLen) noexcept;
+__declspec(dllimport) uint64_t NtQueryHalTelemetry(micant::abi::MicaHalFullTelemetry* outTel) noexcept;
 __declspec(dllimport) void     RtlRaiseException(micant::abi::MicaExceptionRecord* excRec) noexcept;
 __declspec(dllimport) void     MicaNtCaptureContext(micant::abi::MicaContext64* ctx) noexcept;
 __declspec(dllimport) void     MicaNtRestoreContext(micant::abi::MicaContext64* ctx, micant::abi::MicaExceptionRecord* excRec) noexcept;
@@ -2360,6 +2362,18 @@ __declspec(dllexport) int32_t QueryBootHalSecurityMica(micant::abi::MicaBootHalS
 __declspec(dllexport) int32_t GenRandomMica(void* outBuf, uint32_t byteLen) noexcept {
     if (!outBuf || byteLen == 0u) { K32SetLastErrorRaw(87u); return 0; }
     uint64_t st = NtGenRandom(outBuf, byteLen);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// ============================================================================
+// 16. Milestone 45: Full Clean-Room Windows NT x64 HAL Telemetry (0 syscalls)
+// ============================================================================
+
+__declspec(dllexport) int32_t QueryHalTelemetryMica(micant::abi::MicaHalFullTelemetry* outTel) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryHalTelemetry(outTel);
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;

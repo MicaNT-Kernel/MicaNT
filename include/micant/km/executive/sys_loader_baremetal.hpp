@@ -63,8 +63,19 @@ public:
     using IrqlGetSinkFn   = uint8_t (*)() noexcept;
     using IrqlRaiseSinkFn = uint8_t (*)(uint8_t newIrql) noexcept;
     using IrqlLowerSinkFn = void (*)(uint8_t newIrql) noexcept;
-    using DpcQueueSinkFn  = bool (*)(micant::abi::MicaWdkDpcRoutineFn fn, void* ctx, void* arg1, void* arg2) noexcept;
-    using PrivCheckSinkFn = bool (*)(uint32_t privilegeId) noexcept;
+    using DpcQueueSinkFn     = bool (*)(micant::abi::MicaWdkDpcRoutineFn fn, void* ctx, void* arg1, void* arg2) noexcept;
+    using PrivCheckSinkFn    = bool (*)(uint32_t privilegeId) noexcept;
+    using StallUsSinkFn      = void (*)(uint32_t microseconds) noexcept;
+    using QueryQpcSinkFn     = uint64_t (*)(uint64_t* outFreq) noexcept;
+    using PciGetBusSinkFn    = uint32_t (*)(uint32_t bus, uint32_t slot, void* buf, uint32_t offset, uint32_t len) noexcept;
+    using PciSetBusSinkFn    = uint32_t (*)(uint32_t bus, uint32_t slot, const void* buf, uint32_t offset, uint32_t len) noexcept;
+    using DmaAllocSinkFn     = void* (*)(uint32_t lengthBytes, uint64_t* outPhys) noexcept;
+    using DmaFreeSinkFn      = void (*)(uint32_t lengthBytes, uint64_t physAddr, void* virtAddr) noexcept;
+    using MmMapIoSinkFn      = void* (*)(uint64_t physAddr, size_t sizeBytes) noexcept;
+    using MmUnmapIoSinkFn    = void (*)(void* virtAddr, size_t sizeBytes) noexcept;
+    using IoConnectIntSinkFn = int32_t (*)(void** outObj, micant::abi::MicaDriverIsrFn isr, void* ctx, uint32_t reqVec, uint32_t* outVec) noexcept;
+    using IoDisconnIntSinkFn = void (*)(void* intObj) noexcept;
+    using HalReqIpiSinkFn    = void (*)(uint32_t vector) noexcept;
 
 private:
     LoadedSysDriver               m_drivers[MAX_SYS_DRIVERS]{};
@@ -84,6 +95,17 @@ private:
     IrqlLowerSinkFn               m_irqlLowerSink{nullptr};
     DpcQueueSinkFn                m_dpcQueueSink{nullptr};
     PrivCheckSinkFn               m_privCheckSink{nullptr};
+    StallUsSinkFn                 m_stallUsSink{nullptr};
+    QueryQpcSinkFn                m_queryQpcSink{nullptr};
+    PciGetBusSinkFn               m_pciGetBusSink{nullptr};
+    PciSetBusSinkFn               m_pciSetBusSink{nullptr};
+    DmaAllocSinkFn                m_dmaAllocSink{nullptr};
+    DmaFreeSinkFn                 m_dmaFreeSink{nullptr};
+    MmMapIoSinkFn                 m_mmMapIoSink{nullptr};
+    MmUnmapIoSinkFn               m_mmUnmapIoSink{nullptr};
+    IoConnectIntSinkFn            m_ioConnectIntSink{nullptr};
+    IoDisconnIntSinkFn            m_ioDisconnIntSink{nullptr};
+    HalReqIpiSinkFn               m_halReqIpiSink{nullptr};
 
     static inline char toLowerAscii(char c) noexcept {
         return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
@@ -290,25 +312,96 @@ private:
         return (self.m_privCheckSink && self.m_privCheckSink(privilegeId)) ? 1 : 0;
     }
 
+    static void kKeStallExecutionProcessor(uint32_t microseconds) noexcept {
+        auto& self = get();
+        if (self.m_stallUsSink) self.m_stallUsSink(microseconds);
+    }
+
+    static uint64_t kKeQueryPerformanceCounter(uint64_t* outFreq) noexcept {
+        auto& self = get();
+        if (self.m_queryQpcSink) return self.m_queryQpcSink(outFreq);
+        if (outFreq) *outFreq = 1000000000ULL;
+        return kKeQuerySystemTime();
+    }
+
+    static uint32_t kHalGetBusDataByOffset(uint32_t bus, uint32_t slot, void* buf, uint32_t offset, uint32_t len) noexcept {
+        auto& self = get();
+        return self.m_pciGetBusSink ? self.m_pciGetBusSink(bus, slot, buf, offset, len) : 0u;
+    }
+
+    static uint32_t kHalSetBusDataByOffset(uint32_t bus, uint32_t slot, const void* buf, uint32_t offset, uint32_t len) noexcept {
+        auto& self = get();
+        return self.m_pciSetBusSink ? self.m_pciSetBusSink(bus, slot, buf, offset, len) : 0u;
+    }
+
+    static void* kHalAllocateCommonBuffer(uint32_t lengthBytes, uint64_t* outPhys) noexcept {
+        auto& self = get();
+        return self.m_dmaAllocSink ? self.m_dmaAllocSink(lengthBytes, outPhys) : nullptr;
+    }
+
+    static void kHalFreeCommonBuffer(uint32_t lengthBytes, uint64_t physAddr, void* virtAddr) noexcept {
+        auto& self = get();
+        if (self.m_dmaFreeSink) self.m_dmaFreeSink(lengthBytes, physAddr, virtAddr);
+    }
+
+    static void* kMmMapIoSpace(uint64_t physAddr, size_t sizeBytes) noexcept {
+        auto& self = get();
+        return self.m_mmMapIoSink ? self.m_mmMapIoSink(physAddr, sizeBytes) : nullptr;
+    }
+
+    static void kMmUnmapIoSpace(void* virtAddr, size_t sizeBytes) noexcept {
+        auto& self = get();
+        if (self.m_mmUnmapIoSink) self.m_mmUnmapIoSink(virtAddr, sizeBytes);
+    }
+
+    static int32_t kIoConnectInterrupt(
+        void** outObj, micant::abi::MicaDriverIsrFn isr, void* ctx, uint32_t reqVec, uint32_t* outVec
+    ) noexcept {
+        auto& self = get();
+        return self.m_ioConnectIntSink ? self.m_ioConnectIntSink(outObj, isr, ctx, reqVec, outVec)
+                                       : static_cast<int32_t>(0xC0000001u);
+    }
+
+    static void kIoDisconnectInterrupt(void* intObj) noexcept {
+        auto& self = get();
+        if (self.m_ioDisconnIntSink) self.m_ioDisconnIntSink(intObj);
+    }
+
+    static void kHalRequestIpi(uint32_t vector) noexcept {
+        auto& self = get();
+        if (self.m_halReqIpiSink) self.m_halReqIpiSink(vector);
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
-        if (equalExact(funcName, "DbgPrint"))               return reinterpret_cast<uint64_t>(&kDbgPrint);
-        if (equalExact(funcName, "IoCreateDevice"))         return reinterpret_cast<uint64_t>(&kIoCreateDevice);
-        if (equalExact(funcName, "IoDeleteDevice"))         return reinterpret_cast<uint64_t>(&kIoDeleteDevice);
-        if (equalExact(funcName, "IoCompleteRequest"))      return reinterpret_cast<uint64_t>(&kIoCompleteRequest);
-        if (equalExact(funcName, "ExAllocatePoolWithTag"))  return reinterpret_cast<uint64_t>(&kExAllocatePoolWithTag);
-        if (equalExact(funcName, "ExAllocatePool2"))        return reinterpret_cast<uint64_t>(&kExAllocatePool2);
-        if (equalExact(funcName, "ExFreePool"))             return reinterpret_cast<uint64_t>(&kExFreePool);
-        if (equalExact(funcName, "KeQuerySystemTime"))      return reinterpret_cast<uint64_t>(&kKeQuerySystemTime);
-        if (equalExact(funcName, "MmGetPhysicalAddress"))   return reinterpret_cast<uint64_t>(&kMmGetPhysicalAddress);
-        if (equalExact(funcName, "IoReadDiskSectors"))      return reinterpret_cast<uint64_t>(&kIoReadDiskSectors);
-        if (equalExact(funcName, "IoWriteDiskSectors"))     return reinterpret_cast<uint64_t>(&kIoWriteDiskSectors);
-        if (equalExact(funcName, "IoGetDiskGeometry"))      return reinterpret_cast<uint64_t>(&kIoGetDiskGeometry);
-        if (equalExact(funcName, "KeGetCurrentIrql"))       return reinterpret_cast<uint64_t>(&kKeGetCurrentIrql);
-        if (equalExact(funcName, "KeRaiseIrql"))            return reinterpret_cast<uint64_t>(&kKeRaiseIrql);
-        if (equalExact(funcName, "KeLowerIrql"))            return reinterpret_cast<uint64_t>(&kKeLowerIrql);
-        if (equalExact(funcName, "KeInsertQueueDpc"))       return reinterpret_cast<uint64_t>(&kKeInsertQueueDpc);
-        if (equalExact(funcName, "SeSinglePrivilegeCheck")) return reinterpret_cast<uint64_t>(&kSeSinglePrivilegeCheck);
+        if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
+        if (equalExact(funcName, "IoCreateDevice"))            return reinterpret_cast<uint64_t>(&kIoCreateDevice);
+        if (equalExact(funcName, "IoDeleteDevice"))            return reinterpret_cast<uint64_t>(&kIoDeleteDevice);
+        if (equalExact(funcName, "IoCompleteRequest"))         return reinterpret_cast<uint64_t>(&kIoCompleteRequest);
+        if (equalExact(funcName, "ExAllocatePoolWithTag"))     return reinterpret_cast<uint64_t>(&kExAllocatePoolWithTag);
+        if (equalExact(funcName, "ExAllocatePool2"))           return reinterpret_cast<uint64_t>(&kExAllocatePool2);
+        if (equalExact(funcName, "ExFreePool"))                return reinterpret_cast<uint64_t>(&kExFreePool);
+        if (equalExact(funcName, "KeQuerySystemTime"))         return reinterpret_cast<uint64_t>(&kKeQuerySystemTime);
+        if (equalExact(funcName, "MmGetPhysicalAddress"))      return reinterpret_cast<uint64_t>(&kMmGetPhysicalAddress);
+        if (equalExact(funcName, "IoReadDiskSectors"))         return reinterpret_cast<uint64_t>(&kIoReadDiskSectors);
+        if (equalExact(funcName, "IoWriteDiskSectors"))        return reinterpret_cast<uint64_t>(&kIoWriteDiskSectors);
+        if (equalExact(funcName, "IoGetDiskGeometry"))         return reinterpret_cast<uint64_t>(&kIoGetDiskGeometry);
+        if (equalExact(funcName, "KeGetCurrentIrql"))          return reinterpret_cast<uint64_t>(&kKeGetCurrentIrql);
+        if (equalExact(funcName, "KeRaiseIrql"))               return reinterpret_cast<uint64_t>(&kKeRaiseIrql);
+        if (equalExact(funcName, "KeLowerIrql"))               return reinterpret_cast<uint64_t>(&kKeLowerIrql);
+        if (equalExact(funcName, "KeInsertQueueDpc"))          return reinterpret_cast<uint64_t>(&kKeInsertQueueDpc);
+        if (equalExact(funcName, "SeSinglePrivilegeCheck"))    return reinterpret_cast<uint64_t>(&kSeSinglePrivilegeCheck);
+        if (equalExact(funcName, "KeStallExecutionProcessor")) return reinterpret_cast<uint64_t>(&kKeStallExecutionProcessor);
+        if (equalExact(funcName, "KeQueryPerformanceCounter")) return reinterpret_cast<uint64_t>(&kKeQueryPerformanceCounter);
+        if (equalExact(funcName, "HalGetBusDataByOffset"))     return reinterpret_cast<uint64_t>(&kHalGetBusDataByOffset);
+        if (equalExact(funcName, "HalSetBusDataByOffset"))     return reinterpret_cast<uint64_t>(&kHalSetBusDataByOffset);
+        if (equalExact(funcName, "HalAllocateCommonBuffer"))   return reinterpret_cast<uint64_t>(&kHalAllocateCommonBuffer);
+        if (equalExact(funcName, "HalFreeCommonBuffer"))       return reinterpret_cast<uint64_t>(&kHalFreeCommonBuffer);
+        if (equalExact(funcName, "MmMapIoSpace"))              return reinterpret_cast<uint64_t>(&kMmMapIoSpace);
+        if (equalExact(funcName, "MmUnmapIoSpace"))            return reinterpret_cast<uint64_t>(&kMmUnmapIoSpace);
+        if (equalExact(funcName, "IoConnectInterrupt"))        return reinterpret_cast<uint64_t>(&kIoConnectInterrupt);
+        if (equalExact(funcName, "IoDisconnectInterrupt"))     return reinterpret_cast<uint64_t>(&kIoDisconnectInterrupt);
+        if (equalExact(funcName, "HalRequestIpi"))             return reinterpret_cast<uint64_t>(&kHalRequestIpi);
         return 0;
     }
 
@@ -394,6 +487,32 @@ public:
         m_irqlLowerSink = irqlLower;
         m_dpcQueueSink  = dpcQueue;
         m_privCheckSink = privCheck;
+    }
+
+    void setHalSinks(
+        StallUsSinkFn stallUs,
+        QueryQpcSinkFn queryQpc,
+        PciGetBusSinkFn pciGetBus,
+        PciSetBusSinkFn pciSetBus,
+        DmaAllocSinkFn dmaAlloc,
+        DmaFreeSinkFn dmaFree,
+        MmMapIoSinkFn mmMapIo,
+        MmUnmapIoSinkFn mmUnmapIo,
+        IoConnectIntSinkFn ioConnectInt,
+        IoDisconnIntSinkFn ioDisconnInt,
+        HalReqIpiSinkFn halReqIpi
+    ) noexcept {
+        m_stallUsSink      = stallUs;
+        m_queryQpcSink     = queryQpc;
+        m_pciGetBusSink    = pciGetBus;
+        m_pciSetBusSink    = pciSetBus;
+        m_dmaAllocSink     = dmaAlloc;
+        m_dmaFreeSink      = dmaFree;
+        m_mmMapIoSink      = mmMapIo;
+        m_mmUnmapIoSink    = mmUnmapIo;
+        m_ioConnectIntSink = ioConnectInt;
+        m_ioDisconnIntSink = ioDisconnInt;
+        m_halReqIpiSink    = halReqIpi;
     }
 
     const LoadedSysDriver* findDriverByName(const char* name) const noexcept {

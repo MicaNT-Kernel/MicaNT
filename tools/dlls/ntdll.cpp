@@ -34,6 +34,7 @@
 #include "micant/shared/abi/job_apc.hpp"
 #include "micant/shared/abi/kprcb.hpp"
 #include "micant/shared/abi/boot_hal_sec.hpp"
+#include "micant/shared/abi/hal_full.hpp"
 
 extern "C" {
 
@@ -2689,6 +2690,15 @@ __declspec(dllexport) uint64_t NtQueryBootHalSecurity(micant::abi::MicaBootHalSe
 __declspec(dllexport) uint64_t NtGenRandom(void* outBuf, uint32_t byteLen) noexcept {
     if (!outBuf || byteLen == 0) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0xB4, reinterpret_cast<uint64_t>(outBuf), byteLen, 0);
+}
+
+// ============================================================================
+// 13. Milestone 45: Full Clean-Room Windows NT x64 HAL Telemetry (0xB5)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtQueryHalTelemetry(micant::abi::MicaHalFullTelemetry* outTel) noexcept {
+    if (!outTel) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xB5, reinterpret_cast<uint64_t>(outTel), 0, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

@@ -200,6 +200,7 @@ private:
     uint8_t  m_minute{0};
     uint8_t  m_second{0};
     uint64_t m_bootFileTime100ns{0};
+    uint64_t m_lastFileTime100ns{0};
     uint32_t m_targetIrqs{4};
     std::atomic<uint32_t> m_rtcIrqCount{0};
     std::atomic<uint32_t> m_kbdIrqCount{0};
@@ -325,7 +326,10 @@ public:
         m_hour   = hr;
         m_minute = min;
         m_second = sec;
-        m_bootFileTime100ns = utcToNtFileTime100ns(m_year, m_month, m_day, m_hour, m_minute, m_second);
+        m_lastFileTime100ns = utcToNtFileTime100ns(m_year, m_month, m_day, m_hour, m_minute, m_second);
+        if (m_bootFileTime100ns == 0) {
+            m_bootFileTime100ns = m_lastFileTime100ns;
+        }
         return true;
     }
 
@@ -372,6 +376,7 @@ public:
     [[nodiscard]] uint8_t  getMinute() const noexcept { return m_minute; }
     [[nodiscard]] uint8_t  getSecond() const noexcept { return m_second; }
     [[nodiscard]] uint64_t getBootFileTime100ns() const noexcept { return m_bootFileTime100ns; }
+    [[nodiscard]] uint64_t getLastFileTime100ns() const noexcept { return m_lastFileTime100ns ? m_lastFileTime100ns : m_bootFileTime100ns; }
     [[nodiscard]] uint32_t getRtcIrqCount() const noexcept { return m_rtcIrqCount.load(std::memory_order_acquire); }
     [[nodiscard]] uint32_t getKbdIrqCount() const noexcept { return m_kbdIrqCount.load(std::memory_order_acquire); }
 };

@@ -35,6 +35,10 @@ inline constexpr uint32_t SIG_DSDT = 0x54445344u; // "DSDT"
 inline constexpr uint32_t SIG_APIC = 0x43495041u; // "APIC" (MADT)
 inline constexpr uint32_t SIG_HPET = 0x54455048u; // "HPET"
 inline constexpr uint32_t SIG_MCFG = 0x4746434Du; // "MCFG"
+inline constexpr uint32_t SIG_DMAR = 0x52414D44u; // "DMAR" (Intel VT-d IOMMU)
+inline constexpr uint32_t SIG_SRAT = 0x54415253u; // "SRAT" (NUMA Static Resource Affinity)
+inline constexpr uint32_t SIG_BGRT = 0x54524742u; // "BGRT" (UEFI Boot Graphics Resource Table)
+inline constexpr uint32_t SIG_WAET = 0x54454157u; // "WAET" (Windows ACPI Emulated Devices Table)
 
 inline constexpr uint64_t ACPI_PM_TIMER_FREQ_HZ = 3579545ULL;
 
@@ -119,14 +123,23 @@ private:
     uint32_t m_acpiRevision{0};
     char     m_oemId[8]{};
 
-    // FADT & DSDT _S5 Power Management
+    // FADT & DSDT _S3/_S4/_S5 Power Management & ACPI Mode Enable
     bool     m_hasFadt{false};
+    bool     m_acpiModeEnabled{false};
+    uint32_t m_tableCount{0};
     uint32_t m_sciIrq{0};
+    uint32_t m_smiCmdPort{0};
+    uint8_t  m_acpiEnableVal{0};
+    uint8_t  m_acpiDisableVal{0};
+    uint32_t m_pm1aEvtPort{0};
+    uint32_t m_pm1bEvtPort{0};
     uint32_t m_pm1aCntPort{0};
     uint32_t m_pm1bCntPort{0};
     uint32_t m_pmTimerPort{0};
     uint64_t m_dsdtPhys{0};
     bool     m_hasS5{false};
+    bool     m_hasS3{false};
+    bool     m_hasS4{false};
     uint16_t m_s5SlpTypA{0};
     uint16_t m_s5SlpTypB{0};
     uint64_t m_resetRegAddr{0};
@@ -141,6 +154,7 @@ private:
     IoApicEntryInfo       m_ioApics[MAX_IOAPICS]{};
     uint32_t              m_isoCount{0};
     InterruptOverrideInfo m_isos[MAX_ISOS]{};
+    uint32_t              m_lapicNmiCount{0};
 
     // HPET
     bool     m_hasHpet{false};
@@ -151,12 +165,19 @@ private:
     uint32_t m_hpetPeriodFs{0};
     uint64_t m_hpetFreqHz{0};
 
-    // MCFG (PCIe ECAM)
+    // MCFG (PCIe ECAM), DMAR (VT-d IOMMU), SRAT (NUMA), BGRT, WAET
     bool     m_hasMcfg{false};
     uint64_t m_mcfgEcamPhys{0};
     uint16_t m_mcfgSegment{0};
     uint8_t  m_mcfgStartBus{0};
     uint8_t  m_mcfgEndBus{0};
+    bool     m_hasDmar{false};
+    uint32_t m_dmarDrhdCount{0};
+    uint64_t m_dmarDrhdPhys[4]{};
+    bool     m_hasSrat{false};
+    uint32_t m_sratNumaNodes{0};
+    bool     m_hasBgrt{false};
+    bool     m_hasWaet{false};
 
     static bool verifyChecksum(const uint8_t* ptr, size_t len) noexcept {
         if (!ptr || len == 0 || len > 1024 * 1024) return false;
@@ -181,6 +202,17 @@ private:
         __asm__ __volatile__("outb %0, %1" : : "a"(val), "Nd"(port));
 #else
         (void)port; (void)val;
+#endif
+    }
+
+    static inline uint16_t inwPort(uint16_t port) noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        uint16_t val = 0;
+        __asm__ __volatile__("inw %1, %0" : "=a"(val) : "Nd"(port));
+        return val;
+#else
+        (void)port;
+        return 0;
 #endif
     }
 
@@ -217,20 +249,13 @@ private:
         return false;
     }
 
-    void parseDsdtS5(uint64_t dsdtPhys) noexcept {
-        if (dsdtPhys == 0) return;
-        const auto* hdr = reinterpret_cast<const AcpiSdtHeaderRaw*>(dsdtPhys);
-        if (hdr->signature != SIG_DSDT || hdr->length < sizeof(AcpiSdtHeaderRaw) + 8 || hdr->length > 1024 * 1024) {
-            return;
-        }
-        const auto* aml = reinterpret_cast<const uint8_t*>(hdr);
-        if (!verifyChecksum(aml, hdr->length)) return;
-        m_dsdtPhys = dsdtPhys;
-
-        size_t len = hdr->length;
+    static bool findDsdtSleepPackage(const uint8_t* aml, size_t len, const char name4[4],
+                                     uint16_t& outSlpA, uint16_t& outSlpB) noexcept {
         for (size_t i = sizeof(AcpiSdtHeaderRaw); i + 8 < len; ++i) {
-            if (aml[i] == '_' && aml[i + 1] == 'S' && aml[i + 2] == '5' && aml[i + 3] == '_') {
-                // Verify AML NameOp (0x08) immediately precedes "_S5_" or "\_S5_"
+            if (aml[i] == static_cast<uint8_t>(name4[0]) &&
+                aml[i + 1] == static_cast<uint8_t>(name4[1]) &&
+                aml[i + 2] == static_cast<uint8_t>(name4[2]) &&
+                aml[i + 3] == static_cast<uint8_t>(name4[3])) {
                 bool validNameOp = false;
                 if (i >= 1 && aml[i - 1] == 0x08u) validNameOp = true;
                 else if (i >= 2 && aml[i - 2] == 0x08u && (aml[i - 1] == 0x5Cu || aml[i - 1] == 0x5Eu)) validNameOp = true;
@@ -254,11 +279,34 @@ private:
                 } else {
                     slpB = slpA;
                 }
-                m_s5SlpTypA = slpA;
-                m_s5SlpTypB = slpB;
-                m_hasS5     = true;
-                return;
+                outSlpA = slpA;
+                outSlpB = slpB;
+                return true;
             }
+        }
+        return false;
+    }
+
+    void parseDsdtS5(uint64_t dsdtPhys) noexcept {
+        if (dsdtPhys == 0) return;
+        const auto* hdr = reinterpret_cast<const AcpiSdtHeaderRaw*>(dsdtPhys);
+        if (hdr->signature != SIG_DSDT || hdr->length < sizeof(AcpiSdtHeaderRaw) + 8 || hdr->length > 1024 * 1024) {
+            return;
+        }
+        const auto* aml = reinterpret_cast<const uint8_t*>(hdr);
+        if (!verifyChecksum(aml, hdr->length)) return;
+        m_dsdtPhys = dsdtPhys;
+
+        size_t len = hdr->length;
+        uint16_t dummyA = 0, dummyB = 0;
+        if (findDsdtSleepPackage(aml, len, "_S5_", m_s5SlpTypA, m_s5SlpTypB)) {
+            m_hasS5 = true;
+        }
+        if (findDsdtSleepPackage(aml, len, "_S3_", dummyA, dummyB)) {
+            m_hasS3 = true;
+        }
+        if (findDsdtSleepPackage(aml, len, "_S4_", dummyA, dummyB)) {
+            m_hasS4 = true;
         }
     }
 
@@ -275,15 +323,23 @@ private:
     void parseFadt(const AcpiSdtHeaderRaw* hdr) noexcept {
         if (!hdr || hdr->length < 116) return;
         const auto* b = reinterpret_cast<const uint8_t*>(hdr);
-        uint32_t dsdt32 = 0;
+        uint32_t dsdt32 = 0, smiCmd = 0, pm1aEvt = 0, pm1bEvt = 0;
         uint16_t sci = 0;
         uint32_t pm1a = 0, pm1b = 0, pmTmr = 0;
-        std::memcpy(&dsdt32, b + 40, sizeof(uint32_t)); // DSDT
-        std::memcpy(&sci,    b + 46, sizeof(uint16_t)); // SCI_INT
-        std::memcpy(&pm1a,   b + 64, sizeof(uint32_t)); // PM1a_CNT_BLK
-        std::memcpy(&pm1b,   b + 68, sizeof(uint32_t)); // PM1b_CNT_BLK
-        std::memcpy(&pmTmr,  b + 76, sizeof(uint32_t)); // PM_TMR_BLK
+        std::memcpy(&dsdt32,  b + 40, sizeof(uint32_t)); // DSDT
+        std::memcpy(&sci,     b + 46, sizeof(uint16_t)); // SCI_INT
+        std::memcpy(&smiCmd,  b + 48, sizeof(uint32_t)); // SMI_CMD
+        m_acpiEnableVal  = b[52];                        // ACPI_ENABLE
+        m_acpiDisableVal = b[53];                        // ACPI_DISABLE
+        std::memcpy(&pm1aEvt, b + 56, sizeof(uint32_t)); // PM1a_EVT_BLK
+        std::memcpy(&pm1bEvt, b + 60, sizeof(uint32_t)); // PM1b_EVT_BLK
+        std::memcpy(&pm1a,    b + 64, sizeof(uint32_t)); // PM1a_CNT_BLK
+        std::memcpy(&pm1b,    b + 68, sizeof(uint32_t)); // PM1b_CNT_BLK
+        std::memcpy(&pmTmr,   b + 76, sizeof(uint32_t)); // PM_TMR_BLK
         m_sciIrq      = sci;
+        m_smiCmdPort  = smiCmd;
+        m_pm1aEvtPort = pm1aEvt;
+        m_pm1bEvtPort = pm1bEvt;
         m_pm1aCntPort = pm1a;
         m_pm1bCntPort = pm1b;
         m_pmTimerPort = pmTmr;
@@ -334,6 +390,9 @@ private:
                 iso.sourceIrq = b[pos + 3];
                 std::memcpy(&iso.globalSystemInterrupt, b + pos + 4, sizeof(uint32_t));
                 std::memcpy(&iso.flags,                 b + pos + 8, sizeof(uint16_t));
+            } else if (type == 4 && rlen >= 6) {
+                // Local APIC NMI structure (LINT0/LINT1 NMI wiring)
+                m_lapicNmiCount++;
             }
             pos += rlen;
         }
@@ -392,14 +451,65 @@ private:
         m_hasMcfg      = true;
     }
 
+    void parseDmar(const AcpiSdtHeaderRaw* hdr) noexcept {
+        if (!hdr || hdr->length < 48) return;
+        m_hasDmar = true;
+        const auto* b = reinterpret_cast<const uint8_t*>(hdr);
+        size_t pos = 48;
+        while (pos + 4 <= hdr->length) {
+            uint16_t rType = 0, rLen = 0;
+            std::memcpy(&rType, b + pos, sizeof(uint16_t));
+            std::memcpy(&rLen,  b + pos + 2, sizeof(uint16_t));
+            if (rLen < 4 || pos + rLen > hdr->length) break;
+            if (rType == 0 && rLen >= 16 && m_dmarDrhdCount < 4) { // DRHD (DMA Remapping Hardware Unit)
+                uint64_t regBase = 0;
+                std::memcpy(&regBase, b + pos + 8, sizeof(uint64_t));
+                m_dmarDrhdPhys[m_dmarDrhdCount++] = regBase;
+            }
+            pos += rLen;
+        }
+    }
+
+    void parseSrat(const AcpiSdtHeaderRaw* hdr) noexcept {
+        if (!hdr || hdr->length < 48) return;
+        m_hasSrat = true;
+        uint32_t domainMask = 0;
+        const auto* b = reinterpret_cast<const uint8_t*>(hdr);
+        size_t pos = 48;
+        while (pos + 2 <= hdr->length) {
+            uint8_t rType = b[pos];
+            uint8_t rLen  = b[pos + 1];
+            if (rLen < 2 || pos + rLen > hdr->length) break;
+            if (rType == 0 && rLen >= 16) { // Processor Local APIC Affinity
+                uint32_t dom = b[pos + 2];
+                if (dom < 32u) domainMask |= (1u << dom);
+            } else if (rType == 1 && rLen >= 40) { // Memory Affinity
+                uint32_t dom = 0;
+                std::memcpy(&dom, b + pos + 2, sizeof(uint32_t));
+                if (dom < 32u) domainMask |= (1u << dom);
+            }
+            pos += rLen;
+        }
+        uint32_t nodes = 0;
+        for (uint32_t i = 0; i < 32u; ++i) {
+            if (domainMask & (1u << i)) nodes++;
+        }
+        m_sratNumaNodes = (nodes > 0) ? nodes : 1u;
+    }
+
     void inspectTable(const AcpiSdtHeaderRaw* hdr) noexcept {
         if (!hdr || hdr->length < sizeof(AcpiSdtHeaderRaw) || hdr->length > 65536) return;
         if (!verifyChecksum(reinterpret_cast<const uint8_t*>(hdr), hdr->length)) return;
+        m_tableCount++;
         switch (hdr->signature) {
             case SIG_FACP: parseFadt(hdr); break;
             case SIG_APIC: parseMadt(hdr); break;
             case SIG_HPET: parseHpet(hdr); break;
             case SIG_MCFG: parseMcfg(hdr); break;
+            case SIG_DMAR: parseDmar(hdr); break;
+            case SIG_SRAT: parseSrat(hdr); break;
+            case SIG_BGRT: m_hasBgrt = true; break;
+            case SIG_WAET: m_hasWaet = true; break;
             default: break;
         }
     }
@@ -413,11 +523,14 @@ public:
     bool initialize(uint64_t rsdpPhys) noexcept {
         m_initialized = false;
         m_rsdpPhys    = rsdpPhys;
-        m_hasFadt = m_hasMadt = m_hasHpet = m_hpetRunning = m_hasMcfg = m_hasS5 = false;
-        m_pm1bCntPort = 0;
+        m_hasFadt = m_acpiModeEnabled = m_hasMadt = m_hasHpet = m_hpetRunning = m_hasMcfg = false;
+        m_hasS5 = m_hasS3 = m_hasS4 = m_hasDmar = m_hasSrat = m_hasBgrt = m_hasWaet = false;
+        m_tableCount = m_smiCmdPort = m_pm1aEvtPort = m_pm1bEvtPort = m_pm1bCntPort = 0;
+        m_acpiEnableVal = m_acpiDisableVal = 0;
         m_dsdtPhys = 0;
         m_s5SlpTypA = m_s5SlpTypB = 0;
-        m_madtCpuCount = m_ioApicCount = m_isoCount = 0;
+        m_madtCpuCount = m_ioApicCount = m_isoCount = m_lapicNmiCount = 0;
+        m_dmarDrhdCount = m_sratNumaNodes = 0;
         std::memset(m_oemId, 0, sizeof(m_oemId));
 
         if (rsdpPhys == 0) return false;
@@ -560,6 +673,55 @@ public:
         }
         return false;
     }
+    /**
+     * @brief Transition platform into authentic ACPI Mode (FADT SMI_CMD -> ACPI_ENABLE)
+     *        and verify hardware PM1a_CNT.SCI_EN (bit 0) transitions to 1.
+     */
+    bool enableAcpiMode() noexcept {
+        if (!m_hasFadt || m_pm1aCntPort == 0 || m_pm1aCntPort >= 0x10000u) return false;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        uint16_t cnt = inwPort(static_cast<uint16_t>(m_pm1aCntPort));
+        if ((cnt & 1u) != 0u) {
+            m_acpiModeEnabled = true;
+            return true;
+        }
+        if (m_smiCmdPort != 0 && m_smiCmdPort < 0x10000u && m_acpiEnableVal != 0) {
+            outbPort(static_cast<uint16_t>(m_smiCmdPort), m_acpiEnableVal);
+            for (uint32_t spin = 0; spin < 200000u; ++spin) {
+                if ((inwPort(static_cast<uint16_t>(m_pm1aCntPort)) & 1u) != 0u) {
+                    m_acpiModeEnabled = true;
+                    return true;
+                }
+                __asm__ __volatile__("pause");
+            }
+        }
+        m_acpiModeEnabled = ((inwPort(static_cast<uint16_t>(m_pm1aCntPort)) & 1u) != 0u);
+        return m_acpiModeEnabled;
+#else
+        return false;
+#endif
+    }
+
+    /**
+     * @brief Read raw 24/32-bit hardware ACPI PM Timer counter (3,579,545 Hz).
+     */
+    [[nodiscard]] uint32_t readPmTimerRaw() const noexcept {
+        if (!m_hasFadt || m_pmTimerPort == 0 || m_pmTimerPort >= 0x10000u) return 0;
+        return inlPort(static_cast<uint16_t>(m_pmTimerPort));
+    }
+
+    /**
+     * @brief Read & acknowledge latched ACPI PM1a_EVT_BLK status bits inside SCI ISR.
+     */
+    uint16_t acknowledgeSciStatus() const noexcept {
+        if (!m_hasFadt || m_pm1aEvtPort == 0 || m_pm1aEvtPort >= 0x10000u) return 0;
+        uint16_t sts = inwPort(static_cast<uint16_t>(m_pm1aEvtPort));
+        if (sts != 0) {
+            outwPort(static_cast<uint16_t>(m_pm1aEvtPort), sts); // Write-1-to-clear
+        }
+        return sts;
+    }
+
     [[nodiscard]] bool     hasHpet() const noexcept { return m_hasHpet; }
     [[nodiscard]] bool     isHpetRunning() const noexcept { return m_hpetRunning; }
     [[nodiscard]] uint64_t getHpetPhys() const noexcept { return m_hpetPhys; }
@@ -569,6 +731,19 @@ public:
     [[nodiscard]] uint64_t getMcfgEcamPhys() const noexcept { return m_mcfgEcamPhys; }
     [[nodiscard]] uint8_t  getMcfgStartBus() const noexcept { return m_mcfgStartBus; }
     [[nodiscard]] uint8_t  getMcfgEndBus() const noexcept { return m_mcfgEndBus; }
+    [[nodiscard]] bool     isAcpiModeEnabled() const noexcept { return m_acpiModeEnabled; }
+    [[nodiscard]] uint32_t getTableCount() const noexcept { return m_tableCount; }
+    [[nodiscard]] uint32_t getPm1aEvtPort() const noexcept { return m_pm1aEvtPort; }
+    [[nodiscard]] bool     hasDsdt() const noexcept { return m_dsdtPhys != 0; }
+    [[nodiscard]] bool     hasS3() const noexcept { return m_hasS3; }
+    [[nodiscard]] bool     hasS4() const noexcept { return m_hasS4; }
+    [[nodiscard]] bool     hasBgrt() const noexcept { return m_hasBgrt; }
+    [[nodiscard]] bool     hasWaet() const noexcept { return m_hasWaet; }
+    [[nodiscard]] bool     hasDmar() const noexcept { return m_hasDmar; }
+    [[nodiscard]] uint32_t getDmarDrhdCount() const noexcept { return m_dmarDrhdCount; }
+    [[nodiscard]] bool     hasSrat() const noexcept { return m_hasSrat; }
+    [[nodiscard]] uint32_t getSratNumaNodes() const noexcept { return m_sratNumaNodes; }
+    [[nodiscard]] uint32_t getLapicNmiCount() const noexcept { return m_lapicNmiCount; }
 };
 
 } // namespace micant::km::acpi_baremetal

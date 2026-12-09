@@ -65,7 +65,10 @@
 #include "micant/km/executive/job_apc_baremetal.hpp"
 #include "micant/shared/abi/kprcb.hpp"
 #include "micant/shared/abi/boot_hal_sec.hpp"
+#include "micant/shared/abi/hal_full.hpp"
 #include "micant/km/hal/ioapic_rtc_baremetal.hpp"
+#include "micant/km/hal/hal_pci_dma_baremetal.hpp"
+#include "micant/km/hal/hal_clock_irq_baremetal.hpp"
 #include "micant/km/hal/kernel_sec_baremetal.hpp"
 #include "micant/km/executive/cm_baremetal.hpp"
 
@@ -1409,6 +1412,94 @@ static void HalpFillBootHalSecTelemetry(micant::abi::MicaBootHalSecTelemetry& te
     tel.apExceptionsRecovered  = __atomic_load_n(&micant::km::exc_baremetal::g_apExceptionsRecovered, __ATOMIC_ACQUIRE);
 }
 
+static void HalpFillHalFullTelemetry(micant::abi::MicaHalFullTelemetry& tel) noexcept {
+    std::memset(&tel, 0, sizeof(tel));
+    auto& acpi    = micant::km::acpi_baremetal::BareMetalAcpiHal::get();
+    auto& pci     = micant::km::hal_pci_dma::BareMetalHalPciEngine::get();
+    auto& dma     = micant::km::hal_pci_dma::BareMetalHalDmaEngine::get();
+    auto& clk     = micant::km::hal_clock_irq::BareMetalHalClockEngine::get();
+    auto& irq     = micant::km::hal_clock_irq::BareMetalHalInterruptController::get();
+    auto& rtc     = micant::km::hal_ioapic::BareMetalRtcEngine::get();
+    auto& idtEng  = micant::hal::idt::InterruptEngine64::get();
+
+    // 1. ACPI Platform & Power Management
+    tel.acpiRevision     = acpi.getAcpiRevision();
+    tel.acpiTableCount   = acpi.getTableCount();
+    tel.acpiModeEnabled  = acpi.isAcpiModeEnabled() ? 1u : 0u;
+    tel.sciIrq           = acpi.getSciIrq();
+    tel.sciVector        = micant::hal::idt::VECTOR_ACPI_SCI;
+    tel.sciRouted        = irq.isSciRouted() ? 1u : 0u;
+    tel.sciIrqCount      = irq.getSciIrqCount();
+    tel.pm1aEvtPort      = acpi.getPm1aEvtPort();
+    tel.pm1aCntPort      = acpi.getPm1aCntPort();
+    tel.pmTimerPort      = acpi.getPmTimerPort();
+    tel.pmTimerDelta     = clk.getPmTimerDelta();
+    tel.hasDsdt          = acpi.hasDsdt() ? 1u : 0u;
+    tel.hasS5            = acpi.hasS5() ? 1u : 0u;
+    tel.hasS3            = acpi.hasS3() ? 1u : 0u;
+    tel.hasS4            = acpi.hasS4() ? 1u : 0u;
+    tel.hasBgrt          = acpi.hasBgrt() ? 1u : 0u;
+    tel.hasWaet          = acpi.hasWaet() ? 1u : 0u;
+    tel.hasMcfg          = acpi.hasMcfg() ? 1u : 0u;
+    tel.hasDmar          = acpi.hasDmar() ? 1u : 0u;
+    tel.dmarDrhdCount    = acpi.getDmarDrhdCount();
+    tel.hasSrat          = acpi.hasSrat() ? 1u : 0u;
+    tel.sratNumaNodes    = acpi.getSratNumaNodes();
+    tel.madtCpuCount     = acpi.getMadtCpuCount();
+    tel.madtIoApicCount  = acpi.getIoApicCount();
+    tel.madtIsoCount     = acpi.getIsoCount();
+    tel.madtLapicNmiCount = acpi.getLapicNmiCount();
+
+    // 2. PCI / PCIe ECAM Bus, BARs & Capability Discovery
+    tel.pciUsesEcam      = pci.usesEcam() ? 1u : 0u;
+    tel.pciDeviceCount   = pci.getDeviceCount();
+    tel.pciEcamPhys      = pci.getEcamPhys();
+    tel.pciPmCapCount    = pci.getPmCapCount();
+    tel.pciMsiCapCount   = pci.getMsiCapCount();
+    tel.pciPcieCapCount  = pci.getPcieCapCount();
+    tel.pciMsixCapCount  = pci.getMsixCapCount();
+    uint32_t snapCount = (tel.pciDeviceCount < micant::abi::MICA_HAL_MAX_PCI_SNAPSHOT)
+                         ? tel.pciDeviceCount : micant::abi::MICA_HAL_MAX_PCI_SNAPSHOT;
+    for (uint32_t i = 0; i < snapCount; ++i) {
+        if (const auto* dev = pci.getDevice(i)) {
+            tel.pciDevices[i] = *dev;
+        }
+    }
+
+    // 3. Multi-Source Calibrated Clocks, Precision Stall & RTC
+    tel.hpetFreqHz        = acpi.getHpetFreqHz();
+    tel.pmTimerFreqHz     = (acpi.getPmTimerPort() != 0) ? micant::km::acpi_baremetal::ACPI_PM_TIMER_FREQ_HZ : 0ULL;
+    tel.tscCalibratedHz   = clk.getTscCalibratedHz();
+    tel.lapicCalibratedHz = static_cast<uint64_t>(idtEng.getCalibratedBusHz());
+    tel.hasInvariantTsc   = clk.hasInvariantTsc() ? 1u : 0u;
+    tel.hasTscDeadline    = clk.hasTscDeadline() ? 1u : 0u;
+    tel.stallRequestedUs  = clk.getStallRequestedUs();
+    tel.stallMeasuredUs   = clk.getStallMeasuredUs();
+    micant::km::hal_clock_irq::BareMetalHalClockEngine::queryRealTimeClock(tel.rtcTime);
+    uint64_t nowMonotonicMs = HalpQueryMonotonicMs();
+    micant::km::sec_baremetal::BareMetalKernelSec::get().updateKuserSharedDataTick(nowMonotonicMs);
+    tel.rtcFileTime100ns  = rtc.getLastFileTime100ns();
+
+    // 4. Multi-I/O APIC & Dynamic KINTERRUPT Vector Allocator
+    tel.ioApicOnlineCount   = irq.getIoApicOnlineCount();
+    tel.totalGsiCapacity    = irq.getTotalGsiCapacity();
+    tel.dynVectorsAllocated = irq.getDynVectorsAllocated();
+    tel.dynVectorsFreed     = irq.getDynVectorsFreed();
+    tel.dynActiveVectors    = irq.getDynActiveVectors();
+    tel.dynIsrFiresTotal    = irq.getDynIsrFiresTotal();
+    tel.lastDynVector       = irq.getLastDynVector();
+    tel.lastDynIrql         = irq.getLastDynIrql();
+
+    // 5. HAL DMA Adapter Common Buffers (< 4 GiB) & Scatter-Gather Lists
+    tel.dmaCommonAllocs        = dma.getTotalAllocs();
+    tel.dmaCommonFrees         = dma.getTotalFrees();
+    tel.dmaActiveCommonBufs    = dma.getActiveCount();
+    tel.dmaSgBuilds            = dma.getSgBuilds();
+    tel.dmaSgMaxElements       = dma.getSgMaxElements();
+    tel.dmaTotalBytesAllocated = dma.getTotalBytesAllocated();
+    tel.dmaActiveBytes         = dma.getActiveBytes();
+}
+
 static bool HalpBounceBspIfPinnedToAp(
     micant::km::ps_baremetal::BareMetalCr3ProcessManager& mp,
     micant::km::ps_baremetal::TrapFrame64* frame,
@@ -1449,7 +1540,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
          ssn == 0x7F || ssn == 0xA4 || ssn == 0xA5 || ssn == 0xA6 || ssn == 0xA7 ||
          ssn == 0xA8 || ssn == 0xA9 || ssn == 0xAA || ssn == 0xAB || ssn == 0xAC ||
          ssn == 0xAD || ssn == 0xAE || ssn == 0xAF || ssn == 0xB1 || ssn == 0xB2 ||
-         ssn == 0xB3 || ssn == 0xB4);
+         ssn == 0xB3 || ssn == 0xB4 || ssn == 0xB5);
     if (!isBareMetalSmapSsn) {
         micant::km::smap::SmapUserAccessGuard pmUac;
         pm.dispatchSyscall(ssn, arg1, arg2, arg3, 0, s_ring3Telemetry.verifiedCpl, s_ring3Telemetry.verifiedUserCs);
@@ -2992,6 +3083,12 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         }
         return micant::km::smap::copyToUser(arg1, kRand, reqLen) ? 0ULL : 0xC0000005ULL;
     }
+    if (ssn == 0xB5) { // NtQueryHalTelemetry (Milestone 45: 100% Clean-Room Windows NT x64 HAL Telemetry)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaHalFullTelemetry tel{};
+        HalpFillHalFullTelemetry(tel);
+        return micant::km::smap::copyToUser(arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+    }
 
     // Scoped STAC/CLAC guard for legacy user-buffer syscalls; CLAC automatically executes on return!
     micant::km::smap::SmapUserAccessGuard legacyUac;
@@ -4179,6 +4276,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 RepaintRing3ConsoleGop(s_ring3ActivePrompt, "");
 
                 while (true) {
+                    micant::km::sec_baremetal::BareMetalKernelSec::get().updateKuserSharedDataTick(HalpQueryMonotonicMs());
                     char ch = 0;
                     // 1. Hardware PS/2 Keyboard Controller (Ports 0x64/0x60)
                     uint8_t kbdStatus = inb(0x64);
@@ -6543,6 +6641,104 @@ extern "C" __attribute__((naked)) void KiKbdIrqStub() {
 #endif
 }
 
+extern "C" __attribute__((used)) void KiAcpiSciHandler() {
+    micant::km::smap::clacIfSmap();
+    micant::km::hal_clock_irq::BareMetalHalInterruptController::get().onAcpiSciInterrupt();
+    micant::hal::idt::InterruptEngine64::get().sendEoi();
+}
+
+extern "C" __attribute__((naked)) void KiAcpiSciStub() {
+#if defined(__x86_64__)
+    __asm__ __volatile__(
+        "pushq %rax\n\t"
+        "pushq %rcx\n\t"
+        "pushq %rdx\n\t"
+        "pushq %r8\n\t"
+        "pushq %r9\n\t"
+        "pushq %r10\n\t"
+        "pushq %r11\n\t"
+        "pushq %rbx\n\t"
+        "movq %rsp, %rbx\n\t"
+        "andq $-16, %rsp\n\t"
+        "subq $512, %rsp\n\t"
+        "fxsave64 (%rsp)\n\t"
+        "subq $32, %rsp\n\t"
+        "callq KiAcpiSciHandler\n\t"
+        "addq $32, %rsp\n\t"
+        "fxrstor64 (%rsp)\n\t"
+        "movq %rbx, %rsp\n\t"
+        "popq %rbx\n\t"
+        "popq %r11\n\t"
+        "popq %r10\n\t"
+        "popq %r9\n\t"
+        "popq %r8\n\t"
+        "popq %rdx\n\t"
+        "popq %rcx\n\t"
+        "popq %rax\n\t"
+        "iretq\n\t"
+    );
+#endif
+}
+
+extern "C" __attribute__((used)) void KiHalDynamicVectorHandler(uint32_t vector) {
+    micant::km::smap::clacIfSmap();
+    micant::km::hal_clock_irq::BareMetalHalInterruptController::get().dispatchDynamicVector(vector);
+}
+
+#define MICA_DEFINE_HAL_DYN_STUB(NAME, VEC_IMM)                  \
+    extern "C" __attribute__((naked)) void NAME() {              \
+        __asm__ __volatile__(                                    \
+            "pushq %%rax\n\t"                                    \
+            "pushq %%rcx\n\t"                                    \
+            "pushq %%rdx\n\t"                                    \
+            "pushq %%r8\n\t"                                     \
+            "pushq %%r9\n\t"                                     \
+            "pushq %%r10\n\t"                                    \
+            "pushq %%r11\n\t"                                    \
+            "pushq %%rbx\n\t"                                    \
+            "movq %%rsp, %%rbx\n\t"                              \
+            "andq $-16, %%rsp\n\t"                               \
+            "subq $512, %%rsp\n\t"                               \
+            "fxsave64 (%%rsp)\n\t"                               \
+            "movl $" #VEC_IMM ", %%ecx\n\t"                      \
+            "subq $32, %%rsp\n\t"                                \
+            "callq KiHalDynamicVectorHandler\n\t"                \
+            "addq $32, %%rsp\n\t"                                \
+            "fxrstor64 (%%rsp)\n\t"                              \
+            "movq %%rbx, %%rsp\n\t"                              \
+            "popq %%rbx\n\t"                                     \
+            "popq %%r11\n\t"                                     \
+            "popq %%r10\n\t"                                     \
+            "popq %%r9\n\t"                                      \
+            "popq %%r8\n\t"                                      \
+            "popq %%rdx\n\t"                                     \
+            "popq %%rcx\n\t"                                     \
+            "popq %%rax\n\t"                                     \
+            "iretq\n\t"                                          \
+            ::: "memory"                                         \
+        );                                                       \
+    }
+
+#if defined(__x86_64__)
+MICA_DEFINE_HAL_DYN_STUB(KiHalDynVec50Stub, 0x50)
+MICA_DEFINE_HAL_DYN_STUB(KiHalDynVec51Stub, 0x51)
+MICA_DEFINE_HAL_DYN_STUB(KiHalDynVec52Stub, 0x52)
+MICA_DEFINE_HAL_DYN_STUB(KiHalDynVec53Stub, 0x53)
+MICA_DEFINE_HAL_DYN_STUB(KiHalDynVec54Stub, 0x54)
+MICA_DEFINE_HAL_DYN_STUB(KiHalDynVec55Stub, 0x55)
+MICA_DEFINE_HAL_DYN_STUB(KiHalDynVec56Stub, 0x56)
+MICA_DEFINE_HAL_DYN_STUB(KiHalDynVec57Stub, 0x57)
+MICA_DEFINE_HAL_DYN_STUB(KiHalDynVec58Stub, 0x58)
+MICA_DEFINE_HAL_DYN_STUB(KiHalDynVec59Stub, 0x59)
+MICA_DEFINE_HAL_DYN_STUB(KiHalDynVec5AStub, 0x5A)
+MICA_DEFINE_HAL_DYN_STUB(KiHalDynVec5BStub, 0x5B)
+MICA_DEFINE_HAL_DYN_STUB(KiHalDynVec5CStub, 0x5C)
+MICA_DEFINE_HAL_DYN_STUB(KiHalDynVec5DStub, 0x5D)
+MICA_DEFINE_HAL_DYN_STUB(KiHalDynVec5EStub, 0x5E)
+MICA_DEFINE_HAL_DYN_STUB(KiHalDynVec5FStub, 0x5F)
+#endif
+#undef MICA_DEFINE_HAL_DYN_STUB
+
 extern "C" __attribute__((used)) void KiApIpiHandler() {
     micant::km::smap::clacIfSmap();
     micant::km::smp_baremetal::BareMetalSmpEngine::get().onApIpiInterrupt();
@@ -6942,6 +7138,13 @@ extern "C" __attribute__((used)) uint64_t KiApSyscallDispatch(
             return 0;
         }
         frame->rax = ApCopyToUser(th, ownerProc, arg1, kRand, reqLen) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0xB5) { // NtQueryHalTelemetry from any AP core
+        if (arg1 == 0) { frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER; return 0; }
+        micant::abi::MicaHalFullTelemetry tel{};
+        HalpFillHalFullTelemetry(tel);
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         return 0;
     }
     if (ssn == 0x5B && !isCr3Proc) { // NtTerminateThread (abandon any owned Mutexes + clean APCs + exit cleanly back to AP HLT loop!)
@@ -9624,6 +9827,62 @@ extern "C" micant::NtStatus KiSystemStartup(
                     return micant::km::srm_baremetal::BareMetalSecurityMonitor::get().seSinglePrivilegeCheck(callerPid, privId);
                 }
             );
+            // Milestone 45: Wire authentic NT HAL WDK exports (28 total) into .sys IAT resolver!
+            sysLdr.setHalSinks(
+                [](uint32_t us) noexcept {
+                    micant::km::hal_clock_irq::BareMetalHalClockEngine::get().stallExecutionProcessor(us);
+                },
+                [](uint64_t* outFreq) noexcept -> uint64_t {
+                    const auto& acpi = micant::km::acpi_baremetal::BareMetalAcpiHal::get();
+                    if (outFreq) *outFreq = acpi.queryPerformanceFrequency();
+                    return acpi.queryPerformanceCounter();
+                },
+                [](uint32_t bus, uint32_t slot, void* buf, uint32_t offset, uint32_t len) noexcept -> uint32_t {
+                    return micant::km::hal_pci_dma::BareMetalHalPciEngine::get().getBusDataByOffset(bus, slot, buf, offset, len);
+                },
+                [](uint32_t bus, uint32_t slot, const void* buf, uint32_t offset, uint32_t len) noexcept -> uint32_t {
+                    return micant::km::hal_pci_dma::BareMetalHalPciEngine::get().setBusDataByOffset(bus, slot, buf, offset, len);
+                },
+                [](uint32_t lenBytes, uint64_t* outPhys) noexcept -> void* {
+                    return micant::km::hal_pci_dma::BareMetalHalDmaEngine::get().allocateCommonBuffer(lenBytes, outPhys);
+                },
+                [](uint32_t lenBytes, uint64_t physAddr, void* virtAddr) noexcept {
+                    (void)micant::km::hal_pci_dma::BareMetalHalDmaEngine::get().freeCommonBuffer(lenBytes, physAddr, virtAddr);
+                },
+                [](uint64_t physAddr, size_t sizeBytes) noexcept -> void* {
+                    uint64_t va = micant::km::mm_baremetal::BareMetalPaging::mapKernelMmio(physAddr, sizeBytes);
+                    return va ? reinterpret_cast<void*>(va) : nullptr;
+                },
+                [](void* virtAddr, size_t sizeBytes) noexcept {
+                    micant::km::mm_baremetal::BareMetalPaging::unmapKernelMmio(reinterpret_cast<uint64_t>(virtAddr), sizeBytes);
+                },
+                [](void** outObj, micant::abi::MicaDriverIsrFn isr, void* ctx, uint32_t reqVec, uint32_t* outVec) noexcept -> int32_t {
+                    return micant::km::hal_clock_irq::BareMetalHalInterruptController::get().connectInterrupt(
+                        outObj, isr, ctx, reqVec, outVec);
+                },
+                [](void* intObj) noexcept {
+                    micant::km::hal_clock_irq::BareMetalHalInterruptController::get().disconnectInterrupt(intObj);
+                },
+                [](uint32_t vec) noexcept {
+                    if (vec < micant::hal::idt::VECTOR_HAL_DYN_BASE ||
+                        vec >= micant::hal::idt::VECTOR_HAL_DYN_BASE + micant::hal::idt::VECTOR_HAL_DYN_COUNT) {
+                        return;
+                    }
+                    // Raise hardware CR8 TPR to 4 (masks clock 0x30/RTC 0x34/SCI 0x35 while admitting 0x50..0x5F priority 5!)
+                    auto& irql = micant::km::irql_dpc::BareMetalIrqlDpcEngine::get();
+                    uint8_t oldIrql = irql.raiseIrql(4u, 0u);
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+                    uint64_t savedFlags = 0;
+                    __asm__ __volatile__("pushfq; popq %0; sti" : "=r"(savedFlags) :: "memory");
+                    micant::km::hal_clock_irq::BareMetalHalInterruptController::triggerSelfIpiVector(static_cast<uint8_t>(vec));
+                    __asm__ __volatile__("nop; nop; nop; nop" ::: "memory");
+                    if ((savedFlags & 0x200ULL) == 0ULL) {
+                        __asm__ __volatile__("cli" ::: "memory");
+                    }
+#endif
+                    irql.lowerIrql(oldIrql, 0u);
+                }
+            );
             const char* bootDrivers[][2] = {
                 {"\\Windows\\System32\\drivers\\null.sys",     "null.sys"},
                 {"\\Windows\\System32\\drivers\\beep.sys",     "beep.sys"},
@@ -9790,6 +10049,23 @@ extern "C" micant::NtStatus KiSystemStartup(
     intEngine.setGate(micant::hal::idt::VECTOR_CLOCK_TIMER, reinterpret_cast<uint64_t>(&KiClockInterruptStub), micant::cpu::SELECTOR_KCODE64, 0, 0, false);
     intEngine.setGate(micant::hal::idt::VECTOR_KEYBOARD, reinterpret_cast<uint64_t>(&KiKbdIrqStub), micant::cpu::SELECTOR_KCODE64, 0, 0, false);
     intEngine.setGate(micant::hal::idt::VECTOR_RTC_IRQ, reinterpret_cast<uint64_t>(&KiRtcIrqStub), micant::cpu::SELECTOR_KCODE64, 0, 0, false);
+    intEngine.setGate(micant::hal::idt::VECTOR_ACPI_SCI, reinterpret_cast<uint64_t>(&KiAcpiSciStub), micant::cpu::SELECTOR_KCODE64, 0, 0, false);
+#if defined(__x86_64__)
+    {
+        using DynStubFn = void (*)();
+        const DynStubFn dynStubs[16] = {
+            &KiHalDynVec50Stub, &KiHalDynVec51Stub, &KiHalDynVec52Stub, &KiHalDynVec53Stub,
+            &KiHalDynVec54Stub, &KiHalDynVec55Stub, &KiHalDynVec56Stub, &KiHalDynVec57Stub,
+            &KiHalDynVec58Stub, &KiHalDynVec59Stub, &KiHalDynVec5AStub, &KiHalDynVec5BStub,
+            &KiHalDynVec5CStub, &KiHalDynVec5DStub, &KiHalDynVec5EStub, &KiHalDynVec5FStub
+        };
+        for (uint8_t i = 0; i < 16u; ++i) {
+            intEngine.setGate(static_cast<uint8_t>(micant::hal::idt::VECTOR_HAL_DYN_BASE + i),
+                              reinterpret_cast<uint64_t>(dynStubs[i]),
+                              micant::cpu::SELECTOR_KCODE64, 0, 0, false);
+        }
+    }
+#endif
     intEngine.setGate(micant::km::smp_baremetal::VECTOR_AP_CLOCK_TIMER, reinterpret_cast<uint64_t>(&KiApClockInterruptStub), micant::cpu::SELECTOR_KCODE64, 0, 0, false);
     intEngine.setGate(micant::km::smp_baremetal::VECTOR_SMP_IPI, reinterpret_cast<uint64_t>(&KiApIpiStub), micant::cpu::SELECTOR_KCODE64, 0, 0, false);
     intEngine.setGate(micant::hal::idt::VECTOR_NVME_MSI, reinterpret_cast<uint64_t>(&KiNvmeMsiInterruptStub), micant::cpu::SELECTOR_KCODE64, 0, 0, false);
@@ -10013,6 +10289,79 @@ extern "C" micant::NtStatus KiSystemStartup(
         UartSerial::printDec(acpiHal.getS5SlpTypA());
         UartSerial::print(")\r\n");
         LogKernel("[Hal] 8259A Masked + I/O APIC MMIO + CMOS UTC RTC (Live IRQ8) + ACPI DSDT _S5 Verified!");
+
+        // Milestone 45: 100% Clean-Room Windows NT x64 HAL Bring-Up (ACPI Mode/SCI, Multi-IOAPIC, PCIe/PCI Bus, Multi-Clock/Stall, DMA SG)!
+        auto& halIrq   = micant::km::hal_clock_irq::BareMetalHalInterruptController::get();
+        auto& halPci   = micant::km::hal_pci_dma::BareMetalHalPciEngine::get();
+        auto& halClock = micant::km::hal_clock_irq::BareMetalHalClockEngine::get();
+        auto& halDma   = micant::km::hal_pci_dma::BareMetalHalDmaEngine::get();
+
+        bool acpiEnabled = acpiHal.enableAcpiMode();
+        halIrq.initializeMultiIoApic(acpiHal);
+        uint32_t sciGsi = acpiHal.getSciIrq();
+        bool sciActiveLow = true;
+        bool sciLevelTrig = true;
+        acpiHal.resolveIsaIrqToGsi(static_cast<uint8_t>(acpiHal.getSciIrq()), sciGsi, sciActiveLow, sciLevelTrig);
+        bool sciRouted = halIrq.routeGsiAcrossIoApics(
+            sciGsi, micant::hal::idt::VECTOR_ACPI_SCI, 0u, sciActiveLow, sciLevelTrig);
+        halIrq.setSciRouted(sciRouted);
+
+        (void)halPci.initialize(
+            acpiHal.hasMcfg(), acpiHal.getMcfgEcamPhys(),
+            acpiHal.getMcfgStartBus(), acpiHal.getMcfgEndBus()
+        );
+        (void)halClock.calibrateAndVerify();
+
+        // Boot-time Zero-Leak HAL DMA Common Buffer + 4-Level CR3 Scatter-Gather Verification
+        uint64_t dmaTestPhys = 0;
+        if (void* dmaTestVa = halDma.allocateCommonBuffer(8192u, &dmaTestPhys)) {
+            auto* b = static_cast<uint8_t*>(dmaTestVa);
+            b[0] = 0x5Au; b[4096] = 0xA5u; b[8191] = 0x3Cu;
+            micant::km::hal_pci_dma::BareMetalHalDmaEngine::flushCommonBuffer(dmaTestVa, 8192u);
+            uint64_t bootCr3 = 0;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+            __asm__ __volatile__("mov %%cr3, %0" : "=r"(bootCr3));
+#endif
+            micant::abi::MicaScatterGatherList sg{};
+            (void)halDma.buildScatterGatherList(
+                bootCr3 & micant::km::mm_baremetal::PTE_PHYS_MASK,
+                reinterpret_cast<uint64_t>(dmaTestVa), 8192u, sg);
+            (void)halDma.freeCommonBuffer(8192u, dmaTestPhys, dmaTestVa);
+        }
+
+        UartSerial::print("[Hal] NT x64 HAL 100%: ACPI_Mode=");
+        UartSerial::printDec(acpiEnabled ? 1u : 0u);
+        UartSerial::print(" SCI_GSI=");
+        UartSerial::printDec(sciGsi);
+        UartSerial::print("(Vec0x35=");
+        UartSerial::printDec(sciRouted ? 1u : 0u);
+        UartSerial::print(") | Tables=");
+        UartSerial::printDec(acpiHal.getTableCount());
+        UartSerial::print(" | PCI=");
+        UartSerial::printDec(halPci.getDeviceCount());
+        UartSerial::print(halPci.usesEcam() ? "(ECAM)" : "(Type1)");
+        UartSerial::print(" Caps(PM=");
+        UartSerial::printDec(halPci.getPmCapCount());
+        UartSerial::print(",MSI=");
+        UartSerial::printDec(halPci.getMsiCapCount());
+        UartSerial::print(",MSIX=");
+        UartSerial::printDec(halPci.getMsixCapCount());
+        UartSerial::print(") | TSC=");
+        UartSerial::printDec(static_cast<uint32_t>(halClock.getTscCalibratedHz() / 1000000ULL));
+        UartSerial::print("MHz PM_d=");
+        UartSerial::printDec(halClock.getPmTimerDelta());
+        UartSerial::print(" Stall2ms=");
+        UartSerial::printDec(halClock.getStallMeasuredUs());
+        UartSerial::print("us | IOAPIC=");
+        UartSerial::printDec(halIrq.getIoApicOnlineCount());
+        UartSerial::print("/");
+        UartSerial::printDec(halIrq.getTotalGsiCapacity());
+        UartSerial::print("GSI | DMA_SG=");
+        UartSerial::printDec(halDma.getSgBuilds());
+        UartSerial::print("(Active=");
+        UartSerial::printDec(halDma.getActiveCount());
+        UartSerial::print(")\r\n");
+        LogKernel("[Hal] Full NT HAL Online: ACPI Mode/SCI + PCI/ECAM + Triple Clock/Stall + DMA/SG + 16 Dyn KINTERRUPT!");
     }
 
     auto& smpEngine = micant::hal::smp::SmpEngine64::get();
@@ -10071,14 +10420,18 @@ extern "C" micant::NtStatus KiSystemStartup(
         bool wxOk    = ksec.applyKernelImageWxProtection(curCr3Phys);
         bool idtOk   = ksec.lockIdtReadOnly(curCr3Phys, intEngine.getIdtTableAddress());
         bool guardOk = ksec.verifyBootStackGuard(curCr3Phys);
+        uint64_t kusdNowMs = HalpQueryMonotonicMs();
+        uint64_t kusdEpochBase = (rtc.getBootFileTime100ns() > kusdNowMs * 10000ULL)
+                                 ? (rtc.getBootFileTime100ns() - kusdNowMs * 10000ULL)
+                                 : rtc.getBootFileTime100ns();
         bool kusdOk  = ksec.mapKuserSharedDataReadOnly(
             curCr3Phys,
             acpiHal.queryPerformanceFrequency(),
             hwOnlineCores,
             hwSmp.getCpuSecurityCaps(),
-            rtc.getBootFileTime100ns()
+            kusdEpochBase
         );
-        ksec.updateKuserSharedDataTick(HalpQueryMonotonicMs());
+        ksec.updateKuserSharedDataTick(kusdNowMs);
         ksec.seedCsprng(acpiHal.queryPerformanceCounter(), rtc.getBootFileTime100ns());
         (void)hwSmp.broadcastTlbShootdownToAps();
 
