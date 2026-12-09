@@ -32,6 +32,7 @@
 #include "micant/shared/abi/io.hpp"
 #include "micant/shared/abi/seh.hpp"
 #include "micant/shared/abi/job_apc.hpp"
+#include "micant/shared/abi/kprcb.hpp"
 
 extern "C" {
 
@@ -2647,6 +2648,32 @@ __declspec(dllexport) uint64_t NtDelayExecution(uint32_t alertable, uint64_t del
 __declspec(dllexport) uint64_t NtQueryJobApcTelemetry(micant::abi::MicaJobApcTelemetry* outTel) noexcept {
     if (!outTel) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0xB1, reinterpret_cast<uint64_t>(outTel), 0, 0);
+}
+
+// ============================================================================
+// 11. Milestone 42: Per-CPU KPRCB Process Affinity & Telemetry (0x1C, 0xB2)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtSetInformationProcess(
+    void* processHandle,
+    uint32_t processInfoClass,
+    const void* processInfoBuf,
+    uint32_t processInfoLen
+) noexcept {
+    if (!processInfoBuf || processInfoLen < sizeof(uint64_t)) {
+        return NT_STATUS_INVALID_PARAMETER;
+    }
+    return NtSyscall3(
+        0x1C,
+        reinterpret_cast<uint64_t>(processHandle),
+        processInfoClass,
+        reinterpret_cast<uint64_t>(processInfoBuf)
+    );
+}
+
+__declspec(dllexport) uint64_t NtQueryKprcbTelemetry(micant::abi::MicaKprcbTelemetry* outTel) noexcept {
+    if (!outTel) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xB2, reinterpret_cast<uint64_t>(outTel), 0, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

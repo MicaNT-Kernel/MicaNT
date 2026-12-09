@@ -31,6 +31,7 @@
 #include "micant/km/hal/smap_uaccess.hpp"
 #include "micant/km/executive/mm_baremetal.hpp"
 #include "micant/shared/abi/sched.hpp"
+#include "micant/shared/abi/kprcb.hpp"
 
 namespace micant::km::smp_baremetal {
 
@@ -39,9 +40,11 @@ inline constexpr size_t   MAX_SMP_THREADS          = 16;
 inline constexpr uint64_t AP_TRAMPOLINE_PHYS       = 0x00008000ULL;
 inline constexpr uint8_t  AP_TRAMPOLINE_VECTOR     = 0x08;
 inline constexpr uint64_t AP_MAILBOX_PHYS          = 0x00008200ULL;
+inline constexpr uint8_t  VECTOR_AP_CLOCK_TIMER    = 0x32;
 inline constexpr uint8_t  VECTOR_SMP_IPI           = 0x3E;
 inline constexpr uint32_t BENCH_ITERS_PER_CORE     = 25000;
 inline constexpr uint64_t INVALID_THREAD_SLOT      = ~0ULL;
+inline constexpr uint64_t INVALID_PROC_SLOT        = ~0ULL;
 inline constexpr uint64_t SMP_THREAD_HANDLE_TAG    = 0x40000000ULL;
 inline constexpr uint32_t SMP_STILL_ACTIVE         = 259u;
 
@@ -76,12 +79,29 @@ public:
 };
 
 // ============================================================================
-// 2. Per-CPU Kernel Processor Control Region (KPCR64, Cache-Line Aligned)
+// 2. Per-CPU Kernel Processor Control Region (KPCR64 + KPRCB64, Cache-Line Aligned)
 // ============================================================================
+
+struct alignas(64) KprcbBareMetal64 {
+    volatile uint64_t activeProcessSlot{INVALID_PROC_SLOT};
+    volatile uint32_t currentPid{0};
+    volatile uint32_t currentTid{0};
+    volatile uint32_t reschedulePending{0};
+    volatile uint32_t apTimerArmed{0};
+    volatile uint32_t quantumCounter{0};
+    volatile uint32_t reserved0{0};
+    volatile uint64_t cr3Switches{0};
+    volatile uint64_t processDispatches{0};
+    volatile uint64_t rescheduleIpisReceived{0};
+    volatile uint64_t apClockTicks{0};
+    volatile uint64_t apPreemptions{0};
+    volatile uint64_t syscallMigrationsToBsp{0};
+    volatile uint64_t crossCoreMigrations{0};
+};
 
 struct alignas(64) KpcrBareMetal64 {
     uint64_t self{0};                       // +0x00: GS:[0x00] self pointer
-    uint64_t kernelStackTop{0};             // +0x08: GS:[0x08] Dedicated 16 KB Ring-0 stack top
+    uint64_t kernelStackTop{0};             // +0x08: GS:[0x08] Dedicated 12 KB Ring-0 SYSCALL/IRQ stack top
     uint32_t logicalCoreIdx{0};             // +0x10: 0=BSP, 1..N-1=APs
     uint32_t hardwareApicId{0};             // +0x14: GS:[0x14] Hardware LAPIC ID read on this core
     uint64_t bootTsc{0};                    // +0x18: RDTSC captured on this core at Long Mode entry
@@ -94,13 +114,15 @@ struct alignas(64) KpcrBareMetal64 {
     volatile uint8_t r3Armed{0};            // +0x32: 1 once per-CPU GDT64 + TSS64 + SYSCALL MSRs armed
     uint8_t  pad0[5]{};                     // +0x33..+0x37
     uint64_t savedUserRsp{0};               // +0x38: GS:[0x38] per-CPU Ring-3 RSP saved on SWAPGS SYSCALL
-    uint64_t savedReturnRip{0};             // +0x40: GS:[0x40] Ring-0 return RIP after AP thread exits
-    uint64_t savedReturnRsp{0};             // +0x48: GS:[0x48] Ring-0 return RSP after AP thread exits
+    uint64_t savedReturnRip{0};             // +0x40: GS:[0x40] Ring-0 return RIP after AP thread/proc exits
+    uint64_t savedReturnRsp{0};             // +0x48: GS:[0x48] Ring-0 return RSP after AP thread/proc exits
     uint64_t savedGprs[8]{};                // +0x50..+0x8F: rbx,rbp,rdi,rsi,r12,r13,r14,r15
     volatile uint32_t r3ThreadsExecuted{0}; // +0x90: Total Ring-3 Win32 threads executed on this core
     volatile uint32_t r3SyscallsHandled{0}; // +0x94: Total Ring-3 SYSCALLs handled via SWAPGS on this core
     volatile uint64_t activeThreadSlot{INVALID_THREAD_SLOT};  // +0x98
     volatile uint64_t pendingThreadSlot{INVALID_THREAD_SLOT}; // +0xA0
+    // Per-CPU KPRCB (Kernel Processor Control Block) for Parallel Multi-Core CR3 Scheduling!
+    KprcbBareMetal64  prcb{};
     // Per-CPU hardware GDT64 + TSS64 + GDTR64 (Intel SDM: each CPU core owns its own TSS descriptor!)
     alignas(16) micant::cpu::GdtTable64         gdt{};
     alignas(16) micant::cpu::TaskStateSegment64 tss{};
@@ -246,11 +268,15 @@ private:
     uint64_t          m_benchExpectedTotal{0};
     bool              m_benchPassed{false};
 
-    // Global Ring-3 multi-core telemetry
+    // Global Ring-3 multi-core telemetry & Milestone 42 Per-CPU KPRCB runner hook
     volatile uint32_t m_totalApR3ThreadsDispatched{0};
     volatile uint32_t m_totalApR3ThreadsCompleted{0};
     volatile uint64_t m_totalThreadsSuspended{0};
     volatile uint64_t m_totalThreadsResumed{0};
+    volatile uint64_t m_totalRescheduleIpisSent{0};
+    uint32_t          m_apLapicBusHz{100000000u};
+    using ApProcessRunnerFn = bool (*)(KpcrBareMetal64&);
+    ApProcessRunnerFn m_apProcessRunner{nullptr};
 
     static inline uint64_t readTsc() noexcept {
 #if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
@@ -790,7 +816,8 @@ public:
             __atomic_store_n(&ap.pendingThreadSlot, INVALID_THREAD_SLOT, __ATOMIC_RELAXED);
             __atomic_store_n(&ap.activeThreadSlot, INVALID_THREAD_SLOT, __ATOMIC_RELAXED);
 
-            mb->stackTop = ap.kernelStackTop;
+            // Disjoint AP stack split: bottom 4 KB = idle/launcher stack, top 12 KB = Ring-3 SYSCALL/IRQ stack!
+            mb->stackTop = reinterpret_cast<uint64_t>(&s_apKernelStacks[i][4096]);
             mb->logicalCoreIdx = i;
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
 
@@ -852,7 +879,8 @@ public:
         for (uint32_t i = 1; i < m_madtCoreCount; ++i) {
             auto& ap = m_kpcrs[i];
             if (__atomic_load_n(&ap.onlineFlag, __ATOMIC_ACQUIRE) == 0) continue;
-            if (__atomic_load_n(&ap.activeThreadSlot, __ATOMIC_ACQUIRE) != INVALID_THREAD_SLOT) continue;
+            if (__atomic_load_n(&ap.activeThreadSlot, __ATOMIC_ACQUIRE) != INVALID_THREAD_SLOT ||
+                __atomic_load_n(&ap.prcb.activeProcessSlot, __ATOMIC_ACQUIRE) != INVALID_PROC_SLOT) continue;
             uint32_t before = __atomic_load_n(&ap.ipiReceived, __ATOMIC_ACQUIRE);
             sendIpiRaw(ap.hardwareApicId, 0x00004000u | VECTOR_SMP_IPI);
             for (uint32_t spin = 0; spin < 2000000; ++spin) {
@@ -875,6 +903,184 @@ public:
     uint32_t broadcastTlbShootdownToAps() noexcept {
         __atomic_fetch_add(&m_tlbShootdownCount, 1u, __ATOMIC_ACQ_REL);
         return broadcastIpiToAps();
+    }
+
+    /**
+     * @brief Register the Ring-0 KPRCB parallel CR3 scheduler runner invoked by idle AP cores
+     *        and configure calibrated LAPIC bus frequency for per-AP 100 Hz timer preemption.
+     */
+    void setApProcessRunner(ApProcessRunnerFn fn, uint32_t lapicBusHz) noexcept {
+        if (lapicBusHz >= 1000000u) m_apLapicBusHz = lapicBusHz;
+        __atomic_store_n(&m_apProcessRunner, fn, __ATOMIC_RELEASE);
+    }
+
+    /**
+     * @brief Arm THIS physical AP core's Local APIC Periodic Timer on Vector 0x32 (100 Hz)
+     *        for true hardware multi-core preemptive CR3 scheduling!
+     */
+    void armApLapicTimer(KpcrBareMetal64& kpcr, uint32_t hz = 100u) const noexcept {
+        if (hz == 0) hz = 100u;
+        uint32_t initCount = (m_apLapicBusHz / 16u) / hz;
+        if (initCount < 1000u) initCount = 1000u;
+        if (m_isX2Apic) {
+            micant::cpu::cpuWrmsr(micant::cpu::MSR_X2APIC_TDCR, 0x03u);
+            micant::cpu::cpuWrmsr(micant::cpu::MSR_X2APIC_LVT_TIMER, (1u << 17) | VECTOR_AP_CLOCK_TIMER);
+            micant::cpu::cpuWrmsr(micant::cpu::MSR_X2APIC_TICR, initCount);
+        } else {
+            writeLapicReg(micant::hal::idt::LAPIC_REG_TDCR, 0x03u);
+            writeLapicReg(micant::hal::idt::LAPIC_REG_LVT_TIMER, (1u << 17) | VECTOR_AP_CLOCK_TIMER);
+            writeLapicReg(micant::hal::idt::LAPIC_REG_TICR, initCount);
+        }
+        __atomic_store_n(&kpcr.prcb.apTimerArmed, 1u, __ATOMIC_RELEASE);
+    }
+
+    /**
+     * @brief Mask THIS physical AP core's Local APIC timer while halted in the idle loop.
+     */
+    void disarmApLapicTimer(KpcrBareMetal64& kpcr) const noexcept {
+        if (m_isX2Apic) {
+            micant::cpu::cpuWrmsr(micant::cpu::MSR_X2APIC_LVT_TIMER, (1u << 16) | VECTOR_AP_CLOCK_TIMER);
+            micant::cpu::cpuWrmsr(micant::cpu::MSR_X2APIC_TICR, 0u);
+        } else {
+            writeLapicReg(micant::hal::idt::LAPIC_REG_LVT_TIMER, (1u << 16) | VECTOR_AP_CLOCK_TIMER);
+            writeLapicReg(micant::hal::idt::LAPIC_REG_TICR, 0u);
+        }
+        __atomic_store_n(&kpcr.prcb.apTimerArmed, 0u, __ATOMIC_RELEASE);
+    }
+
+    void sendSelfLapicEoi() const noexcept { sendSelfEoi(); }
+
+    /**
+     * @brief Send a real hardware Reschedule IPI (Vector 0x3E) to a specific online AP core!
+     */
+    bool sendRescheduleIpiToCore(uint32_t coreIdx) noexcept {
+        if (coreIdx == 0 || coreIdx >= m_madtCoreCount) return false;
+        auto& ap = m_kpcrs[coreIdx];
+        if (__atomic_load_n(&ap.onlineFlag, __ATOMIC_ACQUIRE) == 0 ||
+            __atomic_load_n(&ap.r3Armed, __ATOMIC_ACQUIRE) == 0) {
+            return false;
+        }
+        __atomic_store_n(&ap.prcb.reschedulePending, 1u, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&m_totalRescheduleIpisSent, 1ULL, __ATOMIC_RELAXED);
+        sendIpiRaw(ap.hardwareApicId, 0x00004000u | VECTOR_SMP_IPI);
+        return true;
+    }
+
+    [[nodiscard]] bool isApCoreIdleForProcess(uint32_t coreIdx) const noexcept {
+        if (coreIdx == 0 || coreIdx >= m_madtCoreCount) return false;
+        const auto& ap = m_kpcrs[coreIdx];
+        return __atomic_load_n(&ap.onlineFlag, __ATOMIC_ACQUIRE) != 0 &&
+               __atomic_load_n(&ap.r3Armed, __ATOMIC_ACQUIRE) != 0 &&
+               __atomic_load_n(&ap.activeThreadSlot, __ATOMIC_ACQUIRE) == INVALID_THREAD_SLOT &&
+               __atomic_load_n(&ap.pendingThreadSlot, __ATOMIC_ACQUIRE) == INVALID_THREAD_SLOT &&
+               __atomic_load_n(&ap.prcb.activeProcessSlot, __ATOMIC_ACQUIRE) == INVALID_PROC_SLOT;
+    }
+
+    /**
+     * @brief Launch or resume a full isolated CR3 process (160B TrapFrame64 + 512B FXSAVE)
+     *        directly in Ring 3 (CPL=3) on THIS physical AP core!
+     *        Returns cleanly to the AP idle loop when the process exits or migrates off this core.
+     */
+    void executeCr3FrameOnAp(
+        KpcrBareMetal64& kpcr,
+        uint64_t procCr3,
+        uint64_t tebVa,
+        const void* trapFrame160,
+        const uint8_t* fxState512,
+        bool fxValid
+    ) noexcept {
+        if (procCr3 == 0 || !trapFrame160) return;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        struct ApCr3LaunchArgs {
+            uint64_t kpcrAddr;     // +0x00
+            uint64_t tebVa;        // +0x08
+            uint64_t procCr3;      // +0x10
+            uint64_t trapFramePtr; // +0x18
+            uint64_t fxStatePtr;   // +0x20
+        } la{
+            kpcr.self,
+            tebVa,
+            procCr3,
+            reinterpret_cast<uint64_t>(trapFrame160),
+            fxValid ? reinterpret_cast<uint64_t>(fxState512) : 0ULL
+        };
+
+        register uint64_t r_la __asm__("r9") = reinterpret_cast<uint64_t>(&la);
+        __asm__ __volatile__(
+            "movq 0x00(%%r9), %%r10\n\t"
+            "movq %%rbx, 0x50(%%r10)\n\t"
+            "movq %%rbp, 0x58(%%r10)\n\t"
+            "movq %%rdi, 0x60(%%r10)\n\t"
+            "movq %%rsi, 0x68(%%r10)\n\t"
+            "movq %%r12, 0x70(%%r10)\n\t"
+            "movq %%r13, 0x78(%%r10)\n\t"
+            "movq %%r14, 0x80(%%r10)\n\t"
+            "movq %%r15, 0x88(%%r10)\n\t"
+            "leaq 1f(%%rip), %%rax\n\t"
+            "movq %%rax, 0x40(%%r10)\n\t"
+            "movq %%rsp, 0x48(%%r10)\n\t"
+            // Restore FXSAVE64 XMM state if valid
+            "movq 0x20(%%r9), %%rax\n\t"
+            "testq %%rax, %%rax\n\t"
+            "jz 2f\n\t"
+            "fxrstor64 (%%rax)\n\t"
+            "2:\n\t"
+            // Copy full 20-qword TrapFrame64 onto top of this AP's Ring-3 SYSCALL/IRQ stack!
+            "movq 0x08(%%r10), %%rdi\n\t"
+            "subq $160, %%rdi\n\t"
+            "movq 0x18(%%r9), %%rsi\n\t"
+            "movq $20, %%rcx\n\t"
+            "cld\n\t"
+            "rep movsq\n\t"
+            // Switch hardware CR3 to isolated process PML4!
+            "movq 0x10(%%r9), %%rax\n\t"
+            "movq %%rax, %%cr3\n\t"
+            // Load Ring-3 segment selectors BEFORE programming GS MSRs!
+            "movw $0x002B, %%ax\n\t"
+            "movw %%ax, %%ds\n\t"
+            "movw %%ax, %%es\n\t"
+            "movw %%ax, %%fs\n\t"
+            "movw %%ax, %%gs\n\t"
+            // MSR_KERNEL_GS_BASE = kpcrAddr (restored on SWAPGS SYSCALL/IRQ!)
+            "movl $0xC0000102, %%ecx\n\t"
+            "movq %%r10, %%rax\n\t"
+            "movq %%r10, %%rdx\n\t"
+            "shrq $32, %%rdx\n\t"
+            "wrmsr\n\t"
+            // MSR_GS_BASE = tebVa (Ring-3 per-process TEB!)
+            "movq 0x08(%%r9), %%r11\n\t"
+            "movl $0xC0000101, %%ecx\n\t"
+            "movq %%r11, %%rax\n\t"
+            "movq %%r11, %%rdx\n\t"
+            "shrq $32, %%rdx\n\t"
+            "wrmsr\n\t"
+            // Point RSP at copied TrapFrame64 (kernelStackTop - 160), pop all 15 GPRs & IRETQ!
+            "movq 0x08(%%r10), %%rsp\n\t"
+            "subq $160, %%rsp\n\t"
+            "popq %%r15\n\t"
+            "popq %%r14\n\t"
+            "popq %%r13\n\t"
+            "popq %%r12\n\t"
+            "popq %%r11\n\t"
+            "popq %%r10\n\t"
+            "popq %%r9\n\t"
+            "popq %%r8\n\t"
+            "popq %%rbp\n\t"
+            "popq %%rdi\n\t"
+            "popq %%rsi\n\t"
+            "popq %%rdx\n\t"
+            "popq %%rcx\n\t"
+            "popq %%rbx\n\t"
+            "popq %%rax\n\t"
+            "iretq\n\t"
+            "1:\n\t"
+            : "+r"(r_la)
+            :
+            : "rax", "rcx", "rdx", "r8", "r10", "r11", "memory"
+        );
+#else
+        (void)kpcr; (void)tebVa; (void)fxState512; (void)fxValid;
+#endif
     }
 
     /**
@@ -910,7 +1116,8 @@ public:
                 if (__atomic_load_n(&cand.onlineFlag, __ATOMIC_ACQUIRE) != 0 &&
                     __atomic_load_n(&cand.r3Armed, __ATOMIC_ACQUIRE) != 0 &&
                     __atomic_load_n(&cand.activeThreadSlot, __ATOMIC_ACQUIRE) == INVALID_THREAD_SLOT &&
-                    __atomic_load_n(&cand.pendingThreadSlot, __ATOMIC_ACQUIRE) == INVALID_THREAD_SLOT) {
+                    __atomic_load_n(&cand.pendingThreadSlot, __ATOMIC_ACQUIRE) == INVALID_THREAD_SLOT &&
+                    __atomic_load_n(&cand.prcb.activeProcessSlot, __ATOMIC_ACQUIRE) == INVALID_PROC_SLOT) {
                     chosenCore = preferredCoreIdx;
                 }
             }
@@ -1088,7 +1295,8 @@ public:
                 if (__atomic_load_n(&cand.onlineFlag, __ATOMIC_ACQUIRE) != 0 &&
                     __atomic_load_n(&cand.r3Armed, __ATOMIC_ACQUIRE) != 0 &&
                     __atomic_load_n(&cand.activeThreadSlot, __ATOMIC_ACQUIRE) == INVALID_THREAD_SLOT &&
-                    __atomic_load_n(&cand.pendingThreadSlot, __ATOMIC_ACQUIRE) == INVALID_THREAD_SLOT) {
+                    __atomic_load_n(&cand.pendingThreadSlot, __ATOMIC_ACQUIRE) == INVALID_THREAD_SLOT &&
+                    __atomic_load_n(&cand.prcb.activeProcessSlot, __ATOMIC_ACQUIRE) == INVALID_PROC_SLOT) {
                     chosenCore = idx;
                     break;
                 }
@@ -1342,8 +1550,8 @@ public:
         __atomic_store_n(&kpcr.benchItersDone, BENCH_ITERS_PER_CORE, __ATOMIC_RELEASE);
         __atomic_fetch_add(&m_benchDoneCount, 1u, __ATOMIC_ACQ_REL);
 
-        // 7. Zero-lost-wakeup dual-purpose loop:
-        //    Services both live hardware IPIs (Vector 0x3E) AND Ring-3 Win32 worker threads!
+        // 7. Zero-lost-wakeup multi-purpose AP loop:
+        //    Services Vector 0x3E IPIs, intra-process Win32 worker threads, AND independent isolated CR3 processes!
 #if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
         while (true) {
             __asm__ __volatile__("cli" ::: "memory");
@@ -1353,13 +1561,18 @@ public:
                 executeRing3ThreadOnAp(kpcr, pendingSlot);
                 continue;
             }
+            ApProcessRunnerFn runner = __atomic_load_n(&m_apProcessRunner, __ATOMIC_ACQUIRE);
+            if (runner && runner(kpcr)) {
+                continue;
+            }
             __asm__ __volatile__("sti; hlt" ::: "memory");
         }
 #endif
     }
 
     /**
-     * @brief Invoked by KiApIpiStub when Vector 0x3E hardware IPI arrives on an AP core.
+     * @brief Invoked by KiApIpiStub when Vector 0x3E hardware IPI arrives on an AP core
+     *        (handles both TLB shootdowns and Reschedule IPIs safely from Ring 0 OR Ring 3!).
      */
     void onApIpiInterrupt() noexcept {
         micant::km::smap::clacIfSmap();
@@ -1373,6 +1586,9 @@ public:
         if (kpcrPtr != 0) {
             auto* kpcr = reinterpret_cast<KpcrBareMetal64*>(kpcrPtr);
             __atomic_fetch_add(&kpcr->ipiReceived, 1u, __ATOMIC_ACQ_REL);
+            if (__atomic_load_n(&kpcr->prcb.reschedulePending, __ATOMIC_ACQUIRE) != 0u) {
+                __atomic_fetch_add(&kpcr->prcb.rescheduleIpisReceived, 1ULL, __ATOMIC_RELAXED);
+            }
         }
         sendSelfEoi();
     }
@@ -1398,7 +1614,11 @@ public:
     [[nodiscard]] uint32_t getUmipCoresMask() const noexcept { return __atomic_load_n(&m_umipCoresMask, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getFsGsBaseCoresMask() const noexcept { return __atomic_load_n(&m_fsgsbaseCoresMask, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getTotalTlbShootdowns() const noexcept { return __atomic_load_n(&m_tlbShootdownCount, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint64_t getTotalRescheduleIpisSent() const noexcept { return __atomic_load_n(&m_totalRescheduleIpisSent, __ATOMIC_ACQUIRE); }
     [[nodiscard]] const KpcrBareMetal64* getKpcr(uint32_t idx) const noexcept {
+        return (idx < m_madtCoreCount) ? &m_kpcrs[idx] : nullptr;
+    }
+    [[nodiscard]] KpcrBareMetal64* getKpcrMut(uint32_t idx) noexcept {
         return (idx < m_madtCoreCount) ? &m_kpcrs[idx] : nullptr;
     }
     [[nodiscard]] SmpThreadSlot* getThreadSlot(size_t slotIdx) noexcept {

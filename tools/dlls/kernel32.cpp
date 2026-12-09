@@ -20,6 +20,7 @@
 #include "micant/shared/abi/io.hpp"
 #include "micant/shared/abi/seh.hpp"
 #include "micant/shared/abi/job_apc.hpp"
+#include "micant/shared/abi/kprcb.hpp"
 
 extern "C" {
 
@@ -218,6 +219,10 @@ __declspec(dllimport) uint64_t NtQueueApcThread(void* threadHandle, void* apcRou
 __declspec(dllimport) uint64_t NtTestAlert() noexcept;
 __declspec(dllimport) uint64_t NtDelayExecution(uint32_t alertable, uint64_t delayMs) noexcept;
 __declspec(dllimport) uint64_t NtQueryJobApcTelemetry(micant::abi::MicaJobApcTelemetry* outTel) noexcept;
+__declspec(dllimport) uint64_t NtSetInformationProcess(
+    void* processHandle, uint32_t processInfoClass, const void* processInfoBuf, uint32_t processInfoLen
+) noexcept;
+__declspec(dllimport) uint64_t NtQueryKprcbTelemetry(micant::abi::MicaKprcbTelemetry* outTel) noexcept;
 __declspec(dllimport) void     RtlRaiseException(micant::abi::MicaExceptionRecord* excRec) noexcept;
 __declspec(dllimport) void     MicaNtCaptureContext(micant::abi::MicaContext64* ctx) noexcept;
 __declspec(dllimport) void     MicaNtRestoreContext(micant::abi::MicaContext64* ctx, micant::abi::MicaExceptionRecord* excRec) noexcept;
@@ -596,6 +601,10 @@ __declspec(dllexport) int32_t CreateProcessW(
     }
     if ((dwCreationFlags & 0x01000000u) != 0u) { // CREATE_BREAKAWAY_FROM_JOB
         stdio.flags |= micant::abi::MICA_STARTF_BREAKAWAY_JOB;
+        stdioPtr = &stdio;
+    }
+    if ((dwCreationFlags & micant::abi::MICA_CREATE_SMP_PARALLEL) != 0u) {
+        stdio.flags |= micant::abi::MICA_STARTF_SMP_PARALLEL;
         stdioPtr = &stdio;
     }
 
@@ -2251,6 +2260,49 @@ __declspec(dllexport) int32_t TestAlertMica() noexcept {
 __declspec(dllexport) int32_t QueryJobApcTelemetryMica(micant::abi::MicaJobApcTelemetry* outTel) noexcept {
     if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
     uint64_t st = NtQueryJobApcTelemetry(outTel);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// ============================================================================
+// 14. Milestone 42: Win32 Process Affinity & Per-CPU KPRCB Telemetry (0 syscalls)
+// ============================================================================
+
+__declspec(dllexport) int32_t SetProcessAffinityMask(
+    void* hProcess,
+    uint64_t dwProcessAffinityMask
+) noexcept {
+    if (dwProcessAffinityMask == 0ULL) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t mask = dwProcessAffinityMask;
+    uint64_t st = NtSetInformationProcess(
+        hProcess, micant::abi::MICA_PROCESS_INFO_AFFINITY_MASK, &mask, sizeof(mask)
+    );
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetProcessAffinityMask(
+    void* hProcess,
+    uint64_t* lpProcessAffinityMask,
+    uint64_t* lpSystemAffinityMask
+) noexcept {
+    if (!lpProcessAffinityMask || !lpSystemAffinityMask) { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaProcessAffinityInfo info{};
+    uint64_t st = NtQueryInformationProcess(
+        hProcess, micant::abi::MICA_PROCESS_INFO_AFFINITY_MASK, &info, sizeof(info), nullptr
+    );
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    *lpProcessAffinityMask = info.processAffinityMask;
+    *lpSystemAffinityMask  = info.systemAffinityMask;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryKprcbTelemetryMica(micant::abi::MicaKprcbTelemetry* outTel) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryKprcbTelemetry(outTel);
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;
