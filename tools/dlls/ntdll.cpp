@@ -33,6 +33,7 @@
 #include "micant/shared/abi/seh.hpp"
 #include "micant/shared/abi/job_apc.hpp"
 #include "micant/shared/abi/kprcb.hpp"
+#include "micant/shared/abi/boot_hal_sec.hpp"
 
 extern "C" {
 
@@ -2674,6 +2675,20 @@ __declspec(dllexport) uint64_t NtSetInformationProcess(
 __declspec(dllexport) uint64_t NtQueryKprcbTelemetry(micant::abi::MicaKprcbTelemetry* outTel) noexcept {
     if (!outTel) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0xB2, reinterpret_cast<uint64_t>(outTel), 0, 0);
+}
+
+// ============================================================================
+// 12. Milestone 43: Boot/HAL/CPU Security Telemetry & Hardware CSPRNG (0xB3, 0xB4)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtQueryBootHalSecurity(micant::abi::MicaBootHalSecTelemetry* outTel) noexcept {
+    if (!outTel) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xB3, reinterpret_cast<uint64_t>(outTel), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtGenRandom(void* outBuf, uint32_t byteLen) noexcept {
+    if (!outBuf || byteLen == 0) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xB4, reinterpret_cast<uint64_t>(outBuf), byteLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

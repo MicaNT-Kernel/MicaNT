@@ -21,6 +21,7 @@
 #include "micant/shared/abi/seh.hpp"
 #include "micant/shared/abi/job_apc.hpp"
 #include "micant/shared/abi/kprcb.hpp"
+#include "micant/shared/abi/boot_hal_sec.hpp"
 
 extern "C" {
 
@@ -223,6 +224,8 @@ __declspec(dllimport) uint64_t NtSetInformationProcess(
     void* processHandle, uint32_t processInfoClass, const void* processInfoBuf, uint32_t processInfoLen
 ) noexcept;
 __declspec(dllimport) uint64_t NtQueryKprcbTelemetry(micant::abi::MicaKprcbTelemetry* outTel) noexcept;
+__declspec(dllimport) uint64_t NtQueryBootHalSecurity(micant::abi::MicaBootHalSecTelemetry* outTel) noexcept;
+__declspec(dllimport) uint64_t NtGenRandom(void* outBuf, uint32_t byteLen) noexcept;
 __declspec(dllimport) void     RtlRaiseException(micant::abi::MicaExceptionRecord* excRec) noexcept;
 __declspec(dllimport) void     MicaNtCaptureContext(micant::abi::MicaContext64* ctx) noexcept;
 __declspec(dllimport) void     MicaNtRestoreContext(micant::abi::MicaContext64* ctx, micant::abi::MicaExceptionRecord* excRec) noexcept;
@@ -1354,12 +1357,46 @@ __declspec(dllexport) uint32_t RemoveVectoredExceptionHandler(void* handle) noex
     return RtlRemoveVectoredExceptionHandler(handle);
 }
 
-__declspec(dllexport) uint64_t GetTickCount64() noexcept {
-    uint64_t cnt = 0, freq = 0;
-    if (NtSucceeded(NtQueryPerformanceCounter(&cnt, &freq)) && freq > 0) {
-        return (cnt / (freq / 1000ULL ? (freq / 1000ULL) : 1ULL));
+static inline uint64_t K32ReadKSystemTimeSeqlock(const micant::abi::MicaKSystemTime& t) noexcept {
+    for (int i = 0; i < 64; ++i) {
+        int32_t hi1 = t.high1Time;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t lo = t.lowPart;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        int32_t hi2 = t.high2Time;
+        if (hi1 == hi2) {
+            return (static_cast<uint64_t>(static_cast<uint32_t>(hi1)) << 32) | static_cast<uint64_t>(lo);
+        }
     }
-    return 1000;
+    return (static_cast<uint64_t>(static_cast<uint32_t>(t.high1Time)) << 32) | static_cast<uint64_t>(t.lowPart);
+}
+
+// Zero-syscall Win32 GetTickCount64 reading canonical KUSER_SHARED_DATA @ 0x00000000'7FFE0000!
+__declspec(dllexport) uint64_t GetTickCount64() noexcept {
+    const auto* kusd = reinterpret_cast<const micant::abi::MicaKUserSharedData64*>(
+        micant::abi::MICA_KUSER_SHARED_DATA_VA
+    );
+    return K32ReadKSystemTimeSeqlock(kusd->tickCount);
+}
+
+// Zero-syscall Win32 GetSystemTimeAsFileTime reading canonical KUSER_SHARED_DATA @ 0x7FFE0014!
+__declspec(dllexport) void GetSystemTimeAsFileTime(micant::abi::MicaFileTime* lpSystemTimeAsFileTime) noexcept {
+    if (!lpSystemTimeAsFileTime) return;
+    const auto* kusd = reinterpret_cast<const micant::abi::MicaKUserSharedData64*>(
+        micant::abi::MICA_KUSER_SHARED_DATA_VA
+    );
+    uint64_t ft = K32ReadKSystemTimeSeqlock(kusd->systemTime);
+    lpSystemTimeAsFileTime->dwLowDateTime  = static_cast<uint32_t>(ft & 0xFFFFFFFFULL);
+    lpSystemTimeAsFileTime->dwHighDateTime = static_cast<uint32_t>((ft >> 32) & 0xFFFFFFFFULL);
+}
+
+// Zero-syscall Win32 IsProcessorFeaturePresent reading canonical KUSER_SHARED_DATA @ 0x7FFE0274!
+__declspec(dllexport) int32_t IsProcessorFeaturePresent(uint32_t processorFeature) noexcept {
+    if (processorFeature >= 64u) return 0;
+    const auto* kusd = reinterpret_cast<const micant::abi::MicaKUserSharedData64*>(
+        micant::abi::MICA_KUSER_SHARED_DATA_VA
+    );
+    return (kusd->processorFeatures[processorFeature] != 0u) ? 1 : 0;
 }
 
 __declspec(dllexport) uint32_t GetLastError() noexcept {
@@ -2303,6 +2340,26 @@ __declspec(dllexport) int32_t GetProcessAffinityMask(
 __declspec(dllexport) int32_t QueryKprcbTelemetryMica(micant::abi::MicaKprcbTelemetry* outTel) noexcept {
     if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
     uint64_t st = NtQueryKprcbTelemetry(outTel);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// ============================================================================
+// 15. Milestone 43: Boot/HAL/CPU Security & Hardware CSPRNG APIs (0 syscalls)
+// ============================================================================
+
+__declspec(dllexport) int32_t QueryBootHalSecurityMica(micant::abi::MicaBootHalSecTelemetry* outTel) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryBootHalSecurity(outTel);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GenRandomMica(void* outBuf, uint32_t byteLen) noexcept {
+    if (!outBuf || byteLen == 0u) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtGenRandom(outBuf, byteLen);
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;

@@ -31,6 +31,7 @@
 namespace micant::km::acpi_baremetal {
 
 inline constexpr uint32_t SIG_FACP = 0x50434146u; // "FACP" (FADT)
+inline constexpr uint32_t SIG_DSDT = 0x54445344u; // "DSDT"
 inline constexpr uint32_t SIG_APIC = 0x43495041u; // "APIC" (MADT)
 inline constexpr uint32_t SIG_HPET = 0x54455048u; // "HPET"
 inline constexpr uint32_t SIG_MCFG = 0x4746434Du; // "MCFG"
@@ -118,11 +119,16 @@ private:
     uint32_t m_acpiRevision{0};
     char     m_oemId[8]{};
 
-    // FADT
+    // FADT & DSDT _S5 Power Management
     bool     m_hasFadt{false};
     uint32_t m_sciIrq{0};
     uint32_t m_pm1aCntPort{0};
+    uint32_t m_pm1bCntPort{0};
     uint32_t m_pmTimerPort{0};
+    uint64_t m_dsdtPhys{0};
+    bool     m_hasS5{false};
+    uint16_t m_s5SlpTypA{0};
+    uint16_t m_s5SlpTypB{0};
     uint64_t m_resetRegAddr{0};
     uint8_t  m_resetRegSpace{0};
     uint8_t  m_resetValue{0};
@@ -170,6 +176,92 @@ private:
 #endif
     }
 
+    static inline void outbPort(uint16_t port, uint8_t val) noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        __asm__ __volatile__("outb %0, %1" : : "a"(val), "Nd"(port));
+#else
+        (void)port; (void)val;
+#endif
+    }
+
+    static inline void outwPort(uint16_t port, uint16_t val) noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        __asm__ __volatile__("outw %0, %1" : : "a"(val), "Nd"(port));
+#else
+        (void)port; (void)val;
+#endif
+    }
+
+    static bool readAmlInteger(const uint8_t* aml, size_t len, size_t& pos, uint16_t& outVal) noexcept {
+        if (pos >= len) return false;
+        uint8_t op = aml[pos++];
+        if (op == 0x00u) { outVal = 0; return true; } // ZeroOp
+        if (op == 0x01u) { outVal = 1; return true; } // OneOp
+        if (op == 0x0Au) { // BytePrefix
+            if (pos >= len) return false;
+            outVal = aml[pos++];
+            return true;
+        }
+        if (op == 0x0Bu) { // WordPrefix
+            if (pos + 2 > len) return false;
+            outVal = static_cast<uint16_t>(aml[pos] | (static_cast<uint16_t>(aml[pos + 1]) << 8));
+            pos += 2;
+            return true;
+        }
+        if (op == 0x0Cu) { // DWordPrefix
+            if (pos + 4 > len) return false;
+            outVal = static_cast<uint16_t>(aml[pos] | (static_cast<uint16_t>(aml[pos + 1]) << 8));
+            pos += 4;
+            return true;
+        }
+        return false;
+    }
+
+    void parseDsdtS5(uint64_t dsdtPhys) noexcept {
+        if (dsdtPhys == 0) return;
+        const auto* hdr = reinterpret_cast<const AcpiSdtHeaderRaw*>(dsdtPhys);
+        if (hdr->signature != SIG_DSDT || hdr->length < sizeof(AcpiSdtHeaderRaw) + 8 || hdr->length > 1024 * 1024) {
+            return;
+        }
+        const auto* aml = reinterpret_cast<const uint8_t*>(hdr);
+        if (!verifyChecksum(aml, hdr->length)) return;
+        m_dsdtPhys = dsdtPhys;
+
+        size_t len = hdr->length;
+        for (size_t i = sizeof(AcpiSdtHeaderRaw); i + 8 < len; ++i) {
+            if (aml[i] == '_' && aml[i + 1] == 'S' && aml[i + 2] == '5' && aml[i + 3] == '_') {
+                // Verify AML NameOp (0x08) immediately precedes "_S5_" or "\_S5_"
+                bool validNameOp = false;
+                if (i >= 1 && aml[i - 1] == 0x08u) validNameOp = true;
+                else if (i >= 2 && aml[i - 2] == 0x08u && (aml[i - 1] == 0x5Cu || aml[i - 1] == 0x5Eu)) validNameOp = true;
+                if (!validNameOp) continue;
+
+                size_t p = i + 4;
+                if (p >= len || aml[p] != 0x12u) continue; // PackageOp
+                p++;
+                if (p >= len) continue;
+                uint8_t pkgLead = aml[p++];
+                size_t followBytes = static_cast<size_t>((pkgLead >> 6) & 0x03u);
+                if (p + followBytes + 1 >= len) continue;
+                p += followBytes;
+                uint8_t numElements = aml[p++];
+                if (numElements < 1) continue;
+
+                uint16_t slpA = 0, slpB = 0;
+                if (!readAmlInteger(aml, len, p, slpA)) continue;
+                if (numElements >= 2) {
+                    (void)readAmlInteger(aml, len, p, slpB);
+                } else {
+                    slpB = slpA;
+                }
+                m_s5SlpTypA = slpA;
+                m_s5SlpTypB = slpB;
+                m_hasS5     = true;
+                return;
+            }
+        }
+    }
+
     static inline uint64_t readTscRaw() noexcept {
 #if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
         uint32_t lo = 0, hi = 0;
@@ -183,13 +275,17 @@ private:
     void parseFadt(const AcpiSdtHeaderRaw* hdr) noexcept {
         if (!hdr || hdr->length < 116) return;
         const auto* b = reinterpret_cast<const uint8_t*>(hdr);
+        uint32_t dsdt32 = 0;
         uint16_t sci = 0;
-        uint32_t pm1a = 0, pmTmr = 0;
-        std::memcpy(&sci,   b + 46, sizeof(uint16_t)); // SCI_INT
-        std::memcpy(&pm1a,  b + 64, sizeof(uint32_t)); // PM1a_CNT_BLK
-        std::memcpy(&pmTmr, b + 76, sizeof(uint32_t)); // PM_TMR_BLK
+        uint32_t pm1a = 0, pm1b = 0, pmTmr = 0;
+        std::memcpy(&dsdt32, b + 40, sizeof(uint32_t)); // DSDT
+        std::memcpy(&sci,    b + 46, sizeof(uint16_t)); // SCI_INT
+        std::memcpy(&pm1a,   b + 64, sizeof(uint32_t)); // PM1a_CNT_BLK
+        std::memcpy(&pm1b,   b + 68, sizeof(uint32_t)); // PM1b_CNT_BLK
+        std::memcpy(&pmTmr,  b + 76, sizeof(uint32_t)); // PM_TMR_BLK
         m_sciIrq      = sci;
         m_pm1aCntPort = pm1a;
+        m_pm1bCntPort = pm1b;
         m_pmTimerPort = pmTmr;
         if (hdr->length >= 129) {
             AcpiGasRaw resetGas{};
@@ -198,7 +294,16 @@ private:
             m_resetRegAddr  = resetGas.address;
             m_resetValue    = b[128];
         }
+        uint64_t dsdtPhys = static_cast<uint64_t>(dsdt32);
+        if (hdr->length >= 148) {
+            uint64_t xDsdt = 0;
+            std::memcpy(&xDsdt, b + 140, sizeof(uint64_t)); // X_DSDT
+            if (xDsdt != 0) dsdtPhys = xDsdt;
+        }
         m_hasFadt = true;
+        if (dsdtPhys != 0) {
+            parseDsdtS5(dsdtPhys);
+        }
     }
 
     void parseMadt(const AcpiSdtHeaderRaw* hdr) noexcept {
@@ -308,7 +413,10 @@ public:
     bool initialize(uint64_t rsdpPhys) noexcept {
         m_initialized = false;
         m_rsdpPhys    = rsdpPhys;
-        m_hasFadt = m_hasMadt = m_hasHpet = m_hpetRunning = m_hasMcfg = false;
+        m_hasFadt = m_hasMadt = m_hasHpet = m_hpetRunning = m_hasMcfg = m_hasS5 = false;
+        m_pm1bCntPort = 0;
+        m_dsdtPhys = 0;
+        m_s5SlpTypA = m_s5SlpTypB = 0;
         m_madtCpuCount = m_ioApicCount = m_isoCount = 0;
         std::memset(m_oemId, 0, sizeof(m_oemId));
 
@@ -391,13 +499,67 @@ public:
     [[nodiscard]] bool     hasFadt() const noexcept { return m_hasFadt; }
     [[nodiscard]] uint32_t getSciIrq() const noexcept { return m_sciIrq; }
     [[nodiscard]] uint32_t getPm1aCntPort() const noexcept { return m_pm1aCntPort; }
+    [[nodiscard]] uint32_t getPm1bCntPort() const noexcept { return m_pm1bCntPort; }
     [[nodiscard]] uint32_t getPmTimerPort() const noexcept { return m_pmTimerPort; }
+    [[nodiscard]] bool     hasS5() const noexcept { return m_hasS5; }
+    [[nodiscard]] uint16_t getS5SlpTypA() const noexcept { return m_s5SlpTypA; }
+    [[nodiscard]] uint16_t getS5SlpTypB() const noexcept { return m_s5SlpTypB; }
+    [[nodiscard]] bool     hasResetReg() const noexcept { return m_hasFadt && m_resetRegAddr != 0; }
     [[nodiscard]] bool     hasMadt() const noexcept { return m_hasMadt; }
     [[nodiscard]] uint64_t getLapicPhys() const noexcept { return m_lapicPhys; }
     [[nodiscard]] uint32_t getMadtCpuCount() const noexcept { return m_madtCpuCount; }
     [[nodiscard]] uint32_t getIoApicCount() const noexcept { return m_ioApicCount; }
     [[nodiscard]] uint64_t getPrimaryIoApicPhys() const noexcept { return m_ioApicCount ? m_ioApics[0].mmioPhys : 0ULL; }
+    [[nodiscard]] const IoApicEntryInfo* getIoApic(size_t idx) const noexcept {
+        return (idx < m_ioApicCount) ? &m_ioApics[idx] : nullptr;
+    }
     [[nodiscard]] uint32_t getIsoCount() const noexcept { return m_isoCount; }
+
+    /**
+     * @brief Resolve a legacy ISA IRQ (0..15) to Global System Interrupt + trigger/polarity via MADT ISOs.
+     */
+    void resolveIsaIrqToGsi(uint8_t isaIrq, uint32_t& outGsi, bool& outActiveLow, bool& outLevelTriggered) const noexcept {
+        outGsi            = static_cast<uint32_t>(isaIrq);
+        outActiveLow      = false;
+        outLevelTriggered = false;
+        for (uint32_t i = 0; i < m_isoCount; ++i) {
+            if (m_isos[i].bus == 0 && m_isos[i].sourceIrq == isaIrq) {
+                outGsi            = m_isos[i].globalSystemInterrupt;
+                uint16_t pol      = static_cast<uint16_t>(m_isos[i].flags & 0x03u);
+                uint16_t trig     = static_cast<uint16_t>((m_isos[i].flags >> 2) & 0x03u);
+                outActiveLow      = (pol == 0x03u);
+                outLevelTriggered = (trig == 0x03u);
+                return;
+            }
+        }
+    }
+
+    /**
+     * @brief Trigger real ACPI S5 Soft-Off via FADT PM1a_CNT_BLK (+ PM1b_CNT_BLK) using DSDT _S5 SLP_TYP.
+     */
+    bool powerOffS5() const noexcept {
+        if (!m_hasFadt || !m_hasS5 || m_pm1aCntPort == 0 || m_pm1aCntPort >= 0x10000u) return false;
+        constexpr uint16_t SLP_EN = static_cast<uint16_t>(1u << 13);
+        uint16_t valA = static_cast<uint16_t>(((m_s5SlpTypA & 0x7u) << 10) | SLP_EN);
+        outwPort(static_cast<uint16_t>(m_pm1aCntPort), valA);
+        if (m_pm1bCntPort != 0 && m_pm1bCntPort < 0x10000u) {
+            uint16_t valB = static_cast<uint16_t>(((m_s5SlpTypB & 0x7u) << 10) | SLP_EN);
+            outwPort(static_cast<uint16_t>(m_pm1bCntPort), valB);
+        }
+        return true;
+    }
+
+    /**
+     * @brief Trigger real ACPI FADT System Reset Register (System I/O space).
+     */
+    bool acpiReset() const noexcept {
+        if (!m_hasFadt || m_resetRegAddr == 0) return false;
+        if (m_resetRegSpace == 1 && m_resetRegAddr < 0x10000u) {
+            outbPort(static_cast<uint16_t>(m_resetRegAddr), m_resetValue);
+            return true;
+        }
+        return false;
+    }
     [[nodiscard]] bool     hasHpet() const noexcept { return m_hasHpet; }
     [[nodiscard]] bool     isHpetRunning() const noexcept { return m_hpetRunning; }
     [[nodiscard]] uint64_t getHpetPhys() const noexcept { return m_hpetPhys; }

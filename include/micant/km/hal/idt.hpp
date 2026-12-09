@@ -50,6 +50,7 @@ inline constexpr uint8_t VECTOR_APC                    = 0x1F; // Asynchronous P
 inline constexpr uint8_t VECTOR_DISPATCH               = 0x2F; // DPC / Dispatch Reschedule
 inline constexpr uint8_t VECTOR_CLOCK_TIMER            = 0x30; // Primary System Clock (100 Hz / 10ms)
 inline constexpr uint8_t VECTOR_KEYBOARD               = 0x31; // PS/2 Hardware Keyboard IRQ1
+inline constexpr uint8_t VECTOR_RTC_IRQ                = 0x34; // Hardware CMOS MC146818 RTC IRQ8 (I/O APIC)
 inline constexpr uint8_t VECTOR_NVME_MSI               = 0x42; // PCIe NVMe 1.4 Hardware MSI/MSI-X IRQ
 inline constexpr uint8_t VECTOR_NIC_MSI                = 0x43; // PCIe Intel e1000e/I210 Hardware MSI IRQ
 inline constexpr uint8_t VECTOR_TLB_SHOOTDOWN          = 0xFD; // SMP TLB Shootdown
@@ -168,7 +169,10 @@ extern "C" __attribute__((naked)) inline void KiDefaultExceptionWithErrorCodeStu
 // ============================================================================
 class InterruptEngine64 {
 private:
-    alignas(16) std::array<IdtEntry64, IDT_ENTRY_COUNT> m_idtTable{};
+    // Isolated 4 KiB page for hardware Read-Only IDT locking (CR0.WP + RW=0 + NX=1)
+    alignas(4096) std::array<IdtEntry64, IDT_ENTRY_COUNT> m_idtTable{};
+    static_assert(sizeof(std::array<IdtEntry64, IDT_ENTRY_COUNT>) == 4096,
+                  "64-bit IDT must span exactly one 4 KiB hardware page");
     Idtr64                 m_idtr{};
     SystemTimeAccounting64 m_time{};
     uint64_t               m_lapicVirtualBase{LAPIC_DEFAULT_PHYSICAL_BASE};
@@ -237,10 +241,15 @@ public:
                 (hasErrorCode ? reinterpret_cast<uint64_t>(&KiDefaultExceptionWithErrorCodeStub)
                               : reinterpret_cast<uint64_t>(&KiDefaultInterruptStub));
 
+            uint8_t istIdx = 0;
+            if (i == VECTOR_DOUBLE_FAULT) istIdx = 1;       // Disjoint IST1 (#DF)
+            else if (i == VECTOR_NMI) istIdx = 2;           // Disjoint IST2 (NMI)
+            else if (i == VECTOR_MACHINE_CHECK) istIdx = 3; // Disjoint IST3 (#MC)
+
             m_idtTable[i].setGate(
                 handler,
                 micant::cpu::SELECTOR_KCODE64,
-                (i == VECTOR_DOUBLE_FAULT) ? 1 : 0, // Use IST1 for #DF
+                istIdx,
                 (i == VECTOR_BREAKPOINT || i == VECTOR_OVERFLOW) ? 3 : 0, // DPL 3 for INT3/INTO
                 false
             );
@@ -481,6 +490,10 @@ public:
 
     [[nodiscard]] const Idtr64& getIdtr() const noexcept {
         return m_idtr;
+    }
+
+    [[nodiscard]] uint64_t getIdtTableAddress() const noexcept {
+        return reinterpret_cast<uint64_t>(m_idtTable.data());
     }
 
     [[nodiscard]] const SystemTimeAccounting64& getTimeAccounting() const noexcept {

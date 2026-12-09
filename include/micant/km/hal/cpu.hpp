@@ -21,6 +21,7 @@
 #include <cstring>
 #include "micant/shared/ntdef.hpp"
 #include "micant/shared/ntstatus.hpp"
+#include "micant/shared/abi/boot_hal_sec.hpp"
 
 namespace micant::cpu {
 
@@ -65,6 +66,9 @@ inline constexpr uint64_t EFER_NXE            = (1ULL << 11); // No-Execute Enab
 
 // Local APIC & x2APIC MSRs (Intel SDM Vol 3A Chap 10)
 inline constexpr uint32_t MSR_IA32_APIC_BASE          = 0x0000001B;
+inline constexpr uint32_t MSR_IA32_SPEC_CTRL          = 0x00000048; // IBRS (0), STIBP (1), SSBD (2)
+inline constexpr uint32_t MSR_IA32_PRED_CMD           = 0x00000049; // IBPB (0)
+inline constexpr uint32_t MSR_IA32_ARCH_CAPABILITIES  = 0x0000010A;
 inline constexpr uint32_t MSR_X2APIC_ID               = 0x00000802;
 inline constexpr uint32_t MSR_X2APIC_VERSION          = 0x00000803;
 inline constexpr uint32_t MSR_X2APIC_TPR              = 0x00000808;
@@ -84,6 +88,7 @@ static inline uint64_t cpuRdmsr(uint32_t msr) noexcept {
     __asm__ __volatile__("rdmsr" : "=a"(low), "=d"(high) : "c"(msr));
     return (static_cast<uint64_t>(high) << 32) | low;
 #else
+    (void)msr;
     return 0;
 #endif
 }
@@ -93,6 +98,8 @@ static inline void cpuWrmsr(uint32_t msr, uint64_t val) noexcept {
     uint32_t low = static_cast<uint32_t>(val & 0xFFFFFFFF);
     uint32_t high = static_cast<uint32_t>((val >> 32) & 0xFFFFFFFF);
     __asm__ __volatile__("wrmsr" : : "c"(msr), "a"(low), "d"(high));
+#else
+    (void)msr; (void)val;
 #endif
 }
 
@@ -189,14 +196,20 @@ public:
     }
 
     void initialize(uint64_t kernelStackTop, uint64_t kiSystemCall64Address) {
-        // Dedicated 16 KB #DF/#NMI IST1 emergency stack (strictly disjoint from RSP0!)
+        // Strictly disjoint 16 KB emergency IST stacks for BSP: IST1 (#DF), IST2 (NMI), IST3 (#MC)
         alignas(16) static uint8_t s_bspDoubleFaultIst1Stack[16384];
+        alignas(16) static uint8_t s_bspNmiIst2Stack[16384];
+        alignas(16) static uint8_t s_bspMachineCheckIst3Stack[16384];
         uint64_t ist1Top = (reinterpret_cast<uint64_t>(s_bspDoubleFaultIst1Stack) + sizeof(s_bspDoubleFaultIst1Stack)) & ~0xFULL;
+        uint64_t ist2Top = (reinterpret_cast<uint64_t>(s_bspNmiIst2Stack) + sizeof(s_bspNmiIst2Stack)) & ~0xFULL;
+        uint64_t ist3Top = (reinterpret_cast<uint64_t>(s_bspMachineCheckIst3Stack) + sizeof(s_bspMachineCheckIst3Stack)) & ~0xFULL;
 
         // 1. Initialize Task State Segment (TSS64)
         std::memset(&m_tss, 0, sizeof(m_tss));
         m_tss.rsp0 = kernelStackTop;
         m_tss.ist1 = ist1Top; // Dedicated Double-Fault IST1 stack (immune to RSP0 stack overflow!)
+        m_tss.ist2 = ist2Top; // Dedicated NMI IST2 stack
+        m_tss.ist3 = ist3Top; // Dedicated Machine-Check (#MC) IST3 stack
         m_tss.ioMapBase = sizeof(TaskStateSegment64);
 
         // 2. Initialize GDT entries
@@ -266,6 +279,11 @@ public:
     }
 
     [[nodiscard]] bool isInitialized() const noexcept { return m_initialized; }
+    [[nodiscard]] bool hasDisjointIst123() const noexcept {
+        return m_tss.ist1 != 0 && m_tss.ist2 != 0 && m_tss.ist3 != 0 &&
+               m_tss.ist1 != m_tss.ist2 && m_tss.ist2 != m_tss.ist3 &&
+               m_tss.ist1 != m_tss.ist3 && m_tss.ist1 != m_tss.rsp0;
+    }
     [[nodiscard]] const GdtTable64& getGdt() const noexcept { return m_gdt; }
     [[nodiscard]] const TaskStateSegment64& getTss() const noexcept { return m_tss; }
     [[nodiscard]] const Gdtr64& getGdtr() const noexcept { return m_gdtr; }
@@ -407,6 +425,147 @@ inline void readCpuVendor(char out[16]) noexcept {
 #else
     std::memcpy(out, "HostSimCPU", 11);
 #endif
+}
+
+/**
+ * @brief Clear CR4.PCE (bit 8) so Ring-3 RDPMC triggers hardware #GP (0x0D).
+ *        Prevents unprivileged PMC microarchitectural side-channel profiling.
+ */
+inline bool enforcePceDisabled() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint64_t cr4 = 0;
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    cr4 &= ~(1ULL << 8); // Clear CR4.PCE
+    __asm__ __volatile__("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    return (cr4 & (1ULL << 8)) == 0;
+#else
+    return true;
+#endif
+}
+
+/**
+ * @brief Sanitize x86-64 hardware debug control/status registers (DR7/DR6) per core.
+ */
+inline bool sanitizeDebugRegisters() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint64_t zero = 0;
+    __asm__ __volatile__("mov %0, %%dr7" : : "r"(zero) : "memory");
+    __asm__ __volatile__("mov %0, %%dr6" : : "r"(zero) : "memory");
+    uint64_t dr7 = 0;
+    __asm__ __volatile__("mov %%dr7, %0" : "=r"(dr7));
+    // Bits [7:0] = L0..G3, bit 13 = GD, bits [31:16] = R/W & LEN (bit 10 is fixed 1 in hardware)
+    return (dr7 & 0xFFFF20FFULL) == 0;
+#else
+    return true;
+#endif
+}
+
+/**
+ * @brief Probe CPUID Leaf 7.0 EDX for IBRS/STIBP/SSBD and arm IA32_SPEC_CTRL (0x48) if supported.
+ */
+inline bool enableSpecCtrlMitigationsIfSupported() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint32_t maxLeaf = 0, b0 = 0, c0 = 0, d0 = 0;
+    __asm__ __volatile__("cpuid" : "=a"(maxLeaf), "=b"(b0), "=c"(c0), "=d"(d0) : "a"(0));
+    if (maxLeaf < 7) return false;
+    uint32_t eax = 7, ebx = 0, ecx = 0, edx = 0;
+    __asm__ __volatile__("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
+    uint64_t specVal = 0;
+    if (edx & (1u << 26)) specVal |= (1ULL << 0); // IBRS
+    if (edx & (1u << 27)) specVal |= (1ULL << 1); // STIBP
+    if (edx & (1u << 31)) specVal |= (1ULL << 2); // SSBD
+    if (specVal == 0) return false;
+    cpuWrmsr(MSR_IA32_SPEC_CTRL, specVal);
+    return (cpuRdmsr(MSR_IA32_SPEC_CTRL) & specVal) == specVal;
+#else
+    return false;
+#endif
+}
+
+/**
+ * @brief Issue Indirect Branch Prediction Barrier (IBPB) on context switch if CPU supports it.
+ */
+inline void issueIbpbIfSupported() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint32_t maxLeaf = 0, b0 = 0, c0 = 0, d0 = 0;
+    __asm__ __volatile__("cpuid" : "=a"(maxLeaf), "=b"(b0), "=c"(c0), "=d"(d0) : "a"(0));
+    if (maxLeaf < 7) return;
+    uint32_t eax = 7, ebx = 0, ecx = 0, edx = 0;
+    __asm__ __volatile__("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
+    if (edx & (1u << 26)) {
+        cpuWrmsr(MSR_IA32_PRED_CMD, 1ULL);
+    }
+#endif
+}
+
+/**
+ * @brief Probe hardware CPU security and ISA capabilities via CPUID (returns MICA_CPUCAP_*).
+ */
+inline uint32_t probeCpuSecurityCaps() noexcept {
+    uint32_t caps = 0;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint32_t maxLeaf = 0, b0 = 0, c0 = 0, d0 = 0;
+    __asm__ __volatile__("cpuid" : "=a"(maxLeaf), "=b"(b0), "=c"(c0), "=d"(d0) : "a"(0));
+    if (maxLeaf >= 1) {
+        uint32_t a1 = 1, b1 = 0, c1 = 0, d1 = 0;
+        __asm__ __volatile__("cpuid" : "+a"(a1), "=b"(b1), "=c"(c1), "=d"(d1));
+        if (d1 & (1u << 26)) caps |= micant::abi::MICA_CPUCAP_SSE2;
+        if (c1 & (1u << 17)) caps |= micant::abi::MICA_CPUCAP_PCID;
+        if (c1 & (1u << 25)) caps |= micant::abi::MICA_CPUCAP_AESNI;
+        if (c1 & (1u << 30)) caps |= micant::abi::MICA_CPUCAP_RDRAND;
+    }
+    if (maxLeaf >= 7) {
+        uint32_t a7 = 7, b7 = 0, c7 = 0, d7 = 0;
+        __asm__ __volatile__("cpuid" : "+a"(a7), "=b"(b7), "+c"(c7), "=d"(d7));
+        if (b7 & (1u << 0))  caps |= micant::abi::MICA_CPUCAP_FSGSBASE;
+        if (b7 & (1u << 7))  caps |= micant::abi::MICA_CPUCAP_SMEP;
+        if (b7 & (1u << 18)) caps |= micant::abi::MICA_CPUCAP_RDSEED;
+        if (b7 & (1u << 20)) caps |= micant::abi::MICA_CPUCAP_SMAP;
+        if (b7 & (1u << 29)) caps |= micant::abi::MICA_CPUCAP_SHA;
+        if (c7 & (1u << 2))  caps |= micant::abi::MICA_CPUCAP_UMIP;
+        if (d7 & (1u << 26)) caps |= micant::abi::MICA_CPUCAP_IBRS_IBPB;
+        if (d7 & (1u << 27)) caps |= micant::abi::MICA_CPUCAP_STIBP;
+        if (d7 & (1u << 31)) caps |= micant::abi::MICA_CPUCAP_SSBD;
+    }
+    uint32_t maxExt = 0, eb = 0, ec = 0, ed = 0;
+    __asm__ __volatile__("cpuid" : "=a"(maxExt), "=b"(eb), "=c"(ec), "=d"(ed) : "a"(0x80000000u));
+    if (maxExt >= 0x80000001u) {
+        uint32_t a = 0x80000001u, b = 0, c = 0, d = 0;
+        __asm__ __volatile__("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d));
+        if (d & (1u << 20)) caps |= micant::abi::MICA_CPUCAP_NX;
+        if (d & (1u << 27)) caps |= micant::abi::MICA_CPUCAP_RDTSCP;
+    }
+    if (maxExt >= 0x80000007u) {
+        uint32_t a = 0x80000007u, b = 0, c = 0, d = 0;
+        __asm__ __volatile__("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d));
+        if (d & (1u << 8)) caps |= micant::abi::MICA_CPUCAP_INVARIANT_TSC;
+    }
+#endif
+    return caps;
+}
+
+/**
+ * @brief Sample a hardware 64-bit cryptographic random word via RDRAND if supported.
+ */
+inline bool tryHardwareRand64(uint64_t& outVal) noexcept {
+    outVal = 0;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint32_t a1 = 1, b1 = 0, c1 = 0, d1 = 0;
+    __asm__ __volatile__("cpuid" : "+a"(a1), "=b"(b1), "=c"(c1), "=d"(d1));
+    if ((c1 & (1u << 30)) == 0) return false;
+    for (int i = 0; i < 16; ++i) {
+        uint64_t v = 0;
+        unsigned char ok = 0;
+        __asm__ __volatile__("rdrand %0; setc %1" : "=r"(v), "=qm"(ok) : : "cc");
+        if (ok) {
+            outVal = v;
+            return true;
+        }
+        __asm__ __volatile__("pause");
+    }
+#endif
+    return false;
 }
 
 } // namespace micant::cpu

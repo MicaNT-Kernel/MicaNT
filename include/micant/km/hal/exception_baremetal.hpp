@@ -68,10 +68,13 @@ inline volatile uint32_t g_userExceptionsDispatched{0};
 inline volatile uint32_t g_userExceptionsRecovered{0};
 inline volatile uint32_t g_userCrashesIsolated{0};
 inline volatile uint32_t g_idtExceptionVectorsArmed{0};
+inline volatile uint32_t g_apExceptionsDispatched{0};
+inline volatile uint32_t g_apExceptionsRecovered{0};
 
 // Implemented in ntoskrnl.cpp so it has access to UartSerial, LogKernel, and full process teardown
 extern "C" uint64_t KiDispatchHardwareException(ExceptionRawFrame64* raw, uint8_t* fxBuf);
 extern "C" void KiReturnToKernelFromException();
+extern "C" void KiReturnToApIdleFromException();
 
 inline void rawFrameToTrapFrame(const ExceptionRawFrame64& raw, micant::km::ps_baremetal::TrapFrame64& tf) noexcept {
     tf.r15    = raw.r15;    tf.r14    = raw.r14;    tf.r13    = raw.r13;    tf.r12 = raw.r12;
@@ -152,7 +155,8 @@ inline bool deliverExceptionToUserDispatcher(
     ExceptionRawFrame64* raw,
     micant::km::ps_baremetal::Cr3ProcessSlot* proc,
     uint32_t ntCode,
-    uint64_t faultCr2
+    uint64_t faultCr2,
+    const micant::km::mm_baremetal::BareMetalVadTable* activeVad = nullptr
 ) noexcept {
     if (!raw || !proc || proc->userExceptionDispatcher == 0 || proc->inUserException) return false;
     // Require canonical low-half Ring-3 user stack
@@ -213,9 +217,17 @@ inline bool deliverExceptionToUserDispatcher(
         }
     }
 
-    if (!micant::km::smap::copyToUser(userCtxVa, &ctx, sizeof(ctx))) return false;
-    if (!micant::km::smap::copyToUser(userExcVa, &exc, sizeof(exc))) return false;
-    if (!micant::km::smap::copyToUser(sp, &zeroRetAddr, sizeof(zeroRetAddr))) return false;
+    const auto* vadTbl = activeVad ? activeVad : &micant::km::mm_baremetal::BareMetalVadTable::get();
+    if (!vadTbl->probeUserRange(sp, (userCtxVa + sizeof(ctx)) - sp, true)) {
+        return false;
+    }
+    {
+        micant::km::smap::SmapUserAccessGuard uac;
+        std::memcpy(reinterpret_cast<void*>(userCtxVa), &ctx, sizeof(ctx));
+        std::memcpy(reinterpret_cast<void*>(userExcVa), &exc, sizeof(exc));
+        std::memcpy(reinterpret_cast<void*>(sp), &zeroRetAddr, sizeof(zeroRetAddr));
+    }
+    __atomic_fetch_add(&micant::km::smap::g_smapCopyCount, 3u, __ATOMIC_RELAXED);
 
     proc->inUserException = true;
     __atomic_fetch_add(&g_userExceptionsDispatched, 1u, __ATOMIC_RELAXED);
@@ -280,7 +292,11 @@ extern "C" __attribute__((naked, used)) inline void KiExceptionCommonStub() {
         "addq $16, %rsp\n\t"
         "iretq\n\t"
         "2:\n\t"
+        "cmpq $2, %rax\n\t"
+        "je 3f\n\t"
         "jmp KiReturnToKernelFromException\n\t"
+        "3:\n\t"
+        "jmp KiReturnToApIdleFromException\n\t"
     );
 }
 
@@ -320,13 +336,13 @@ inline uint32_t installExceptionGates(micant::hal::idt::InterruptEngine64& idt) 
     constexpr uint16_t kcs = micant::cpu::SELECTOR_KCODE64;
     idt.setGate(0x00, reinterpret_cast<uint64_t>(&KiTrap00_DE),  kcs, 0, 0, false);
     idt.setGate(0x01, reinterpret_cast<uint64_t>(&KiTrap01_DB),  kcs, 0, 0, false);
-    idt.setGate(0x02, reinterpret_cast<uint64_t>(&KiTrap02_NMI), kcs, 1, 0, false); // IST1
+    idt.setGate(0x02, reinterpret_cast<uint64_t>(&KiTrap02_NMI), kcs, 2, 0, false); // Disjoint IST2 (NMI)
     idt.setGate(0x03, reinterpret_cast<uint64_t>(&KiTrap03_BP),  kcs, 0, 3, false); // DPL3 (int3)
     idt.setGate(0x04, reinterpret_cast<uint64_t>(&KiTrap04_OF),  kcs, 0, 3, false); // DPL3 (into)
     idt.setGate(0x05, reinterpret_cast<uint64_t>(&KiTrap05_BR),  kcs, 0, 0, false);
     idt.setGate(0x06, reinterpret_cast<uint64_t>(&KiTrap06_UD),  kcs, 0, 0, false);
     idt.setGate(0x07, reinterpret_cast<uint64_t>(&KiTrap07_NM),  kcs, 0, 0, false);
-    idt.setGate(0x08, reinterpret_cast<uint64_t>(&KiTrap08_DF),  kcs, 1, 0, false); // IST1
+    idt.setGate(0x08, reinterpret_cast<uint64_t>(&KiTrap08_DF),  kcs, 1, 0, false); // Disjoint IST1 (#DF)
     idt.setGate(0x0A, reinterpret_cast<uint64_t>(&KiTrap0A_TS),  kcs, 0, 0, false);
     idt.setGate(0x0B, reinterpret_cast<uint64_t>(&KiTrap0B_NP),  kcs, 0, 0, false);
     idt.setGate(0x0C, reinterpret_cast<uint64_t>(&KiTrap0C_SS),  kcs, 0, 0, false);
@@ -334,7 +350,7 @@ inline uint32_t installExceptionGates(micant::hal::idt::InterruptEngine64& idt) 
     idt.setGate(0x0E, reinterpret_cast<uint64_t>(&KiTrap0E_PF),  kcs, 0, 0, false);
     idt.setGate(0x10, reinterpret_cast<uint64_t>(&KiTrap10_MF),  kcs, 0, 0, false);
     idt.setGate(0x11, reinterpret_cast<uint64_t>(&KiTrap11_AC),  kcs, 0, 0, false);
-    idt.setGate(0x12, reinterpret_cast<uint64_t>(&KiTrap12_MC),  kcs, 1, 0, false); // IST1
+    idt.setGate(0x12, reinterpret_cast<uint64_t>(&KiTrap12_MC),  kcs, 3, 0, false); // Disjoint IST3 (#MC)
     idt.setGate(0x13, reinterpret_cast<uint64_t>(&KiTrap13_XM),  kcs, 0, 0, false);
     __atomic_store_n(&g_idtExceptionVectorsArmed, 18u, __ATOMIC_RELEASE);
     return 18u;

@@ -137,9 +137,11 @@ static_assert(offsetof(KpcrBareMetal64, savedReturnRip) == 0x40);
 static_assert(offsetof(KpcrBareMetal64, savedReturnRsp) == 0x48);
 static_assert(offsetof(KpcrBareMetal64, savedGprs) == 0x50);
 
-// Dedicated 16 KB stacks + 8 KB #DF IST1 stacks for up to 16 hardware cores
+// Dedicated 16 KB stacks + disjoint 8 KB IST1 (#DF), IST2 (NMI), IST3 (#MC) stacks for up to 16 hardware cores
 alignas(4096) static uint8_t s_apKernelStacks[MAX_HW_CORES][16384]{};
 alignas(4096) static uint8_t s_apIst1Stacks[MAX_HW_CORES][8192]{};
+alignas(4096) static uint8_t s_apIst2Stacks[MAX_HW_CORES][8192]{};
+alignas(4096) static uint8_t s_apIst3Stacks[MAX_HW_CORES][8192]{};
 
 // ============================================================================
 // 2b. Hardware Multi-Core Ring-3 Worker Thread Descriptor
@@ -255,6 +257,11 @@ private:
     volatile uint32_t m_smapCoresMask{0};
     volatile uint32_t m_umipCoresMask{0};
     volatile uint32_t m_fsgsbaseCoresMask{0};
+    volatile uint32_t m_pceLockedCoresMask{0};
+    volatile uint32_t m_dr7CleanCoresMask{0};
+    volatile uint32_t m_ist123ArmedCoresMask{0};
+    volatile uint32_t m_specCtrlCoresMask{0};
+    uint32_t          m_cpuSecurityCaps{0};
     volatile uint32_t m_tlbShootdownCount{0};
     bool            m_isX2Apic{false};
     bool            m_madtParsed{false};
@@ -364,6 +371,8 @@ private:
         kpcr.tss.rsp0 = kpcr.kernelStackTop;
         size_t coreIdx = (kpcr.logicalCoreIdx < MAX_HW_CORES) ? kpcr.logicalCoreIdx : 0;
         kpcr.tss.ist1 = (reinterpret_cast<uint64_t>(&s_apIst1Stacks[coreIdx][0]) + sizeof(s_apIst1Stacks[0])) & ~0xFULL;
+        kpcr.tss.ist2 = (reinterpret_cast<uint64_t>(&s_apIst2Stacks[coreIdx][0]) + sizeof(s_apIst2Stacks[0])) & ~0xFULL;
+        kpcr.tss.ist3 = (reinterpret_cast<uint64_t>(&s_apIst3Stacks[coreIdx][0]) + sizeof(s_apIst3Stacks[0])) & ~0xFULL;
         kpcr.tss.ioMapBase = sizeof(micant::cpu::TaskStateSegment64);
 
         std::memset(&kpcr.gdt, 0, sizeof(kpcr.gdt));
@@ -724,6 +733,28 @@ private:
         if (micant::cpu::enableFsGsBaseIfSupported()) {
             __atomic_fetch_or(&m_fsgsbaseCoresMask, bit, __ATOMIC_ACQ_REL);
         }
+        if (micant::cpu::enforcePceDisabled()) {
+            __atomic_fetch_or(&m_pceLockedCoresMask, bit, __ATOMIC_ACQ_REL);
+        }
+        if (micant::cpu::sanitizeDebugRegisters()) {
+            __atomic_fetch_or(&m_dr7CleanCoresMask, bit, __ATOMIC_ACQ_REL);
+        }
+        if (micant::cpu::enableSpecCtrlMitigationsIfSupported()) {
+            __atomic_fetch_or(&m_specCtrlCoresMask, bit, __ATOMIC_ACQ_REL);
+        }
+        bool istOk = false;
+        if (logicalCoreIdx == 0) {
+            istOk = micant::cpu::CpuHardwareEngine::get().hasDisjointIst123();
+            m_cpuSecurityCaps = micant::cpu::probeCpuSecurityCaps();
+        } else if (logicalCoreIdx < MAX_HW_CORES) {
+            const auto& tss = m_kpcrs[logicalCoreIdx].tss;
+            istOk = (tss.ist1 != 0 && tss.ist2 != 0 && tss.ist3 != 0 &&
+                     tss.ist1 != tss.ist2 && tss.ist2 != tss.ist3 &&
+                     tss.ist1 != tss.ist3 && tss.ist1 != tss.rsp0);
+        }
+        if (istOk) {
+            __atomic_fetch_or(&m_ist123ArmedCoresMask, bit, __ATOMIC_ACQ_REL);
+        }
     }
 
 public:
@@ -737,6 +768,18 @@ public:
             return static_cast<uint32_t>(micant::cpu::cpuRdmsr(X2APIC_MSR_ID));
         }
         return (readLapicReg(micant::hal::idt::LAPIC_REG_ID) >> 24) & 0xFFu;
+    }
+
+    /**
+     * @brief Lock-free, GS-independent lookup of THIS physical core's logical index (0=BSP, 1..N-1=APs).
+     */
+    [[nodiscard]] uint32_t getCurrentLogicalCoreIdx() const noexcept {
+        if (m_onlineCoreCount <= 1) return 0u;
+        uint32_t selfApic = readSelfApicId();
+        for (uint32_t i = 0; i < m_madtCoreCount && i < MAX_HW_CORES; ++i) {
+            if (m_kpcrs[i].hardwareApicId == selfApic) return i;
+        }
+        return 0u;
     }
 
     void setApSyscallEntry(uint64_t entryRip) noexcept {
@@ -786,6 +829,11 @@ public:
         __atomic_store_n(&m_smapCoresMask, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&m_umipCoresMask, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&m_fsgsbaseCoresMask, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&m_pceLockedCoresMask, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&m_dr7CleanCoresMask, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&m_ist123ArmedCoresMask, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&m_specCtrlCoresMask, 0u, __ATOMIC_RELAXED);
+        m_cpuSecurityCaps = 0u;
         armCoreSecurityControls(0);
         __atomic_store_n(&bsp.onlineFlag, 1u, __ATOMIC_RELEASE);
 
@@ -1613,6 +1661,11 @@ public:
     [[nodiscard]] uint32_t getSmapCoresMask() const noexcept { return __atomic_load_n(&m_smapCoresMask, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getUmipCoresMask() const noexcept { return __atomic_load_n(&m_umipCoresMask, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getFsGsBaseCoresMask() const noexcept { return __atomic_load_n(&m_fsgsbaseCoresMask, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getPceLockedCoresMask() const noexcept { return __atomic_load_n(&m_pceLockedCoresMask, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getDr7CleanCoresMask() const noexcept { return __atomic_load_n(&m_dr7CleanCoresMask, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getIst123ArmedCoresMask() const noexcept { return __atomic_load_n(&m_ist123ArmedCoresMask, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getSpecCtrlCoresMask() const noexcept { return __atomic_load_n(&m_specCtrlCoresMask, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getCpuSecurityCaps() const noexcept { return m_cpuSecurityCaps; }
     [[nodiscard]] uint32_t getTotalTlbShootdowns() const noexcept { return __atomic_load_n(&m_tlbShootdownCount, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint64_t getTotalRescheduleIpisSent() const noexcept { return __atomic_load_n(&m_totalRescheduleIpisSent, __ATOMIC_ACQUIRE); }
     [[nodiscard]] const KpcrBareMetal64* getKpcr(uint32_t idx) const noexcept {

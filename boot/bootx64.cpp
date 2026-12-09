@@ -17,6 +17,7 @@
 #include "micant/km/hal/idt.hpp"
 #include "micant/km/hal/smp.hpp"
 #include "micant/km/executive/ntoskrnl_loader.hpp"
+#include "micant/shared/abi/boot_hal_sec.hpp"
 #include "../test/unmodified_fixture.hpp"
 #include <new>
 
@@ -1313,6 +1314,182 @@ static size_t s_ntoskrnlFileSize = 0;
 static bool s_ntoskrnlLoadedFromDisk = false;
 static uint64_t s_ntoskrnlEntryPoint = 0;
 static micant::km::executive::NtoskrnlLoadedImageInfo s_loadedNtoskrnlInfo{};
+alignas(16) static micant::abi::MicaBootSecurityBlock s_bootSecBlock{};
+
+// Clean-Room FIPS 180-4 Freestanding SHA-256 (for Kernel Image Measurement & Boot Entropy Mixing)
+struct BootSha256 {
+    uint32_t h[8]{
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    uint8_t  buf[64]{};
+    uint32_t bufLen{0};
+    uint64_t totalBytes{0};
+
+    static inline uint32_t rotr32(uint32_t x, uint32_t n) noexcept { return (x >> n) | (x << (32u - n)); }
+
+    void compress(const uint8_t blk[64]) noexcept {
+        static constexpr uint32_t k[64] = {
+            0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+            0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+            0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+            0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+            0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+            0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+            0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+            0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+        };
+        uint32_t w[64]{};
+        for (uint32_t i = 0; i < 16u; ++i) {
+            w[i] = (static_cast<uint32_t>(blk[i*4]) << 24) |
+                   (static_cast<uint32_t>(blk[i*4+1]) << 16) |
+                   (static_cast<uint32_t>(blk[i*4+2]) << 8) |
+                    static_cast<uint32_t>(blk[i*4+3]);
+        }
+        for (uint32_t i = 16u; i < 64u; ++i) {
+            uint32_t s0 = rotr32(w[i-15], 7u) ^ rotr32(w[i-15], 18u) ^ (w[i-15] >> 3);
+            uint32_t s1 = rotr32(w[i-2], 17u) ^ rotr32(w[i-2], 19u) ^ (w[i-2] >> 10);
+            w[i] = w[i-16] + s0 + w[i-7] + s1;
+        }
+        uint32_t a=h[0], b=h[1], c=h[2], d=h[3], e=h[4], f=h[5], g=h[6], hh=h[7];
+        for (uint32_t i = 0; i < 64u; ++i) {
+            uint32_t S1 = rotr32(e, 6u) ^ rotr32(e, 11u) ^ rotr32(e, 25u);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t t1 = hh + S1 + ch + k[i] + w[i];
+            uint32_t S0 = rotr32(a, 2u) ^ rotr32(a, 13u) ^ rotr32(a, 22u);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + maj;
+            hh=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+        }
+        h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+    }
+
+    void update(const uint8_t* data, size_t len) noexcept {
+        totalBytes += len;
+        size_t i = 0;
+        while (i < len) {
+            buf[bufLen++] = data[i++];
+            if (bufLen == 64u) { compress(buf); bufLen = 0; }
+        }
+    }
+
+    void finalize(uint8_t out[32]) noexcept {
+        uint64_t bitLen = totalBytes * 8ULL;
+        uint8_t pad = 0x80u;
+        update(&pad, 1u);
+        uint8_t zero = 0u;
+        while (bufLen != 56u) update(&zero, 1u);
+        uint8_t lenBe[8];
+        for (int i = 7; i >= 0; --i) { lenBe[i] = static_cast<uint8_t>(bitLen & 0xFFu); bitLen >>= 8; }
+        update(lenBe, 8u);
+        for (uint32_t i = 0; i < 8u; ++i) {
+            out[i*4+0] = static_cast<uint8_t>((h[i] >> 24) & 0xFFu);
+            out[i*4+1] = static_cast<uint8_t>((h[i] >> 16) & 0xFFu);
+            out[i*4+2] = static_cast<uint8_t>((h[i] >> 8) & 0xFFu);
+            out[i*4+3] = static_cast<uint8_t>(h[i] & 0xFFu);
+        }
+    }
+};
+
+static inline bool tryHwRdrand64(uint64_t& out) noexcept {
+#if defined(__x86_64__)
+    uint32_t a=1, b=0, c=0, d=0;
+    cpuid(1, 0, a, b, c, d);
+    if ((c & (1u << 30)) == 0u) return false;
+    for (int retry = 0; retry < 10; ++retry) {
+        uint64_t v = 0; uint8_t ok = 0;
+        __asm__ __volatile__(".byte 0x48, 0x0f, 0xc7, 0xf0; setc %1" : "=a"(v), "=qm"(ok) :: "cc");
+        if (ok) { out = v; return true; }
+    }
+#endif
+    return false;
+}
+
+static inline bool tryHwRdseed64(uint64_t& out) noexcept {
+#if defined(__x86_64__)
+    uint32_t maxLeaf=0, b0=0, c0=0, d0=0;
+    cpuid(0, 0, maxLeaf, b0, c0, d0);
+    if (maxLeaf < 7u) return false;
+    uint32_t a=7, b=0, c=0, d=0;
+    cpuid(7, 0, a, b, c, d);
+    if ((b & (1u << 18)) == 0u) return false;
+    for (int retry = 0; retry < 10; ++retry) {
+        uint64_t v = 0; uint8_t ok = 0;
+        __asm__ __volatile__(".byte 0x48, 0x0f, 0xc7, 0xf8; setc %1" : "=a"(v), "=qm"(ok) :: "cc");
+        if (ok) { out = v; return true; }
+    }
+#endif
+    return false;
+}
+
+static void harvestBootEntropyAndFirmwareSec(
+    micant::uefi::EfiSystemTable* systemTable,
+    const uint8_t* memMapBuf,
+    size_t memMapBytes,
+    micant::abi::MicaBootSecurityBlock& outSec
+) noexcept {
+    BootSha256 ent{};
+    uint32_t mask = 0u;
+    uint64_t tsc1 = rdtsc();
+    ent.update(reinterpret_cast<const uint8_t*>(&tsc1), sizeof(tsc1));
+    mask |= micant::abi::MICA_ENTROPY_RDTSC;
+
+    for (int i = 0; i < 4; ++i) {
+        uint64_t r = 0;
+        if (tryHwRdrand64(r)) {
+            ent.update(reinterpret_cast<const uint8_t*>(&r), sizeof(r));
+            mask |= micant::abi::MICA_ENTROPY_RDRAND;
+        }
+        if (tryHwRdseed64(r)) {
+            ent.update(reinterpret_cast<const uint8_t*>(&r), sizeof(r));
+            mask |= micant::abi::MICA_ENTROPY_RDSEED;
+        }
+    }
+    if (memMapBuf && memMapBytes > 0) {
+        size_t take = (memMapBytes < 8192u) ? memMapBytes : 8192u;
+        ent.update(memMapBuf, take);
+        mask |= micant::abi::MICA_ENTROPY_MEMMAP;
+    }
+    uint64_t tsc2 = rdtsc();
+    ent.update(reinterpret_cast<const uint8_t*>(&tsc2), sizeof(tsc2));
+    ent.finalize(outSec.bootEntropySeed);
+    outSec.entropySourceMask = mask;
+
+    // Discover SMBIOS 3.0 / 2.x firmware table from UEFI Configuration Table
+    if (systemTable && systemTable->configurationTable && systemTable->numberOfTableEntries > 0) {
+        for (uint64_t i = 0; i < systemTable->numberOfTableEntries && i < 64ULL; ++i) {
+            const auto& entry = systemTable->configurationTable[i];
+            if (entry.vendorGuid == micant::uefi::SMBIOS3_TABLE_GUID) {
+                outSec.smbiosPhys = reinterpret_cast<uint64_t>(entry.vendorTable);
+                break;
+            }
+            if (entry.vendorGuid == micant::uefi::SMBIOS_TABLE_GUID && outSec.smbiosPhys == 0) {
+                outSec.smbiosPhys = reinterpret_cast<uint64_t>(entry.vendorTable);
+            }
+        }
+    }
+
+    // Query UEFI EFI_GLOBAL_VARIABLE SecureBoot & SetupMode flags
+    if (systemTable && systemTable->runtimeServices && systemTable->runtimeServices->getVariable) {
+        using GetVarFn = micant::uefi::EfiStatus (*)(
+            const wchar_t*, const micant::uefi::EfiGuid*, uint32_t*, uint64_t*, void*
+        );
+        static constexpr micant::uefi::EfiGuid kGlobalVarGuid = {
+            0x8BE4DF61u, 0x93CAu, 0x11D2u, { 0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C }
+        };
+        auto getVar = reinterpret_cast<GetVarFn>(systemTable->runtimeServices->getVariable);
+        uint8_t val = 0; uint32_t attrs = 0; uint64_t sz = sizeof(val);
+        if (getVar(L"SecureBoot", &kGlobalVarGuid, &attrs, &sz, &val) == micant::uefi::EFI_SUCCESS && sz == 1) {
+            outSec.uefiSecureBoot = val;
+            outSec.uefiVarQueried = 1u;
+        }
+        val = 0; attrs = 0; sz = sizeof(val);
+        if (getVar(L"SetupMode", &kGlobalVarGuid, &attrs, &sz, &val) == micant::uefi::EFI_SUCCESS && sz == 1) {
+            outSec.uefiSetupMode = val;
+            outSec.uefiVarQueried = 1u;
+        }
+    }
+}
 
 extern "C" char* strstr(const char* haystack, const char* needle) {
     if (!haystack || !needle) return nullptr;
@@ -2252,12 +2429,31 @@ extern "C" micant::uefi::EfiStatus EfiMain(
         if (krnlBytes > 0) {
             micant::bootloader::s_ntoskrnlFileSize = krnlBytes;
             std::span<const uint8_t> rawKrnl(micant::bootloader::s_ntoskrnlFileBuffer, krnlBytes);
-            uint64_t targetBase = reinterpret_cast<uint64_t>(micant::bootloader::s_ntoskrnlImageBuffer);
+
+            // Milestone 43: Harvest hardware boot entropy (RDRAND/RDSEED/RDTSC/MemMap),
+            // measure ntoskrnl.exe SHA-256, query UEFI SecureBoot/SMBIOS, & apply page-aligned KASLR!
+            micant::bootloader::s_bootSecBlock = micant::abi::MicaBootSecurityBlock{};
+            micant::bootloader::harvestBootEntropyAndFirmwareSec(
+                systemTable, s_memoryMapBuffer, memoryMapSize, micant::bootloader::s_bootSecBlock
+            );
+            {
+                micant::bootloader::BootSha256 kHash{};
+                kHash.update(rawKrnl.data(), rawKrnl.size());
+                kHash.finalize(micant::bootloader::s_bootSecBlock.ntoskrnlSha256);
+            }
+            uint32_t slideWord = 0;
+            std::memcpy(&slideWord, micant::bootloader::s_bootSecBlock.bootEntropySeed, sizeof(slideWord));
+            // Page-aligned non-zero KASLR slide in [64 KiB .. 16 MiB) inside the 64 MiB kernel staging aperture
+            uint64_t kaslrPages = 16ULL + (static_cast<uint64_t>(slideWord) % 4080ULL); // 16..4095 pages
+            uint64_t kaslrSlide = kaslrPages * 4096ULL;
+            uint8_t* destPtr    = micant::bootloader::s_ntoskrnlImageBuffer + kaslrSlide;
+            size_t   destCap    = sizeof(micant::bootloader::s_ntoskrnlImageBuffer) - static_cast<size_t>(kaslrSlide);
+            uint64_t targetBase = reinterpret_cast<uint64_t>(destPtr);
 
             micant::NtStatus st = micant::km::executive::NtoskrnlImageLoader64::loadAndMapKernelImage(
                 rawKrnl,
-                micant::bootloader::s_ntoskrnlImageBuffer,
-                sizeof(micant::bootloader::s_ntoskrnlImageBuffer),
+                destPtr,
+                destCap,
                 targetBase,
                 micant::bootloader::s_loadedNtoskrnlInfo
             );
@@ -2265,13 +2461,36 @@ extern "C" micant::uefi::EfiStatus EfiMain(
             if (st == micant::NtStatus::Success && micant::bootloader::s_loadedNtoskrnlInfo.headersValid) {
                 micant::bootloader::s_ntoskrnlEntryPoint = micant::bootloader::s_loadedNtoskrnlInfo.entryPointVa;
                 micant::bootloader::s_ntoskrnlLoadedFromDisk = true;
+                micant::bootloader::s_bootSecBlock.magic             = micant::abi::MICA_BOOT_SEC_MAGIC;
+                micant::bootloader::s_bootSecBlock.kernelImageBase   = targetBase;
+                micant::bootloader::s_bootSecBlock.kernelImageSize   = micant::bootloader::s_loadedNtoskrnlInfo.sizeOfImage;
+                micant::bootloader::s_bootSecBlock.kaslrSlide        = kaslrSlide;
+                micant::bootloader::s_bootSecBlock.peHeadersVerified = 1u;
+                micant::bootloader::s_bootSecBlock.relocsApplied     = micant::bootloader::s_loadedNtoskrnlInfo.relocationsAppliedCount;
+                engine.getLpb().bootModules.push_back({
+                    .baseDllName = L"MicaBootSec",
+                    .fullDllName = L"\\MicaBootSec",
+                    .dllBase     = reinterpret_cast<uintptr_t>(&micant::bootloader::s_bootSecBlock),
+                    .sizeOfImage = sizeof(micant::bootloader::s_bootSecBlock),
+                    .entryPoint  = 0
+                });
                 if (systemTable->conOut) {
-                    systemTable->conOut->outputString(systemTable->conOut, L"[MicaNT Boot] Standalone ntoskrnl.exe loaded & mapped successfully!\r\n");
+                    systemTable->conOut->outputString(systemTable->conOut, L"[MicaNT Boot] Standalone ntoskrnl.exe loaded with KASLR & SHA-256 measured!\r\n");
                 }
-                micant::bootloader::UartSerial::print("[MicaNT Boot] Preloaded \\EFI\\MicaNT\\ntoskrnl.exe from FAT32 ESP volume: ");
+                micant::bootloader::UartSerial::print("[MicaNT Boot] Preloaded \\EFI\\MicaNT\\ntoskrnl.exe (");
                 micant::bootloader::UartSerial::printDec(static_cast<uint32_t>(krnlBytes));
-                micant::bootloader::UartSerial::print(" bytes. EntryPoint: 0x");
+                micant::bootloader::UartSerial::print(" B) Base=0x");
+                micant::bootloader::UartSerial::printHex64(targetBase);
+                micant::bootloader::UartSerial::print(" KASLR=+0x");
+                micant::bootloader::UartSerial::printHex64(kaslrSlide);
+                micant::bootloader::UartSerial::print(" Entry=0x");
                 micant::bootloader::UartSerial::printHex64(micant::bootloader::s_ntoskrnlEntryPoint);
+                micant::bootloader::UartSerial::print(" Relocs=");
+                micant::bootloader::UartSerial::printDec(micant::bootloader::s_loadedNtoskrnlInfo.relocationsAppliedCount);
+                micant::bootloader::UartSerial::print(" EntMask=0x");
+                micant::bootloader::UartSerial::printHex32(micant::bootloader::s_bootSecBlock.entropySourceMask);
+                micant::bootloader::UartSerial::print(" SecBoot=");
+                micant::bootloader::UartSerial::printDec(micant::bootloader::s_bootSecBlock.uefiSecureBoot);
                 micant::bootloader::UartSerial::print("\r\n");
             } else {
                 micant::bootloader::UartSerial::print("[MicaNT Boot] ERROR: loadAndMapKernelImage failed with status 0x");
