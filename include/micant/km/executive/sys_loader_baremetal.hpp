@@ -33,9 +33,6 @@ namespace micant::km::sys_loader {
 // Scratch raw file buffer for loading .sys images from NTFS (128 KiB, page-aligned)
 alignas(4096) static uint8_t s_sysRawBuf[131072];
 
-// Ring-0 kernel pool backing ExAllocatePoolWithTag for .sys drivers (64 KiB)
-alignas(4096) static uint8_t s_driverPoolArena[65536];
-
 struct LoadedSysDriver {
     bool                       inUse{false};
     char                       name[48]{};
@@ -85,11 +82,20 @@ public:
     using IpiGenericCallFn   = uint64_t (*)(micant::abi::MicaIpiBroadcastFn fn, uint64_t ctx) noexcept;
 
 private:
+    struct ContigAllocEntry {
+        uint64_t physAddr{0};
+        size_t   pageCount{0};
+        bool     inUse{false};
+    };
+    static constexpr size_t MAX_CONTIG_ALLOCS = 16;
+
     LoadedSysDriver               m_drivers[MAX_SYS_DRIVERS]{};
     size_t                        m_driverCount{0};
     micant::abi::MicaDeviceObject m_devices[MAX_SYS_DEVICES]{};
     size_t                        m_deviceCount{0};
-    size_t                        m_poolCursor{0};
+    ContigAllocEntry              m_contigAllocs[MAX_CONTIG_ALLOCS]{};
+    uint32_t                      m_auditPeakPool{0};
+    uint32_t                      m_auditPeakLocked{0};
     uint32_t                      m_totalIrps{0};
     uint32_t                      m_totalUnloads{0};
     uint32_t                      m_reclaimedDriverPages{0};
@@ -223,6 +229,10 @@ private:
                 }
             }
         }
+        if (dev->deviceExtension) {
+            kExFreePool(dev->deviceExtension);
+            dev->deviceExtension = nullptr;
+        }
         for (size_t i = 0; i < MAX_SYS_DEVICES; ++i) {
             if (&self.m_devices[i] == dev) {
                 self.m_devices[i] = micant::abi::MicaDeviceObject{};
@@ -237,14 +247,15 @@ private:
         }
     }
 
-    static void* kExAllocatePoolWithTag(uint32_t /*poolType*/, size_t bytes, uint32_t /*tag*/) noexcept {
+    static void* kExAllocatePoolWithTag(uint32_t /*poolType*/, size_t bytes, uint32_t tag) noexcept {
         if (bytes == 0) return nullptr;
-        auto& self = get();
-        size_t aligned = (bytes + 15u) & ~static_cast<size_t>(15u);
-        if (self.m_poolCursor + aligned > sizeof(s_driverPoolArena)) return nullptr;
-        void* ptr = s_driverPoolArena + self.m_poolCursor;
-        self.m_poolCursor += aligned;
-        std::memset(ptr, 0, aligned);
+        auto& pool = mm_baremetal::BareMetalHmbKernelPool::get();
+        void* ptr = pool.allocate(bytes, tag);
+        if (ptr) {
+            uint32_t act = static_cast<uint32_t>(pool.getActiveSlots());
+            auto& self = get();
+            if (act > self.m_auditPeakPool) self.m_auditPeakPool = act;
+        }
         return ptr;
     }
 
@@ -252,8 +263,85 @@ private:
         return kExAllocatePoolWithTag(0u, bytes, tag);
     }
 
-    static void kExFreePool(void* /*ptr*/) noexcept {
-        // Bump-pool Arena reclaimed on driver subsystem reset
+    static void kExFreePool(void* ptr) noexcept {
+        if (!ptr) return;
+        mm_baremetal::BareMetalHmbKernelPool::get().free(ptr);
+    }
+
+    static void* kMmAllocateContiguousMemory(size_t numberOfBytes, uint64_t highestAcceptableAddress) noexcept {
+        if (numberOfBytes == 0) return nullptr;
+        size_t pages = (numberOfBytes + mm_baremetal::PAGE_MASK_4KB) >> mm_baremetal::PAGE_SHIFT_4KB;
+        if (pages == 0 || pages > 512) return nullptr;
+        uint64_t phys = mm_baremetal::BareMetalPfnAllocator::get().allocateContiguousPages(pages);
+        if (phys == 0) return nullptr;
+        if (highestAcceptableAddress != 0ULL && (phys + (pages << mm_baremetal::PAGE_SHIFT_4KB) - 1ULL) > highestAcceptableAddress) {
+            mm_baremetal::BareMetalPfnAllocator::get().freeContiguousPages(phys, pages);
+            return nullptr;
+        }
+        auto& self = get();
+        for (auto& e : self.m_contigAllocs) {
+            if (!e.inUse) {
+                e.physAddr  = phys;
+                e.pageCount = pages;
+                e.inUse     = true;
+                return reinterpret_cast<void*>(phys);
+            }
+        }
+        mm_baremetal::BareMetalPfnAllocator::get().freeContiguousPages(phys, pages);
+        return nullptr;
+    }
+
+    static void kMmFreeContiguousMemory(void* baseAddress) noexcept {
+        if (!baseAddress) return;
+        uint64_t phys = reinterpret_cast<uint64_t>(baseAddress);
+        auto& self = get();
+        for (auto& e : self.m_contigAllocs) {
+            if (e.inUse && e.physAddr == phys) {
+                mm_baremetal::BareMetalPfnAllocator::get().freeContiguousPages(e.physAddr, e.pageCount);
+                e = ContigAllocEntry{};
+                return;
+            }
+        }
+    }
+
+    static int32_t kMmProbeAndLockPages(void* virtualAddress, size_t byteLength) noexcept {
+        if (!virtualAddress || byteLength == 0) return static_cast<int32_t>(0xC000000Du);
+        uint64_t startVa = reinterpret_cast<uint64_t>(virtualAddress) & ~mm_baremetal::PAGE_MASK_4KB;
+        uint64_t endVa   = (reinterpret_cast<uint64_t>(virtualAddress) + byteLength + mm_baremetal::PAGE_MASK_4KB) & ~mm_baremetal::PAGE_MASK_4KB;
+        uint64_t cr3Phys = 0;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        __asm__ __volatile__("mov %%cr3, %0" : "=r"(cr3Phys));
+        cr3Phys &= mm_baremetal::PTE_PHYS_MASK;
+#endif
+        auto& pfn = mm_baremetal::BareMetalPfnAllocator::get();
+        size_t locked = 0;
+        for (uint64_t va = startVa; va < endVa; va += mm_baremetal::PAGE_SIZE_4KB) {
+            uint64_t pa = (cr3Phys != 0) ? mm_baremetal::BareMetalPaging::getPhysicalAddress(cr3Phys, va) : va;
+            if (pa < mm_baremetal::PFN_POOL_PHYS_BASE) continue;
+            if (pfn.lockPage(pa)) locked++;
+        }
+        auto& self = get();
+        uint32_t curLocked = static_cast<uint32_t>(pfn.getLockedPages());
+        if (curLocked > self.m_auditPeakLocked) self.m_auditPeakLocked = curLocked;
+        return (locked > 0) ? 0 : static_cast<int32_t>(0xC0000005u);
+    }
+
+    static void kMmUnlockPages(void* virtualAddress, size_t byteLength) noexcept {
+        if (!virtualAddress || byteLength == 0) return;
+        uint64_t startVa = reinterpret_cast<uint64_t>(virtualAddress) & ~mm_baremetal::PAGE_MASK_4KB;
+        uint64_t endVa   = (reinterpret_cast<uint64_t>(virtualAddress) + byteLength + mm_baremetal::PAGE_MASK_4KB) & ~mm_baremetal::PAGE_MASK_4KB;
+        uint64_t cr3Phys = 0;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        __asm__ __volatile__("mov %%cr3, %0" : "=r"(cr3Phys));
+        cr3Phys &= mm_baremetal::PTE_PHYS_MASK;
+#endif
+        auto& pfn = mm_baremetal::BareMetalPfnAllocator::get();
+        for (uint64_t va = startVa; va < endVa; va += mm_baremetal::PAGE_SIZE_4KB) {
+            uint64_t pa = (cr3Phys != 0) ? mm_baremetal::BareMetalPaging::getPhysicalAddress(cr3Phys, va) : va;
+            if (pa >= mm_baremetal::PFN_POOL_PHYS_BASE) {
+                pfn.unlockPage(pa);
+            }
+        }
     }
 
     static uint64_t kKeQuerySystemTime() noexcept {
@@ -468,6 +556,10 @@ private:
         if (equalExact(funcName, "KeReleaseSpinLock"))         return reinterpret_cast<uint64_t>(&kKeReleaseSpinLock);
         if (equalExact(funcName, "KeSetTargetProcessorDpc"))   return reinterpret_cast<uint64_t>(&kKeSetTargetProcessorDpc);
         if (equalExact(funcName, "KeIpiGenericCall"))          return reinterpret_cast<uint64_t>(&kKeIpiGenericCall);
+        if (equalExact(funcName, "MmAllocateContiguousMemory")) return reinterpret_cast<uint64_t>(&kMmAllocateContiguousMemory);
+        if (equalExact(funcName, "MmFreeContiguousMemory"))    return reinterpret_cast<uint64_t>(&kMmFreeContiguousMemory);
+        if (equalExact(funcName, "MmProbeAndLockPages"))       return reinterpret_cast<uint64_t>(&kMmProbeAndLockPages);
+        if (equalExact(funcName, "MmUnlockPages"))             return reinterpret_cast<uint64_t>(&kMmUnlockPages);
         return 0;
     }
 
@@ -526,13 +618,16 @@ public:
     void initialize(DbgPrintSinkFn dbgSink) noexcept {
         m_driverCount = 0;
         m_deviceCount = 0;
-        m_poolCursor = 0;
+        m_auditPeakPool = 0;
+        m_auditPeakLocked = 0;
         m_totalIrps = 0;
         m_totalUnloads = 0;
         m_reclaimedDriverPages = 0;
         m_dbgSink = dbgSink;
+        mm_baremetal::BareMetalHmbKernelPool::get().reset();
         for (size_t i = 0; i < MAX_SYS_DRIVERS; ++i) m_drivers[i] = LoadedSysDriver{};
         for (size_t i = 0; i < MAX_SYS_DEVICES; ++i) m_devices[i] = micant::abi::MicaDeviceObject{};
+        for (size_t i = 0; i < MAX_CONTIG_ALLOCS; ++i) m_contigAllocs[i] = ContigAllocEntry{};
     }
 
     void setBlockDeviceSinks(DiskReadSinkFn readSink, DiskGeomSinkFn geomSink, DiskWriteSinkFn writeSink = nullptr) noexcept {
@@ -791,7 +886,29 @@ public:
                 irp.currentStack.inputLength   = inLen;
                 irp.currentStack.outputLength  = outLen;
                 irp.currentStack.systemBuffer  = sysBuf;
+                uint32_t poolBefore = static_cast<uint32_t>(mm_baremetal::BareMetalHmbKernelPool::get().getActiveSlots());
+                uint32_t lockBefore = static_cast<uint32_t>(mm_baremetal::BareMetalPfnAllocator::get().getLockedPages());
+                if (ioctlCode == micant::abi::MICA_IOCTL_DIAG_MM_HMB_AUDIT) {
+                    m_auditPeakPool   = poolBefore;
+                    m_auditPeakLocked = lockBefore;
+                }
                 int32_t st = fn(&dev, &irp);
+                if (ioctlCode == micant::abi::MICA_IOCTL_DIAG_MM_HMB_AUDIT &&
+                    st == 0 && sysBuf && outLen >= sizeof(micant::abi::MicaMmHmbAuditReply)) {
+                    auto* rep = static_cast<micant::abi::MicaMmHmbAuditReply*>(sysBuf);
+                    rep->poolActiveBefore = poolBefore;
+                    rep->poolActivePeak   = m_auditPeakPool;
+                    rep->poolActiveAfter  = static_cast<uint32_t>(mm_baremetal::BareMetalHmbKernelPool::get().getActiveSlots());
+                    rep->lockedBefore     = lockBefore;
+                    rep->lockedPeak       = m_auditPeakLocked;
+                    rep->lockedAfter      = static_cast<uint32_t>(mm_baremetal::BareMetalPfnAllocator::get().getLockedPages());
+                    if (rep->poolActivePeak <= rep->poolActiveBefore || rep->poolActiveAfter != rep->poolActiveBefore) {
+                        rep->poolReclaimOk = 0u;
+                    }
+                    if (rep->lockedPeak < rep->lockedBefore + 4u || rep->lockedAfter != rep->lockedBefore) {
+                        rep->probeLockOk = 0u;
+                    }
+                }
                 dev.irpsProcessed++;
                 m_totalIrps++;
                 for (size_t d = 0; d < MAX_SYS_DRIVERS; ++d) {

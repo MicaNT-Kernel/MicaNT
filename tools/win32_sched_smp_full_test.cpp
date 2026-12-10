@@ -439,10 +439,15 @@ extern "C" void WinMainEntry() {
         SetProcessAffinityMask(piNorm.hProcess, 0x4ULL); // Pin to Physical AP Core 2
         waitFlag(&shm->normStarted, 2000u);
     }
-    bool rtSpawned = spawnChild(cmdRt, piRt);
+    bool rtSpawned = false;
+    SetPriorityClass(GetCurrentProcess(), micant::abi::MICA_ABOVE_NORMAL_PRIORITY_CLASS);
+    rtSpawned = spawnChild(cmdRt, piRt);
     if (rtSpawned) {
         SetProcessAffinityMask(piRt.hProcess, 0x4ULL); // Pin strictly to Physical AP Core 2 FIRST!
         SetPriorityClass(piRt.hProcess, micant::abi::MICA_REALTIME_PRIORITY_CLASS); // THEN boost to RT Priority 24!
+    }
+    SetPriorityClass(GetCurrentProcess(), micant::abi::MICA_NORMAL_PRIORITY_CLASS);
+    if (rtSpawned) {
         WaitForSingleObject(piRt.hProcess, 4000u);
     }
     __atomic_store_n(&shm->stopNorm, 1u, __ATOMIC_RELEASE);

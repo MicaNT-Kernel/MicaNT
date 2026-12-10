@@ -2724,6 +2724,60 @@ __declspec(dllexport) uint64_t NtQuerySchedulerSmpTelemetry(micant::abi::MicaSch
     return NtSyscall3(0xB7, reinterpret_cast<uint64_t>(outTel), 0, 0);
 }
 
+// ============================================================================
+// 16. Milestone 48: HMB 2.0 + Windows NT x64 Memory Manager (Mm/VMM) (0xB8..0xBB)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtQueryHmbMmTelemetry(micant::abi::MicaHmbMmTelemetry* outTel) noexcept {
+    if (!outTel) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xB8, reinterpret_cast<uint64_t>(outTel), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtLockVirtualMemory(
+    void* /*processHandle*/,
+    void** baseAddress,
+    size_t* regionSize,
+    uint32_t* outPagesLocked
+) noexcept {
+    if (!baseAddress || !*baseAddress || !regionSize || *regionSize == 0) return NT_STATUS_INVALID_PARAMETER;
+    micant::abi::MicaLockVmReq req{};
+    req.baseAddress = reinterpret_cast<uint64_t>(*baseAddress);
+    req.regionSize  = *regionSize;
+    uint64_t st = NtSyscall3(0xB9, reinterpret_cast<uint64_t>(&req), 0, 0);
+    if (outPagesLocked) *outPagesLocked = req.outPagesAffected;
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtUnlockVirtualMemory(
+    void* /*processHandle*/,
+    void** baseAddress,
+    size_t* regionSize,
+    uint32_t* outPagesUnlocked
+) noexcept {
+    if (!baseAddress || !*baseAddress || !regionSize || *regionSize == 0) return NT_STATUS_INVALID_PARAMETER;
+    micant::abi::MicaLockVmReq req{};
+    req.baseAddress = reinterpret_cast<uint64_t>(*baseAddress);
+    req.regionSize  = *regionSize;
+    uint64_t st = NtSyscall3(0xBA, reinterpret_cast<uint64_t>(&req), 0, 0);
+    if (outPagesUnlocked) *outPagesUnlocked = req.outPagesAffected;
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtFlushVirtualMemory(
+    void* /*processHandle*/,
+    void** baseAddress,
+    size_t* regionSize,
+    uint32_t* outPagesFlushed
+) noexcept {
+    if (!baseAddress || !*baseAddress || !regionSize || *regionSize == 0) return NT_STATUS_INVALID_PARAMETER;
+    micant::abi::MicaLockVmReq req{};
+    req.baseAddress = reinterpret_cast<uint64_t>(*baseAddress);
+    req.regionSize  = *regionSize;
+    uint64_t st = NtSyscall3(0xBB, reinterpret_cast<uint64_t>(&req), 0, 0);
+    if (outPagesFlushed) *outPagesFlushed = req.outPagesAffected;
+    return st;
+}
+
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).
 // Chains all queued FIFO user-mode APCs with O(1) stack depth via NtContinue(ctx, testAlert=1).
 __declspec(dllexport) void KiUserApcDispatcher(

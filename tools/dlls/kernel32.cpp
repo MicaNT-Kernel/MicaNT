@@ -232,6 +232,10 @@ __declspec(dllimport) uint64_t NtGenRandom(void* outBuf, uint32_t byteLen) noexc
 __declspec(dllimport) uint64_t NtQueryHalTelemetry(micant::abi::MicaHalFullTelemetry* outTel) noexcept;
 __declspec(dllimport) uint64_t NtQueryCpuSecurityTelemetry(micant::abi::MicaCpuSecurityTelemetry* outTel) noexcept;
 __declspec(dllimport) uint64_t NtQuerySchedulerSmpTelemetry(micant::abi::MicaSchedulerSmpTelemetry* outTel) noexcept;
+__declspec(dllimport) uint64_t NtQueryHmbMmTelemetry(micant::abi::MicaHmbMmTelemetry* outTel) noexcept;
+__declspec(dllimport) uint64_t NtLockVirtualMemory(void* processHandle, void** baseAddress, size_t* regionSize, uint32_t* outPagesLocked) noexcept;
+__declspec(dllimport) uint64_t NtUnlockVirtualMemory(void* processHandle, void** baseAddress, size_t* regionSize, uint32_t* outPagesUnlocked) noexcept;
+__declspec(dllimport) uint64_t NtFlushVirtualMemory(void* processHandle, void** baseAddress, size_t* regionSize, uint32_t* outPagesFlushed) noexcept;
 __declspec(dllimport) void     RtlRaiseException(micant::abi::MicaExceptionRecord* excRec) noexcept;
 __declspec(dllimport) void     MicaNtCaptureContext(micant::abi::MicaContext64* ctx) noexcept;
 __declspec(dllimport) void     MicaNtRestoreContext(micant::abi::MicaContext64* ctx, micant::abi::MicaExceptionRecord* excRec) noexcept;
@@ -2563,6 +2567,94 @@ __declspec(dllexport) int32_t GetLogicalProcessorInformationMica(
 __declspec(dllexport) int32_t QuerySchedulerSmpMica(micant::abi::MicaSchedulerSmpTelemetry* outTel) noexcept {
     if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
     uint64_t st = NtQuerySchedulerSmpTelemetry(outTel);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// ============================================================================
+// Milestone 48: 100% Clean-Room HMB 2.0 + Windows NT x64 Memory Manager (Mm/VMM)
+//               (0 direct syscalls — 100% routed via ntdll.dll!)
+// ============================================================================
+
+__declspec(dllexport) int32_t GlobalMemoryStatusEx(micant::abi::MicaMemoryStatusEx* lpBuffer) noexcept {
+    if (!lpBuffer || lpBuffer->dwLength < sizeof(micant::abi::MicaMemoryStatusEx)) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    uint64_t st = NtQuerySystemInformation(
+        micant::abi::MICA_SYSINFO_PERFORMANCE, lpBuffer, sizeof(*lpBuffer), nullptr
+    );
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t SetProcessWorkingSetSize(
+    void* hProcess,
+    size_t dwMinimumWorkingSetSize,
+    size_t dwMaximumWorkingSetSize
+) noexcept {
+    micant::abi::MicaWorkingSetQuotaReq req{};
+    req.minWorkingSetSize = static_cast<uint64_t>(dwMinimumWorkingSetSize);
+    req.maxWorkingSetSize = static_cast<uint64_t>(dwMaximumWorkingSetSize);
+    uint64_t st = NtSetInformationProcess(
+        hProcess, micant::abi::MICA_PROCESS_INFO_QUOTA_LIMITS, &req, sizeof(req)
+    );
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t EmptyWorkingSetMica(void* hProcess, uint32_t* outPagesTrimmed) noexcept {
+    micant::abi::MicaWorkingSetQuotaReq req{};
+    req.minWorkingSetSize = ~0ULL;
+    req.maxWorkingSetSize = ~0ULL;
+    uint64_t st = NtSetInformationProcess(
+        hProcess, micant::abi::MICA_PROCESS_INFO_QUOTA_LIMITS, &req, sizeof(req)
+    );
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    if (outPagesTrimmed) *outPagesTrimmed = req.outPagesTrimmed;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t VirtualLock(void* lpAddress, size_t dwSize) noexcept {
+    if (!lpAddress || dwSize == 0) { K32SetLastErrorRaw(87u); return 0; }
+    void* base = lpAddress;
+    size_t sz = dwSize;
+    uint32_t locked = 0u;
+    uint64_t st = NtLockVirtualMemory(GetCurrentProcess(), &base, &sz, &locked);
+    if (!NtSucceeded(st) || locked == 0u) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t VirtualUnlock(void* lpAddress, size_t dwSize) noexcept {
+    if (!lpAddress || dwSize == 0) { K32SetLastErrorRaw(87u); return 0; }
+    void* base = lpAddress;
+    size_t sz = dwSize;
+    uint32_t unlocked = 0u;
+    uint64_t st = NtUnlockVirtualMemory(GetCurrentProcess(), &base, &sz, &unlocked);
+    if (!NtSucceeded(st) || unlocked == 0u) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t FlushViewOfFile(const void* lpBaseAddress, size_t dwNumberOfBytesToFlush) noexcept {
+    if (!lpBaseAddress) { K32SetLastErrorRaw(87u); return 0; }
+    void* base = const_cast<void*>(lpBaseAddress);
+    size_t sz = dwNumberOfBytesToFlush ? dwNumberOfBytesToFlush : 4096u;
+    uint32_t flushed = 0u;
+    uint64_t st = NtFlushVirtualMemory(GetCurrentProcess(), &base, &sz, &flushed);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryHmbMmTelemetryMica(micant::abi::MicaHmbMmTelemetry* outTel) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryHmbMmTelemetry(outTel);
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;

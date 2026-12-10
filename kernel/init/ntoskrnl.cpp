@@ -1663,6 +1663,85 @@ static void HalpFillSchedulerSmpTelemetry(
     }
 }
 
+static void HalpFillHmbMmTelemetry(micant::abi::MicaHmbMmTelemetry& tel) noexcept {
+    std::memset(&tel, 0, sizeof(tel));
+    const auto& hmb   = micant::km::hmb_pagefile::HmbPagefileManager::get();
+    const auto& ht    = hmb.getTelemetry();
+    const auto& zswap = micant::km::hmb_pagefile::HmbZSwapEngine::get();
+    const auto& pfn   = micant::km::mm_baremetal::BareMetalPfnAllocator::get();
+    const auto& mmt   = micant::km::mm_baremetal::BareMetalMemoryManager::get().getTelemetry();
+    const auto& kpool = micant::km::mm_baremetal::BareMetalHmbKernelPool::get();
+
+    tel.hmbMagic              = micant::km::hmb_pagefile::HMB_MAGIC_UINT64;
+    tel.hmbVersion            = micant::km::hmb_pagefile::HMB_VERSION_2_0;
+    tel.hmbMounted            = hmb.isDiskMounted() ? 1u : 0u;
+    tel.hmbBaseLba            = hmb.getBaseLba();
+    tel.hmbTotalSlots         = hmb.getTotalSlots();
+    tel.hmbActiveSlots        = hmb.getAllocatedSlots();
+    tel.hmbFreeSlots          = hmb.getFreeSlots();
+    tel.hmbPageOuts           = ht.pageOutsCount;
+    tel.hmbPageIns            = ht.pageInsCount;
+    tel.hmbZeroDedupHits      = ht.zeroPageDedupHits;
+    tel.hmbPatternDedupHits   = ht.patternDedupHits;
+    tel.hmbZSwapHits          = ht.zSwapHits;
+    tel.hmbZSwapActiveSlots   = zswap.getActiveZSlots();
+    tel.hmbDiskSwapOuts       = ht.diskSwapOuts;
+    tel.hmbDiskSwapIns        = ht.diskSwapIns;
+    tel.hmbSectorsWritten     = ht.totalSectorsWritten;
+    tel.hmbSectorsRead        = ht.totalSectorsRead;
+    tel.hmbBytesSaved         = ht.bytesSavedByCompression;
+    tel.hmbClusterBursts      = ht.dmaBurstCount;
+    tel.pfnTotalPages         = pfn.getTotalPages();
+    tel.pfnFreePages          = pfn.getFreePages();
+    tel.pfnAllocatedPages     = pfn.getAllocatedPages();
+    tel.pfnLockedPages        = pfn.getLockedPages();
+    tel.pfnLargePages2Mb      = pfn.getLargePages2Mb();
+    tel.mmTransitionFaults    = mmt.transitionFaults;
+    tel.mmApTransitionFaults  = mmt.apTransitionFaults;
+    tel.mmWorkingSetTrims     = mmt.workingSetTrims;
+    tel.mmPagesTrimmed        = mmt.pagesTrimmed;
+    tel.mmResetPagesDiscarded = mmt.resetPagesDiscarded;
+    tel.mmFlushedSectionPages = mmt.flushedSectionPages;
+    tel.kpoolTotalSlots       = kpool.getTotalSlots();
+    tel.kpoolActiveSlots      = kpool.getActiveSlots();
+    tel.kpoolTotalAllocs      = kpool.getTotalAllocs();
+    tel.kpoolTotalFrees       = kpool.getTotalFrees();
+    tel.kpoolBytesInUse       = kpool.getBytesInUse();
+    const char* tr = hmb.getTransportName();
+    size_t ti = 0;
+    if (tr) {
+        while (tr[ti] && ti + 1 < sizeof(tel.hmbTransport)) {
+            tel.hmbTransport[ti] = tr[ti];
+            ++ti;
+        }
+    }
+    tel.hmbTransport[ti] = '\0';
+}
+
+static void HalpFillMemoryStatusEx(micant::abi::MicaMemoryStatusEx& ms) noexcept {
+    std::memset(&ms, 0, sizeof(ms));
+    const auto& pfn = micant::km::mm_baremetal::BareMetalPfnAllocator::get();
+    const auto& hmb = micant::km::hmb_pagefile::HmbPagefileManager::get();
+
+    uint64_t totalPhysBytes = static_cast<uint64_t>(pfn.getTotalPages()) * 4096ULL;
+    uint64_t availPhysBytes = static_cast<uint64_t>(pfn.getFreePages()) * 4096ULL;
+    uint64_t totalHmbBytes  = static_cast<uint64_t>(hmb.getTotalSlots()) * 4096ULL;
+    uint64_t availHmbBytes  = static_cast<uint64_t>(hmb.getFreeSlots()) * 4096ULL;
+
+    ms.dwLength                = sizeof(micant::abi::MicaMemoryStatusEx);
+    ms.ullTotalPhys            = totalPhysBytes;
+    ms.ullAvailPhys            = availPhysBytes;
+    ms.ullTotalPageFile        = totalPhysBytes + totalHmbBytes;
+    ms.ullAvailPageFile        = availPhysBytes + availHmbBytes;
+    ms.ullTotalVirtual         = 0x00007FFFFFFF0000ULL;
+    ms.ullAvailVirtual         = ms.ullTotalVirtual - (static_cast<uint64_t>(pfn.getAllocatedPages()) * 4096ULL);
+    ms.ullAvailExtendedVirtual = 0ULL;
+    if (totalPhysBytes > 0) {
+        uint64_t used = (totalPhysBytes > availPhysBytes) ? (totalPhysBytes - availPhysBytes) : 0ULL;
+        ms.dwMemoryLoad = static_cast<uint32_t>((used * 100ULL) / totalPhysBytes);
+    }
+}
+
 static bool HalpBounceBspIfPinnedToAp(
     micant::km::ps_baremetal::BareMetalCr3ProcessManager& mp,
     micant::km::ps_baremetal::TrapFrame64* frame,
@@ -1706,7 +1785,8 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
          ssn == 0x7F || ssn == 0xA4 || ssn == 0xA5 || ssn == 0xA6 || ssn == 0xA7 ||
          ssn == 0xA8 || ssn == 0xA9 || ssn == 0xAA || ssn == 0xAB || ssn == 0xAC ||
          ssn == 0xAD || ssn == 0xAE || ssn == 0xAF || ssn == 0xB1 || ssn == 0xB2 ||
-         ssn == 0xB3 || ssn == 0xB4 || ssn == 0xB5 || ssn == 0xB6 || ssn == 0xB7);
+         ssn == 0xB3 || ssn == 0xB4 || ssn == 0xB5 || ssn == 0xB6 || ssn == 0xB7 ||
+         ssn == 0xB8 || ssn == 0xB9 || ssn == 0xBA || ssn == 0xBB);
     {
         auto& mpAcc = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
         if (mpAcc.isActive()) mpAcc.noteCurrentProcessSyscall(mpAcc.getCurrentIndex());
@@ -3237,6 +3317,33 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         uint32_t targetPid = (arg1 == 0ULL || arg1 == static_cast<uint64_t>(-1LL))
             ? (mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u)
             : static_cast<uint32_t>(arg1);
+        if (arg2 == micant::abi::MICA_PROCESS_INFO_QUOTA_LIMITS && arg3 != 0) {
+            micant::abi::MicaWorkingSetQuotaReq qreq{};
+            if (!micant::km::smap::copyFromUser(&qreq, arg3, sizeof(qreq))) return 0xC0000005ULL;
+            auto* targetProc = mp.findProcessByPid(targetPid);
+            if (!targetProc || targetProc->cr3Phys == 0) return micant::abi::MICA_STATUS_INVALID_HANDLE;
+            uint32_t trimmed = 0u;
+            bool isEmptyWs = (qreq.minWorkingSetSize == ~0ULL && qreq.maxWorkingSetSize == ~0ULL);
+            size_t maxTrim = isEmptyWs ? 512u : 64u;
+            trimmed = micant::km::mm_baremetal::BareMetalMemoryManager::get().trimProcessWorkingSet(
+                targetProc->cr3Phys, targetProc->vadTable, maxTrim
+            );
+            if (trimmed > 0u) {
+                (void)micant::km::smp_baremetal::BareMetalSmpEngine::get().broadcastTlbShootdownToAps();
+            }
+            qreq.outPagesTrimmed = trimmed;
+            if (!micant::km::smap::copyToUser(arg3, &qreq, sizeof(qreq))) return 0xC0000005ULL;
+            UartSerial::print("  -> [Mm/HMB] NtSetInformationProcess (0x1C WorkingSetTrim): PID=");
+            UartSerial::printDec(targetPid);
+            UartSerial::print(" Trimmed=");
+            UartSerial::printDec(trimmed);
+            UartSerial::print(" FreePFN=");
+            UartSerial::printDec(static_cast<uint32_t>(micant::km::mm_baremetal::BareMetalPfnAllocator::get().getFreePages()));
+            UartSerial::print(" HmbActive=");
+            UartSerial::printDec(static_cast<uint32_t>(micant::km::hmb_pagefile::HmbPagefileManager::get().getAllocatedSlots()));
+            UartSerial::print(" -> STATUS_SUCCESS\r\n");
+            return 0ULL;
+        }
         if (arg2 == micant::abi::MICA_PROCESS_INFO_MITIGATION_POLICY && arg3 != 0) {
             micant::abi::MicaProcessMitigationPolicyReq req{};
             if (!micant::km::smap::copyFromUser(&req, arg3, sizeof(req))) return 0xC0000005ULL;
@@ -3346,6 +3453,76 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         micant::abi::MicaSchedulerSmpTelemetry tel{};
         HalpFillSchedulerSmpTelemetry(tel, mp.getCurrentProcess());
         return micant::km::smap::copyToUser(arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+    }
+    if (ssn == 0xB8) { // NtQueryHmbMmTelemetry (Milestone 48: 100% Clean-Room HMB 2.0 + Windows NT Mm/VMM Telemetry!)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaHmbMmTelemetry tel{};
+        HalpFillHmbMmTelemetry(tel);
+        return micant::km::smap::copyToUser(arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+    }
+    if (ssn == 0xB9 || ssn == 0xBA) { // NtLockVirtualMemory (0xB9) / NtUnlockVirtualMemory (0xBA)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaLockVmReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        if (req.baseAddress < micant::km::mm_baremetal::USER_SPACE_MIN || req.regionSize == 0) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        auto& vadTbl = micant::km::mm_baremetal::BareMetalVadTable::get();
+        const auto* vad = vadTbl.findVad(req.baseAddress);
+        if (!vad || (req.baseAddress + req.regionSize) > vad->endVa) {
+            return 0xC0000005ULL;
+        }
+        uint64_t cr3Phys = HalpReadCr3Raw() & micant::km::mm_baremetal::PTE_PHYS_MASK;
+        bool doLock = (ssn == 0xB9);
+        uint32_t affected = micant::km::mm_baremetal::BareMetalPaging::lockPageRange(
+            cr3Phys, req.baseAddress, static_cast<size_t>(req.regionSize), doLock
+        );
+        req.outPagesAffected = affected;
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        UartSerial::print(doLock ? "  -> [Mm/HMB] NtLockVirtualMemory (0xB9): VA=0x"
+                                 : "  -> [Mm/HMB] NtUnlockVirtualMemory (0xBA): VA=0x");
+        UartSerial::printHex64(req.baseAddress);
+        UartSerial::print(" Pages=");
+        UartSerial::printDec(affected);
+        UartSerial::print(" LockedPFN=");
+        UartSerial::printDec(static_cast<uint32_t>(micant::km::mm_baremetal::BareMetalPfnAllocator::get().getLockedPages()));
+        UartSerial::print(" -> STATUS_SUCCESS\r\n");
+        return 0ULL;
+    }
+    if (ssn == 0xBB) { // NtFlushVirtualMemory (FlushViewOfFile: clear PTE_DIRTY & record flushed section pages!)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaLockVmReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        if (req.baseAddress < micant::km::mm_baremetal::USER_SPACE_MIN || req.regionSize == 0) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        auto& vadTbl = micant::km::mm_baremetal::BareMetalVadTable::get();
+        const auto* vad = vadTbl.findVad(req.baseAddress);
+        if (!vad || (req.baseAddress + req.regionSize) > vad->endVa) {
+            return 0xC0000005ULL;
+        }
+        uint64_t cr3Phys = HalpReadCr3Raw() & micant::km::mm_baremetal::PTE_PHYS_MASK;
+        uint64_t startVa = req.baseAddress & ~micant::km::mm_baremetal::PAGE_MASK_4KB;
+        uint64_t endVa   = (req.baseAddress + req.regionSize + micant::km::mm_baremetal::PAGE_MASK_4KB)
+                         & ~micant::km::mm_baremetal::PAGE_MASK_4KB;
+        uint32_t flushed = 0u;
+        for (uint64_t va = startVa; va < endVa; va += micant::km::mm_baremetal::PAGE_SIZE_4KB) {
+            uint64_t raw = micant::km::mm_baremetal::BareMetalPaging::getRawPte(cr3Phys, va);
+            if ((raw & micant::km::mm_baremetal::PTE_PRESENT) != 0) {
+                if ((raw & micant::km::mm_baremetal::PTE_DIRTY) != 0) {
+                    micant::km::mm_baremetal::BareMetalPaging::setRawLeafPte(
+                        cr3Phys, va, raw & ~micant::km::mm_baremetal::PTE_DIRTY
+                    );
+                }
+                flushed++;
+            }
+        }
+        if (flushed > 0u) {
+            micant::km::mm_baremetal::BareMetalMemoryManager::get().recordFlushedSectionPages(flushed);
+        }
+        req.outPagesAffected = flushed;
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return 0ULL;
     }
 
     // Scoped STAC/CLAC guard for legacy user-buffer syscalls; CLAC automatically executes on return!
@@ -4380,7 +4557,16 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             HalpColdResetServer();
             return 0;
         }
-        case 0x11: { // NtQuerySystemInformation (Class 5=Processes, Class 8=ProcessorPerformance, Class 0x49=LogicalProcessor)
+        case 0x11: { // NtQuerySystemInformation (Class 2=Performance/MemoryStatusEx, Class 5=Processes, Class 8=ProcessorPerformance, Class 0x49=LogicalProcessor)
+            if (arg1 == micant::abi::MICA_SYSINFO_PERFORMANCE && arg2 != 0 &&
+                arg3 >= sizeof(micant::abi::MicaMemoryStatusEx)) {
+                const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg2);
+                if (!vad || arg2 + sizeof(micant::abi::MicaMemoryStatusEx) > vad->endVa) return 0xC0000005ULL;
+                micant::abi::MicaMemoryStatusEx ms{};
+                HalpFillMemoryStatusEx(ms);
+                std::memcpy(reinterpret_cast<void*>(arg2), &ms, sizeof(ms));
+                return 0;
+            }
             if (arg1 == micant::abi::MICA_SYSINFO_PROCESSOR_PERFORMANCE && arg2 != 0 &&
                 arg3 >= sizeof(micant::abi::MicaProcessorPerfInfo)) {
                 const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg2);
@@ -4522,7 +4708,8 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             // Milestone 41 (PsJob): Live Process/Job Memory Quota Enforcement on MEM_COMMIT!
             uint32_t jobAllocPid = 0;
             uint64_t jobChargedBytes = 0;
-            if ((allocType & micant::km::mm_baremetal::MEM_COMMIT) != 0u) {
+            if ((allocType & micant::km::mm_baremetal::MEM_COMMIT) != 0u &&
+                (allocType & micant::km::mm_baremetal::MEM_RESET) == 0u) {
                 auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
                 jobAllocPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 0u;
                 uint64_t alignedBytes = (static_cast<uint64_t>(regionSize) + 4095ULL) & ~4095ULL;
@@ -5794,6 +5981,10 @@ static uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFram
                 UartSerial::printDec(static_cast<uint32_t>(mmt.stackExpansions));
                 UartSerial::print(" DemandZ=");
                 UartSerial::printDec(static_cast<uint32_t>(mmt.demandPagesResolved));
+                UartSerial::print(" HmbSlots=");
+                UartSerial::printDec(static_cast<uint32_t>(micant::km::hmb_pagefile::HmbPagefileManager::get().getAllocatedSlots()));
+                UartSerial::print("/");
+                UartSerial::printDec(static_cast<uint32_t>(micant::km::hmb_pagefile::HmbPagefileManager::get().getTotalSlots()));
             }
             {
                 micant::abi::MicaObTelemetry obt{};
@@ -6437,6 +6628,12 @@ static micant::km::mm_baremetal::PageFaultResult HalpResolveApPageFault(
         }
         return PageFaultResult::ResolvedSilent;
     }
+    // HMB 2.0 Transition PTE (P=0, PTE_TRANSITION=1) directly on Physical AP Cores 1..3!
+    if (!isPresent && (rawPte & PTE_TRANSITION) != 0) {
+        return BareMetalMemoryManager::get().resolveTransitionPte(
+            cr3Phys, faultPage, rawPte, vad, isWrite, isExec, true
+        );
+    }
     // Stack VAD auto-grow on AP core
     if (!isPresent && rawPte == 0 && vad && vad->isStack) {
         if (faultPage < vad->startVa + PAGE_SIZE_4KB) return PageFaultResult::StackOverflow;
@@ -6538,6 +6735,7 @@ static uint64_t KiDispatchHardwareExceptionImpl(
         uint64_t cowBefore   = mm.getTelemetry().cowSplits;
         uint64_t stackBefore = mm.getTelemetry().stackExpansions;
         uint64_t dzBefore    = mm.getTelemetry().demandPagesResolved;
+        uint64_t hmbBefore   = mm.getTelemetry().transitionFaults;
         auto pfRes = mm.resolveHardwarePageFault(faultCr2, raw->errorCode, raw->rip, raw->rsp);
         if (pfRes == micant::km::mm_baremetal::PageFaultResult::ResolvedSilent) {
             uint64_t curCr3 = 0;
@@ -6547,7 +6745,15 @@ static uint64_t KiDispatchHardwareExceptionImpl(
             uint64_t newPa = micant::km::mm_baremetal::BareMetalPaging::getPhysicalAddress(
                 curCr3 & micant::km::mm_baremetal::PTE_PHYS_MASK, faultCr2 & ~micant::km::mm_baremetal::PAGE_MASK_4KB
             );
-            if (mm.getTelemetry().cowSplits > cowBefore) {
+            if (mm.getTelemetry().transitionFaults > hmbBefore) {
+                UartSerial::print("[Mm/HMB] Transition #PF Restored: VA=0x");
+                UartSerial::printHex64(faultCr2 & ~micant::km::mm_baremetal::PAGE_MASK_4KB);
+                UartSerial::print(" -> PhysPA=0x");
+                UartSerial::printHex64(newPa);
+                UartSerial::print(" (HmbActive=");
+                UartSerial::printDec(static_cast<uint32_t>(micant::km::hmb_pagefile::HmbPagefileManager::get().getAllocatedSlots()));
+                UartSerial::print(") -> IRETQ Retry!\r\n");
+            } else if (mm.getTelemetry().cowSplits > cowBefore) {
                 UartSerial::print("[Mm] Hardware Copy-on-Write #PF Split: VA=0x");
                 UartSerial::printHex64(faultCr2 & ~micant::km::mm_baremetal::PAGE_MASK_4KB);
                 UartSerial::print(" -> NewPrivatePA=0x");
@@ -7625,6 +7831,13 @@ static uint64_t KiApSyscallDispatchImpl(
         if (arg1 == 0) { frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER; return 0; }
         micant::abi::MicaSchedulerSmpTelemetry tel{};
         HalpFillSchedulerSmpTelemetry(tel, ownerProc);
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0xB8) { // NtQueryHmbMmTelemetry from any AP core!
+        if (arg1 == 0) { frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER; return 0; }
+        micant::abi::MicaHmbMmTelemetry tel{};
+        HalpFillHmbMmTelemetry(tel);
         frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         return 0;
     }
@@ -10104,6 +10317,41 @@ extern "C" micant::NtStatus KiSystemStartup(
                 rootCount++;
             });
             LogKernel(rootList);
+
+            // Milestone 48: Mount Sovereign HMB 2.0 Direct-Stride Pagefile (C:\pagefile.hmb) on Live NVMe/AHCI DMA!
+            {
+                uint64_t hmbDiskLba = 0;
+                uint64_t hmbDiskSize = 0;
+                if (ntfsVol.getContiguousFileDiskLba("\\pagefile.hmb", hmbDiskLba, hmbDiskSize)) {
+                    auto hmbRd = mountedOnNvme
+                        ? +[](uint64_t lba, uint16_t cnt, void* dst) noexcept -> bool {
+                              return micant::km::nvme_baremetal::BareMetalNvmeController::get().readSectors(lba, cnt, dst);
+                          }
+                        : +[](uint64_t lba, uint16_t cnt, void* dst) noexcept -> bool {
+                              return micant::km::ahci_baremetal::BareMetalAhciController::get().readSectors(lba, cnt, dst);
+                          };
+                    auto hmbWr = mountedOnNvme
+                        ? +[](uint64_t lba, uint16_t cnt, const void* src) noexcept -> bool {
+                              return micant::km::nvme_baremetal::BareMetalNvmeController::get().writeSectors(lba, cnt, src);
+                          }
+                        : +[](uint64_t lba, uint16_t cnt, const void* src) noexcept -> bool {
+                              return micant::km::ahci_baremetal::BareMetalAhciController::get().writeSectors(lba, cnt, src);
+                          };
+                    const char* trName = mountedOnNvme ? "NVMe 1.4 DMA" : "AHCI SATA DMA";
+                    auto& hmbMgr = micant::km::hmb_pagefile::HmbPagefileManager::get();
+                    if (hmbMgr.mountBackingStore(hmbDiskLba, hmbDiskSize, hmbRd, hmbWr, trName)) {
+                        char hmbLog[180];
+                        copyStr(hmbLog, "[Mm/HMB] Mounted C:\\pagefile.hmb (HAVENMEM v2.0 | ", sizeof(hmbLog));
+                        appendDec(hmbLog, sizeof(hmbLog), hmbMgr.getTotalSlots());
+                        concatStr(hmbLog, "x4KB ", sizeof(hmbLog));
+                        concatStr(hmbLog, trName, sizeof(hmbLog));
+                        concatStr(hmbLog, " Slots @ LBA=", sizeof(hmbLog));
+                        appendDec(hmbLog, sizeof(hmbLog), hmbMgr.getBaseLba());
+                        concatStr(hmbLog, ")", sizeof(hmbLog));
+                        LogKernel(hmbLog);
+                    }
+                }
+            }
 
             // Read authentic C:\MicaNT\system.ini directly via NTFS + AHCI DMA
             char iniBuf[128]{};

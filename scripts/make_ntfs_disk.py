@@ -547,7 +547,7 @@ def main():
         "cmd.exe", "tasklist.exe", "taskkill.exe", "cksum.exe", "driverquery.exe", "sc.exe", "prism3d.exe",
         "reg.exe", "ipconfig.exe", "ping.exe", "curl.exe", "nslookup.exe", "httpd.exe", "sndrec.exe",
         "win32_ntfs_probe.exe", "win32_proc_a.exe", "win32_proc_b.exe",
-        "win32_nt_suite.exe", "win32_section_test.exe", "win32_hal_sec_test.exe", "win32_mm_vmm_test.exe", "win32_ob_sync_test.exe", "win32_sched_irql_test.exe", "win32_ipc_pipe_alpc_test.exe", "win32_srm_security_test.exe", "win32_iocp_io_test.exe", "win32_seh_session_test.exe", "win32_job_apc_test.exe", "win32_smp_kprcb_test.exe", "win32_boot_hal_sec_test.exe", "win32_hal_full_test.exe", "win32_cpu_sec_full_test.exe", "win32_sched_smp_full_test.exe", "win32_gui_app.exe", "win32_smp_threads.exe",
+        "win32_nt_suite.exe", "win32_section_test.exe", "win32_hal_sec_test.exe", "win32_mm_vmm_test.exe", "win32_ob_sync_test.exe", "win32_sched_irql_test.exe", "win32_ipc_pipe_alpc_test.exe", "win32_srm_security_test.exe", "win32_iocp_io_test.exe", "win32_seh_session_test.exe", "win32_job_apc_test.exe", "win32_smp_kprcb_test.exe", "win32_boot_hal_sec_test.exe", "win32_hal_full_test.exe", "win32_cpu_sec_full_test.exe", "win32_sched_smp_full_test.exe", "win32_mm_hmb_full_test.exe", "win32_gui_app.exe", "win32_smp_threads.exe",
         "smss.exe", "csrss.exe", "services.exe", "winlogon.exe", "explorer.exe", "taskmgr.exe", "notepad.exe",
     ]:
         fpath = sys32_dir / fname
@@ -587,13 +587,37 @@ def main():
 
     readme_bytes = (
         "MicaNT Sovereign Bare-Metal NTFS 3.1 Volume (C:\\)\r\n"
-        "Mounted directly via Ring-0 AHCI Bus-Master DMA (ntfs_baremetal.hpp).\r\n"
+        "Mounted directly via Ring-0 NVMe/AHCI Bus-Master DMA (ntfs_baremetal.hpp).\r\n"
     ).encode("ascii")
+
+    # Synthesize contiguous 2 MiB Haven Memory Bus (HMB Spec 2.0) pagefile: C:\pagefile.hmb
+    # Cluster 0 = Canonical 64-byte HmbHeader ("HAVENMEM", v0x00020000, FNV-1a 64 checksum)
+    # Clusters 1..511 = 511 contiguous 4 KiB direct-stride NVMe DMA swap slots!
+    hmb_total_clusters = 512
+    hmb_data_slots = hmb_total_clusters - 1
+    hmb_hdr_prefix = struct.pack(
+        "<QIIIIQQQQ",
+        0x4D454D4E45564148,  # "HAVENMEM" Little-Endian
+        0x00020000,          # HMB Spec 2.0
+        0x00000007,          # DirectStride | ZSwap | Dedup
+        4096,                # strideBytes
+        12,                  # strideShift
+        hmb_data_slots,      # totalSlots (511)
+        0,                   # activeSlots
+        4096,                # dataOffset (Cluster 1)
+        64,                  # bitmapOffset
+    )
+    hmb_fnv = 0xCBF29CE484222325
+    for b in hmb_hdr_prefix:
+        hmb_fnv = ((hmb_fnv ^ b) * 0x00000100000001B3) & 0xFFFFFFFFFFFFFFFF
+    hmb_pagefile_buf = bytearray(hmb_total_clusters * CLUSTER_SIZE)
+    hmb_pagefile_buf[0:64] = hmb_hdr_prefix + struct.pack("<Q", hmb_fnv)
 
     root_children = [
         (dir_micant, 5, "MicaNT", 0, 0, True),
         (dir_windows, 5, "Windows", 0, 0, True),
         add_file(5, "README.txt", readme_bytes),
+        add_file(5, "pagefile.hmb", bytes(hmb_pagefile_buf)),
     ]
 
     # Build directory MFT records (triggers both Resident $INDEX_ROOT and 4096B $INDEX_ALLOCATION INDX blocks!)
