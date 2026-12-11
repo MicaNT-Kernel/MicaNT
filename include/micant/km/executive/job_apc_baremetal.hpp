@@ -134,6 +134,14 @@ private:
         uint64_t peakProcessMemoryUsed{0};
         uint64_t peakJobMemoryUsed{0};
 
+        // Milestone 51: NT Job Object CPU Rate Control (Class 15, Hard-Cap 200ms Budget Window)
+        uint32_t cpuRateControlFlags{0};
+        uint32_t cpuRate{0};              // 1..10000 (e.g. 2500 = 25% hard cap)
+        uint32_t cpuWindowTicksUsed{0};   // Ticks consumed in current 20-tick (200ms) window
+        uint32_t cpuThrottleCount{0};     // Total hard-cap throttle triggers
+        uint32_t cpuThrottledTicks{0};    // Total ticks skipped while throttled
+        uint64_t cpuWindowEpoch{0};       // Current 20-tick window index (globalTick / 20)
+
         // Associated IOCP for Job completion notifications
         uint32_t iocpOwnerPid{0};
         uint64_t iocpHandle{0};
@@ -168,6 +176,8 @@ private:
     uint64_t m_totalKillOnCloseTriggered{0};
     uint64_t m_totalQuotaDenials{0};
     uint64_t m_totalJobIocpMessages{0};
+    uint64_t m_totalCpuRateThrottles{0};
+    uint64_t m_totalCpuRateWindowResets{0};
 
     static inline char toLowerAscii(char c) noexcept {
         return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;
@@ -479,6 +489,25 @@ public:
             j.iocpCompletionKey = assoc.completionKey;
             return MICA_STATUS_SUCCESS;
         }
+        if (infoClass == MICA_JobObjectCpuRateControlInformation) {
+            if (!buf || bufLen < sizeof(MicaJobCpuRateControlInfo)) return MICA_STATUS_INVALID_PARAMETER;
+            MicaJobCpuRateControlInfo cr{};
+            std::memcpy(&cr, buf, sizeof(cr));
+            if ((cr.controlFlags & MICA_JOB_OBJECT_CPU_RATE_CONTROL_ENABLE) != 0u) {
+                if ((cr.controlFlags & MICA_JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP) != 0u &&
+                    (cr.cpuRate == 0u || cr.cpuRate > 10000u)) {
+                    return MICA_STATUS_INVALID_PARAMETER;
+                }
+                if ((cr.controlFlags & MICA_JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED) != 0u &&
+                    (cr.cpuRate == 0u || cr.cpuRate > 9u)) {
+                    return MICA_STATUS_INVALID_PARAMETER;
+                }
+            }
+            j.cpuRateControlFlags = cr.controlFlags;
+            j.cpuRate             = cr.cpuRate;
+            j.cpuWindowTicksUsed  = 0u;
+            return MICA_STATUS_SUCCESS;
+        }
         return MICA_STATUS_INVALID_PARAMETER;
     }
 
@@ -551,6 +580,17 @@ public:
             }
             list.numberOfProcessIdsInList = n;
             std::memcpy(outBuf, &list, sizeof(list));
+            return MICA_STATUS_SUCCESS;
+        }
+        if (infoClass == MICA_JobObjectCpuRateControlInformation) {
+            outReturnLen = sizeof(MicaJobCpuRateControlInfo);
+            if (!outBuf || bufLen < outReturnLen) return MICA_STATUS_INVALID_PARAMETER;
+            MicaJobCpuRateControlInfo cr{};
+            cr.controlFlags      = j.cpuRateControlFlags;
+            cr.cpuRate           = j.cpuRate;
+            cr.outThrottleCount  = j.cpuThrottleCount;
+            cr.outThrottledTicks = j.cpuThrottledTicks;
+            std::memcpy(outBuf, &cr, sizeof(cr));
             return MICA_STATUS_SUCCESS;
         }
         return MICA_STATUS_INVALID_PARAMETER;
@@ -713,6 +753,66 @@ public:
         tel.totalQuotaDenials         = m_totalQuotaDenials;
         tel.totalJobIocpMessages      = m_totalJobIocpMessages;
     }
+
+    // Milestone 51: Leaf-locked Job CPU Rate Hard-Cap Scheduler Hooks (20-tick / 200ms rolling window)
+    [[nodiscard]] bool isPidCpuRateThrottled(uint32_t pid, uint64_t globalSchedTick) noexcept {
+        if (pid == 0) return false;
+        JobApcScopedLock g(m_lock);
+        int mi = findMemberByPidLocked(pid);
+        if (mi < 0) return false;
+        auto& j = m_jobs[m_members[mi].jobSlot];
+        if (!j.inUse) return false;
+        constexpr uint32_t kHardCapMask = MICA_JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | MICA_JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
+        if ((j.cpuRateControlFlags & kHardCapMask) != kHardCapMask || j.cpuRate == 0u || j.cpuRate >= 10000u) {
+            return false;
+        }
+        constexpr uint64_t kWindowTicks = 20ULL; // 200 ms @ 100 Hz
+        uint64_t epoch = globalSchedTick / kWindowTicks;
+        if (j.cpuWindowEpoch != epoch) {
+            j.cpuWindowEpoch     = epoch;
+            j.cpuWindowTicksUsed = 0u;
+            m_totalCpuRateWindowResets++;
+        }
+        uint32_t budget = static_cast<uint32_t>((kWindowTicks * j.cpuRate) / 10000ULL);
+        if (budget < 1u) budget = 1u;
+        if (j.cpuWindowTicksUsed >= budget) {
+            j.cpuThrottledTicks++;
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool chargePidCpuRateTick(uint32_t pid, uint64_t globalSchedTick) noexcept {
+        if (pid == 0) return false;
+        JobApcScopedLock g(m_lock);
+        int mi = findMemberByPidLocked(pid);
+        if (mi < 0) return false;
+        auto& j = m_jobs[m_members[mi].jobSlot];
+        if (!j.inUse) return false;
+        constexpr uint32_t kHardCapMask = MICA_JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | MICA_JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
+        if ((j.cpuRateControlFlags & kHardCapMask) != kHardCapMask || j.cpuRate == 0u || j.cpuRate >= 10000u) {
+            return false;
+        }
+        constexpr uint64_t kWindowTicks = 20ULL;
+        uint64_t epoch = globalSchedTick / kWindowTicks;
+        if (j.cpuWindowEpoch != epoch) {
+            j.cpuWindowEpoch     = epoch;
+            j.cpuWindowTicksUsed = 0u;
+            m_totalCpuRateWindowResets++;
+        }
+        j.cpuWindowTicksUsed++;
+        uint32_t budget = static_cast<uint32_t>((kWindowTicks * j.cpuRate) / 10000ULL);
+        if (budget < 1u) budget = 1u;
+        if (j.cpuWindowTicksUsed >= budget) {
+            j.cpuThrottleCount++;
+            m_totalCpuRateThrottles++;
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] uint64_t getTotalCpuRateThrottles() const noexcept { return m_totalCpuRateThrottles; }
+    [[nodiscard]] uint64_t getTotalCpuRateWindowResets() const noexcept { return m_totalCpuRateWindowResets; }
 };
 
 // ============================================================================

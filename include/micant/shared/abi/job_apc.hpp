@@ -75,6 +75,13 @@ inline constexpr uint32_t MICA_JobObjectBasicLimitInformation              = 2u;
 inline constexpr uint32_t MICA_JobObjectBasicProcessIdList                 = 3u;
 inline constexpr uint32_t MICA_JobObjectAssociateCompletionPortInformation = 7u;
 inline constexpr uint32_t MICA_JobObjectExtendedLimitInformation           = 9u;
+inline constexpr uint32_t MICA_JobObjectCpuRateControlInformation          = 15u;
+
+// Canonical Windows NT JOB_OBJECT_CPU_RATE_CONTROL_* Flags
+inline constexpr uint32_t MICA_JOB_OBJECT_CPU_RATE_CONTROL_ENABLE          = 0x00000001u;
+inline constexpr uint32_t MICA_JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED    = 0x00000002u;
+inline constexpr uint32_t MICA_JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP        = 0x00000004u;
+inline constexpr uint32_t MICA_JOB_OBJECT_CPU_RATE_CONTROL_NOTIFY          = 0x00000008u;
 
 // Canonical Windows NT JOB_OBJECT_MSG_* IOCP Notification Codes
 inline constexpr uint32_t MICA_JOB_OBJECT_MSG_END_OF_JOB_TIME              = 1u;
@@ -134,6 +141,15 @@ struct MicaJobProcessIdList {
     uint32_t processIdList[16]{};
 };
 static_assert(sizeof(MicaJobProcessIdList) == 72, "MicaJobProcessIdList must be 72 bytes");
+
+// Milestone 51: Canonical Windows NT JOBOBJECT_CPU_RATE_CONTROL_INFORMATION (Class 15)
+struct MicaJobCpuRateControlInfo {
+    uint32_t controlFlags{0};     // MICA_JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | HARD_CAP / WEIGHT_BASED
+    uint32_t cpuRate{0};          // 1..10000 (hundredths of a percent; e.g. 2500 = 25% hard cap) or weight 1..9
+    uint32_t outThrottleCount{0}; // Observed hard-cap throttle events on query
+    uint32_t outThrottledTicks{0};// Total 10ms timer ticks spent throttled on query
+};
+static_assert(sizeof(MicaJobCpuRateControlInfo) == 16, "MicaJobCpuRateControlInfo must be 16 bytes");
 
 // ============================================================================
 // 2. Syscall Parameter Blocks (SSNs 0xA8..0xAF, 0xB1)

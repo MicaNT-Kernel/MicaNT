@@ -3020,6 +3020,52 @@ __declspec(dllexport) uint64_t NtQueryObScaleTelemetry(micant::abi::MicaObScaleT
     return NtSyscall3(0xC6, reinterpret_cast<uint64_t>(outTel), 0, 0);
 }
 
+// ============================================================================
+// 19. Milestone 51: Dynamic NUMA/1GiB VM, CPU Sets & Modified Writer (0xC7..0xCB)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtAllocateVirtualMemoryEx(
+    micant::abi::MicaAllocVmExReq* req
+) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xC7, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtQuerySystemCpuSets(
+    micant::abi::MicaCpuSetInfo* outSets,
+    uint32_t maxCount,
+    uint32_t* outCount
+) noexcept {
+    if (!outSets || maxCount == 0u || !outCount) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(
+        0xC8,
+        reinterpret_cast<uint64_t>(outSets),
+        static_cast<uint64_t>(maxCount),
+        reinterpret_cast<uint64_t>(outCount)
+    );
+}
+
+__declspec(dllexport) uint64_t NtSetCpuSetInformation(
+    const micant::abi::MicaSetCpuSetsReq* req
+) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xC9, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryMmSchedScaleTelemetry(
+    micant::abi::MicaMmSchedScaleTelemetry* outTel
+) noexcept {
+    if (!outTel) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xCA, reinterpret_cast<uint64_t>(outTel), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtFlushModifiedPagesMica(
+    micant::abi::MicaFlushModifiedReq* req
+) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xCB, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).
 // Chains all queued FIFO user-mode APCs with O(1) stack depth via NtContinue(ctx, testAlert=1).
 __declspec(dllexport) void KiUserApcDispatcher(

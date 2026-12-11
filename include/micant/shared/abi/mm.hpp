@@ -33,6 +33,13 @@ inline constexpr uint32_t MICA_MEM_MAPPED         = 0x00040000u;
 inline constexpr uint32_t MICA_MEM_RESET          = 0x00080000u;
 inline constexpr uint32_t MICA_MEM_IMAGE          = 0x01000000u;
 inline constexpr uint32_t MICA_MEM_LARGE_PAGES    = 0x20000000u;
+inline constexpr uint32_t MICA_MEM_HUGE_1GB       = 0x40000000u; // Hardware 1 GiB Huge Page (PDPTE.PS = 1)
+
+// Milestone 51 Working-Set & NUMA Flags
+inline constexpr uint32_t MICA_WS_TRIM_TO_MODIFIED      = 0x00000001u; // Move trimmed dirty pages to NT Modified Page List
+inline constexpr uint32_t MICA_FLUSH_MOD_RUN_WRITER     = 0x00000001u; // Trigger MiModifiedPageWriter -> HMB 2.0 + Standby
+inline constexpr uint32_t MICA_FLUSH_MOD_RUN_ZERO_THRD  = 0x00000002u; // Trigger MiZeroPageThread Free -> Zeroed scrub
+inline constexpr uint32_t MICA_NUMA_NO_PREFERRED_NODE   = 0xFFFFFFFFu;
 
 // NT QuerySystemInformation / SetInformationProcess Memory Classes
 inline constexpr uint32_t MICA_SYSINFO_PERFORMANCE       = 0x02u; // GlobalMemoryStatusEx (MicaMemoryStatusEx)
@@ -172,6 +179,72 @@ struct MicaHmbMmTelemetry {
     char     hmbTransport[16];       // "NVMe 1.4 DMA" or "AHCI SATA DMA"
 };
 
+// Milestone 51: NtAllocateVirtualMemoryEx (SSN 0xC7) — NUMA-Aware & 1 GiB Huge Page Allocator
+struct MicaAllocVmExReq {
+    uint64_t baseAddress;            // Optional requested VA (0 = kernel selects)
+    uint64_t regionSize;             // Requested byte length
+    uint32_t allocType;              // MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES | MICA_MEM_HUGE_1GB
+    uint32_t protect;                // PAGE_* protection
+    uint32_t preferredNode;          // ACPI SRAT NUMA node (0..3) or MICA_NUMA_NO_PREFERRED_NODE
+    uint32_t reserved0;
+    uint64_t outBaseAddress;         // Mapped virtual address in caller's CR3
+    uint64_t outPhysAddr;            // Backing physical address of first frame (proves SRAT range / 1 GiB align)
+    uint32_t outNodeId;              // Actual SRAT NUMA node ID backing the allocated frames
+    uint32_t outPageSizeShift;       // 12 (4 KiB), 21 (2 MiB PDE.PS=1), or 30 (1 GiB PDPTE.PS=1)
+};
+
+// Milestone 51: NtFlushModifiedPagesMica (SSN 0xCB) — MiModifiedPageWriter & MiZeroPageThread Control
+struct MicaFlushModifiedReq {
+    uint32_t maxPagesToWrite;        // 0 = flush all currently queued modified pages
+    uint32_t flags;                  // MICA_FLUSH_MOD_RUN_WRITER | MICA_FLUSH_MOD_RUN_ZERO_THRD
+    uint32_t outPagesWrittenToHmb;   // Pages drained from Modified List into HMB 2.0 (Tier 1/2/3)
+    uint32_t outPagesMovedToStandby; // Cleaned physical frames placed onto NT Standby Page List
+    uint32_t outPagesZeroed;         // Free frames scrubbed by MiZeroPageThread onto Zeroed List
+    uint32_t reserved0;
+};
+
+// Milestone 51: Production-Scale Mm/HMB 2.0 + Scheduler/SMP Telemetry (SSN 0xCA)
+struct MicaMmSchedScaleTelemetry {
+    uint32_t magic;                  // 0x4D533531 ('MS51')
+    uint32_t pfnSegmentCount;        // Base Segment 0 + dynamically discovered UEFI EfiConventionalMemory segments
+    uint64_t pfnTotalPagesAllSegments;
+    uint64_t pfnFreePagesAllSegments;
+    uint32_t numaNodeCount;          // Hardware ACPI SRAT NUMA proximity domains (1..4)
+    uint32_t cpuSupports1GbPages;    // CPUID 0x80000001 EDX[26] (Page1GB)
+    uint64_t numaNodePages[4];       // Total 4 KiB frames per SRAT NUMA node
+    uint64_t numaNodeFreePages[4];   // Free 4 KiB frames per SRAT NUMA node
+    uint64_t numaNodeAllocs[4];      // Cumulative NUMA-targeted allocations per node
+    uint32_t hugePages1GbTotal;      // Clean 1 GiB-aligned UEFI conventional RAM arenas discovered
+    uint32_t hugePages1GbActive;     // Currently mapped hardware 1 GiB PDPTE.PS=1 huge pages
+    uint64_t hugePages1GbAllocCount; // Total 1 GiB huge page allocations
+    uint64_t hugePages1GbFreeCount;  // Total 1 GiB huge page reclamations
+    uint32_t zeroedListCount;        // Current pages on NT Zeroed Page List
+    uint32_t freeListCount;          // Current pages on NT Free Page List (unscrubbed)
+    uint32_t standbyListCount;       // Current pages on NT Standby Page List (soft-fault reclaimable!)
+    uint32_t modifiedListCount;      // Current pages on NT Modified Page List (awaiting MiModifiedPageWriter)
+    uint64_t softFaultsFromModified; // 0-I/O soft-fault transitions reclaimed directly from Modified List
+    uint64_t softFaultsFromStandby;  // 0-I/O soft-fault transitions reclaimed directly from Standby List
+    uint64_t modifiedWriterRuns;     // MiModifiedPageWriter passes executed
+    uint64_t modifiedPagesFlushed;   // Dirty pages written to HMB 2.0 & moved to Standby List
+    uint64_t zeroThreadRuns;         // MiZeroPageThread passes executed
+    uint64_t zeroThreadPagesScrubbed;// Free pages zeroed & promoted to Zeroed List
+    uint32_t kpoolDynamicPagesActive;// Active dynamically expanded PFN slab pages in HMB Kernel Pool
+    uint32_t kpoolDynamicPagesPeak;  // Peak dynamic PFN slab pages in HMB Kernel Pool
+    uint64_t kpoolDynamicAllocs;     // Allocations served from dynamic slab pages
+    uint64_t kpoolDynamicFrees;      // Frees returned to dynamic slab pages
+    uint32_t kpoolBigPoolActive;     // Active > 4 KiB contiguous big-pool allocations
+    uint32_t activeGroupCount;       // NT Processor Groups active (>= 1)
+    uint64_t kpoolBigPoolAllocs;     // Cumulative > 4 KiB big-pool allocations
+    uint64_t kpoolBigPoolFrees;      // Cumulative > 4 KiB big-pool frees
+    uint64_t kpoolBigPoolBytesInUse; // Active big-pool bytes in use
+    uint32_t maxGroupCount;          // Maximum NT Processor Groups supported
+    uint32_t cpuSetCount;            // Active Windows CPU Set descriptors populated from MADT+SRAT
+    uint64_t cpuSetDispatches;       // Scheduler dispatches constrained by Process/Thread CPU Sets
+    uint64_t groupAffinitySwitches;  // Group affinity transitions applied
+    uint64_t jobCpuRateThrottles;    // Hard-cap Job Object CPU Rate throttle events enforced by 100 Hz timer
+    uint64_t jobCpuRateWindowResets; // 200 ms CPU Rate budget window replenishments
+};
+
 #pragma pack(pop)
 
 static_assert(sizeof(MicaMemoryBasicInfo) == 48, "MicaMemoryBasicInfo must match x64 MEMORY_BASIC_INFORMATION (48 B)");
@@ -179,5 +252,8 @@ static_assert(sizeof(MicaMemoryStatusEx) == 64, "MicaMemoryStatusEx must match x
 static_assert(sizeof(MicaWorkingSetQuotaReq) == 24, "MicaWorkingSetQuotaReq ABI mismatch");
 static_assert(sizeof(MicaLockVmReq) == 24, "MicaLockVmReq ABI mismatch");
 static_assert(sizeof(MicaHmbMmTelemetry) == 288, "MicaHmbMmTelemetry ABI mismatch");
+static_assert(sizeof(MicaAllocVmExReq) == 56, "MicaAllocVmExReq ABI mismatch");
+static_assert(sizeof(MicaFlushModifiedReq) == 24, "MicaFlushModifiedReq ABI mismatch");
+static_assert(sizeof(MicaMmSchedScaleTelemetry) == 312, "MicaMmSchedScaleTelemetry ABI mismatch");
 
 } // namespace micant::abi

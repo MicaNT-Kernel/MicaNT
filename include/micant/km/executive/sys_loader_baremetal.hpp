@@ -82,6 +82,8 @@ public:
     using IpiGenericCallFn   = uint64_t (*)(micant::abi::MicaIpiBroadcastFn fn, uint64_t ctx) noexcept;
     using ObRegCallbackSinkFn   = int32_t (*)(const micant::abi::MicaObCallbackRegistration* reg, void** outHandle) noexcept;
     using ObUnregCallbackSinkFn = void (*)(void* regHandle) noexcept;
+    using SetGroupAffSinkFn     = void (*)(const micant::abi::MicaDdkGroupAffinity* newAff, micant::abi::MicaDdkGroupAffinity* prevAff) noexcept;
+    using RevertGroupAffSinkFn  = void (*)(const micant::abi::MicaDdkGroupAffinity* prevAff) noexcept;
 
 private:
     struct ContigAllocEntry {
@@ -130,6 +132,8 @@ private:
     IpiGenericCallFn              m_ipiGenericCallSink{nullptr};
     ObRegCallbackSinkFn           m_obRegCbSink{nullptr};
     ObUnregCallbackSinkFn         m_obUnregCbSink{nullptr};
+    SetGroupAffSinkFn             m_setGroupAffSink{nullptr};
+    RevertGroupAffSinkFn          m_revertGroupAffSink{nullptr};
 
     static inline char toLowerAscii(char c) noexcept {
         return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
@@ -914,6 +918,68 @@ private:
         }
     }
 
+    // Milestone 51: 8 New Ring-0 WDK Pool & NT Processor Group Exports (62 -> 70!)
+    static void kExFreePoolWithTag(void* ptr, uint32_t /*tag*/) noexcept {
+        kExFreePool(ptr);
+    }
+
+    static uint16_t kKeQueryActiveGroupCount() noexcept {
+        uint64_t mask = 0;
+        uint32_t cnt = kKeQueryActiveProcessorCount(&mask);
+        return (cnt > 0u) ? static_cast<uint16_t>((cnt + 63u) / 64u) : 1u;
+    }
+
+    static uint16_t kKeQueryMaximumGroupCount() noexcept {
+        return 1u;
+    }
+
+    static uint32_t kKeQueryActiveProcessorCountEx(uint16_t groupNumber) noexcept {
+        uint64_t mask = 0;
+        uint32_t cnt = kKeQueryActiveProcessorCount(&mask);
+        if (groupNumber == 0xFFFFu || groupNumber == 0u) return cnt;
+        return 0u;
+    }
+
+    static uint64_t kKeQueryGroupAffinity(uint16_t groupNumber) noexcept {
+        if (groupNumber != 0u) return 0ULL;
+        return kKeQueryActiveProcessors();
+    }
+
+    static uint32_t kKeGetCurrentProcessorNumberEx(micant::abi::MicaDdkProcessorNumber* procNumber) noexcept {
+        uint32_t idx = kKeGetCurrentProcessorNumber();
+        if (procNumber) {
+            procNumber->group    = static_cast<uint16_t>(idx / 64u);
+            procNumber->number   = static_cast<uint8_t>(idx % 64u);
+            procNumber->reserved = 0u;
+        }
+        return idx;
+    }
+
+    static void kKeSetSystemGroupAffinityThread(
+        const micant::abi::MicaDdkGroupAffinity* affinity,
+        micant::abi::MicaDdkGroupAffinity* previousAffinity
+    ) noexcept {
+        auto& self = get();
+        if (self.m_setGroupAffSink) {
+            self.m_setGroupAffSink(affinity, previousAffinity);
+            return;
+        }
+        if (previousAffinity) {
+            previousAffinity->mask        = kKeQueryActiveProcessors();
+            previousAffinity->group       = 0u;
+            previousAffinity->reserved[0] = 0u;
+            previousAffinity->reserved[1] = 0u;
+            previousAffinity->reserved[2] = 0u;
+        }
+    }
+
+    static void kKeRevertToUserGroupAffinityThread(const micant::abi::MicaDdkGroupAffinity* previousAffinity) noexcept {
+        auto& self = get();
+        if (self.m_revertGroupAffSink) {
+            self.m_revertGroupAffSink(previousAffinity);
+        }
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -978,6 +1044,14 @@ private:
         if (equalExact(funcName, "ExReleasePushLockExclusive"))return reinterpret_cast<uint64_t>(&kExReleasePushLockExclusive);
         if (equalExact(funcName, "ExAcquirePushLockShared"))   return reinterpret_cast<uint64_t>(&kExAcquirePushLockShared);
         if (equalExact(funcName, "ExReleasePushLockShared"))   return reinterpret_cast<uint64_t>(&kExReleasePushLockShared);
+        if (equalExact(funcName, "ExFreePoolWithTag"))         return reinterpret_cast<uint64_t>(&kExFreePoolWithTag);
+        if (equalExact(funcName, "KeQueryActiveGroupCount"))   return reinterpret_cast<uint64_t>(&kKeQueryActiveGroupCount);
+        if (equalExact(funcName, "KeQueryMaximumGroupCount"))  return reinterpret_cast<uint64_t>(&kKeQueryMaximumGroupCount);
+        if (equalExact(funcName, "KeQueryActiveProcessorCountEx")) return reinterpret_cast<uint64_t>(&kKeQueryActiveProcessorCountEx);
+        if (equalExact(funcName, "KeQueryGroupAffinity"))      return reinterpret_cast<uint64_t>(&kKeQueryGroupAffinity);
+        if (equalExact(funcName, "KeGetCurrentProcessorNumberEx")) return reinterpret_cast<uint64_t>(&kKeGetCurrentProcessorNumberEx);
+        if (equalExact(funcName, "KeSetSystemGroupAffinityThread")) return reinterpret_cast<uint64_t>(&kKeSetSystemGroupAffinityThread);
+        if (equalExact(funcName, "KeRevertToUserGroupAffinityThread")) return reinterpret_cast<uint64_t>(&kKeRevertToUserGroupAffinityThread);
         return 0;
     }
 
@@ -1115,6 +1189,11 @@ public:
     void setObCallbackSinks(ObRegCallbackSinkFn regSink, ObUnregCallbackSinkFn unregSink) noexcept {
         m_obRegCbSink   = regSink;
         m_obUnregCbSink = unregSink;
+    }
+
+    void setGroupAffinitySinks(SetGroupAffSinkFn setSink, RevertGroupAffSinkFn revertSink) noexcept {
+        m_setGroupAffSink    = setSink;
+        m_revertGroupAffSink = revertSink;
     }
 
     const LoadedSysDriver* findDriverByName(const char* name) const noexcept {
@@ -1331,6 +1410,13 @@ public:
                     if (rep->lockedPeak < rep->lockedBefore + 4u || rep->lockedAfter != rep->lockedBefore) {
                         rep->probeLockOk = 0u;
                     }
+                }
+                if (ioctlCode == micant::abi::MICA_IOCTL_DIAG_MM_SCHED_SCALE_AUDIT &&
+                    st == 0 && sysBuf && outLen >= sizeof(micant::abi::MicaMmSchedScaleAuditReply)) {
+                    auto* rep = static_cast<micant::abi::MicaMmSchedScaleAuditReply*>(sysBuf);
+                    auto& kp = mm_baremetal::BareMetalHmbKernelPool::get();
+                    rep->dynSlabPeakPages   = kp.getDynamicPagesPeak();
+                    rep->dynSlabReclaimedOk = (kp.getDynamicPagesActive() == 0u && kp.getBigPoolActive() == 0u) ? 1u : 0u;
                 }
                 dev.irpsProcessed++;
                 m_totalIrps++;

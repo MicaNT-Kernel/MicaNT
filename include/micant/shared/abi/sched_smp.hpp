@@ -29,13 +29,18 @@ inline constexpr uint32_t MICA_SCHED_SMP_MAX_CORES = 16u;
 // Additional NtQueryInformationProcess / NtSetInformationProcess Classes
 inline constexpr uint32_t MICA_PROCESS_INFO_TIMES          = 0x04u; // ProcessTimes (40 B)
 inline constexpr uint32_t MICA_PROCESS_INFO_PRIORITY_CLASS = 0x12u; // ProcessPriorityClass (uint32_t)
+inline constexpr uint32_t MICA_PROCESS_INFO_GROUP_AFFINITY = 0x16u; // ProcessGroupInformation (MicaGroupAffinity)
 
 // Additional NtSetInformationThread / NtQueryInformationThread Classes
 inline constexpr uint32_t MICA_THREAD_INFO_IDEAL_PROCESSOR = 0x04u; // ThreadIdealProcessor (uint32_t)
+inline constexpr uint32_t MICA_THREAD_INFO_GROUP_AFFINITY  = 0x15u; // ThreadGroupInformation (MicaGroupAffinity)
 
 // Additional NtQuerySystemInformation Classes
 inline constexpr uint32_t MICA_SYSINFO_PROCESSOR_PERFORMANCE = 0x08u; // SystemProcessorPerformanceInformation
 inline constexpr uint32_t MICA_SYSINFO_LOGICAL_PROCESSOR     = 0x49u; // SystemLogicalProcessorInformation
+inline constexpr uint32_t MICA_SYSINFO_NUMA_TOPOLOGY         = 0x4Au; // SystemNumaTopologyInformation (MicaNumaTopologyInfo)
+
+inline constexpr uint16_t MICA_ALL_PROCESSOR_GROUPS          = 0xFFFFu;
 
 // Authentic Win32 Process Priority Class Constants
 inline constexpr uint32_t MICA_IDLE_PRIORITY_CLASS         = 0x00000040u; // NT Base Priority 4
@@ -153,5 +158,55 @@ struct MicaSchedulerSmpTelemetry {
     uint32_t reserved0{0};
     MicaPerCpuSchedSnapshot perCpu[MICA_SCHED_SMP_MAX_CORES]{};
 };
+
+// Milestone 51: Authentic Windows NT x64 Processor Groups (KAFFINITY_EX / GROUP_AFFINITY / PROCESSOR_NUMBER)
+struct MicaGroupAffinity {
+    uint64_t mask{0};
+    uint16_t group{0};
+    uint16_t reserved[3]{};
+};
+static_assert(sizeof(MicaGroupAffinity) == 16, "MicaGroupAffinity must match WinNT GROUP_AFFINITY (16 B)");
+
+struct MicaProcessorNumber {
+    uint16_t group{0};
+    uint8_t  number{0};
+    uint8_t  reserved{0};
+};
+static_assert(sizeof(MicaProcessorNumber) == 4, "MicaProcessorNumber must match WinNT PROCESSOR_NUMBER (4 B)");
+
+// Milestone 51: Authentic Windows 10/11 SYSTEM_CPU_SET_INFORMATION Descriptor (32 B)
+struct MicaCpuSetInfo {
+    uint32_t id{0};                    // Canonical CPU Set ID (0x100 + logicalCoreIdx)
+    uint16_t group{0};                 // Processor Group (0..N-1)
+    uint8_t  logicalProcessorIndex{0}; // Logical CPU within group
+    uint8_t  coreIndex{0};             // Physical core index
+    uint8_t  lastLevelCacheIndex{0};   // LLC domain index
+    uint8_t  numaNodeIndex{0};         // Hardware ACPI SRAT NUMA node index
+    uint8_t  efficiencyClass{0};       // Heterogeneous efficiency class
+    uint8_t  schedulingClass{0};       // Heterogeneous scheduling class
+    uint32_t allFlags{0};              // Bit 0: Parked, Bit 1: Allocated, Bit 2: AllocatedToTargetProcess
+    uint64_t allocationTag{0};
+    uint64_t reserved{0};
+};
+static_assert(sizeof(MicaCpuSetInfo) == 32, "MicaCpuSetInfo must be 32 bytes");
+
+// Milestone 51: NtSetCpuSetInformation (SSN 0xC9) Request Block
+struct MicaSetCpuSetsReq {
+    uint64_t targetHandle{0};          // 0 / -1 / -2 = self, or process/thread handle
+    uint32_t isThread{0};              // 0 = ProcessDefaultCpuSets, 1 = ThreadSelectedCpuSets
+    uint32_t count{0};                 // 0 = clear CPU sets; 1..8 = set CPU Set IDs
+    uint32_t cpuSetIds[8]{};
+};
+static_assert(sizeof(MicaSetCpuSetsReq) == 48, "MicaSetCpuSetsReq must be 48 bytes");
+
+// Milestone 51: Hardware ACPI SRAT NUMA Topology Info (Class 0x4A)
+struct MicaNumaTopologyInfo {
+    uint32_t          highestNodeNumber{0};
+    uint32_t          nodeCount{1};
+    MicaGroupAffinity nodeProcessorMasks[4]{};
+    uint64_t          nodeBasePhys[4]{};
+    uint64_t          nodeLengthBytes[4]{};
+};
+static_assert(sizeof(MicaNumaTopologyInfo) == 136, "MicaNumaTopologyInfo must be 136 bytes");
 
 } // namespace micant::abi

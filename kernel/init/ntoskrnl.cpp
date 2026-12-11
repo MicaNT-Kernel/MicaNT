@@ -1749,7 +1749,7 @@ static bool HalpBounceBspIfPinnedToAp(
 ) noexcept {
     auto* curP = mp.getCurrentProcess();
     if (!curP || !curP->apEligible) return false;
-    bool hardPinnedOffBsp = ((curP->affinityMask & 1ULL) == 0ULL);
+    bool hardPinnedOffBsp = ((mp.getEffectiveAffinityMask(*curP) & 1ULL) == 0ULL);
     bool bouncedIdealAp   = (curP->requiresBspOnce && curP->idealProcessor >= 1u && curP->idealProcessor < 32u);
     if (!hardPinnedOffBsp && !bouncedIdealAp) return false;
     uint32_t swPid = 0;
@@ -1789,7 +1789,8 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
          ssn == 0xB8 || ssn == 0xB9 || ssn == 0xBA || ssn == 0xBB ||
          ssn == 0xBC || ssn == 0xBD || ssn == 0xBE || ssn == 0xBF ||
          ssn == 0xC0 || ssn == 0xC1 || ssn == 0xC2 || ssn == 0xC3 ||
-         ssn == 0xC4 || ssn == 0xC5 || ssn == 0xC6);
+         ssn == 0xC4 || ssn == 0xC5 || ssn == 0xC6 || ssn == 0xC7 ||
+         ssn == 0xC8 || ssn == 0xC9 || ssn == 0xCA || ssn == 0xCB);
     {
         auto& mpAcc = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
         if (mpAcc.isActive()) mpAcc.noteCurrentProcessSyscall(mpAcc.getCurrentIndex());
@@ -2710,6 +2711,39 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             if (!ok) return micant::abi::MICA_STATUS_INVALID_HANDLE;
             return micant::km::smap::copyToUser(arg3, &prevIdeal, sizeof(prevIdeal)) ? 0ULL : 0xC0000005ULL;
         }
+        if (arg2 == micant::abi::MICA_THREAD_INFO_GROUP_AFFINITY) {
+            micant::abi::MicaGroupAffinity reqAff{};
+            if (!micant::km::smap::copyFromUser(&reqAff, arg3, sizeof(reqAff))) return 0xC0000005ULL;
+            uint32_t onlineCores = hwSmp.getOnlineCoreCount();
+            if (onlineCores == 0u) onlineCores = 1u;
+            uint64_t onlineMask = (onlineCores >= 64u) ? ~0ULL : ((1ULL << onlineCores) - 1ULL);
+            uint16_t prevGrp = 0u;
+            uint64_t prevMask = 0ULL;
+            uint32_t kickCore = micant::km::ps_baremetal::INVALID_CORE_SLOT;
+            bool needBspMigrate = false;
+            bool ok = false;
+            if (isSelf) {
+                uint32_t curPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 0u;
+                ok = (curPid != 0u) && mp.setGroupAffinity(curPid, reqAff.group, reqAff.mask, onlineMask, prevGrp, prevMask, kickCore, needBspMigrate);
+            } else if ((arg1 & 0xFF000000ULL) == micant::km::smp_baremetal::SMP_THREAD_HANDLE_TAG) {
+                if (reqAff.group == 0u) {
+                    ok = hwSmp.setThreadAffinityHandle(arg1, reqAff.mask, prevMask);
+                    prevGrp = 0u;
+                }
+            } else {
+                uint32_t targetPid = static_cast<uint32_t>(arg1);
+                if (auto* byTid = mp.findProcessByTid(targetPid)) targetPid = byTid->pid;
+                ok = mp.setGroupAffinity(targetPid, reqAff.group, reqAff.mask, onlineMask, prevGrp, prevMask, kickCore, needBspMigrate);
+            }
+            if (!ok) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            if (kickCore != micant::km::ps_baremetal::INVALID_CORE_SLOT) hwSmp.sendRescheduleIpiToCore(kickCore);
+            if (needBspMigrate) mp.noteCrossCoreMigration();
+            KiDispatchReadyProcessesToIdleAps();
+            micant::abi::MicaGroupAffinity prevOut{};
+            prevOut.mask  = prevMask;
+            prevOut.group = prevGrp;
+            return micant::km::smap::copyToUser(arg3, &prevOut, sizeof(prevOut)) ? 0ULL : 0xC0000005ULL;
+        }
         return micant::abi::MICA_STATUS_INVALID_PARAMETER;
     }
     if (ssn == 0x64) { // NtQuerySchedulerIrqlInfo (Live Hardware CR8 IRQL + KDPC + Priority Scheduler Telemetry)
@@ -3357,9 +3391,10 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             if (!targetProc || targetProc->cr3Phys == 0) return micant::abi::MICA_STATUS_INVALID_HANDLE;
             uint32_t trimmed = 0u;
             bool isEmptyWs = (qreq.minWorkingSetSize == ~0ULL && qreq.maxWorkingSetSize == ~0ULL);
+            bool toModified = (qreq.flags & micant::abi::MICA_WS_TRIM_TO_MODIFIED) != 0u;
             size_t maxTrim = isEmptyWs ? 512u : 64u;
             trimmed = micant::km::mm_baremetal::BareMetalMemoryManager::get().trimProcessWorkingSet(
-                targetProc->cr3Phys, targetProc->vadTable, maxTrim
+                targetProc->cr3Phys, targetProc->vadTable, maxTrim, toModified
             );
             if (trimmed > 0u) {
                 (void)micant::km::smp_baremetal::BareMetalSmpEngine::get().broadcastTlbShootdownToAps();
@@ -3412,6 +3447,24 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             if (!mp.setProcessSessionId(targetPid, newSessionId)) {
                 return micant::abi::MICA_STATUS_INVALID_PARAMETER;
             }
+            return 0ULL;
+        }
+        if (arg2 == micant::abi::MICA_PROCESS_INFO_GROUP_AFFINITY && arg3 != 0) {
+            micant::abi::MicaGroupAffinity ga{};
+            if (!micant::km::smap::copyFromUser(&ga, arg3, sizeof(ga))) return 0xC0000005ULL;
+            auto& hwSmp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+            uint32_t onlineCores = hwSmp.getOnlineCoreCount();
+            uint64_t onlineMask = (onlineCores >= 64u) ? ~0ULL : ((1ULL << onlineCores) - 1ULL);
+            uint16_t prevGrp = 0u;
+            uint64_t prevMask = 0ULL;
+            uint32_t kickCore = micant::km::ps_baremetal::INVALID_CORE_SLOT;
+            bool needBspMigrate = false;
+            if (!mp.setGroupAffinity(targetPid, ga.group, ga.mask, onlineMask, prevGrp, prevMask, kickCore, needBspMigrate)) {
+                return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            }
+            if (kickCore != micant::km::ps_baremetal::INVALID_CORE_SLOT) hwSmp.sendRescheduleIpiToCore(kickCore);
+            if (needBspMigrate) mp.noteCrossCoreMigration();
+            KiDispatchReadyProcessesToIdleAps();
             return 0ULL;
         }
         if (arg2 != micant::abi::MICA_PROCESS_INFO_AFFINITY_MASK || arg3 == 0) {
@@ -3795,6 +3848,173 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         micant::abi::MicaObScaleTelemetry tel{};
         micant::km::ob_sync::BareMetalDispatcherManager::get().queryScaleTelemetry(callerSid, tel);
         return micant::km::smap::copyToUser(arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+    }
+
+    // --- Milestone 51: Dynamic NUMA/1GiB VM (0xC7), Windows CPU Sets (0xC8/0xC9), Scale Telemetry (0xCA), Modified Writer (0xCB) ---
+    if (ssn == 0xC7) { // NtAllocateVirtualMemoryEx (arg1=MicaAllocVmExReq*)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaAllocVmExReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        auto* curProc = mp.getCurrentProcess();
+        if (!curProc || curProc->cr3Phys == 0) return micant::abi::MICA_STATUS_INVALID_HANDLE;
+        uint64_t baseVa = req.baseAddress;
+        uint64_t firstPhys = 0;
+        uint32_t actualNode = 0;
+        uint32_t pageShift = 12;
+        micant::NtStatus st = curProc->vadTable.allocateVirtualMemoryEx(
+            curProc->cr3Phys, baseVa, static_cast<size_t>(req.regionSize),
+            req.allocType, req.protect, req.preferredNode,
+            firstPhys, actualNode, pageShift
+        );
+        if (!NT_SUCCESS(st)) return static_cast<uint64_t>(static_cast<uint32_t>(st));
+        req.outBaseAddress   = baseVa;
+        req.outPhysAddr      = firstPhys;
+        req.outNodeId        = actualNode;
+        req.outPageSizeShift = pageShift;
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        UartSerial::print("  -> [Mm/M51] NtAllocateVirtualMemoryEx (0xC7): VA=0x");
+        UartSerial::printHex64(baseVa);
+        UartSerial::print(" PA=0x");
+        UartSerial::printHex64(firstPhys);
+        UartSerial::print(" Node=");
+        UartSerial::printDec(actualNode);
+        UartSerial::print(" Shift=");
+        UartSerial::printDec(pageShift);
+        UartSerial::print(" -> STATUS_SUCCESS\r\n");
+        return 0ULL;
+    }
+    if (ssn == 0xC8) { // NtQuerySystemCpuSets (arg1=MicaCpuSetInfo*, arg2=maxCount, arg3=uint32_t* outCount)
+        if (arg1 == 0 || arg2 == 0 || arg3 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        auto& smp  = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+        auto& acpi = micant::km::acpi_baremetal::BareMetalAcpiHal::get();
+        uint32_t online = smp.getOnlineCoreCount();
+        if (online == 0u) online = 1u;
+        if (online > 16u) online = 16u;
+        uint32_t count = (static_cast<uint32_t>(arg2) < online) ? static_cast<uint32_t>(arg2) : online;
+        micant::abi::MicaCpuSetInfo sets[16]{};
+        for (uint32_t c = 0; c < count; ++c) {
+            uint32_t apicId = c;
+            if (const auto* kp = smp.getKpcr(c)) apicId = kp->hardwareApicId;
+            sets[c].id                    = 0x100u + c;
+            sets[c].group                 = static_cast<uint16_t>(c / 64u);
+            sets[c].logicalProcessorIndex = static_cast<uint8_t>(c % 64u);
+            sets[c].coreIndex             = static_cast<uint8_t>(c);
+            sets[c].lastLevelCacheIndex   = static_cast<uint8_t>(acpi.getNumaNodeForApic(apicId));
+            sets[c].numaNodeIndex         = static_cast<uint8_t>(acpi.getNumaNodeForApic(apicId));
+            sets[c].efficiencyClass       = 0u;
+            sets[c].schedulingClass       = 0u;
+            sets[c].allFlags              = 0u;
+        }
+        if (!micant::km::smap::copyToUser(arg1, sets, count * sizeof(micant::abi::MicaCpuSetInfo))) return 0xC0000005ULL;
+        if (!micant::km::smap::copyToUser(arg3, &count, sizeof(count))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+    if (ssn == 0xC9) { // NtSetCpuSetInformation (arg1=const MicaSetCpuSetsReq*)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaSetCpuSetsReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        if (req.count > 8u) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        auto& mp    = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        auto& hwSmp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+        uint32_t onlineCores = hwSmp.getOnlineCoreCount();
+        if (onlineCores == 0u) onlineCores = 1u;
+        uint64_t onlineMask = (onlineCores >= 64u) ? ~0ULL : ((1ULL << onlineCores) - 1ULL);
+        uint64_t csMask = 0ULL;
+        for (uint32_t i = 0; i < req.count; ++i) {
+            if (req.cpuSetIds[i] < 0x100u) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            uint32_t coreIdx = req.cpuSetIds[i] - 0x100u;
+            if (coreIdx >= onlineCores) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            csMask |= (1ULL << coreIdx);
+        }
+        bool isSelf = (req.targetHandle == 0ULL || req.targetHandle == static_cast<uint64_t>(-1LL) ||
+                       req.targetHandle == static_cast<uint64_t>(-2LL));
+        uint32_t targetPid = isSelf ? (mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 0u)
+                                    : static_cast<uint32_t>(req.targetHandle);
+        if (!isSelf) {
+            if (auto* byTid = mp.findProcessByTid(targetPid)) targetPid = byTid->pid;
+        }
+        uint32_t kickCore = micant::km::ps_baremetal::INVALID_CORE_SLOT;
+        bool needBspMigrate = false;
+        if (!mp.setCpuSetMask(targetPid, req.isThread != 0u, csMask, onlineMask, kickCore, needBspMigrate)) {
+            return micant::abi::MICA_STATUS_INVALID_HANDLE;
+        }
+        if (kickCore != micant::km::ps_baremetal::INVALID_CORE_SLOT) hwSmp.sendRescheduleIpiToCore(kickCore);
+        if (needBspMigrate) mp.noteCrossCoreMigration();
+        KiDispatchReadyProcessesToIdleAps();
+        return 0ULL;
+    }
+    if (ssn == 0xCA) { // NtQueryMmSchedScaleTelemetry (arg1=MicaMmSchedScaleTelemetry*)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        auto& pfn   = micant::km::mm_baremetal::BareMetalPfnAllocator::get();
+        auto& lists = micant::km::mm_baremetal::BareMetalPageListStore::get();
+        auto& kp    = micant::km::mm_baremetal::BareMetalHmbKernelPool::get();
+        auto& mp    = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        auto& job   = micant::km::job_apc_baremetal::BareMetalJobManager::get();
+        auto& smp   = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+        uint32_t online = smp.getOnlineCoreCount();
+        if (online == 0u) online = 1u;
+
+        micant::abi::MicaMmSchedScaleTelemetry tel{};
+        tel.magic                    = 0x4D533531u; // 'MS51'
+        tel.pfnSegmentCount          = pfn.getSegmentCount();
+        tel.pfnTotalPagesAllSegments = pfn.getTotalPages();
+        tel.pfnFreePagesAllSegments  = pfn.getFreePages();
+        tel.numaNodeCount            = pfn.getNumaNodeCount();
+        tel.cpuSupports1GbPages      = pfn.getCpuSupports1Gb();
+        pfn.getNumaStats(tel.numaNodePages, tel.numaNodeFreePages, tel.numaNodeAllocs);
+        tel.hugePages1GbTotal        = pfn.getHuge1GbTotal();
+        tel.hugePages1GbActive       = pfn.getHuge1GbActive();
+        tel.hugePages1GbAllocCount   = pfn.getHuge1GbAllocCount();
+        tel.hugePages1GbFreeCount    = pfn.getHuge1GbFreeCount();
+        tel.zeroedListCount          = pfn.getZeroedListCount();
+        tel.freeListCount            = pfn.getFreeListCount();
+        tel.standbyListCount         = lists.getStandbyCount();
+        tel.modifiedListCount        = lists.getModifiedCount();
+        tel.softFaultsFromModified   = lists.getSoftFaultsFromModified();
+        tel.softFaultsFromStandby    = lists.getSoftFaultsFromStandby();
+        tel.modifiedWriterRuns       = lists.getModifiedWriterRuns();
+        tel.modifiedPagesFlushed     = lists.getModifiedPagesFlushed();
+        tel.zeroThreadRuns           = pfn.getZeroThreadRuns();
+        tel.zeroThreadPagesScrubbed  = pfn.getZeroThreadPagesScrubbed();
+        tel.kpoolDynamicPagesActive  = kp.getDynamicPagesActive();
+        tel.kpoolDynamicPagesPeak    = kp.getDynamicPagesPeak();
+        tel.kpoolDynamicAllocs       = kp.getDynamicAllocs();
+        tel.kpoolDynamicFrees        = kp.getDynamicFrees();
+        tel.kpoolBigPoolActive       = kp.getBigPoolActive();
+        tel.kpoolBigPoolAllocs       = kp.getBigPoolAllocs();
+        tel.kpoolBigPoolFrees        = kp.getBigPoolFrees();
+        tel.kpoolBigPoolBytesInUse   = kp.getBigPoolBytesInUse();
+        tel.activeGroupCount         = (online + 63u) / 64u;
+        tel.maxGroupCount            = 1u;
+        tel.cpuSetCount              = online;
+        tel.cpuSetDispatches         = mp.getCpuSetDispatches();
+        tel.groupAffinitySwitches    = mp.getGroupAffinitySwitches();
+        tel.jobCpuRateThrottles      = job.getTotalCpuRateThrottles();
+        tel.jobCpuRateWindowResets   = job.getTotalCpuRateWindowResets();
+        return micant::km::smap::copyToUser(arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+    }
+    if (ssn == 0xCB) { // NtFlushModifiedPagesMica (arg1=MicaFlushModifiedReq*)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaFlushModifiedReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.outPagesWrittenToHmb   = 0u;
+        req.outPagesMovedToStandby = 0u;
+        req.outPagesZeroed         = 0u;
+        if (req.flags == 0u || (req.flags & micant::abi::MICA_FLUSH_MOD_RUN_WRITER) != 0u) {
+            uint32_t movedStandby = 0u;
+            req.outPagesWrittenToHmb = micant::km::mm_baremetal::BareMetalMemoryManager::get().runModifiedPageWriter(
+                req.maxPagesToWrite, movedStandby
+            );
+            req.outPagesMovedToStandby = movedStandby;
+            if (req.outPagesWrittenToHmb > 0u) {
+                (void)micant::km::smp_baremetal::BareMetalSmpEngine::get().broadcastTlbShootdownToAps();
+            }
+        }
+        if ((req.flags & micant::abi::MICA_FLUSH_MOD_RUN_ZERO_THRD) != 0u) {
+            req.outPagesZeroed = micant::km::mm_baremetal::BareMetalPfnAllocator::get().runZeroPageThread(32u);
+        }
+        return micant::km::smap::copyToUser(arg1, &req, sizeof(req)) ? 0ULL : 0xC0000005ULL;
     }
 
     // Scoped STAC/CLAC guard for legacy user-buffer syscalls; CLAC automatically executes on return!
@@ -4364,6 +4584,21 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 *reinterpret_cast<uint32_t*>(arg3) = sid;
                 return 0;
             }
+            if (arg2 == micant::abi::MICA_PROCESS_INFO_GROUP_AFFINITY) {
+                const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg3);
+                if (!vad || arg3 == 0 || arg3 + sizeof(micant::abi::MicaGroupAffinity) > vad->endVa) {
+                    return 0xC0000005ULL;
+                }
+                auto& hwSmp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+                uint32_t onlineCores = hwSmp.getOnlineCoreCount();
+                uint64_t onlineMask = (onlineCores >= 64u) ? ~0ULL : ((1ULL << onlineCores) - 1ULL);
+                micant::abi::MicaGroupAffinity ga{};
+                if (!mp.getGroupAffinity(targetPid, onlineMask, ga.group, ga.mask)) {
+                    return 0xC0000008ULL;
+                }
+                std::memcpy(reinterpret_cast<void*>(arg3), &ga, sizeof(ga));
+                return 0;
+            }
             const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg3);
             if (!vad || arg3 == 0 || arg3 + sizeof(uint32_t) > vad->endVa) {
                 return 0xC0000005ULL;
@@ -4891,6 +5126,40 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 micant::abi::MicaLogicalProcessorInfo topo{};
                 smp.probeLogicalProcessorTopology(acpi.getSratNumaNodes(), topo);
                 std::memcpy(reinterpret_cast<void*>(arg2), &topo, sizeof(topo));
+                return 0;
+            }
+            if (arg1 == micant::abi::MICA_SYSINFO_NUMA_TOPOLOGY && arg2 != 0 &&
+                arg3 >= sizeof(micant::abi::MicaNumaTopologyInfo)) {
+                const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg2);
+                if (!vad || arg2 + sizeof(micant::abi::MicaNumaTopologyInfo) > vad->endVa) return 0xC0000005ULL;
+                auto& smp  = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+                auto& acpi = micant::km::acpi_baremetal::BareMetalAcpiHal::get();
+                micant::abi::MicaNumaTopologyInfo ni{};
+                uint32_t nodes = acpi.getSratNumaNodes();
+                if (nodes == 0u) nodes = 1u;
+                if (nodes > 4u) nodes = 4u;
+                ni.nodeCount         = nodes;
+                ni.highestNodeNumber = nodes - 1u;
+                uint32_t online = smp.getOnlineCoreCount();
+                if (online == 0u) online = 1u;
+                for (uint32_t c = 0; c < online && c < 64u; ++c) {
+                    uint32_t apicId = c;
+                    if (const auto* kp = smp.getKpcr(c)) apicId = kp->hardwareApicId;
+                    uint32_t nd = acpi.getNumaNodeForApic(apicId);
+                    if (nd >= nodes) nd = 0u;
+                    ni.nodeProcessorMasks[nd].group = 0u;
+                    ni.nodeProcessorMasks[nd].mask |= (1ULL << c);
+                }
+                for (size_t m = 0; m < acpi.getSratMemCount(); ++m) {
+                    const auto* sm = acpi.getSratMem(m);
+                    if (!sm || !sm->enabled || sm->proximityDomain >= nodes) continue;
+                    uint32_t nd = sm->proximityDomain;
+                    if (ni.nodeLengthBytes[nd] == 0ULL || sm->baseAddr < ni.nodeBasePhys[nd]) {
+                        ni.nodeBasePhys[nd] = sm->baseAddr;
+                    }
+                    ni.nodeLengthBytes[nd] += sm->length;
+                }
+                std::memcpy(reinterpret_cast<void*>(arg2), &ni, sizeof(ni));
                 return 0;
             }
             if (arg1 == 5 && arg2 != 0 && arg3 >= 64) {
@@ -11183,6 +11452,42 @@ extern "C" micant::NtStatus KiSystemStartup(
                     micant::km::ob_sync::BareMetalDispatcherManager::get().unregisterObCallback(regHandle);
                 }
             );
+            // Milestone 51: Wire Ring-0 NT Processor Group Affinity WDK sinks (70 exports total!)
+            sysLdr.setGroupAffinitySinks(
+                [](const micant::abi::MicaDdkGroupAffinity* newAff, micant::abi::MicaDdkGroupAffinity* prevAff) noexcept {
+                    auto& mp    = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                    auto& hwSmp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+                    uint32_t online = hwSmp.getOnlineCoreCount();
+                    uint64_t onlineMask = (online >= 64u) ? ~0ULL : ((1ULL << online) - 1ULL);
+                    uint32_t curPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 0u;
+                    uint16_t pGrp = 0u;
+                    uint64_t pMask = onlineMask;
+                    if (curPid != 0u && newAff && newAff->mask != 0ULL) {
+                        uint32_t kick = micant::km::ps_baremetal::INVALID_CORE_SLOT;
+                        bool mig = false;
+                        (void)mp.setGroupAffinity(curPid, newAff->group, newAff->mask, onlineMask, pGrp, pMask, kick, mig);
+                    }
+                    if (prevAff) {
+                        prevAff->mask  = pMask;
+                        prevAff->group = pGrp;
+                        prevAff->reserved[0] = prevAff->reserved[1] = prevAff->reserved[2] = 0u;
+                    }
+                },
+                [](const micant::abi::MicaDdkGroupAffinity* prevAff) noexcept {
+                    auto& mp    = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                    auto& hwSmp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+                    uint32_t online = hwSmp.getOnlineCoreCount();
+                    uint64_t onlineMask = (online >= 64u) ? ~0ULL : ((1ULL << online) - 1ULL);
+                    uint32_t curPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 0u;
+                    if (curPid != 0u && prevAff && prevAff->mask != 0ULL) {
+                        uint16_t tmpGrp = 0u;
+                        uint64_t tmpMask = 0ULL;
+                        uint32_t kick = micant::km::ps_baremetal::INVALID_CORE_SLOT;
+                        bool mig = false;
+                        (void)mp.setGroupAffinity(curPid, prevAff->group, prevAff->mask, onlineMask, tmpGrp, tmpMask, kick, mig);
+                    }
+                }
+            );
             const char* bootDrivers[][2] = {
                 {"\\Windows\\System32\\drivers\\null.sys",     "null.sys"},
                 {"\\Windows\\System32\\drivers\\beep.sys",     "beep.sys"},
@@ -11331,6 +11636,32 @@ extern "C" micant::NtStatus KiSystemStartup(
             UartSerial::printDec(acpiHal.hasMcfg() ? 1u : 0u);
             UartSerial::print(")\r\n");
             LogKernel("[Hal] ACPI 2.0 FADT/MADT/IOAPIC/HPET Verified & Hardware QPC Armed!");
+            // Milestone 51: Bind hardware ACPI SRAT NUMA Memory Affinity ranges into Dynamic Multi-Segment PFN DB!
+            micant::km::mm_baremetal::SratNumaMemRange sratRanges[16]{};
+            size_t sratCnt = acpiHal.getSratMemCount();
+            if (sratCnt > 16u) sratCnt = 16u;
+            for (size_t i = 0; i < sratCnt; ++i) {
+                if (const auto* sm = acpiHal.getSratMem(i)) {
+                    sratRanges[i].baseAddr = sm->baseAddr;
+                    sratRanges[i].length   = sm->length;
+                    sratRanges[i].numaNode = sm->proximityDomain;
+                }
+            }
+            auto& pfnAlloc = micant::km::mm_baremetal::BareMetalPfnAllocator::get();
+            pfnAlloc.applySratNumaTopology(acpiHal.getSratNumaNodes(), sratRanges, sratCnt);
+            UartSerial::print("[Mm/NUMA] Dynamic PFN DB: Segments=");
+            UartSerial::printDec(pfnAlloc.getSegmentCount());
+            UartSerial::print(" TotalPages=");
+            UartSerial::printDec(static_cast<uint32_t>(pfnAlloc.getTotalPages()));
+            UartSerial::print(" (");
+            UartSerial::printDec(static_cast<uint32_t>((pfnAlloc.getTotalPages() * 4ULL) / 1024ULL));
+            UartSerial::print(" MB) | SRAT NUMA Nodes=");
+            UartSerial::printDec(pfnAlloc.getNumaNodeCount());
+            UartSerial::print(" | 1GiB HugeArenas=");
+            UartSerial::printDec(pfnAlloc.getHuge1GbTotal());
+            UartSerial::print(" (CPUID.Page1GB=");
+            UartSerial::printDec(pfnAlloc.getCpuSupports1Gb());
+            UartSerial::print(")\r\n");
         }
     }
 

@@ -174,8 +174,26 @@ private:
     bool     m_hasDmar{false};
     uint32_t m_dmarDrhdCount{0};
     uint64_t m_dmarDrhdPhys[4]{};
+    struct SratCpuAffinity {
+        uint32_t apicId{0};
+        uint32_t proximityDomain{0};
+        bool     enabled{false};
+    };
+    struct SratMemAffinity {
+        uint64_t baseAddr{0};
+        uint64_t length{0};
+        uint32_t proximityDomain{0};
+        bool     enabled{false};
+    };
+    static constexpr size_t MAX_SRAT_CPUS = 16;
+    static constexpr size_t MAX_SRAT_MEMS = 16;
+
     bool     m_hasSrat{false};
     uint32_t m_sratNumaNodes{0};
+    SratCpuAffinity m_sratCpus[MAX_SRAT_CPUS]{};
+    size_t          m_sratCpuCount{0};
+    SratMemAffinity m_sratMems[MAX_SRAT_MEMS]{};
+    size_t          m_sratMemCount{0};
     bool     m_hasBgrt{false};
     bool     m_hasWaet{false};
 
@@ -473,6 +491,8 @@ private:
     void parseSrat(const AcpiSdtHeaderRaw* hdr) noexcept {
         if (!hdr || hdr->length < 48) return;
         m_hasSrat = true;
+        m_sratCpuCount = 0;
+        m_sratMemCount = 0;
         uint32_t domainMask = 0;
         const auto* b = reinterpret_cast<const uint8_t*>(hdr);
         size_t pos = 48;
@@ -481,12 +501,54 @@ private:
             uint8_t rLen  = b[pos + 1];
             if (rLen < 2 || pos + rLen > hdr->length) break;
             if (rType == 0 && rLen >= 16) { // Processor Local APIC Affinity
-                uint32_t dom = b[pos + 2];
-                if (dom < 32u) domainMask |= (1u << dom);
+                uint32_t flags = 0;
+                std::memcpy(&flags, b + pos + 4, sizeof(uint32_t));
+                if (flags & 1u) {
+                    uint32_t dom = static_cast<uint32_t>(b[pos + 2]) |
+                                   (static_cast<uint32_t>(b[pos + 9]) << 8) |
+                                   (static_cast<uint32_t>(b[pos + 10]) << 16) |
+                                   (static_cast<uint32_t>(b[pos + 11]) << 24);
+                    if (dom < 32u) domainMask |= (1u << dom);
+                    if (m_sratCpuCount < MAX_SRAT_CPUS) {
+                        m_sratCpus[m_sratCpuCount].apicId          = b[pos + 3];
+                        m_sratCpus[m_sratCpuCount].proximityDomain = dom;
+                        m_sratCpus[m_sratCpuCount].enabled         = true;
+                        m_sratCpuCount++;
+                    }
+                }
             } else if (rType == 1 && rLen >= 40) { // Memory Affinity
                 uint32_t dom = 0;
+                uint32_t flags = 0;
+                uint64_t baseAddr = 0;
+                uint64_t length = 0;
                 std::memcpy(&dom, b + pos + 2, sizeof(uint32_t));
-                if (dom < 32u) domainMask |= (1u << dom);
+                std::memcpy(&baseAddr, b + pos + 8, sizeof(uint64_t));
+                std::memcpy(&length, b + pos + 16, sizeof(uint64_t));
+                std::memcpy(&flags, b + pos + 28, sizeof(uint32_t));
+                if ((flags & 1u) && length > 0ULL) {
+                    if (dom < 32u) domainMask |= (1u << dom);
+                    if (m_sratMemCount < MAX_SRAT_MEMS) {
+                        m_sratMems[m_sratMemCount].baseAddr        = baseAddr;
+                        m_sratMems[m_sratMemCount].length          = length;
+                        m_sratMems[m_sratMemCount].proximityDomain = dom;
+                        m_sratMems[m_sratMemCount].enabled         = true;
+                        m_sratMemCount++;
+                    }
+                }
+            } else if (rType == 2 && rLen >= 24) { // Processor Local x2APIC Affinity
+                uint32_t dom = 0, apic = 0, flags = 0;
+                std::memcpy(&dom, b + pos + 4, sizeof(uint32_t));
+                std::memcpy(&apic, b + pos + 8, sizeof(uint32_t));
+                std::memcpy(&flags, b + pos + 12, sizeof(uint32_t));
+                if (flags & 1u) {
+                    if (dom < 32u) domainMask |= (1u << dom);
+                    if (m_sratCpuCount < MAX_SRAT_CPUS) {
+                        m_sratCpus[m_sratCpuCount].apicId          = apic;
+                        m_sratCpus[m_sratCpuCount].proximityDomain = dom;
+                        m_sratCpus[m_sratCpuCount].enabled         = true;
+                        m_sratCpuCount++;
+                    }
+                }
             }
             pos += rLen;
         }
@@ -531,6 +593,7 @@ public:
         m_s5SlpTypA = m_s5SlpTypB = 0;
         m_madtCpuCount = m_ioApicCount = m_isoCount = m_lapicNmiCount = 0;
         m_dmarDrhdCount = m_sratNumaNodes = 0;
+        m_sratCpuCount = m_sratMemCount = 0;
         std::memset(m_oemId, 0, sizeof(m_oemId));
 
         if (rsdpPhys == 0) return false;
@@ -743,6 +806,32 @@ public:
     [[nodiscard]] uint32_t getDmarDrhdCount() const noexcept { return m_dmarDrhdCount; }
     [[nodiscard]] bool     hasSrat() const noexcept { return m_hasSrat; }
     [[nodiscard]] uint32_t getSratNumaNodes() const noexcept { return m_sratNumaNodes; }
+    [[nodiscard]] size_t   getSratCpuCount() const noexcept { return m_sratCpuCount; }
+    [[nodiscard]] const SratCpuAffinity* getSratCpu(size_t idx) const noexcept {
+        return (idx < m_sratCpuCount) ? &m_sratCpus[idx] : nullptr;
+    }
+    [[nodiscard]] size_t   getSratMemCount() const noexcept { return m_sratMemCount; }
+    [[nodiscard]] const SratMemAffinity* getSratMem(size_t idx) const noexcept {
+        return (idx < m_sratMemCount) ? &m_sratMems[idx] : nullptr;
+    }
+    [[nodiscard]] uint32_t getNumaNodeForApic(uint32_t apicId) const noexcept {
+        for (size_t i = 0; i < m_sratCpuCount; ++i) {
+            if (m_sratCpus[i].enabled && m_sratCpus[i].apicId == apicId) {
+                return m_sratCpus[i].proximityDomain;
+            }
+        }
+        return 0u;
+    }
+    [[nodiscard]] uint32_t getNumaNodeForPhysAddr(uint64_t phys) const noexcept {
+        for (size_t i = 0; i < m_sratMemCount; ++i) {
+            if (m_sratMems[i].enabled &&
+                phys >= m_sratMems[i].baseAddr &&
+                phys < m_sratMems[i].baseAddr + m_sratMems[i].length) {
+                return m_sratMems[i].proximityDomain;
+            }
+        }
+        return 0u;
+    }
     [[nodiscard]] uint32_t getLapicNmiCount() const noexcept { return m_lapicNmiCount; }
 };
 

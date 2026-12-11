@@ -255,6 +255,11 @@ __declspec(dllimport) uint64_t NtWakeByAddressAll(const void* address) noexcept;
 __declspec(dllimport) uint64_t NtSetSecurityObject(void* handle, const micant::abi::MicaSecurityDescriptor* sd) noexcept;
 __declspec(dllimport) uint64_t NtQuerySecurityObject(void* handle, micant::abi::MicaSecurityDescriptor* outSd) noexcept;
 __declspec(dllimport) uint64_t NtQueryObScaleTelemetry(micant::abi::MicaObScaleTelemetry* outTel) noexcept;
+__declspec(dllimport) uint64_t NtAllocateVirtualMemoryEx(micant::abi::MicaAllocVmExReq* req) noexcept;
+__declspec(dllimport) uint64_t NtQuerySystemCpuSets(micant::abi::MicaCpuSetInfo* outSets, uint32_t maxCount, uint32_t* outCount) noexcept;
+__declspec(dllimport) uint64_t NtSetCpuSetInformation(const micant::abi::MicaSetCpuSetsReq* req) noexcept;
+__declspec(dllimport) uint64_t NtQueryMmSchedScaleTelemetry(micant::abi::MicaMmSchedScaleTelemetry* outTel) noexcept;
+__declspec(dllimport) uint64_t NtFlushModifiedPagesMica(micant::abi::MicaFlushModifiedReq* req) noexcept;
 __declspec(dllimport) void     RtlRaiseException(micant::abi::MicaExceptionRecord* excRec) noexcept;
 __declspec(dllimport) void     MicaNtCaptureContext(micant::abi::MicaContext64* ctx) noexcept;
 __declspec(dllimport) void     MicaNtRestoreContext(micant::abi::MicaContext64* ctx, micant::abi::MicaExceptionRecord* excRec) noexcept;
@@ -3193,6 +3198,262 @@ __declspec(dllexport) int32_t ProcessIdToSessionId(uint32_t dwProcessId, uint32_
 __declspec(dllexport) int32_t QueryObScaleTelemetryMica(micant::abi::MicaObScaleTelemetry* outTel) noexcept {
     if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
     uint64_t st = NtQueryObScaleTelemetry(outTel);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// ============================================================================
+// Milestone 51: HMB 2.0 Mm/VMM & Scheduler/SMP Production-Scale Win32 APIs
+//               (0 direct syscalls — 100% routed via ntdll.dll!)
+// ============================================================================
+
+__declspec(dllexport) int32_t VirtualAllocExMica(micant::abi::MicaAllocVmExReq* req) noexcept {
+    if (!req) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtAllocateVirtualMemoryEx(req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) void* VirtualAllocExNuma(
+    void* /*hProcess*/,
+    void* lpAddress,
+    size_t dwSize,
+    uint32_t flAllocationType,
+    uint32_t flProtect,
+    uint32_t nndPreferred
+) noexcept {
+    micant::abi::MicaAllocVmExReq req{};
+    req.baseAddress   = reinterpret_cast<uint64_t>(lpAddress);
+    req.regionSize    = static_cast<uint64_t>(dwSize);
+    req.allocType     = flAllocationType;
+    req.protect       = flProtect;
+    req.preferredNode = nndPreferred;
+    uint64_t st = NtAllocateVirtualMemoryEx(&req);
+    if (!NtSucceeded(st) || req.outBaseAddress == 0ULL) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(st));
+        return nullptr;
+    }
+    K32SetLastErrorRaw(0u);
+    return reinterpret_cast<void*>(req.outBaseAddress);
+}
+
+__declspec(dllexport) int32_t QueryNumaTopologyMica(micant::abi::MicaNumaTopologyInfo* outInfo) noexcept {
+    if (!outInfo) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQuerySystemInformation(
+        micant::abi::MICA_SYSINFO_NUMA_TOPOLOGY, outInfo, sizeof(*outInfo), nullptr
+    );
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetNumaHighestNodeNumber(uint32_t* highestNodeNumber) noexcept {
+    if (!highestNodeNumber) { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaNumaTopologyInfo ni{};
+    if (!QueryNumaTopologyMica(&ni)) return 0;
+    *highestNodeNumber = ni.highestNodeNumber;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetNumaNodeProcessorMaskEx(
+    uint16_t node,
+    micant::abi::MicaGroupAffinity* processorMask
+) noexcept {
+    if (!processorMask) { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaNumaTopologyInfo ni{};
+    if (!QueryNumaTopologyMica(&ni)) return 0;
+    if (node >= ni.nodeCount || node >= 4u) { K32SetLastErrorRaw(87u); return 0; }
+    *processorMask = ni.nodeProcessorMasks[node];
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetNumaProcessorNodeEx(
+    const micant::abi::MicaProcessorNumber* processor,
+    uint16_t* nodeNumber
+) noexcept {
+    if (!processor || !nodeNumber) { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaNumaTopologyInfo ni{};
+    if (!QueryNumaTopologyMica(&ni)) return 0;
+    if (processor->group != 0u || processor->number >= 64u) {
+        *nodeNumber = 0xFFFFu;
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    uint64_t bit = 1ULL << processor->number;
+    for (uint32_t nd = 0; nd < ni.nodeCount && nd < 4u; ++nd) {
+        if ((ni.nodeProcessorMasks[nd].mask & bit) != 0ULL) {
+            *nodeNumber = static_cast<uint16_t>(nd);
+            K32SetLastErrorRaw(0u);
+            return 1;
+        }
+    }
+    *nodeNumber = 0xFFFFu;
+    K32SetLastErrorRaw(87u);
+    return 0;
+}
+
+__declspec(dllexport) int32_t EmptyWorkingSetToModifiedMica(
+    void* hProcess,
+    uint32_t* outPagesTrimmed
+) noexcept {
+    micant::abi::MicaWorkingSetQuotaReq req{};
+    req.minWorkingSetSize = ~0ULL;
+    req.maxWorkingSetSize = ~0ULL;
+    req.flags             = micant::abi::MICA_WS_TRIM_TO_MODIFIED;
+    uint64_t st = NtSetInformationProcess(
+        hProcess, micant::abi::MICA_PROCESS_INFO_QUOTA_LIMITS, &req, sizeof(req)
+    );
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    if (outPagesTrimmed) *outPagesTrimmed = req.outPagesTrimmed;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t FlushModifiedPagesMica(micant::abi::MicaFlushModifiedReq* req) noexcept {
+    if (!req) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtFlushModifiedPagesMica(req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryMmSchedScaleTelemetryMica(
+    micant::abi::MicaMmSchedScaleTelemetry* outTel
+) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryMmSchedScaleTelemetry(outTel);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) uint16_t GetActiveProcessorGroupCount() noexcept {
+    micant::abi::MicaMmSchedScaleTelemetry tel{};
+    if (!NtSucceeded(NtQueryMmSchedScaleTelemetry(&tel)) || tel.activeGroupCount == 0u) return 1u;
+    return static_cast<uint16_t>(tel.activeGroupCount);
+}
+
+__declspec(dllexport) uint16_t GetMaximumProcessorGroupCount() noexcept {
+    micant::abi::MicaMmSchedScaleTelemetry tel{};
+    if (!NtSucceeded(NtQueryMmSchedScaleTelemetry(&tel)) || tel.maxGroupCount == 0u) return 1u;
+    return static_cast<uint16_t>(tel.maxGroupCount);
+}
+
+__declspec(dllexport) uint32_t GetActiveProcessorCount(uint16_t groupNumber) noexcept {
+    micant::abi::MicaMmSchedScaleTelemetry tel{};
+    if (!NtSucceeded(NtQueryMmSchedScaleTelemetry(&tel))) { K32SetLastErrorRaw(87u); return 0u; }
+    if (groupNumber == micant::abi::MICA_ALL_PROCESSOR_GROUPS || groupNumber == 0u) {
+        K32SetLastErrorRaw(0u);
+        return tel.cpuSetCount ? tel.cpuSetCount : 1u;
+    }
+    K32SetLastErrorRaw(87u);
+    return 0u;
+}
+
+__declspec(dllexport) void GetCurrentProcessorNumberEx(
+    micant::abi::MicaProcessorNumber* procNumber
+) noexcept {
+    if (!procNumber) return;
+    uint32_t core = NtGetCurrentProcessorNumber();
+    procNumber->group    = static_cast<uint16_t>(core / 64u);
+    procNumber->number   = static_cast<uint8_t>(core % 64u);
+    procNumber->reserved = 0u;
+}
+
+__declspec(dllexport) int32_t SetThreadGroupAffinity(
+    void* hThread,
+    const micant::abi::MicaGroupAffinity* groupAffinity,
+    micant::abi::MicaGroupAffinity* previousGroupAffinity
+) noexcept {
+    if (!groupAffinity || groupAffinity->mask == 0ULL) { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaGroupAffinity ga = *groupAffinity;
+    uint64_t st = NtSetInformationThread(
+        hThread, micant::abi::MICA_THREAD_INFO_GROUP_AFFINITY, &ga, sizeof(ga)
+    );
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    if (previousGroupAffinity) *previousGroupAffinity = ga;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetProcessGroupAffinity(
+    void* hProcess,
+    uint16_t* groupCount,
+    uint16_t* groupArray
+) noexcept {
+    if (!groupCount) { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaGroupAffinity ga{};
+    uint64_t st = NtQueryInformationProcess(
+        hProcess, micant::abi::MICA_PROCESS_INFO_GROUP_AFFINITY, &ga, sizeof(ga), nullptr
+    );
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    if (*groupCount < 1u || !groupArray) {
+        *groupCount = 1u;
+        K32SetLastErrorRaw(122u); // ERROR_INSUFFICIENT_BUFFER
+        return 0;
+    }
+    *groupCount = 1u;
+    groupArray[0] = ga.group;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetSystemCpuSetInformation(
+    micant::abi::MicaCpuSetInfo* information,
+    uint32_t bufferLength,
+    uint32_t* returnedLength,
+    void* /*process*/,
+    uint32_t /*flags*/
+) noexcept {
+    if (!returnedLength) { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaCpuSetInfo tmp[16]{};
+    uint32_t totalCount = 0u;
+    uint64_t st = NtQuerySystemCpuSets(tmp, 16u, &totalCount);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    uint32_t neededBytes = totalCount * static_cast<uint32_t>(sizeof(micant::abi::MicaCpuSetInfo));
+    *returnedLength = neededBytes;
+    if (!information || bufferLength < neededBytes) {
+        K32SetLastErrorRaw(122u); // ERROR_INSUFFICIENT_BUFFER
+        return 0;
+    }
+    for (uint32_t i = 0; i < totalCount; ++i) information[i] = tmp[i];
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t SetProcessDefaultCpuSets(
+    void* hProcess,
+    const uint32_t* cpuSetIds,
+    uint32_t cpuSetIdCount
+) noexcept {
+    if (cpuSetIdCount > 8u || (cpuSetIdCount > 0u && !cpuSetIds)) { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaSetCpuSetsReq req{};
+    req.targetHandle = reinterpret_cast<uint64_t>(hProcess);
+    req.isThread     = 0u;
+    req.count        = cpuSetIdCount;
+    for (uint32_t i = 0; i < cpuSetIdCount; ++i) req.cpuSetIds[i] = cpuSetIds[i];
+    uint64_t st = NtSetCpuSetInformation(&req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t SetThreadSelectedCpuSets(
+    void* hThread,
+    const uint32_t* cpuSetIds,
+    uint32_t cpuSetIdCount
+) noexcept {
+    if (cpuSetIdCount > 8u || (cpuSetIdCount > 0u && !cpuSetIds)) { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaSetCpuSetsReq req{};
+    req.targetHandle = reinterpret_cast<uint64_t>(hThread);
+    req.isThread     = 1u;
+    req.count        = cpuSetIdCount;
+    for (uint32_t i = 0; i < cpuSetIdCount; ++i) req.cpuSetIds[i] = cpuSetIds[i];
+    uint64_t st = NtSetCpuSetInformation(&req);
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;

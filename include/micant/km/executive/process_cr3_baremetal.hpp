@@ -45,6 +45,7 @@
 #include "micant/shared/abi/cpu_sec.hpp"
 #include "micant/km/hal/cpu_sec_baremetal.hpp"
 #include "micant/km/executive/srm_baremetal.hpp"
+#include "micant/km/executive/job_apc_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 
@@ -152,6 +153,9 @@ struct Cr3ProcessSlot {
     uint64_t     readySinceTick{0};
     bool         starvationBoostActive{false};
     uint64_t     affinityMask{0xFULL};
+    uint16_t     groupId{0};                    // Milestone 51: NT Processor Group (KAFFINITY_EX)
+    uint64_t     procDefaultCpuSetMask{0};      // Milestone 51: Process default Windows CPU Sets mask (0 = unrestricted)
+    uint64_t     threadSelectedCpuSetMask{0};   // Milestone 51: Thread selected Windows CPU Sets mask (0 = inherit proc)
     volatile uint32_t runningOnCore{INVALID_CORE_SLOT};
     uint32_t     lastCoreIdx{0};
     bool         apEligible{false};
@@ -241,6 +245,8 @@ private:
     uint64_t       m_realtimePreemptions{0};
     uint64_t       m_idealProcessorHits{0};
     uint64_t       m_workStealMigrations{0};
+    uint64_t       m_cpuSetDispatches{0};
+    uint64_t       m_groupAffinitySwitches{0};
 
     struct ExitHistoryEntry { uint32_t pid{0}; uint32_t exitCode{0}; };
     static constexpr size_t MAX_EXIT_HISTORY = 32;
@@ -492,12 +498,29 @@ private:
         }
     }
 
+    static uint64_t effectiveAffinityMaskLocked(const Cr3ProcessSlot& sl, bool* outCpuSetActive = nullptr) noexcept {
+        uint64_t csMask = (sl.threadSelectedCpuSetMask != 0ULL) ? sl.threadSelectedCpuSetMask : sl.procDefaultCpuSetMask;
+        if (csMask != 0ULL) {
+            uint64_t inter = sl.affinityMask & csMask;
+            if (inter != 0ULL) {
+                if (outCpuSetActive) *outCpuSetActive = true;
+                return inter;
+            }
+        }
+        if (outCpuSetActive) *outCpuSetActive = false;
+        return sl.affinityMask;
+    }
+
     bool isSlotBspEligibleLocked(const Cr3ProcessSlot& sl) const noexcept {
         if (!sl.inUse || sl.state != Cr3ProcState::Ready || sl.runningOnCore != INVALID_CORE_SLOT) {
             return false;
         }
         if (sl.requiresBspOnce) return true;
-        return !sl.apEligible || ((sl.affinityMask & 1ULL) != 0ULL);
+        if (job_apc_baremetal::BareMetalJobManager::get().isPidCpuRateThrottled(sl.pid, m_globalSchedTick)) {
+            return false;
+        }
+        uint64_t eff = effectiveAffinityMaskLocked(sl);
+        return !sl.apEligible || ((eff & 1ULL) != 0ULL);
     }
 
     int findNextReadySlotForBspLocked(
@@ -577,14 +600,15 @@ private:
         if (apCoreIdx == 0 || apCoreIdx >= MAX_SMP_CORES) return -1;
         const uint64_t coreBit = 1ULL << apCoreIdx;
 
-        // Authentic O(1) 32-Level ReadySummary BSR for AP core
+        // Authentic O(1) 32-Level ReadySummary BSR for AP core (honoring Processor Groups, CPU Sets & Job CPU Rate Hard-Caps!)
         uint32_t eligibleMask = 0u;
         for (size_t i = 0; i < MAX_PROCS; ++i) {
             const auto& sl = m_procs[i];
             if (sl.inUse && sl.state == Cr3ProcState::Ready &&
                 sl.runningOnCore == INVALID_CORE_SLOT &&
                 sl.apEligible && !sl.requiresBspOnce && sl.cr3Phys != 0 &&
-                (sl.affinityMask & coreBit) != 0ULL) {
+                (effectiveAffinityMaskLocked(sl) & coreBit) != 0ULL &&
+                !job_apc_baremetal::BareMetalJobManager::get().isPidCpuRateThrottled(sl.pid, m_globalSchedTick)) {
                 eligibleMask |= (1u << clampNtPriority(sl.dynamicPriority));
             }
         }
@@ -599,7 +623,8 @@ private:
             if (!(sl.inUse && sl.state == Cr3ProcState::Ready &&
                   sl.runningOnCore == INVALID_CORE_SLOT &&
                   sl.apEligible && !sl.requiresBspOnce && sl.cr3Phys != 0 &&
-                  (sl.affinityMask & coreBit) != 0ULL &&
+                  (effectiveAffinityMaskLocked(sl) & coreBit) != 0ULL &&
+                  !job_apc_baremetal::BareMetalJobManager::get().isPidCpuRateThrottled(sl.pid, m_globalSchedTick) &&
                   sl.dynamicPriority == topPrio)) {
                 continue;
             }
@@ -633,7 +658,7 @@ private:
                 return true;
             }
             if (sl.state == Cr3ProcState::Ready &&
-                (sl.requiresBspOnce || (sl.apEligible && (sl.affinityMask & ~1ULL) != 0ULL))) {
+                (sl.requiresBspOnce || (sl.apEligible && (effectiveAffinityMaskLocked(sl) & ~1ULL) != 0ULL))) {
                 return true;
             }
         }
@@ -727,12 +752,15 @@ public:
         uint64_t f = lockSchedIrqSave();
         uint32_t kickMask = 0u;
         if (m_active) {
+            auto& jobMgr = job_apc_baremetal::BareMetalJobManager::get();
             for (size_t i = 0; i < MAX_PROCS; ++i) {
                 const auto& sl = m_procs[i];
                 if (sl.inUse && sl.state == Cr3ProcState::Ready &&
                     sl.runningOnCore == INVALID_CORE_SLOT &&
                     sl.apEligible && !sl.requiresBspOnce && sl.cr3Phys != 0) {
-                    uint32_t affAp = static_cast<uint32_t>(sl.affinityMask & ~1ULL) & idleApMask;
+                    if (jobMgr.isPidCpuRateThrottled(sl.pid, m_globalSchedTick)) continue;
+                    uint64_t eff = effectiveAffinityMaskLocked(sl);
+                    uint32_t affAp = static_cast<uint32_t>(eff & ~1ULL) & idleApMask;
                     if (affAp == 0u) continue;
                     // Authentic NT Ideal-Processor-First Dispatch: if ideal AP core is idle, kick ONLY it!
                     if (sl.idealProcessor >= 1u && sl.idealProcessor < 32u) {
@@ -749,6 +777,9 @@ public:
         }
         unlockSchedIrqRestore(f);
         return kickMask;
+    }
+    [[nodiscard]] static uint64_t getEffectiveAffinityMask(const Cr3ProcessSlot& sl) noexcept {
+        return effectiveAffinityMaskLocked(sl);
     }
     [[nodiscard]] uint64_t getKernelCr3Phys() const noexcept { return m_kernelCr3Phys; }
     [[nodiscard]] size_t getCurrentIndex() const noexcept { return m_currentIdx; }
@@ -978,6 +1009,109 @@ public:
         return true;
     }
 
+    // Milestone 51: NT Processor Group Affinity (KAFFINITY_EX / GROUP_AFFINITY)
+    bool setGroupAffinity(
+        uint32_t targetPid,
+        uint16_t group,
+        uint64_t mask,
+        uint64_t onlineMask,
+        uint16_t& outPrevGroup,
+        uint64_t& outPrevMask,
+        uint32_t& outKickCore,
+        bool& outNeedBspMigrateSelf
+    ) noexcept {
+        outPrevGroup = 0;
+        outPrevMask  = 0;
+        outKickCore  = INVALID_CORE_SLOT;
+        outNeedBspMigrateSelf = false;
+        if (group != 0u) return false; // Single active group 0 on <=64-CPU systems
+        bool ok = setProcessAffinityMask(targetPid, mask, onlineMask, outPrevMask, outKickCore, outNeedBspMigrateSelf);
+        if (ok) {
+            uint64_t f = lockSchedIrqSave();
+            int idx = findSlotByPid(targetPid);
+            if (idx >= 0) {
+                outPrevGroup = m_procs[idx].groupId;
+                m_procs[idx].groupId = group;
+            }
+            m_groupAffinitySwitches++;
+            unlockSchedIrqRestore(f);
+        }
+        return ok;
+    }
+
+    bool getGroupAffinity(
+        uint32_t targetPid,
+        uint64_t onlineMask,
+        uint16_t& outGroup,
+        uint64_t& outMask
+    ) const noexcept {
+        outGroup = 0;
+        outMask  = 0;
+        uint64_t sysMask = 0;
+        if (!getProcessAffinityMask(targetPid, onlineMask, outMask, sysMask)) return false;
+        uint64_t f = lockSchedIrqSave();
+        int idx = findSlotByPid(targetPid);
+        if (idx >= 0) outGroup = m_procs[idx].groupId;
+        unlockSchedIrqRestore(f);
+        return true;
+    }
+
+    // Milestone 51: Windows 10/11 Process Default / Thread Selected CPU Sets
+    bool setCpuSetMask(
+        uint32_t targetPid,
+        bool isThread,
+        uint64_t cpuSetMask,
+        uint64_t onlineMask,
+        uint32_t& outKickCore,
+        bool& outNeedBspMigrateSelf
+    ) noexcept {
+        outKickCore = INVALID_CORE_SLOT;
+        outNeedBspMigrateSelf = false;
+        if (onlineMask == 0) onlineMask = 1ULL;
+        uint64_t masked = cpuSetMask & onlineMask;
+        if (cpuSetMask != 0ULL && masked == 0ULL) return false;
+
+        uint64_t f = lockSchedIrqSave();
+        int idx = findSlotByPid(targetPid);
+        if (idx < 0 || m_procs[idx].state == Cr3ProcState::Terminated) {
+            unlockSchedIrqRestore(f);
+            return false;
+        }
+        auto& sl = m_procs[idx];
+        if (isThread) sl.threadSelectedCpuSetMask = masked;
+        else          sl.procDefaultCpuSetMask    = masked;
+
+        uint64_t eff = effectiveAffinityMaskLocked(sl);
+        if ((eff & ~1ULL) != 0ULL) {
+            sl.apEligible = true;
+        }
+        if (masked != 0ULL) {
+            m_cpuSetDispatches++;
+        }
+        if (sl.state == Cr3ProcState::Running && sl.runningOnCore != INVALID_CORE_SLOT) {
+            if ((eff & (1ULL << sl.runningOnCore)) == 0ULL) {
+                if (sl.runningOnCore == 0) outNeedBspMigrateSelf = true;
+                else                       outKickCore = sl.runningOnCore;
+            }
+        }
+        unlockSchedIrqRestore(f);
+        return true;
+    }
+
+    [[nodiscard]] uint64_t getCpuSetMask(uint32_t targetPid, bool isThread) const noexcept {
+        uint64_t f = lockSchedIrqSave();
+        uint64_t res = 0;
+        int idx = findSlotByPid(targetPid);
+        if (idx >= 0) {
+            res = isThread ? m_procs[idx].threadSelectedCpuSetMask : m_procs[idx].procDefaultCpuSetMask;
+        }
+        unlockSchedIrqRestore(f);
+        return res;
+    }
+
+    [[nodiscard]] uint64_t getCpuSetDispatches() const noexcept { return m_cpuSetDispatches; }
+    [[nodiscard]] uint64_t getGroupAffinitySwitches() const noexcept { return m_groupAffinitySwitches; }
+
     bool setCurrentProcessAffinityForCore(
         uint32_t coreIdx,
         size_t slotIdx,
@@ -1099,10 +1233,12 @@ public:
             return ApSwitchOutcome::ReleaseToIdle;
         }
 
+        bool jobThrottled = false;
         if (isPreemptTick) {
             cur.cpuTicks++;
             cur.userTicks++;
             chargeRunningCyclesLocked(cur);
+            jobThrottled = job_apc_baremetal::BareMetalJobManager::get().chargePidCpuRateTick(cur.pid, m_globalSchedTick);
             if (cur.starvationBoostActive) {
                 cur.dynamicPriority = cur.basePriority;
                 cur.starvationBoostActive = false;
@@ -1120,9 +1256,11 @@ public:
         }
 
         const uint64_t coreBit = 1ULL << apCoreIdx;
+        bool curCpuSetActive = false;
+        uint64_t curEffMask = effectiveAffinityMaskLocked(cur, &curCpuSetActive);
         const bool curAllowed =
-            !forceRelease && cur.apEligible && !cur.requiresBspOnce &&
-            ((cur.affinityMask & coreBit) != 0ULL);
+            !forceRelease && !jobThrottled && cur.apEligible && !cur.requiresBspOnce &&
+            ((curEffMask & coreBit) != 0ULL);
 
         bool idealHit = false, workSteal = false;
         int nextIdx = findNextReadySlotForApLocked(apCoreIdx, curSlotIdx, &idealHit, &workSteal);
@@ -1539,6 +1677,9 @@ public:
         slot.lastCoreIdx     = 0;
         slot.apEligible      = false;
         slot.requiresBspOnce = false;
+        slot.groupId         = 0;
+        slot.procDefaultCpuSetMask    = 0ULL;
+        slot.threadSelectedCpuSetMask = 0ULL;
         slot.creationTime100ns = (m_globalSchedTick + 1ULL) * 100000ULL;
         slot.exitTime100ns     = 0ULL;
         slot.quantumReset      = 2u;
@@ -1777,7 +1918,7 @@ public:
             dispatchApsFn();
         }
         // Brief pause if soft-ideal AP process was kicked so its AP core claims it cleanly before BSP falls back!
-        if ((m_procs[bouncedSlotIdx].affinityMask & 1ULL) != 0ULL) {
+        if ((effectiveAffinityMaskLocked(m_procs[bouncedSlotIdx]) & 1ULL) != 0ULL) {
             for (uint32_t sp = 0; sp < 50000u; ++sp) {
                 if (__atomic_load_n(&m_procs[bouncedSlotIdx].runningOnCore, __ATOMIC_ACQUIRE) != INVALID_CORE_SLOT) {
                     break;
@@ -2039,6 +2180,7 @@ public:
         cur.cpuTicks++;
         cur.userTicks++;
         chargeRunningCyclesLocked(cur);
+        bool bspJobThrottled = job_apc_baremetal::BareMetalJobManager::get().chargePidCpuRateTick(cur.pid, m_globalSchedTick);
 
         // Authentic Windows NT Balance Set Manager periodic starvation scan (every 10 ticks = 100 ms)
         if (m_globalSchedTick >= m_lastBalanceScanTick + 10ULL) {
@@ -2054,7 +2196,7 @@ public:
         bool rtPreempt = (higherPrioReady &&
                           m_procs[nextIdx].dynamicPriority >= micant::abi::MICA_NT_REALTIME_MIN);
 
-        if (!quantumExpired && !urgentBounce && !higherPrioReady) {
+        if (!quantumExpired && !urgentBounce && !higherPrioReady && !bspJobThrottled) {
             unlockSchedIrqRestore(f);
             return false;
         }
