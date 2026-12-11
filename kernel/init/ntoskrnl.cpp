@@ -1786,7 +1786,9 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
          ssn == 0xA8 || ssn == 0xA9 || ssn == 0xAA || ssn == 0xAB || ssn == 0xAC ||
          ssn == 0xAD || ssn == 0xAE || ssn == 0xAF || ssn == 0xB1 || ssn == 0xB2 ||
          ssn == 0xB3 || ssn == 0xB4 || ssn == 0xB5 || ssn == 0xB6 || ssn == 0xB7 ||
-         ssn == 0xB8 || ssn == 0xB9 || ssn == 0xBA || ssn == 0xBB);
+         ssn == 0xB8 || ssn == 0xB9 || ssn == 0xBA || ssn == 0xBB ||
+         ssn == 0xBC || ssn == 0xBD || ssn == 0xBE || ssn == 0xBF ||
+         ssn == 0xC0 || ssn == 0xC1 || ssn == 0xC2 || ssn == 0xC3);
     {
         auto& mpAcc = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
         if (mpAcc.isActive()) mpAcc.noteCurrentProcessSyscall(mpAcc.getCurrentIndex());
@@ -2564,6 +2566,27 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             if (arg3 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
             micant::abi::MicaObjectBasicInfo info{};
             uint32_t st = disp.queryObjectBasicInfo(callerPid, arg1, info);
+            if (st != 0) return st;
+            return micant::km::smap::copyToUser(arg3, &info, sizeof(info)) ? 0ULL : 0xC0000005ULL;
+        }
+        if (arg2 == micant::abi::MICA_OBJECT_NAME_INFO_CLASS) {
+            if (arg3 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            micant::abi::MicaObjectNameInfo info{};
+            uint32_t st = disp.queryObjectNameInfo(callerPid, arg1, info);
+            if (st != 0) return st;
+            return micant::km::smap::copyToUser(arg3, &info, sizeof(info)) ? 0ULL : 0xC0000005ULL;
+        }
+        if (arg2 == micant::abi::MICA_OBJECT_TYPE_INFO_CLASS) {
+            if (arg3 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            micant::abi::MicaObjectTypeInfo info{};
+            uint32_t st = disp.queryObjectTypeInfo(callerPid, arg1, info);
+            if (st != 0) return st;
+            return micant::km::smap::copyToUser(arg3, &info, sizeof(info)) ? 0ULL : 0xC0000005ULL;
+        }
+        if (arg2 == micant::abi::MICA_OBJECT_TYPES_INFO_CLASS) {
+            if (arg3 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            micant::abi::MicaObjectTypesInfo info{};
+            uint32_t st = disp.queryObjectTypesInfo(info);
             if (st != 0) return st;
             return micant::km::smap::copyToUser(arg3, &info, sizeof(info)) ? 0ULL : 0xC0000005ULL;
         }
@@ -3523,6 +3546,209 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         req.outPagesAffected = flushed;
         if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
         return 0ULL;
+    }
+
+    // --- Milestone 49: 100% Clean-Room NT Object Manager (Ob) & Modern Synchronization Syscalls (0xBC..0xC3) ---
+    if (ssn == 0xBC) { // NtQueryObFullTelemetry
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaObFullTelemetry tel{};
+        micant::km::ob_sync::BareMetalDispatcherManager::get().queryFullTelemetry(tel);
+        return micant::km::smap::copyToUser(arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+    }
+    if (ssn == 0xBD) { // NtDirectoryObjectOp (Create / Open / Query NT Object Directories)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaDirectoryObjReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.path[sizeof(req.path) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        auto& disp = micant::km::ob_sync::BareMetalDispatcherManager::get();
+        if (req.op == micant::abi::MICA_DIR_OP_CREATE) {
+            uint64_t outH = 0;
+            uint32_t st = disp.createDirectoryObject(callerPid, req.path, req.desiredAccess, req.handleAttributes, outH);
+            if (st == 0 || st == micant::abi::MICA_STATUS_OBJECT_NAME_EXISTS) {
+                req.handle = outH;
+                if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) {
+                    disp.closeHandle(callerPid, outH);
+                    return 0xC0000005ULL;
+                }
+            }
+            return st;
+        }
+        if (req.op == micant::abi::MICA_DIR_OP_OPEN) {
+            uint64_t outH = 0;
+            uint32_t st = disp.openDirectoryObject(callerPid, req.path, req.desiredAccess, req.handleAttributes, outH);
+            if (st == 0) {
+                req.handle = outH;
+                if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) {
+                    disp.closeHandle(callerPid, outH);
+                    return 0xC0000005ULL;
+                }
+            }
+            return st;
+        }
+        if (req.op == micant::abi::MICA_DIR_OP_QUERY) {
+            if (arg2 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            micant::abi::MicaDirectoryQueryResp resp{};
+            uint32_t st = disp.queryDirectoryObject(callerPid, req.handle, resp);
+            if (st != 0) return st;
+            return micant::km::smap::copyToUser(arg2, &resp, sizeof(resp)) ? 0ULL : 0xC0000005ULL;
+        }
+        return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+    }
+    if (ssn == 0xBE) { // NtSymbolicLinkOp (Create / Open / Query / Chained Resolve with Cycle Guard)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaSymlinkObjReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.path[sizeof(req.path) - 1]     = '\0';
+        req.target[sizeof(req.target) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        auto& disp = micant::km::ob_sync::BareMetalDispatcherManager::get();
+        if (req.op == micant::abi::MICA_SYMLINK_OP_CREATE) {
+            uint64_t outH = 0;
+            uint32_t st = disp.createSymbolicLinkObject(
+                callerPid, req.path, req.target, req.desiredAccess, req.handleAttributes, outH);
+            if (st == 0 || st == micant::abi::MICA_STATUS_OBJECT_NAME_EXISTS) {
+                req.handle = outH;
+                if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) {
+                    disp.closeHandle(callerPid, outH);
+                    return 0xC0000005ULL;
+                }
+            }
+            return st;
+        }
+        if (req.op == micant::abi::MICA_SYMLINK_OP_OPEN) {
+            uint64_t outH = 0;
+            uint32_t st = disp.openSymbolicLinkObject(callerPid, req.path, req.desiredAccess, req.handleAttributes, outH);
+            if (st == 0) {
+                req.handle = outH;
+                if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) {
+                    disp.closeHandle(callerPid, outH);
+                    return 0xC0000005ULL;
+                }
+            }
+            return st;
+        }
+        if (req.op == micant::abi::MICA_SYMLINK_OP_QUERY) {
+            uint32_t st = disp.querySymbolicLinkObject(callerPid, req.handle, req.target, sizeof(req.target));
+            if (st != 0) return st;
+            return micant::km::smap::copyToUser(arg1, &req, sizeof(req)) ? 0ULL : 0xC0000005ULL;
+        }
+        if (req.op == micant::abi::MICA_SYMLINK_OP_RESOLVE) {
+            uint32_t hops = 0u;
+            uint32_t st = disp.resolveSymbolicLinkChain(req.path, req.target, sizeof(req.target), hops);
+            req.outHopCount = hops;
+            if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+            return st;
+        }
+        return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+    }
+    if (ssn == 0xBF) { // NtMakeObjectPermanentOp / NtCompareObjects (arg1=op, arg2=h1, arg3=h2)
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        auto& disp = micant::km::ob_sync::BareMetalDispatcherManager::get();
+        if (arg1 == micant::abi::MICA_PERM_OP_MAKE_PERMANENT) {
+            return disp.setObjectPermanent(callerPid, arg2, true);
+        }
+        if (arg1 == micant::abi::MICA_PERM_OP_MAKE_TEMPORARY) {
+            return disp.setObjectPermanent(callerPid, arg2, false);
+        }
+        if (arg1 == micant::abi::MICA_PERM_OP_COMPARE_HANDLES) {
+            return disp.compareObjectHandles(callerPid, arg2, arg3);
+        }
+        return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+    }
+    if (ssn == 0xC0) { // NtPulseEvent (Signal, Wake Current Waiters on BSP + APs, Reset Nonsignaled!)
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        auto& disp = micant::km::ob_sync::BareMetalDispatcherManager::get();
+        int32_t prevState = 0;
+        uint32_t objIdx = ~0u;
+        bool manualReset = false;
+        uint32_t st = disp.pulseEventBegin(callerPid, arg1, prevState, objIdx, manualReset);
+        if (st == 0) {
+            mp.wakeWaitersForDispatcherObjects(HalpQueryMonotonicMs());
+            uint64_t tStart = HalpQueryMonotonicMs();
+            while (true) {
+                int32_t curSig = 0;
+                uint32_t apWaiters = 0;
+                disp.getPulseWaitState(objIdx, curSig, apWaiters);
+                if (apWaiters == 0u) break;
+                if (!manualReset && curSig == 0) break;
+                if (HalpQueryMonotonicMs() - tStart >= 5ULL) break;
+#if defined(__x86_64__)
+                __asm__ __volatile__("pause" ::: "memory");
+#endif
+            }
+            disp.pulseEventFinishReset(objIdx);
+            if (arg2 != 0 && !micant::km::smap::copyToUser(arg2, &prevState, sizeof(prevState))) return 0xC0000005ULL;
+        }
+        return st;
+    }
+    if (ssn == 0xC2) { // NtWaitOnAddress (Kernel-Assisted SMP Futex / KeyedEvent Wait on BSP)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaWaitAddressReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        if (req.addressVa < micant::km::mm_baremetal::USER_SPACE_MIN ||
+            (req.valueSize != 1u && req.valueSize != 2u && req.valueSize != 4u && req.valueSize != 8u)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        auto* curP = mp.getCurrentProcess();
+        uint32_t callerPid = curP ? curP->pid : 4u;
+        uint32_t callerTid = curP ? curP->tid : 4u;
+        auto& disp = micant::km::ob_sync::BareMetalDispatcherManager::get();
+
+        // Register waiter BEFORE reading user memory (zero lost-wakeup window!)
+        int slot = disp.registerAddressWaiter(callerPid, callerTid, req.addressVa);
+        if (slot < 0) return micant::abi::MICA_STATUS_INSUFFICIENT_RESOURCES;
+
+        uint64_t curVal = 0ULL;
+        if (!micant::km::smap::copyFromUser(&curVal, req.addressVa, req.valueSize)) {
+            disp.unregisterAddressWaiter(slot);
+            return 0xC0000005ULL;
+        }
+        uint64_t mask = (req.valueSize == 8u) ? ~0ULL : ((1ULL << (req.valueSize * 8u)) - 1ULL);
+        if ((curVal & mask) != (req.compareValue & mask)) {
+            disp.unregisterAddressWaiter(slot);
+            return micant::abi::MICA_STATUS_SUCCESS; // Value already changed -> return immediately!
+        }
+        if (req.timeoutMs == 0ULL) {
+            disp.unregisterAddressWaiter(slot);
+            disp.noteTimeout();
+            return micant::abi::MICA_STATUS_TIMEOUT;
+        }
+
+        uint64_t startMs = HalpQueryMonotonicMs();
+        uint64_t deadlineMs = (req.timeoutMs == 0xFFFFFFFFULL || req.timeoutMs == ~0ULL)
+            ? ~0ULL : (startMs + req.timeoutMs);
+        disp.noteWaitBlock();
+        uint32_t res = micant::abi::MICA_STATUS_SUCCESS;
+        while (!disp.isAddressWaiterWoken(slot)) {
+            KiDispatchReadyProcessesToIdleAps();
+            uint64_t nowMs = HalpQueryMonotonicMs();
+            mp.wakeWaitersForDispatcherObjects(nowMs);
+            if (deadlineMs != ~0ULL && nowMs >= deadlineMs) {
+                disp.noteTimeout();
+                res = micant::abi::MICA_STATUS_TIMEOUT;
+                break;
+            }
+#if defined(__x86_64__)
+            __asm__ __volatile__("pause" ::: "memory");
+#endif
+        }
+        if (res == micant::abi::MICA_STATUS_SUCCESS) disp.noteWaitWakeup();
+        disp.unregisterAddressWaiter(slot);
+        return res;
+    }
+    if (ssn == 0xC3) { // NtWakeByAddress (arg1=addressVa, arg2=MICA_WAKE_ADDR_SINGLE or ALL)
+        if (arg1 < micant::km::mm_baremetal::USER_SPACE_MIN) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        bool wakeAll = (arg2 == micant::abi::MICA_WAKE_ADDR_ALL);
+        (void)micant::km::ob_sync::BareMetalDispatcherManager::get().wakeByAddress(callerPid, arg1, wakeAll);
+        return micant::abi::MICA_STATUS_SUCCESS;
     }
 
     // Scoped STAC/CLAC guard for legacy user-buffer syscalls; CLAC automatically executes on return!
@@ -6233,6 +6459,43 @@ static uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFram
             return 0;
         }
 
+        if (ssn == 0xC1) { // NtSignalObjectAndWait (Atomic Signal + Wait with Full CR3 Blocking & Alertable APC!)
+            micant::abi::MicaSignalAndWaitReq req{};
+            if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) {
+                frame->rax = 0xC0000005ULL;
+                return 0;
+            }
+            auto* curP = mp.getCurrentProcess();
+            uint32_t callerPid = curP ? curP->pid : 4u;
+            uint32_t callerTid = curP ? curP->tid : 4u;
+            bool becameSig = false;
+            uint32_t sigSt = micant::km::ob_sync::BareMetalDispatcherManager::get().signalObjectForSignalAndWait(
+                callerPid, callerTid, req.signalHandle, req.waitHandle, becameSig
+            );
+            if (sigSt != 0) {
+                frame->rax = sigSt;
+                return 0;
+            }
+            if (becameSig) {
+                mp.wakeWaitersForDispatcherObjects(HalpQueryMonotonicMs());
+            }
+            uint32_t cPid = 0, sPid = 0;
+            uint64_t nextCr3 = 0;
+            uint64_t hWait = req.waitHandle;
+            bool alertable = (req.alertable != 0u);
+            bool switched = mp.onWaitForDispatcherSyscall(
+                frame, &hWait, 1u, false, req.timeoutMs, &HalpQueryMonotonicMs,
+                cPid, sPid, nextCr3, fxBuf, &HalpHasActiveSmpPeers, alertable, &HalpHasPendingApc,
+                &KiDispatchReadyProcessesToIdleAps
+            );
+            if (switched) {
+                HalpMaybeDeliverDeferredApc(frame);
+            } else if (alertable && frame->rax == micant::abi::MICA_STATUS_USER_APC) {
+                HalpTryDeliverUserApcBsp(frame, mp.getCurrentProcess());
+            }
+            return 0;
+        }
+
         if (ssn == 0x46) { // NtYieldExecution in Multi-Process CR3 Mode
             auto& dwm = micant::km::win32k_baremetal::BareMetalWin32kCompositor::get();
             if (dwm.isDesktopActive()) {
@@ -7998,6 +8261,7 @@ static uint64_t KiApSyscallDispatchImpl(
         bool satisfied = disp.trySatisfyWait(apPid, objIndices, count, waitAll, waitSt, apTid);
         if (!satisfied && timeoutMs > 0) {
             disp.noteWaitBlock();
+            disp.enterApWait(objIndices, count);
             while (true) {
                 if (alertable && HalpHasPendingApc(apTid)) {
                     disp.noteWaitWakeup();
@@ -8022,6 +8286,7 @@ static uint64_t KiApSyscallDispatchImpl(
                 __asm__ __volatile__("pause" ::: "memory");
 #endif
             }
+            disp.leaveApWait(objIndices, count);
         } else if (!satisfied) {
             disp.noteTimeout();
             waitSt = micant::abi::MICA_STATUS_TIMEOUT;
@@ -8031,6 +8296,155 @@ static uint64_t KiApSyscallDispatchImpl(
         if (alertable && waitSt == micant::abi::MICA_STATUS_USER_APC) {
             HalpTryDeliverUserApcAp(frame, th, ownerProc, apTid);
         }
+        return 0;
+    }
+    if (ssn == 0xBC) { // NtQueryObFullTelemetry from AP Core
+        if (arg1 == 0) { frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER; return 0; }
+        micant::abi::MicaObFullTelemetry tel{};
+        micant::km::ob_sync::BareMetalDispatcherManager::get().queryFullTelemetry(tel);
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0xC0) { // NtPulseEvent from AP Core
+        auto& disp = micant::km::ob_sync::BareMetalDispatcherManager::get();
+        int32_t prev = 0; uint32_t objIdx = ~0u; bool manualReset = false;
+        uint32_t st = disp.pulseEventBegin(apPid, arg1, prev, objIdx, manualReset);
+        if (st == 0) {
+            micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().wakeWaitersForDispatcherObjects(HalpQueryMonotonicMs());
+            uint64_t tStart = HalpQueryMonotonicMs();
+            while (true) {
+                int32_t curSig = 0; uint32_t apWaiters = 0;
+                disp.getPulseWaitState(objIdx, curSig, apWaiters);
+                if (apWaiters == 0u) break;
+                if (!manualReset && curSig == 0) break;
+                if (HalpQueryMonotonicMs() - tStart >= 5ULL) break;
+#if defined(__x86_64__)
+                __asm__ __volatile__("pause" ::: "memory");
+#endif
+            }
+            disp.pulseEventFinishReset(objIdx);
+            if (arg2 != 0 && !ApCopyToUser(th, ownerProc, arg2, &prev, sizeof(prev))) st = 0xC0000005u;
+        }
+        frame->rax = st;
+        return 0;
+    }
+    if (ssn == 0xC1) { // NtSignalObjectAndWait from AP Core
+        micant::abi::MicaSignalAndWaitReq req{};
+        if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }
+        auto& disp = micant::km::ob_sync::BareMetalDispatcherManager::get();
+        bool becameSig = false;
+        uint32_t sigSt = disp.signalObjectForSignalAndWait(apPid, apTid, req.signalHandle, req.waitHandle, becameSig);
+        if (sigSt != 0) { frame->rax = sigSt; return 0; }
+        if (becameSig) {
+            micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().wakeWaitersForDispatcherObjects(HalpQueryMonotonicMs());
+        }
+        uint64_t hWait = req.waitHandle;
+        uint32_t objIdx = 0;
+        uint32_t pinSt = disp.resolveAndPinWaitObjects(apPid, &hWait, 1u, false, &objIdx);
+        if (pinSt != 0) { frame->rax = pinSt; return 0; }
+        bool alertable = (req.alertable != 0u);
+        uint64_t startMs = HalpQueryMonotonicMs();
+        uint64_t deadlineMs = (req.timeoutMs == 0xFFFFFFFFULL || req.timeoutMs == ~0ULL) ? ~0ULL : (startMs + req.timeoutMs);
+        uint32_t waitSt = micant::abi::MICA_STATUS_TIMEOUT;
+        bool satisfied = disp.trySatisfyWait(apPid, &objIdx, 1u, false, waitSt, apTid);
+        if (!satisfied && req.timeoutMs > 0) {
+            disp.noteWaitBlock();
+            disp.enterApWait(&objIdx, 1u);
+            while (true) {
+                if (alertable && HalpHasPendingApc(apTid)) {
+                    disp.noteWaitWakeup();
+                    waitSt = micant::abi::MICA_STATUS_USER_APC;
+                    satisfied = true;
+                    break;
+                }
+                uint64_t nowMs = HalpQueryMonotonicMs();
+                uint32_t fired[4]{};
+                disp.pollTimers(nowMs, fired, 4);
+                if (disp.trySatisfyWait(apPid, &objIdx, 1u, false, waitSt, apTid)) {
+                    disp.noteWaitWakeup();
+                    satisfied = true;
+                    break;
+                }
+                if (deadlineMs != ~0ULL && nowMs >= deadlineMs) {
+                    disp.noteTimeout();
+                    waitSt = micant::abi::MICA_STATUS_TIMEOUT;
+                    break;
+                }
+#if defined(__x86_64__)
+                __asm__ __volatile__("pause" ::: "memory");
+#endif
+            }
+            disp.leaveApWait(&objIdx, 1u);
+        } else if (!satisfied) {
+            disp.noteTimeout();
+            waitSt = micant::abi::MICA_STATUS_TIMEOUT;
+        }
+        disp.unpinWaitObjects(&objIdx, 1u);
+        frame->rax = waitSt;
+        if (alertable && waitSt == micant::abi::MICA_STATUS_USER_APC) {
+            HalpTryDeliverUserApcAp(frame, th, ownerProc, apTid);
+        }
+        return 0;
+    }
+    if (ssn == 0xC2) { // NtWaitOnAddress from AP Core (True Multi-Core SMP Futex!)
+        micant::abi::MicaWaitAddressReq req{};
+        if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }
+        if (req.addressVa < micant::km::mm_baremetal::USER_SPACE_MIN ||
+            (req.valueSize != 1u && req.valueSize != 2u && req.valueSize != 4u && req.valueSize != 8u)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        auto& disp = micant::km::ob_sync::BareMetalDispatcherManager::get();
+        int slot = disp.registerAddressWaiter(apPid, apTid, req.addressVa);
+        if (slot < 0) { frame->rax = micant::abi::MICA_STATUS_INSUFFICIENT_RESOURCES; return 0; }
+
+        uint64_t curVal = 0ULL;
+        if (!ApCopyFromUser(th, ownerProc, &curVal, req.addressVa, req.valueSize)) {
+            disp.unregisterAddressWaiter(slot);
+            frame->rax = 0xC0000005ULL;
+            return 0;
+        }
+        uint64_t mask = (req.valueSize == 8u) ? ~0ULL : ((1ULL << (req.valueSize * 8u)) - 1ULL);
+        if ((curVal & mask) != (req.compareValue & mask)) {
+            disp.unregisterAddressWaiter(slot);
+            frame->rax = micant::abi::MICA_STATUS_SUCCESS;
+            return 0;
+        }
+        if (req.timeoutMs == 0ULL) {
+            disp.unregisterAddressWaiter(slot);
+            disp.noteTimeout();
+            frame->rax = micant::abi::MICA_STATUS_TIMEOUT;
+            return 0;
+        }
+
+        uint64_t startMs = HalpQueryMonotonicMs();
+        uint64_t deadlineMs = (req.timeoutMs == 0xFFFFFFFFULL || req.timeoutMs == ~0ULL)
+            ? ~0ULL : (startMs + req.timeoutMs);
+        disp.noteWaitBlock();
+        uint32_t res = micant::abi::MICA_STATUS_SUCCESS;
+        while (!disp.isAddressWaiterWoken(slot)) {
+            if (deadlineMs != ~0ULL && HalpQueryMonotonicMs() >= deadlineMs) {
+                disp.noteTimeout();
+                res = micant::abi::MICA_STATUS_TIMEOUT;
+                break;
+            }
+#if defined(__x86_64__)
+            __asm__ __volatile__("pause" ::: "memory");
+#endif
+        }
+        if (res == micant::abi::MICA_STATUS_SUCCESS) disp.noteWaitWakeup();
+        disp.unregisterAddressWaiter(slot);
+        frame->rax = res;
+        return 0;
+    }
+    if (ssn == 0xC3) { // NtWakeByAddress from AP Core
+        if (arg1 < micant::km::mm_baremetal::USER_SPACE_MIN) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        bool wakeAll = (arg2 == micant::abi::MICA_WAKE_ADDR_ALL);
+        (void)micant::km::ob_sync::BareMetalDispatcherManager::get().wakeByAddress(apPid, arg1, wakeAll);
+        frame->rax = micant::abi::MICA_STATUS_SUCCESS;
         return 0;
     }
     if (ssn == 0x0E) { // NtSetEvent from AP Core

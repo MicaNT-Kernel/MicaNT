@@ -2778,6 +2778,223 @@ __declspec(dllexport) uint64_t NtFlushVirtualMemory(
     return st;
 }
 
+// ============================================================================
+// 17. Milestone 49: 100% Clean-Room NT Object Manager (Ob) & Modern Sync (0xBC..0xC3)
+// ============================================================================
+
+static void NtdllCopyAsciiToFixed(char* dst, size_t cap, const char* src) noexcept {
+    if (!dst || cap == 0) return;
+    size_t i = 0;
+    if (src) {
+        while (src[i] && i + 1 < cap) {
+            dst[i] = src[i];
+            ++i;
+        }
+    }
+    dst[i] = '\0';
+}
+
+__declspec(dllexport) uint64_t NtQueryObFullTelemetry(micant::abi::MicaObFullTelemetry* outTel) noexcept {
+    if (!outTel) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xBC, reinterpret_cast<uint64_t>(outTel), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtCreateDirectoryObject(
+    void** directoryHandle,
+    uint32_t desiredAccess,
+    const char* path,
+    uint32_t handleAttributes
+) noexcept {
+    if (!directoryHandle || !path) return NT_STATUS_INVALID_PARAMETER;
+    micant::abi::MicaDirectoryObjReq req{};
+    NtdllCopyAsciiToFixed(req.path, sizeof(req.path), path);
+    req.op               = micant::abi::MICA_DIR_OP_CREATE;
+    req.desiredAccess    = desiredAccess;
+    req.handleAttributes = handleAttributes;
+    uint64_t st = NtSyscall3(0xBD, reinterpret_cast<uint64_t>(&req), 0, 0);
+    if (st == NT_STATUS_SUCCESS || st == micant::abi::MICA_STATUS_OBJECT_NAME_EXISTS) {
+        *directoryHandle = reinterpret_cast<void*>(req.handle);
+    } else {
+        *directoryHandle = nullptr;
+    }
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtOpenDirectoryObject(
+    void** directoryHandle,
+    uint32_t desiredAccess,
+    const char* path,
+    uint32_t handleAttributes
+) noexcept {
+    if (!directoryHandle || !path) return NT_STATUS_INVALID_PARAMETER;
+    micant::abi::MicaDirectoryObjReq req{};
+    NtdllCopyAsciiToFixed(req.path, sizeof(req.path), path);
+    req.op               = micant::abi::MICA_DIR_OP_OPEN;
+    req.desiredAccess    = desiredAccess;
+    req.handleAttributes = handleAttributes;
+    uint64_t st = NtSyscall3(0xBD, reinterpret_cast<uint64_t>(&req), 0, 0);
+    if (st == NT_STATUS_SUCCESS) {
+        *directoryHandle = reinterpret_cast<void*>(req.handle);
+    } else {
+        *directoryHandle = nullptr;
+    }
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtQueryDirectoryObject(
+    void* directoryHandle,
+    micant::abi::MicaDirectoryQueryResp* outResp
+) noexcept {
+    if (!directoryHandle || !outResp) return NT_STATUS_INVALID_PARAMETER;
+    micant::abi::MicaDirectoryObjReq req{};
+    req.op     = micant::abi::MICA_DIR_OP_QUERY;
+    req.handle = reinterpret_cast<uint64_t>(directoryHandle);
+    return NtSyscall3(0xBD, reinterpret_cast<uint64_t>(&req), reinterpret_cast<uint64_t>(outResp), 0);
+}
+
+__declspec(dllexport) uint64_t NtCreateSymbolicLinkObject(
+    void** linkHandle,
+    uint32_t desiredAccess,
+    const char* path,
+    const char* target,
+    uint32_t handleAttributes
+) noexcept {
+    if (!linkHandle || !path || !target) return NT_STATUS_INVALID_PARAMETER;
+    micant::abi::MicaSymlinkObjReq req{};
+    NtdllCopyAsciiToFixed(req.path, sizeof(req.path), path);
+    NtdllCopyAsciiToFixed(req.target, sizeof(req.target), target);
+    req.op               = micant::abi::MICA_SYMLINK_OP_CREATE;
+    req.desiredAccess    = desiredAccess;
+    req.handleAttributes = handleAttributes;
+    uint64_t st = NtSyscall3(0xBE, reinterpret_cast<uint64_t>(&req), 0, 0);
+    if (st == NT_STATUS_SUCCESS || st == micant::abi::MICA_STATUS_OBJECT_NAME_EXISTS) {
+        *linkHandle = reinterpret_cast<void*>(req.handle);
+    } else {
+        *linkHandle = nullptr;
+    }
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtOpenSymbolicLinkObject(
+    void** linkHandle,
+    uint32_t desiredAccess,
+    const char* path,
+    uint32_t handleAttributes
+) noexcept {
+    if (!linkHandle || !path) return NT_STATUS_INVALID_PARAMETER;
+    micant::abi::MicaSymlinkObjReq req{};
+    NtdllCopyAsciiToFixed(req.path, sizeof(req.path), path);
+    req.op               = micant::abi::MICA_SYMLINK_OP_OPEN;
+    req.desiredAccess    = desiredAccess;
+    req.handleAttributes = handleAttributes;
+    uint64_t st = NtSyscall3(0xBE, reinterpret_cast<uint64_t>(&req), 0, 0);
+    if (st == NT_STATUS_SUCCESS) {
+        *linkHandle = reinterpret_cast<void*>(req.handle);
+    } else {
+        *linkHandle = nullptr;
+    }
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtQuerySymbolicLinkObject(
+    void* linkHandle,
+    char* outTarget,
+    uint32_t targetCap
+) noexcept {
+    if (!linkHandle || !outTarget || targetCap == 0) return NT_STATUS_INVALID_PARAMETER;
+    micant::abi::MicaSymlinkObjReq req{};
+    req.op     = micant::abi::MICA_SYMLINK_OP_QUERY;
+    req.handle = reinterpret_cast<uint64_t>(linkHandle);
+    uint64_t st = NtSyscall3(0xBE, reinterpret_cast<uint64_t>(&req), 0, 0);
+    if (st == NT_STATUS_SUCCESS) {
+        NtdllCopyAsciiToFixed(outTarget, targetCap, req.target);
+    }
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtResolveSymbolicLinkChain(
+    const char* path,
+    char* outResolved,
+    uint32_t outCap,
+    uint32_t* outHopCount
+) noexcept {
+    if (!path || !outResolved || outCap == 0) return NT_STATUS_INVALID_PARAMETER;
+    micant::abi::MicaSymlinkObjReq req{};
+    NtdllCopyAsciiToFixed(req.path, sizeof(req.path), path);
+    req.op = micant::abi::MICA_SYMLINK_OP_RESOLVE;
+    uint64_t st = NtSyscall3(0xBE, reinterpret_cast<uint64_t>(&req), 0, 0);
+    if (outHopCount) *outHopCount = req.outHopCount;
+    if (st == NT_STATUS_SUCCESS) {
+        NtdllCopyAsciiToFixed(outResolved, outCap, req.target);
+    }
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtMakePermanentObject(void* handle) noexcept {
+    return NtSyscall3(0xBF, micant::abi::MICA_PERM_OP_MAKE_PERMANENT, reinterpret_cast<uint64_t>(handle), 0);
+}
+
+__declspec(dllexport) uint64_t NtMakeTemporaryObject(void* handle) noexcept {
+    return NtSyscall3(0xBF, micant::abi::MICA_PERM_OP_MAKE_TEMPORARY, reinterpret_cast<uint64_t>(handle), 0);
+}
+
+__declspec(dllexport) uint64_t NtCompareObjects(void* firstHandle, void* secondHandle) noexcept {
+    return NtSyscall3(
+        0xBF,
+        micant::abi::MICA_PERM_OP_COMPARE_HANDLES,
+        reinterpret_cast<uint64_t>(firstHandle),
+        reinterpret_cast<uint64_t>(secondHandle)
+    );
+}
+
+__declspec(dllexport) uint64_t NtPulseEvent(void* eventHandle, int32_t* previousState) noexcept {
+    return NtSyscall3(0xC0, reinterpret_cast<uint64_t>(eventHandle), reinterpret_cast<uint64_t>(previousState), 0);
+}
+
+__declspec(dllexport) uint64_t NtSignalObjectAndWait(
+    void* signalHandle,
+    void* waitHandle,
+    uint64_t timeoutMs,
+    uint32_t alertable
+) noexcept {
+    micant::abi::MicaSignalAndWaitReq req{};
+    req.signalHandle = reinterpret_cast<uint64_t>(signalHandle);
+    req.waitHandle   = reinterpret_cast<uint64_t>(waitHandle);
+    req.timeoutMs    = timeoutMs;
+    req.alertable    = alertable;
+    return NtSyscall3(0xC1, reinterpret_cast<uint64_t>(&req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtWaitOnAddress(
+    const void* address,
+    const void* compareAddress,
+    size_t addressSize,
+    uint64_t timeoutMs
+) noexcept {
+    if (!address || !compareAddress ||
+        (addressSize != 1 && addressSize != 2 && addressSize != 4 && addressSize != 8)) {
+        return NT_STATUS_INVALID_PARAMETER;
+    }
+    uint64_t cmpVal = 0ULL;
+    memcpy(&cmpVal, compareAddress, addressSize);
+    micant::abi::MicaWaitAddressReq req{};
+    req.addressVa    = reinterpret_cast<uint64_t>(address);
+    req.compareValue = cmpVal;
+    req.valueSize    = static_cast<uint32_t>(addressSize);
+    req.timeoutMs    = timeoutMs;
+    return NtSyscall3(0xC2, reinterpret_cast<uint64_t>(&req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtWakeByAddressSingle(const void* address) noexcept {
+    if (!address) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xC3, reinterpret_cast<uint64_t>(address), micant::abi::MICA_WAKE_ADDR_SINGLE, 0);
+}
+
+__declspec(dllexport) uint64_t NtWakeByAddressAll(const void* address) noexcept {
+    if (!address) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xC3, reinterpret_cast<uint64_t>(address), micant::abi::MICA_WAKE_ADDR_ALL, 0);
+}
+
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).
 // Chains all queued FIFO user-mode APCs with O(1) stack depth via NtContinue(ctx, testAlert=1).
 __declspec(dllexport) void KiUserApcDispatcher(

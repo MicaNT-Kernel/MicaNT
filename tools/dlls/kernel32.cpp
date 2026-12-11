@@ -236,6 +236,22 @@ __declspec(dllimport) uint64_t NtQueryHmbMmTelemetry(micant::abi::MicaHmbMmTelem
 __declspec(dllimport) uint64_t NtLockVirtualMemory(void* processHandle, void** baseAddress, size_t* regionSize, uint32_t* outPagesLocked) noexcept;
 __declspec(dllimport) uint64_t NtUnlockVirtualMemory(void* processHandle, void** baseAddress, size_t* regionSize, uint32_t* outPagesUnlocked) noexcept;
 __declspec(dllimport) uint64_t NtFlushVirtualMemory(void* processHandle, void** baseAddress, size_t* regionSize, uint32_t* outPagesFlushed) noexcept;
+__declspec(dllimport) uint64_t NtQueryObFullTelemetry(micant::abi::MicaObFullTelemetry* outTel) noexcept;
+__declspec(dllimport) uint64_t NtCreateDirectoryObject(void** directoryHandle, uint32_t desiredAccess, const char* path, uint32_t handleAttributes) noexcept;
+__declspec(dllimport) uint64_t NtOpenDirectoryObject(void** directoryHandle, uint32_t desiredAccess, const char* path, uint32_t handleAttributes) noexcept;
+__declspec(dllimport) uint64_t NtQueryDirectoryObject(void* directoryHandle, micant::abi::MicaDirectoryQueryResp* outResp) noexcept;
+__declspec(dllimport) uint64_t NtCreateSymbolicLinkObject(void** linkHandle, uint32_t desiredAccess, const char* path, const char* target, uint32_t handleAttributes) noexcept;
+__declspec(dllimport) uint64_t NtOpenSymbolicLinkObject(void** linkHandle, uint32_t desiredAccess, const char* path, uint32_t handleAttributes) noexcept;
+__declspec(dllimport) uint64_t NtQuerySymbolicLinkObject(void* linkHandle, char* outTarget, uint32_t targetCap) noexcept;
+__declspec(dllimport) uint64_t NtResolveSymbolicLinkChain(const char* path, char* outResolved, uint32_t outCap, uint32_t* outHopCount) noexcept;
+__declspec(dllimport) uint64_t NtMakePermanentObject(void* handle) noexcept;
+__declspec(dllimport) uint64_t NtMakeTemporaryObject(void* handle) noexcept;
+__declspec(dllimport) uint64_t NtCompareObjects(void* firstHandle, void* secondHandle) noexcept;
+__declspec(dllimport) uint64_t NtPulseEvent(void* eventHandle, int32_t* previousState) noexcept;
+__declspec(dllimport) uint64_t NtSignalObjectAndWait(void* signalHandle, void* waitHandle, uint64_t timeoutMs, uint32_t alertable) noexcept;
+__declspec(dllimport) uint64_t NtWaitOnAddress(const void* address, const void* compareAddress, size_t addressSize, uint64_t timeoutMs) noexcept;
+__declspec(dllimport) uint64_t NtWakeByAddressSingle(const void* address) noexcept;
+__declspec(dllimport) uint64_t NtWakeByAddressAll(const void* address) noexcept;
 __declspec(dllimport) void     RtlRaiseException(micant::abi::MicaExceptionRecord* excRec) noexcept;
 __declspec(dllimport) void     MicaNtCaptureContext(micant::abi::MicaContext64* ctx) noexcept;
 __declspec(dllimport) void     MicaNtRestoreContext(micant::abi::MicaContext64* ctx, micant::abi::MicaExceptionRecord* excRec) noexcept;
@@ -310,7 +326,10 @@ static inline uint32_t K32NtStatusToWin32(uint64_t status) noexcept {
         case micant::abi::MICA_STATUS_INVALID_PARAMETER:        return 87u;  // ERROR_INVALID_PARAMETER
         case micant::abi::MICA_STATUS_ACCESS_DENIED:            return 5u;   // ERROR_ACCESS_DENIED
         case micant::abi::MICA_STATUS_OBJECT_TYPE_MISMATCH:     return 6u;   // ERROR_INVALID_HANDLE
-        case micant::abi::MICA_STATUS_OBJECT_NAME_NOT_FOUND:    return 2u;   // ERROR_FILE_NOT_FOUND
+        case micant::abi::MICA_STATUS_OBJECT_NAME_NOT_FOUND:    return 2u;    // ERROR_FILE_NOT_FOUND
+        case micant::abi::MICA_STATUS_OBJECT_PATH_NOT_FOUND:    return 3u;    // ERROR_PATH_NOT_FOUND
+        case micant::abi::MICA_STATUS_OBJECT_NAME_COLLISION:    return 183u;  // ERROR_ALREADY_EXISTS
+        case micant::abi::MICA_STATUS_TOO_MANY_LINKS:           return 1142u; // ERROR_TOO_MANY_LINKS
         case micant::abi::MICA_STATUS_MUTANT_NOT_OWNED:         return 288u; // ERROR_NOT_OWNER
         case micant::abi::MICA_STATUS_SEMAPHORE_LIMIT_EXCEEDED: return 298u; // ERROR_TOO_MANY_POSTS
         case micant::abi::MICA_STATUS_PIPE_BROKEN:              return 109u; // ERROR_BROKEN_PIPE
@@ -1750,6 +1769,17 @@ __declspec(dllexport) void InitializeCriticalSection(micant::abi::MicaCriticalSe
     cs->lockEvent      = CreateEventW(nullptr, 0, 0, nullptr); // Unnamed auto-reset wake event
 }
 
+__declspec(dllexport) int32_t InitializeCriticalSectionAndSpinCount(
+    micant::abi::MicaCriticalSection* cs,
+    uint32_t dwSpinCount
+) noexcept {
+    if (!cs) { K32SetLastErrorRaw(87u); return 0; }
+    InitializeCriticalSection(cs);
+    cs->spinCount = dwSpinCount ? dwSpinCount : 1u;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
 __declspec(dllexport) void DeleteCriticalSection(micant::abi::MicaCriticalSection* cs) noexcept {
     if (!cs) return;
     if (cs->lockEvent) {
@@ -2655,6 +2685,456 @@ __declspec(dllexport) int32_t FlushViewOfFile(const void* lpBaseAddress, size_t 
 __declspec(dllexport) int32_t QueryHmbMmTelemetryMica(micant::abi::MicaHmbMmTelemetry* outTel) noexcept {
     if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
     uint64_t st = NtQueryHmbMmTelemetry(outTel);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// ============================================================================
+// Milestone 49: 100% Clean-Room NT Object Manager (Ob) & Modern Win32 Sync
+//               (0 direct syscalls — 100% routed via ntdll.dll!)
+// ============================================================================
+
+__declspec(dllexport) int32_t PulseEvent(void* hEvent) noexcept {
+    int32_t prev = 0;
+    uint64_t st = NtPulseEvent(hEvent, &prev);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) uint32_t SignalObjectAndWait(
+    void* hObjectToSignal,
+    void* hObjectToWaitOn,
+    uint32_t dwMilliseconds,
+    int32_t bAlertable
+) noexcept {
+    uint64_t timeoutMs = (dwMilliseconds == 0xFFFFFFFFu) ? 0xFFFFFFFFULL : static_cast<uint64_t>(dwMilliseconds);
+    uint64_t st = NtSignalObjectAndWait(hObjectToSignal, hObjectToWaitOn, timeoutMs, bAlertable ? 1u : 0u);
+    uint32_t st32 = static_cast<uint32_t>(st);
+    if (st32 == micant::abi::MICA_STATUS_WAIT_0)           { K32SetLastErrorRaw(0u); return 0u; }
+    if (st32 == micant::abi::MICA_STATUS_ABANDONED_WAIT_0) { K32SetLastErrorRaw(0u); return 0x00000080u; }
+    if (st32 == 0x000000C0u)                               { K32SetLastErrorRaw(0u); return 0x000000C0u; } // WAIT_IO_COMPLETION
+    if (st32 == micant::abi::MICA_STATUS_TIMEOUT)          { K32SetLastErrorRaw(0u); return 0x00000102u; } // WAIT_TIMEOUT
+    K32SetLastErrorRaw(K32NtStatusToWin32(st));
+    return 0xFFFFFFFFu; // WAIT_FAILED
+}
+
+__declspec(dllexport) int32_t CompareObjectHandles(void* hFirstObjectHandle, void* hSecondObjectHandle) noexcept {
+    uint64_t st = NtCompareObjects(hFirstObjectHandle, hSecondObjectHandle);
+    if (st == micant::abi::MICA_STATUS_SUCCESS) {
+        K32SetLastErrorRaw(0u);
+        return 1;
+    }
+    if (st == micant::abi::MICA_STATUS_NOT_SAME_OBJECT) {
+        K32SetLastErrorRaw(0u);
+        return 0;
+    }
+    K32SetLastErrorRaw(K32NtStatusToWin32(st));
+    return 0;
+}
+
+__declspec(dllexport) int32_t WaitOnAddress(
+    const volatile void* Address,
+    void* CompareAddress,
+    size_t AddressSize,
+    uint32_t dwMilliseconds
+) noexcept {
+    uint64_t timeoutMs = (dwMilliseconds == 0xFFFFFFFFu) ? 0xFFFFFFFFULL : static_cast<uint64_t>(dwMilliseconds);
+    uint64_t st = NtWaitOnAddress(const_cast<const void*>(Address), CompareAddress, AddressSize, timeoutMs);
+    if (st == micant::abi::MICA_STATUS_SUCCESS) {
+        K32SetLastErrorRaw(0u);
+        return 1;
+    }
+    if (st == micant::abi::MICA_STATUS_TIMEOUT) {
+        K32SetLastErrorRaw(1460u); // ERROR_TIMEOUT
+        return 0;
+    }
+    K32SetLastErrorRaw(K32NtStatusToWin32(st));
+    return 0;
+}
+
+__declspec(dllexport) void WakeByAddressSingle(void* Address) noexcept {
+    (void)NtWakeByAddressSingle(Address);
+}
+
+__declspec(dllexport) void WakeByAddressAll(void* Address) noexcept {
+    (void)NtWakeByAddressAll(Address);
+}
+
+// --- Authentic 8-Byte Slim Reader/Writer Lock (SRWLOCK) ---
+// Bit 0 = EXCLUSIVE, Bit 1 = WAITER_BIT, Bits 2..31 = SHARED_COUNT
+__declspec(dllexport) void InitializeSRWLock(micant::abi::MicaSrwLock* srw) noexcept {
+    if (!srw) return;
+    __atomic_store_n(&srw->ptr, 0ULL, __ATOMIC_RELEASE);
+}
+
+__declspec(dllexport) int32_t TryAcquireSRWLockExclusive(micant::abi::MicaSrwLock* srw) noexcept {
+    if (!srw) return 0;
+    while (true) {
+        uint64_t cur = __atomic_load_n(&srw->ptr, __ATOMIC_RELAXED);
+        if ((cur & 0x1ULL) != 0ULL || ((cur >> 2) & 0x3FFFFFFFULL) != 0ULL) return 0;
+        uint64_t next = cur | 0x1ULL;
+        if (__atomic_compare_exchange_n(&srw->ptr, &cur, next, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            return 1;
+        }
+    }
+}
+
+__declspec(dllexport) void AcquireSRWLockExclusive(micant::abi::MicaSrwLock* srw) noexcept {
+    if (!srw) return;
+    while (true) {
+        uint64_t cur = __atomic_load_n(&srw->ptr, __ATOMIC_RELAXED);
+        if ((cur & 0x1ULL) == 0ULL && ((cur >> 2) & 0x3FFFFFFFULL) == 0ULL) {
+            uint64_t next = cur | 0x1ULL;
+            if (__atomic_compare_exchange_n(&srw->ptr, &cur, next, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                return;
+            }
+            continue;
+        }
+        if ((cur & 0x2ULL) == 0ULL) {
+            uint64_t desired = cur | 0x2ULL;
+            if (!__atomic_compare_exchange_n(&srw->ptr, &cur, desired, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                continue;
+            }
+            cur = desired;
+        }
+        WaitOnAddress(&srw->ptr, &cur, sizeof(uint64_t), 0xFFFFFFFFu);
+    }
+}
+
+__declspec(dllexport) void ReleaseSRWLockExclusive(micant::abi::MicaSrwLock* srw) noexcept {
+    if (!srw) return;
+    uint64_t old = __atomic_exchange_n(&srw->ptr, 0ULL, __ATOMIC_RELEASE);
+    if ((old & 0x2ULL) != 0ULL) {
+        WakeByAddressAll(&srw->ptr);
+    }
+}
+
+__declspec(dllexport) int32_t TryAcquireSRWLockShared(micant::abi::MicaSrwLock* srw) noexcept {
+    if (!srw) return 0;
+    while (true) {
+        uint64_t cur = __atomic_load_n(&srw->ptr, __ATOMIC_RELAXED);
+        if ((cur & 0x1ULL) != 0ULL) return 0;
+        uint64_t readers = (cur >> 2) & 0x3FFFFFFFULL;
+        uint64_t next = (cur & 0x3ULL) | ((readers + 1ULL) << 2);
+        if (__atomic_compare_exchange_n(&srw->ptr, &cur, next, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            return 1;
+        }
+    }
+}
+
+__declspec(dllexport) void AcquireSRWLockShared(micant::abi::MicaSrwLock* srw) noexcept {
+    if (!srw) return;
+    while (true) {
+        uint64_t cur = __atomic_load_n(&srw->ptr, __ATOMIC_RELAXED);
+        if ((cur & 0x1ULL) == 0ULL) {
+            uint64_t readers = (cur >> 2) & 0x3FFFFFFFULL;
+            uint64_t next = (cur & 0x3ULL) | ((readers + 1ULL) << 2);
+            if (__atomic_compare_exchange_n(&srw->ptr, &cur, next, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                return;
+            }
+            continue;
+        }
+        if ((cur & 0x2ULL) == 0ULL) {
+            uint64_t desired = cur | 0x2ULL;
+            if (!__atomic_compare_exchange_n(&srw->ptr, &cur, desired, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                continue;
+            }
+            cur = desired;
+        }
+        WaitOnAddress(&srw->ptr, &cur, sizeof(uint64_t), 0xFFFFFFFFu);
+    }
+}
+
+__declspec(dllexport) void ReleaseSRWLockShared(micant::abi::MicaSrwLock* srw) noexcept {
+    if (!srw) return;
+    while (true) {
+        uint64_t cur = __atomic_load_n(&srw->ptr, __ATOMIC_RELAXED);
+        uint64_t readers = (cur >> 2) & 0x3FFFFFFFULL;
+        if (readers == 0ULL) return;
+        uint64_t newReaders = readers - 1ULL;
+        bool hadWaiters = (cur & 0x2ULL) != 0ULL;
+        uint64_t next = (newReaders == 0ULL) ? 0ULL : ((cur & 0x3ULL) | (newReaders << 2));
+        if (__atomic_compare_exchange_n(&srw->ptr, &cur, next, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            if (newReaders == 0ULL && hadWaiters) {
+                WakeByAddressAll(&srw->ptr);
+            }
+            return;
+        }
+    }
+}
+
+// --- Authentic 8-Byte Condition Variable (CONDITION_VARIABLE) ---
+__declspec(dllexport) void InitializeConditionVariable(micant::abi::MicaConditionVariable* cv) noexcept {
+    if (!cv) return;
+    __atomic_store_n(&cv->ptr, 0ULL, __ATOMIC_RELEASE);
+}
+
+__declspec(dllexport) void WakeConditionVariable(micant::abi::MicaConditionVariable* cv) noexcept {
+    if (!cv) return;
+    __atomic_fetch_add(&cv->ptr, 1ULL, __ATOMIC_ACQ_REL);
+    WakeByAddressSingle(&cv->ptr);
+}
+
+__declspec(dllexport) void WakeAllConditionVariable(micant::abi::MicaConditionVariable* cv) noexcept {
+    if (!cv) return;
+    __atomic_fetch_add(&cv->ptr, 1ULL, __ATOMIC_ACQ_REL);
+    WakeByAddressAll(&cv->ptr);
+}
+
+__declspec(dllexport) int32_t SleepConditionVariableSRW(
+    micant::abi::MicaConditionVariable* cv,
+    micant::abi::MicaSrwLock* srw,
+    uint32_t dwMilliseconds,
+    uint32_t flags
+) noexcept {
+    if (!cv || !srw) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t seq = __atomic_load_n(&cv->ptr, __ATOMIC_ACQUIRE);
+    if ((flags & 1u) != 0u) ReleaseSRWLockShared(srw);
+    else                    ReleaseSRWLockExclusive(srw);
+
+    int32_t ok = WaitOnAddress(&cv->ptr, &seq, sizeof(uint64_t), dwMilliseconds);
+    uint32_t err = ok ? 0u : GetLastError();
+
+    if ((flags & 1u) != 0u) AcquireSRWLockShared(srw);
+    else                    AcquireSRWLockExclusive(srw);
+
+    K32SetLastErrorRaw(err);
+    return ok;
+}
+
+__declspec(dllexport) int32_t SleepConditionVariableCS(
+    micant::abi::MicaConditionVariable* cv,
+    micant::abi::MicaCriticalSection* cs,
+    uint32_t dwMilliseconds
+) noexcept {
+    if (!cv || !cs) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t seq = __atomic_load_n(&cv->ptr, __ATOMIC_ACQUIRE);
+    LeaveCriticalSection(cs);
+
+    int32_t ok = WaitOnAddress(&cv->ptr, &seq, sizeof(uint64_t), dwMilliseconds);
+    uint32_t err = ok ? 0u : GetLastError();
+
+    EnterCriticalSection(cs);
+    K32SetLastErrorRaw(err);
+    return ok;
+}
+
+// --- Authentic 8-Byte One-Time Initialization (INIT_ONCE) ---
+using K32InitOnceCallbackFn = int32_t (*)(micant::abi::MicaInitOnce*, void*, void**) noexcept;
+
+__declspec(dllexport) void InitOnceInitialize(micant::abi::MicaInitOnce* initOnce) noexcept {
+    if (!initOnce) return;
+    __atomic_store_n(&initOnce->ptr, 0ULL, __ATOMIC_RELEASE);
+}
+
+__declspec(dllexport) int32_t InitOnceExecuteOnce(
+    micant::abi::MicaInitOnce* initOnce,
+    K32InitOnceCallbackFn initFn,
+    void* parameter,
+    void** context
+) noexcept {
+    if (!initOnce || !initFn) { K32SetLastErrorRaw(87u); return 0; }
+    while (true) {
+        uint64_t cur = __atomic_load_n(&initOnce->ptr, __ATOMIC_ACQUIRE);
+        if ((cur & 3ULL) == 2ULL) {
+            if (context) *context = reinterpret_cast<void*>(cur & ~3ULL);
+            K32SetLastErrorRaw(0u);
+            return 1;
+        }
+        if (cur == 0ULL) {
+            uint64_t expected = 0ULL;
+            if (__atomic_compare_exchange_n(&initOnce->ptr, &expected, 1ULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                void* outCtx = nullptr;
+                int32_t ok = initFn(initOnce, parameter, &outCtx);
+                if (ok) {
+                    uint64_t doneVal = (reinterpret_cast<uint64_t>(outCtx) & ~3ULL) | 2ULL;
+                    __atomic_store_n(&initOnce->ptr, doneVal, __ATOMIC_RELEASE);
+                    WakeByAddressAll(&initOnce->ptr);
+                    if (context) *context = outCtx;
+                    K32SetLastErrorRaw(0u);
+                    return 1;
+                }
+                __atomic_store_n(&initOnce->ptr, 0ULL, __ATOMIC_RELEASE);
+                WakeByAddressAll(&initOnce->ptr);
+                return 0;
+            }
+            continue;
+        }
+        WaitOnAddress(&initOnce->ptr, &cur, sizeof(uint64_t), 0xFFFFFFFFu);
+    }
+}
+
+// --- Authentic 32-Byte Multi-Core Phase Barrier (SYNCHRONIZATION_BARRIER) ---
+__declspec(dllexport) int32_t InitializeSynchronizationBarrier(
+    micant::abi::MicaSyncBarrier* barrier,
+    int32_t lTotalThreads,
+    int32_t lSpinCount
+) noexcept {
+    if (!barrier || lTotalThreads <= 0) { K32SetLastErrorRaw(87u); return 0; }
+    barrier->totalThreads   = static_cast<uint32_t>(lTotalThreads);
+    barrier->waitingThreads = 0u;
+    barrier->generation     = 0u;
+    barrier->spinCount      = (lSpinCount < 0) ? 2000u : static_cast<uint32_t>(lSpinCount);
+    barrier->reserved[0]    = 0ULL;
+    barrier->reserved[1]    = 0ULL;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t EnterSynchronizationBarrier(
+    micant::abi::MicaSyncBarrier* barrier,
+    uint32_t /*dwFlags*/
+) noexcept {
+    if (!barrier || barrier->totalThreads == 0u) return 0;
+    uint32_t myGen = __atomic_load_n(&barrier->generation, __ATOMIC_ACQUIRE);
+    uint32_t arrived = __atomic_add_fetch(&barrier->waitingThreads, 1u, __ATOMIC_ACQ_REL);
+    if (arrived == barrier->totalThreads) {
+        __atomic_store_n(&barrier->waitingThreads, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&barrier->generation, myGen + 1u, __ATOMIC_RELEASE);
+        WakeByAddressAll(&barrier->generation);
+        return 1; // Exactly one winner thread per barrier phase!
+    }
+    for (uint32_t sp = 0; sp < barrier->spinCount; ++sp) {
+        if (__atomic_load_n(&barrier->generation, __ATOMIC_ACQUIRE) != myGen) return 0;
+#if defined(__x86_64__)
+        __asm__ __volatile__("pause" ::: "memory");
+#endif
+    }
+    while (__atomic_load_n(&barrier->generation, __ATOMIC_ACQUIRE) == myGen) {
+        WaitOnAddress(&barrier->generation, &myGen, sizeof(uint32_t), 0xFFFFFFFFu);
+    }
+    return 0;
+}
+
+__declspec(dllexport) int32_t DeleteSynchronizationBarrier(micant::abi::MicaSyncBarrier* barrier) noexcept {
+    if (!barrier) return 0;
+    barrier->totalThreads   = 0u;
+    barrier->waitingThreads = 0u;
+    barrier->generation     = 0u;
+    return 1;
+}
+
+// --- Native MicaNT Win32 Wrappers for NT Object Manager Namespace & Introspection ---
+__declspec(dllexport) int32_t QueryObFullTelemetryMica(micant::abi::MicaObFullTelemetry* outTel) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryObFullTelemetry(outTel);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) void* CreateDirectoryObjectMica(
+    const char* path,
+    uint32_t desiredAccess,
+    uint32_t handleAttributes
+) noexcept {
+    void* h = nullptr;
+    uint64_t st = NtCreateDirectoryObject(&h, desiredAccess, path, handleAttributes);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return nullptr; }
+    K32SetLastErrorRaw(st == micant::abi::MICA_STATUS_OBJECT_NAME_EXISTS ? 183u : 0u);
+    return h;
+}
+
+__declspec(dllexport) void* OpenDirectoryObjectMica(const char* path, uint32_t desiredAccess) noexcept {
+    void* h = nullptr;
+    uint64_t st = NtOpenDirectoryObject(&h, desiredAccess, path, 0u);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return nullptr; }
+    K32SetLastErrorRaw(0u);
+    return h;
+}
+
+__declspec(dllexport) int32_t QueryDirectoryObjectMica(
+    void* hDir,
+    micant::abi::MicaDirectoryQueryResp* outResp
+) noexcept {
+    if (!hDir || !outResp) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryDirectoryObject(hDir, outResp);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) void* CreateSymbolicLinkObjectMica(
+    const char* path,
+    const char* target,
+    uint32_t desiredAccess,
+    uint32_t handleAttributes
+) noexcept {
+    void* h = nullptr;
+    uint64_t st = NtCreateSymbolicLinkObject(&h, desiredAccess, path, target, handleAttributes);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return nullptr; }
+    K32SetLastErrorRaw(st == micant::abi::MICA_STATUS_OBJECT_NAME_EXISTS ? 183u : 0u);
+    return h;
+}
+
+__declspec(dllexport) void* OpenSymbolicLinkObjectMica(const char* path, uint32_t desiredAccess) noexcept {
+    void* h = nullptr;
+    uint64_t st = NtOpenSymbolicLinkObject(&h, desiredAccess, path, 0u);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return nullptr; }
+    K32SetLastErrorRaw(0u);
+    return h;
+}
+
+__declspec(dllexport) int32_t QuerySymbolicLinkObjectMica(
+    void* hLink,
+    char* outTarget,
+    uint32_t targetCap
+) noexcept {
+    if (!hLink || !outTarget || targetCap == 0) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQuerySymbolicLinkObject(hLink, outTarget, targetCap);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t ResolveSymbolicLinkChainMica(
+    const char* path,
+    char* outResolved,
+    uint32_t outCap,
+    uint32_t* outHopCount
+) noexcept {
+    if (!path || !outResolved || outCap == 0) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtResolveSymbolicLinkChain(path, outResolved, outCap, outHopCount);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t MakePermanentObjectMica(void* hObject) noexcept {
+    uint64_t st = NtMakePermanentObject(hObject);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t MakeTemporaryObjectMica(void* hObject) noexcept {
+    uint64_t st = NtMakeTemporaryObject(hObject);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryObjectNameMica(void* hObject, micant::abi::MicaObjectNameInfo* outInfo) noexcept {
+    if (!outInfo) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryObject(hObject, micant::abi::MICA_OBJECT_NAME_INFO_CLASS, outInfo, sizeof(*outInfo), nullptr);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryObjectTypeMica(void* hObject, micant::abi::MicaObjectTypeInfo* outInfo) noexcept {
+    if (!outInfo) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryObject(hObject, micant::abi::MICA_OBJECT_TYPE_INFO_CLASS, outInfo, sizeof(*outInfo), nullptr);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryObjectTypesMica(micant::abi::MicaObjectTypesInfo* outInfo) noexcept {
+    if (!outInfo) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryObject(nullptr, micant::abi::MICA_OBJECT_TYPES_INFO_CLASS, outInfo, sizeof(*outInfo), nullptr);
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;

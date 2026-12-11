@@ -519,6 +519,188 @@ private:
         return self.m_ipiGenericCallSink(fn, ctx);
     }
 
+    // --- Milestone 49: Authentic Ring-0 NT Kernel Dispatcher Exports (KeEvent / KeSemaphore / KeMutex / KeWait) ---
+    static inline void lockKObj(volatile uint64_t* lk) noexcept {
+        while (__atomic_exchange_n(lk, 1ULL, __ATOMIC_ACQUIRE) != 0ULL) {
+#if defined(__x86_64__)
+            __asm__ __volatile__("pause" ::: "memory");
+#endif
+        }
+    }
+
+    static inline void unlockKObj(volatile uint64_t* lk) noexcept {
+        __atomic_store_n(lk, 0ULL, __ATOMIC_RELEASE);
+    }
+
+    static void kKeInitializeEvent(micant::abi::MicaKEvent* ev, uint32_t eventType, uint8_t initialState) noexcept {
+        if (!ev) return;
+        ev->type        = (eventType == 0u) ? 0u : 1u; // 0 = NotificationEvent, 1 = SynchronizationEvent
+        ev->reserved[0] = 0;
+        ev->reserved[1] = 0;
+        ev->reserved[2] = 0;
+        ev->signalState = initialState ? 1 : 0;
+        ev->spinLock    = 0ULL;
+    }
+
+    static int32_t kKeSetEvent(micant::abi::MicaKEvent* ev, int32_t /*increment*/, uint8_t /*wait*/) noexcept {
+        if (!ev) return 0;
+        lockKObj(&ev->spinLock);
+        int32_t prev = ev->signalState;
+        ev->signalState = 1;
+        unlockKObj(&ev->spinLock);
+        return prev;
+    }
+
+    static int32_t kKeResetEvent(micant::abi::MicaKEvent* ev) noexcept {
+        if (!ev) return 0;
+        lockKObj(&ev->spinLock);
+        int32_t prev = ev->signalState;
+        ev->signalState = 0;
+        unlockKObj(&ev->spinLock);
+        return prev;
+    }
+
+    static void kKeInitializeSemaphore(micant::abi::MicaKSemaphore* sem, int32_t count, int32_t limit) noexcept {
+        if (!sem) return;
+        sem->type        = 5u; // SemaphoreObject
+        sem->reserved[0] = 0;
+        sem->reserved[1] = 0;
+        sem->reserved[2] = 0;
+        sem->limit       = (limit > 0) ? limit : 1;
+        sem->signalState = (count < 0) ? 0 : ((count > sem->limit) ? sem->limit : count);
+        sem->pad         = 0;
+        sem->spinLock    = 0ULL;
+    }
+
+    static int32_t kKeReleaseSemaphore(micant::abi::MicaKSemaphore* sem, int32_t /*increment*/, int32_t adjustment, uint8_t /*wait*/) noexcept {
+        if (!sem || adjustment <= 0) return -1;
+        lockKObj(&sem->spinLock);
+        int32_t prev = sem->signalState;
+        if (static_cast<int64_t>(sem->signalState) + static_cast<int64_t>(adjustment) > static_cast<int64_t>(sem->limit)) {
+            unlockKObj(&sem->spinLock);
+            return -1; // STATUS_SEMAPHORE_LIMIT_EXCEEDED equivalent for kernel caller
+        }
+        sem->signalState += adjustment;
+        unlockKObj(&sem->spinLock);
+        return prev;
+    }
+
+    static void kKeInitializeMutex(micant::abi::MicaKMutex* mtx, uint32_t /*level*/) noexcept {
+        if (!mtx) return;
+        mtx->type           = 2u; // MutantObject
+        mtx->reserved[0]    = 0;
+        mtx->reserved[1]    = 0;
+        mtx->reserved[2]    = 0;
+        mtx->signalState    = 1;
+        mtx->ownerCore      = 0xFFFFFFFFu;
+        mtx->recursionCount = 0u;
+        mtx->spinLock       = 0ULL;
+    }
+
+    static int32_t kKeReleaseMutex(micant::abi::MicaKMutex* mtx, uint8_t /*wait*/) noexcept {
+        if (!mtx) return -1;
+        uint32_t curCore = kKeGetCurrentProcessorNumber();
+        lockKObj(&mtx->spinLock);
+        int32_t prev = mtx->signalState;
+        if (mtx->signalState > 0 || mtx->ownerCore != curCore) {
+            unlockKObj(&mtx->spinLock);
+            return -1;
+        }
+        mtx->signalState++;
+        if (mtx->recursionCount > 0u) mtx->recursionCount--;
+        if (mtx->signalState == 1) {
+            mtx->ownerCore      = 0xFFFFFFFFu;
+            mtx->recursionCount = 0u;
+        }
+        unlockKObj(&mtx->spinLock);
+        return prev;
+    }
+
+    static int32_t kKeWaitForSingleObject(
+        void* object,
+        uint32_t /*waitReason*/,
+        uint8_t /*waitMode*/,
+        uint8_t /*alertable*/,
+        const int64_t* timeout100ns
+    ) noexcept {
+        if (!object) return static_cast<int32_t>(0xC000000Du); // STATUS_INVALID_PARAMETER
+        uint8_t objType = *static_cast<const uint8_t*>(object);
+        if (objType != 0u && objType != 1u && objType != 2u && objType != 5u) {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+
+        uint32_t curCore = kKeGetCurrentProcessorNumber();
+        bool hasTimeout  = (timeout100ns != nullptr);
+        bool zeroTimeout = (hasTimeout && *timeout100ns == 0LL);
+        uint64_t freq = 0ULL;
+        uint64_t startQpc = kKeQueryPerformanceCounter(&freq);
+        uint64_t deadlineQpc = ~0ULL;
+        if (hasTimeout && !zeroTimeout) {
+            uint64_t rel100ns = (*timeout100ns < 0LL)
+                ? static_cast<uint64_t>(-(*timeout100ns))
+                : static_cast<uint64_t>(*timeout100ns);
+            if (freq > 0ULL) {
+                uint64_t deltaTicks = (rel100ns / 10000ULL) * (freq / 1000ULL);
+                if (deltaTicks == 0ULL && rel100ns > 0ULL) deltaTicks = (freq / 100000ULL) + 1ULL;
+                deadlineQpc = startQpc + deltaTicks;
+            }
+        }
+
+        for (uint32_t spin = 0; ; ++spin) {
+            if (objType == 0u || objType == 1u) {
+                auto* ev = static_cast<micant::abi::MicaKEvent*>(object);
+                lockKObj(&ev->spinLock);
+                if (ev->signalState > 0) {
+                    if (ev->type == 1u) ev->signalState = 0; // SynchronizationEvent auto-reset
+                    unlockKObj(&ev->spinLock);
+                    return 0; // STATUS_WAIT_0
+                }
+                unlockKObj(&ev->spinLock);
+            } else if (objType == 5u) {
+                auto* sem = static_cast<micant::abi::MicaKSemaphore*>(object);
+                lockKObj(&sem->spinLock);
+                if (sem->signalState > 0) {
+                    sem->signalState--;
+                    unlockKObj(&sem->spinLock);
+                    return 0; // STATUS_WAIT_0
+                }
+                unlockKObj(&sem->spinLock);
+            } else if (objType == 2u) {
+                auto* mtx = static_cast<micant::abi::MicaKMutex*>(object);
+                lockKObj(&mtx->spinLock);
+                if (mtx->signalState > 0) {
+                    mtx->signalState    = 0;
+                    mtx->ownerCore      = curCore;
+                    mtx->recursionCount = 1u;
+                    unlockKObj(&mtx->spinLock);
+                    return 0; // STATUS_WAIT_0
+                }
+                if (mtx->ownerCore == curCore) {
+                    mtx->signalState--;
+                    mtx->recursionCount++;
+                    unlockKObj(&mtx->spinLock);
+                    return 0; // STATUS_WAIT_0 (recursive acquire)
+                }
+                unlockKObj(&mtx->spinLock);
+            }
+
+            if (zeroTimeout) {
+                return 0x00000102; // STATUS_TIMEOUT
+            }
+            if (deadlineQpc != ~0ULL) {
+                uint64_t nowQpc = kKeQueryPerformanceCounter(nullptr);
+                if (nowQpc >= deadlineQpc) {
+                    return 0x00000102; // STATUS_TIMEOUT
+                }
+            } else if (spin >= 50000000u) {
+                return 0x00000102; // Safety bound
+            }
+#if defined(__x86_64__)
+            __asm__ __volatile__("pause" ::: "memory");
+#endif
+        }
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -560,6 +742,14 @@ private:
         if (equalExact(funcName, "MmFreeContiguousMemory"))    return reinterpret_cast<uint64_t>(&kMmFreeContiguousMemory);
         if (equalExact(funcName, "MmProbeAndLockPages"))       return reinterpret_cast<uint64_t>(&kMmProbeAndLockPages);
         if (equalExact(funcName, "MmUnlockPages"))             return reinterpret_cast<uint64_t>(&kMmUnlockPages);
+        if (equalExact(funcName, "KeInitializeEvent"))         return reinterpret_cast<uint64_t>(&kKeInitializeEvent);
+        if (equalExact(funcName, "KeSetEvent"))                return reinterpret_cast<uint64_t>(&kKeSetEvent);
+        if (equalExact(funcName, "KeResetEvent"))              return reinterpret_cast<uint64_t>(&kKeResetEvent);
+        if (equalExact(funcName, "KeWaitForSingleObject"))     return reinterpret_cast<uint64_t>(&kKeWaitForSingleObject);
+        if (equalExact(funcName, "KeInitializeSemaphore"))     return reinterpret_cast<uint64_t>(&kKeInitializeSemaphore);
+        if (equalExact(funcName, "KeReleaseSemaphore"))        return reinterpret_cast<uint64_t>(&kKeReleaseSemaphore);
+        if (equalExact(funcName, "KeInitializeMutex"))         return reinterpret_cast<uint64_t>(&kKeInitializeMutex);
+        if (equalExact(funcName, "KeReleaseMutex"))            return reinterpret_cast<uint64_t>(&kKeReleaseMutex);
         return 0;
     }
 

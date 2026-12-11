@@ -123,6 +123,29 @@ private:
     SymlinkPayload m_symlinks[MAX_OBJECTS]{};
     size_t         m_objectCount{0};
     bool           m_initialized{false};
+    mutable volatile uint32_t m_lock{0};
+
+    uint64_t lockIrqSave() const noexcept {
+        uint64_t flags = 0;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        __asm__ __volatile__("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
+#endif
+        while (__atomic_exchange_n(&m_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+#if defined(__x86_64__)
+            __asm__ __volatile__("pause" ::: "memory");
+#endif
+        }
+        return flags;
+    }
+
+    void unlockIrqRestore(uint64_t flags) const noexcept {
+        __atomic_store_n(&m_lock, 0u, __ATOMIC_RELEASE);
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        if (flags & 0x200ULL) __asm__ __volatile__("sti" ::: "memory");
+#else
+        (void)flags;
+#endif
+    }
 
 public:
     static BareMetalObjectManager& get() noexcept {
@@ -131,7 +154,51 @@ public:
     }
 
     bool isInitialized() const noexcept { return m_initialized; }
-    size_t getObjectCount() const noexcept { return m_objectCount; }
+    size_t getObjectCount() const noexcept {
+        uint64_t f = lockIrqSave();
+        size_t c = m_objectCount;
+        unlockIrqRestore(f);
+        return c;
+    }
+
+    bool getObjectSnapshot(size_t idx, ObjectHeader& outHdr, char* outSymlinkTarget, size_t targetCap) const noexcept {
+        uint64_t f = lockIrqSave();
+        if (idx >= m_objectCount) {
+            unlockIrqRestore(f);
+            return false;
+        }
+        outHdr = m_objects[idx];
+        if (outSymlinkTarget && targetCap > 0) {
+            outSymlinkTarget[0] = '\0';
+            if (outHdr.type == ObjectType::SymbolicLink && outHdr.body) {
+                auto* sym = static_cast<const SymlinkPayload*>(outHdr.body);
+                copyStr(outSymlinkTarget, sym->targetPath, targetCap);
+            }
+        }
+        unlockIrqRestore(f);
+        return true;
+    }
+
+    bool lookupSnapshot(const char* path, ObjectHeader& outHdr, char* outSymlinkTarget, size_t targetCap) const noexcept {
+        if (!path) return false;
+        uint64_t f = lockIrqSave();
+        for (size_t i = 0; i < m_objectCount; ++i) {
+            if (strEqual(m_objects[i].path, path)) {
+                outHdr = m_objects[i];
+                if (outSymlinkTarget && targetCap > 0) {
+                    outSymlinkTarget[0] = '\0';
+                    if (outHdr.type == ObjectType::SymbolicLink && outHdr.body) {
+                        auto* sym = static_cast<const SymlinkPayload*>(outHdr.body);
+                        copyStr(outSymlinkTarget, sym->targetPath, targetCap);
+                    }
+                }
+                unlockIrqRestore(f);
+                return true;
+            }
+        }
+        unlockIrqRestore(f);
+        return false;
+    }
 
     bool createDirectory(const char* path) noexcept {
         if (!path || m_objectCount >= MAX_OBJECTS) return false;
