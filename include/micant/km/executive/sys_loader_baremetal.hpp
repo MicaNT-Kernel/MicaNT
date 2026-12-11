@@ -80,6 +80,8 @@ public:
     using RelSpinLockFn      = void (*)(volatile uint64_t* spinLock, uint8_t oldIrql) noexcept;
     using TargetDpcQueueFn   = bool (*)(micant::abi::MicaWdkDpcRoutineFn fn, void* ctx, void* arg1, void* arg2, uint32_t targetCore) noexcept;
     using IpiGenericCallFn   = uint64_t (*)(micant::abi::MicaIpiBroadcastFn fn, uint64_t ctx) noexcept;
+    using ObRegCallbackSinkFn   = int32_t (*)(const micant::abi::MicaObCallbackRegistration* reg, void** outHandle) noexcept;
+    using ObUnregCallbackSinkFn = void (*)(void* regHandle) noexcept;
 
 private:
     struct ContigAllocEntry {
@@ -126,6 +128,8 @@ private:
     RelSpinLockFn                 m_relSpinLockSink{nullptr};
     TargetDpcQueueFn              m_targetDpcQueueSink{nullptr};
     IpiGenericCallFn              m_ipiGenericCallSink{nullptr};
+    ObRegCallbackSinkFn           m_obRegCbSink{nullptr};
+    ObUnregCallbackSinkFn         m_obUnregCbSink{nullptr};
 
     static inline char toLowerAscii(char c) noexcept {
         return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
@@ -701,6 +705,215 @@ private:
         }
     }
 
+    // --- Milestone 50: Authentic Ring-0 ObRegisterCallbacks + ERESOURCE + FAST_MUTEX + EX_PUSH_LOCK Exports ---
+    static int32_t kObRegisterCallbacks(
+        const micant::abi::MicaObCallbackRegistration* reg,
+        void** outRegHandle
+    ) noexcept {
+        auto& self = get();
+        if (!self.m_obRegCbSink || !reg || !outRegHandle) return static_cast<int32_t>(0xC000000Du);
+        return self.m_obRegCbSink(reg, outRegHandle);
+    }
+
+    static void kObUnRegisterCallbacks(void* regHandle) noexcept {
+        auto& self = get();
+        if (self.m_obUnregCbSink && regHandle) self.m_obUnregCbSink(regHandle);
+    }
+
+    static int32_t kExInitializeResourceLite(micant::abi::MicaEResource* res) noexcept {
+        if (!res) return static_cast<int32_t>(0xC000000Du);
+        res->activeCount       = 0;
+        res->ownerCore         = 0xFFFFFFFFu;
+        res->exclusiveWaiters  = 0u;
+        res->sharedWaiters     = 0u;
+        res->flags             = 0u;
+        res->initialized       = 1u;
+        res->spinLock          = 0ULL;
+        res->sharedAcquires    = 0ULL;
+        res->exclusiveAcquires = 0ULL;
+        return 0;
+    }
+
+    static int32_t kExDeleteResourceLite(micant::abi::MicaEResource* res) noexcept {
+        if (!res) return static_cast<int32_t>(0xC000000Du);
+        lockKObj(&res->spinLock);
+        res->initialized = 0u;
+        res->activeCount = 0;
+        res->ownerCore   = 0xFFFFFFFFu;
+        unlockKObj(&res->spinLock);
+        return 0;
+    }
+
+    static uint8_t kExAcquireResourceSharedLite(micant::abi::MicaEResource* res, uint8_t wait) noexcept {
+        if (!res || !res->initialized) return 0u;
+        uint32_t curCore = kKeGetCurrentProcessorNumber();
+        while (true) {
+            lockKObj(&res->spinLock);
+            if (res->activeCount >= 0 && res->exclusiveWaiters == 0u) {
+                res->activeCount++;
+                res->sharedAcquires++;
+                unlockKObj(&res->spinLock);
+                return 1u;
+            }
+            if (res->activeCount < 0 && res->ownerCore == curCore) {
+                // Recursive acquire by current exclusive owner
+                res->activeCount--;
+                res->sharedAcquires++;
+                unlockKObj(&res->spinLock);
+                return 1u;
+            }
+            unlockKObj(&res->spinLock);
+            if (!wait) return 0u;
+#if defined(__x86_64__)
+            __asm__ __volatile__("pause" ::: "memory");
+#endif
+        }
+    }
+
+    static uint8_t kExAcquireResourceExclusiveLite(micant::abi::MicaEResource* res, uint8_t wait) noexcept {
+        if (!res || !res->initialized) return 0u;
+        uint32_t curCore = kKeGetCurrentProcessorNumber();
+        bool countedWaiter = false;
+        while (true) {
+            lockKObj(&res->spinLock);
+            if (res->activeCount == 0) {
+                if (countedWaiter && res->exclusiveWaiters > 0u) res->exclusiveWaiters--;
+                res->activeCount = -1;
+                res->ownerCore   = curCore;
+                res->exclusiveAcquires++;
+                unlockKObj(&res->spinLock);
+                return 1u;
+            }
+            if (res->activeCount < 0 && res->ownerCore == curCore) {
+                if (countedWaiter && res->exclusiveWaiters > 0u) res->exclusiveWaiters--;
+                res->activeCount--;
+                res->exclusiveAcquires++;
+                unlockKObj(&res->spinLock);
+                return 1u;
+            }
+            if (!wait) {
+                unlockKObj(&res->spinLock);
+                return 0u;
+            }
+            if (!countedWaiter) {
+                res->exclusiveWaiters++;
+                countedWaiter = true;
+            }
+            unlockKObj(&res->spinLock);
+#if defined(__x86_64__)
+            __asm__ __volatile__("pause" ::: "memory");
+#endif
+        }
+    }
+
+    static void kExReleaseResourceLite(micant::abi::MicaEResource* res) noexcept {
+        if (!res || !res->initialized) return;
+        lockKObj(&res->spinLock);
+        if (res->activeCount > 0) {
+            res->activeCount--;
+        } else if (res->activeCount < 0) {
+            res->activeCount++;
+            if (res->activeCount == 0) {
+                res->ownerCore = 0xFFFFFFFFu;
+            }
+        }
+        unlockKObj(&res->spinLock);
+    }
+
+    static void kExInitializeFastMutex(micant::abi::MicaFastMutex* fm) noexcept {
+        if (!fm) return;
+        fm->count     = 1;
+        fm->ownerCore = 0xFFFFFFFFu;
+        fm->oldIrql   = 0u;
+        fm->spinLock  = 0ULL;
+    }
+
+    static void kExAcquireFastMutex(micant::abi::MicaFastMutex* fm) noexcept {
+        if (!fm) return;
+        // Authentic NT FAST_MUTEX contract: raises hardware IRQL to APC_LEVEL (1)!
+        uint8_t prevIrql = kKeRaiseIrql(1u);
+        uint32_t curCore = kKeGetCurrentProcessorNumber();
+        while (true) {
+            lockKObj(&fm->spinLock);
+            if (fm->count > 0) {
+                fm->count     = 0;
+                fm->ownerCore = curCore;
+                fm->oldIrql   = prevIrql;
+                unlockKObj(&fm->spinLock);
+                return;
+            }
+            unlockKObj(&fm->spinLock);
+#if defined(__x86_64__)
+            __asm__ __volatile__("pause" ::: "memory");
+#endif
+        }
+    }
+
+    static void kExReleaseFastMutex(micant::abi::MicaFastMutex* fm) noexcept {
+        if (!fm) return;
+        lockKObj(&fm->spinLock);
+        uint8_t restoreIrql = fm->oldIrql;
+        fm->count     = 1;
+        fm->ownerCore = 0xFFFFFFFFu;
+        fm->oldIrql   = 0u;
+        unlockKObj(&fm->spinLock);
+        kKeLowerIrql(restoreIrql);
+    }
+
+    static void kExInitializePushLock(micant::abi::MicaExPushLock* pl) noexcept {
+        if (!pl) return;
+        __atomic_store_n(&pl->value, 0ULL, __ATOMIC_RELEASE);
+    }
+
+    static void kExAcquirePushLockExclusive(micant::abi::MicaExPushLock* pl) noexcept {
+        if (!pl) return;
+        while (true) {
+            uint64_t expected = 0ULL;
+            if (__atomic_compare_exchange_n(&pl->value, &expected, 1ULL, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                return;
+            }
+#if defined(__x86_64__)
+            __asm__ __volatile__("pause" ::: "memory");
+#endif
+        }
+    }
+
+    static void kExReleasePushLockExclusive(micant::abi::MicaExPushLock* pl) noexcept {
+        if (!pl) return;
+        __atomic_store_n(&pl->value, 0ULL, __ATOMIC_RELEASE);
+    }
+
+    static void kExAcquirePushLockShared(micant::abi::MicaExPushLock* pl) noexcept {
+        if (!pl) return;
+        while (true) {
+            uint64_t cur = __atomic_load_n(&pl->value, __ATOMIC_RELAXED);
+            if ((cur & 1ULL) == 0ULL) {
+                uint64_t readers = cur >> 2;
+                uint64_t next = (readers + 1ULL) << 2;
+                if (__atomic_compare_exchange_n(&pl->value, &cur, next, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                    return;
+                }
+                continue;
+            }
+#if defined(__x86_64__)
+            __asm__ __volatile__("pause" ::: "memory");
+#endif
+        }
+    }
+
+    static void kExReleasePushLockShared(micant::abi::MicaExPushLock* pl) noexcept {
+        if (!pl) return;
+        while (true) {
+            uint64_t cur = __atomic_load_n(&pl->value, __ATOMIC_RELAXED);
+            uint64_t readers = cur >> 2;
+            if (readers == 0ULL) return;
+            uint64_t next = (readers - 1ULL) << 2;
+            if (__atomic_compare_exchange_n(&pl->value, &cur, next, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+                return;
+            }
+        }
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -750,6 +963,21 @@ private:
         if (equalExact(funcName, "KeReleaseSemaphore"))        return reinterpret_cast<uint64_t>(&kKeReleaseSemaphore);
         if (equalExact(funcName, "KeInitializeMutex"))         return reinterpret_cast<uint64_t>(&kKeInitializeMutex);
         if (equalExact(funcName, "KeReleaseMutex"))            return reinterpret_cast<uint64_t>(&kKeReleaseMutex);
+        if (equalExact(funcName, "ObRegisterCallbacks"))       return reinterpret_cast<uint64_t>(&kObRegisterCallbacks);
+        if (equalExact(funcName, "ObUnRegisterCallbacks"))     return reinterpret_cast<uint64_t>(&kObUnRegisterCallbacks);
+        if (equalExact(funcName, "ExInitializeResourceLite"))  return reinterpret_cast<uint64_t>(&kExInitializeResourceLite);
+        if (equalExact(funcName, "ExDeleteResourceLite"))      return reinterpret_cast<uint64_t>(&kExDeleteResourceLite);
+        if (equalExact(funcName, "ExAcquireResourceSharedLite"))    return reinterpret_cast<uint64_t>(&kExAcquireResourceSharedLite);
+        if (equalExact(funcName, "ExAcquireResourceExclusiveLite")) return reinterpret_cast<uint64_t>(&kExAcquireResourceExclusiveLite);
+        if (equalExact(funcName, "ExReleaseResourceLite"))     return reinterpret_cast<uint64_t>(&kExReleaseResourceLite);
+        if (equalExact(funcName, "ExInitializeFastMutex"))     return reinterpret_cast<uint64_t>(&kExInitializeFastMutex);
+        if (equalExact(funcName, "ExAcquireFastMutex"))        return reinterpret_cast<uint64_t>(&kExAcquireFastMutex);
+        if (equalExact(funcName, "ExReleaseFastMutex"))        return reinterpret_cast<uint64_t>(&kExReleaseFastMutex);
+        if (equalExact(funcName, "ExInitializePushLock"))      return reinterpret_cast<uint64_t>(&kExInitializePushLock);
+        if (equalExact(funcName, "ExAcquirePushLockExclusive"))return reinterpret_cast<uint64_t>(&kExAcquirePushLockExclusive);
+        if (equalExact(funcName, "ExReleasePushLockExclusive"))return reinterpret_cast<uint64_t>(&kExReleasePushLockExclusive);
+        if (equalExact(funcName, "ExAcquirePushLockShared"))   return reinterpret_cast<uint64_t>(&kExAcquirePushLockShared);
+        if (equalExact(funcName, "ExReleasePushLockShared"))   return reinterpret_cast<uint64_t>(&kExReleasePushLockShared);
         return 0;
     }
 
@@ -882,6 +1110,11 @@ public:
         m_relSpinLockSink     = relSpinLock;
         m_targetDpcQueueSink  = targetDpcQueue;
         m_ipiGenericCallSink  = ipiGenericCall;
+    }
+
+    void setObCallbackSinks(ObRegCallbackSinkFn regSink, ObUnregCallbackSinkFn unregSink) noexcept {
+        m_obRegCbSink   = regSink;
+        m_obUnregCbSink = unregSink;
     }
 
     const LoadedSysDriver* findDriverByName(const char* name) const noexcept {

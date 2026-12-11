@@ -362,4 +362,30 @@ struct MicaSyncBarrier {
 };
 static_assert(sizeof(MicaSyncBarrier) == 32);
 
+// ============================================================================
+// Milestone 50: Ob & Sync Production-Scale Architecture & Security Telemetry
+// ============================================================================
+
+struct MicaObScaleTelemetry {
+    uint32_t magic{0x4F423530u}; // 'OB50'
+    uint32_t maxObjects{512u};
+    uint32_t maxHandlesPerProc{4128u};
+    uint32_t activeL1HandlePages{0u};
+    uint32_t peakL1HandlePages{0u};
+    uint32_t activeSecurityDescriptors{0u};
+    uint32_t activeObCallbacks{0u};
+    uint32_t callerSessionId{0u};
+    uint32_t activeSessionObjects{0u};
+    uint32_t reserved{0u};
+    uint64_t totalL1PagesAllocated{0ULL};
+    uint64_t totalL1PagesFreed{0ULL};
+    uint64_t totalAclSets{0ULL};
+    uint64_t totalAclChecks{0ULL};
+    uint64_t totalAclDenials{0ULL};
+    uint64_t totalObPreOpCalls{0ULL};
+    uint64_t totalObPostOpCalls{0ULL};
+    uint64_t totalObAccessStrips{0ULL};
+};
+static_assert(sizeof(MicaObScaleTelemetry) == 104);
+
 } // namespace micant::abi

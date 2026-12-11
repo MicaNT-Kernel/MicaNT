@@ -252,6 +252,9 @@ __declspec(dllimport) uint64_t NtSignalObjectAndWait(void* signalHandle, void* w
 __declspec(dllimport) uint64_t NtWaitOnAddress(const void* address, const void* compareAddress, size_t addressSize, uint64_t timeoutMs) noexcept;
 __declspec(dllimport) uint64_t NtWakeByAddressSingle(const void* address) noexcept;
 __declspec(dllimport) uint64_t NtWakeByAddressAll(const void* address) noexcept;
+__declspec(dllimport) uint64_t NtSetSecurityObject(void* handle, const micant::abi::MicaSecurityDescriptor* sd) noexcept;
+__declspec(dllimport) uint64_t NtQuerySecurityObject(void* handle, micant::abi::MicaSecurityDescriptor* outSd) noexcept;
+__declspec(dllimport) uint64_t NtQueryObScaleTelemetry(micant::abi::MicaObScaleTelemetry* outTel) noexcept;
 __declspec(dllimport) void     RtlRaiseException(micant::abi::MicaExceptionRecord* excRec) noexcept;
 __declspec(dllimport) void     MicaNtCaptureContext(micant::abi::MicaContext64* ctx) noexcept;
 __declspec(dllimport) void     MicaNtRestoreContext(micant::abi::MicaContext64* ctx, micant::abi::MicaExceptionRecord* excRec) noexcept;
@@ -3135,6 +3138,61 @@ __declspec(dllexport) int32_t QueryObjectTypeMica(void* hObject, micant::abi::Mi
 __declspec(dllexport) int32_t QueryObjectTypesMica(micant::abi::MicaObjectTypesInfo* outInfo) noexcept {
     if (!outInfo) { K32SetLastErrorRaw(87u); return 0; }
     uint64_t st = NtQueryObject(nullptr, micant::abi::MICA_OBJECT_TYPES_INFO_CLASS, outInfo, sizeof(*outInfo), nullptr);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// ============================================================================
+// Milestone 50: Ob Production-Scale Security, Session & Telemetry Win32 APIs
+//               (0 direct syscalls — 100% routed via ntdll.dll!)
+// ============================================================================
+
+__declspec(dllexport) int32_t SetKernelObjectSecurityMica(
+    void* hObject,
+    const micant::abi::MicaSecurityDescriptor* sd
+) noexcept {
+    if (!sd) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtSetSecurityObject(hObject, sd);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetKernelObjectSecurityMica(
+    void* hObject,
+    micant::abi::MicaSecurityDescriptor* outSd
+) noexcept {
+    if (!outSd) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQuerySecurityObject(hObject, outSd);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t SetProcessSessionIdMica(void* hProcess, uint32_t sessionId) noexcept {
+    uint64_t st = NtSetInformationProcess(hProcess, micant::abi::MICA_PROCESS_INFO_SESSION_ID, &sessionId, sizeof(sessionId));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t ProcessIdToSessionId(uint32_t dwProcessId, uint32_t* pSessionId) noexcept {
+    if (!pSessionId) { K32SetLastErrorRaw(87u); return 0; }
+    void* procHandle = (dwProcessId == 0u || dwProcessId == GetCurrentProcessId())
+        ? GetCurrentProcess()
+        : reinterpret_cast<void*>(static_cast<uintptr_t>(dwProcessId));
+    uint32_t sid = 0u;
+    uint64_t st = NtQueryInformationProcess(procHandle, micant::abi::MICA_PROCESS_INFO_SESSION_ID, &sid, sizeof(sid), nullptr);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    *pSessionId = sid;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryObScaleTelemetryMica(micant::abi::MicaObScaleTelemetry* outTel) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryObScaleTelemetry(outTel);
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;

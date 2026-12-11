@@ -260,7 +260,14 @@ static int runChildMode(const char* cmd) noexcept {
     }
 
     if (containsSubstr(cmd, "/steal-w1")) {
+        // After openShared() (which may bounce NtMapViewOfSection onto BSP Core 0),
+        // allow the scheduler to dispatch W1 onto its ideal AP Core 2 once BSP resumes Parent.
         uint32_t c = GetCurrentProcessorNumber();
+        for (uint32_t r = 0; r < 60u && c == 0u; ++r) {
+            for (uint32_t sp = 0; sp < 80000u; ++sp) __asm__ __volatile__("pause" ::: "memory");
+            SwitchToThread();
+            c = GetCurrentProcessorNumber();
+        }
         __atomic_store_n(&shm->w1Core, c, __ATOMIC_RELEASE);
         __atomic_store_n(&shm->w1Started, 1u, __ATOMIC_RELEASE);
         for (uint64_t i = 0; i < 400000000ULL; ++i) {
@@ -273,6 +280,11 @@ static int runChildMode(const char* cmd) noexcept {
 
     if (containsSubstr(cmd, "/steal-w2")) {
         uint32_t c = GetCurrentProcessorNumber();
+        for (uint32_t r = 0; r < 60u && c == 0u; ++r) {
+            for (uint32_t sp = 0; sp < 80000u; ++sp) __asm__ __volatile__("pause" ::: "memory");
+            SwitchToThread();
+            c = GetCurrentProcessorNumber();
+        }
         __atomic_store_n(&shm->w2Core, c, __ATOMIC_RELEASE);
         __atomic_store_n(&shm->w2Started, 1u, __ATOMIC_RELEASE);
         for (uint64_t i = 0; i < 400000000ULL; ++i) {
@@ -482,16 +494,22 @@ extern "C" void WinMainEntry() {
     wchar_t cmdHog[] = L"win32_sched_smp_full_test.exe /starve-hog";
     wchar_t cmdLow[] = L"win32_sched_smp_full_test.exe /starve-low";
     ProcessInformation piHog{}, piLow{};
+    // Raise parent briefly to ABOVE_NORMAL (10 > 8) so newly spawned children do not preempt parent
+    // on BSP before SetPriorityClass / SetProcessAffinityMask complete!
+    SetPriorityClass(GetCurrentProcess(), micant::abi::MICA_ABOVE_NORMAL_PRIORITY_CLASS);
     bool hogSpawned = spawnChild(cmdHog, piHog);
     if (hogSpawned) {
+        SetProcessAffinityMask(piHog.hProcess, 0x2ULL); // Pin strictly to Physical AP Core 1 FIRST!
         SetPriorityClass(piHog.hProcess, micant::abi::MICA_HIGH_PRIORITY_CLASS); // Prio 13
-        SetProcessAffinityMask(piHog.hProcess, 0x2ULL); // Pin to Physical AP Core 1
         waitFlag(&shm->hogStarted, 2000u);
     }
     bool lowSpawned = spawnChild(cmdLow, piLow);
     if (lowSpawned) {
+        SetProcessAffinityMask(piLow.hProcess, 0x2ULL); // Strictly SAME Physical AP Core 1 FIRST!
         SetPriorityClass(piLow.hProcess, micant::abi::MICA_BELOW_NORMAL_PRIORITY_CLASS); // Prio 6
-        SetProcessAffinityMask(piLow.hProcess, 0x2ULL); // Strictly SAME Physical AP Core 1!
+    }
+    SetPriorityClass(GetCurrentProcess(), micant::abi::MICA_NORMAL_PRIORITY_CLASS);
+    if (lowSpawned) {
         WaitForSingleObject(piLow.hProcess, 4000u);
     }
     __atomic_store_n(&shm->stopHog, 1u, __ATOMIC_RELEASE);

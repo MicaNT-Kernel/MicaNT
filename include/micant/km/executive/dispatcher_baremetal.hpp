@@ -29,24 +29,35 @@
 #include <cstddef>
 #include <cstring>
 #include "micant/shared/abi/sync.hpp"
+#include "micant/shared/abi/ddk.hpp"
+#include "micant/shared/abi/security.hpp"
 #include "micant/km/executive/ob_baremetal.hpp"
+#include "micant/km/executive/mm_baremetal.hpp"
+#include "micant/km/executive/srm_baremetal.hpp"
 
 namespace micant::km::ob_sync {
 
 class BareMetalDispatcherManager {
 public:
-    static constexpr size_t MAX_OBJECTS       = 96;
-    static constexpr size_t MAX_PROC_TABLES   = 16;
-    static constexpr size_t HANDLES_PER_PROC  = 32;
-    static constexpr size_t MAX_ADDR_WAITERS  = 64;
-    static constexpr uint32_t MAX_SYMLINK_HOPS = 8;
-    static constexpr uint32_t NUM_OBJECT_TYPES = 6;
+    static constexpr size_t   MAX_OBJECTS          = 512;
+    static constexpr size_t   MAX_PROC_TABLES      = 16;
+    static constexpr size_t   L0_INLINE_HANDLES    = 32;
+    static constexpr size_t   L1_ENTRIES_PER_PAGE  = 256; // 256 * 16 B == 4096 B (1 PFN frame)
+    static constexpr size_t   MAX_L1_PAGES         = 16;  // Up to 16 * 256 = 4,096 L1 slots
+    static constexpr size_t   HANDLES_PER_PROC     = L0_INLINE_HANDLES + (MAX_L1_PAGES * L1_ENTRIES_PER_PAGE); // 4,128!
+    static constexpr size_t   MAX_ADDR_WAITERS     = 64;
+    static constexpr size_t   MAX_SECURITY_DESCS   = 64;
+    static constexpr size_t   MAX_OB_CALLBACKS     = 8;
+    static constexpr uint32_t MAX_SYMLINK_HOPS     = 8;
+    static constexpr uint32_t NUM_OBJECT_TYPES     = 6;
 
 private:
     struct KernelSyncObject {
         bool                            inUse{false};
         bool                            permanent{false};
+        int16_t                         sdSlot{-1}; // Optional per-object MicaSecurityDescriptor pool slot
         micant::abi::MicaDispatcherType type{micant::abi::MicaDispatcherType::Unknown};
+        uint32_t                        sessionId{0};
         char                            name[64]{};
         char                            fullPath[128]{};
         char                            symlinkTarget[128]{};
@@ -64,6 +75,17 @@ private:
         uint64_t                        pulseGen{0};
     };
 
+    struct ObSdSlot {
+        bool                                inUse{false};
+        micant::abi::MicaSecurityDescriptor sd{};
+    };
+
+    struct ObCallbackSlot {
+        bool                                    inUse{false};
+        uint32_t                                handleId{0};
+        micant::abi::MicaObCallbackRegistration reg{};
+    };
+
     struct AddressWaitEntry {
         bool              inUse{false};
         uint32_t          ownerPid{0};
@@ -79,24 +101,34 @@ private:
         uint32_t grantedAccess{0};
         uint32_t attributes{0}; // MICA_OBJ_INHERIT | MICA_OBJ_PROTECT_FROM_CLOSE
     };
+    static_assert(sizeof(HandleEntry) == 16, "HandleEntry must be 16 bytes for exact 256/page L1 packing");
 
     struct ProcessHandleTable {
         bool        inUse{false};
         uint32_t    ownerPid{0};
-        HandleEntry entries[HANDLES_PER_PROC]{};
+        HandleEntry entries[L0_INLINE_HANDLES]{};
+        uint64_t    l1PagesPhys[MAX_L1_PAGES]{};
+        uint32_t    l1PageActiveCount[MAX_L1_PAGES]{};
     };
 
     KernelSyncObject   m_objects[MAX_OBJECTS]{};
     ProcessHandleTable m_tables[MAX_PROC_TABLES]{};
     AddressWaitEntry   m_addrWaiters[MAX_ADDR_WAITERS]{};
+    ObSdSlot           m_sdPool[MAX_SECURITY_DESCS]{};
+    ObCallbackSlot     m_obCallbacks[MAX_OB_CALLBACKS]{};
     volatile uint32_t  m_lock{0};
     volatile uint32_t  m_addrLock{0};
     uint64_t           m_nextAddrSeq{1};
+    uint32_t           m_nextObCbId{1};
 
     // Telemetry counters
     uint32_t m_activeObjects{0};
     uint32_t m_activeHandles{0};
     uint32_t m_activeAddressWaiters{0};
+    uint32_t m_activeL1HandlePages{0};
+    uint32_t m_peakL1HandlePages{0};
+    uint32_t m_activeSecurityDescriptors{0};
+    uint32_t m_activeObCallbacks{0};
     uint32_t m_typePeakObjects[NUM_OBJECT_TYPES]{};
     uint32_t m_typePeakHandles[NUM_OBJECT_TYPES]{};
     uint64_t m_totalCreated{0};
@@ -118,6 +150,14 @@ private:
     uint64_t m_totalHandleCompares{0};
     uint64_t m_totalMakePermanent{0};
     uint64_t m_totalMakeTemporary{0};
+    uint64_t m_totalL1PagesAllocated{0};
+    uint64_t m_totalL1PagesFreed{0};
+    uint64_t m_totalAclSets{0};
+    uint64_t m_totalAclChecks{0};
+    uint64_t m_totalAclDenials{0};
+    uint64_t m_totalObPreOpCalls{0};
+    uint64_t m_totalObPostOpCalls{0};
+    uint64_t m_totalObAccessStrips{0};
 
     uint64_t lockIrqSave() noexcept {
         uint64_t flags = 0;
@@ -196,7 +236,13 @@ private:
         dst[j] = '\0';
     }
 
-    static void buildCanonicalFullPath(char* outFullPath, size_t cap, const char* rawName, const char* normName) noexcept {
+    static void buildCanonicalFullPathForSession(
+        char* outFullPath,
+        size_t cap,
+        const char* rawName,
+        const char* normName,
+        uint32_t sessionId
+    ) noexcept {
         if (!outFullPath || cap == 0) return;
         outFullPath[0] = '\0';
         if (!rawName || rawName[0] == '\0') return;
@@ -205,11 +251,36 @@ private:
             return;
         }
         if (!normName || normName[0] == '\0') return;
-        static constexpr const char* kPrefix = "\\BaseNamedObjects\\";
+
+        bool forceGlobal = startsWithIgnoreCase(rawName, "Global\\");
         size_t j = 0;
-        for (size_t i = 0; kPrefix[i] && j + 1 < cap; ++i) outFullPath[j++] = kPrefix[i];
+        if (!forceGlobal && sessionId > 0u) {
+            static constexpr const char* kSessPre = "\\Sessions\\";
+            static constexpr const char* kSessMid = "\\BaseNamedObjects\\";
+            for (size_t i = 0; kSessPre[i] && j + 1 < cap; ++i) outFullPath[j++] = kSessPre[i];
+            char digits[12]{};
+            int d = 0;
+            uint32_t v = sessionId;
+            while (v > 0u && d < 10) { digits[d++] = static_cast<char>('0' + (v % 10u)); v /= 10u; }
+            while (d > 0 && j + 1 < cap) outFullPath[j++] = digits[--d];
+            for (size_t i = 0; kSessMid[i] && j + 1 < cap; ++i) outFullPath[j++] = kSessMid[i];
+        } else {
+            static constexpr const char* kPrefix = "\\BaseNamedObjects\\";
+            for (size_t i = 0; kPrefix[i] && j + 1 < cap; ++i) outFullPath[j++] = kPrefix[i];
+        }
         for (size_t i = 0; normName[i] && j + 1 < cap; ++i) outFullPath[j++] = normName[i];
         outFullPath[j] = '\0';
+    }
+
+    static bool isVirtualSessionDirectory(const char* path) noexcept {
+        if (!path || path[0] != '\\') return false;
+        if (equalIgnoreCase(path, "\\Sessions")) return true;
+        if (!startsWithIgnoreCase(path, "\\Sessions\\")) return false;
+        const char* p = path + 10;
+        if (*p < '0' || *p > '9') return false;
+        while (*p >= '0' && *p <= '9') ++p;
+        if (*p == '\0') return true;
+        return equalIgnoreCase(p, "\\BaseNamedObjects");
     }
 
     static void extractLeafName(const char* fullPath, char* outLeaf, size_t cap) noexcept {
@@ -344,6 +415,7 @@ private:
 
     bool directoryExistsLocked(const char* dirPath) const noexcept {
         if (!dirPath || dirPath[0] != '\\') return false;
+        if (isVirtualSessionDirectory(dirPath)) return true;
         int dyn = findObjectByFullPathLocked(dirPath);
         if (dyn >= 0 && m_objects[dyn].type == micant::abi::MicaDispatcherType::Directory) {
             return true;
@@ -444,6 +516,12 @@ private:
         auto& obj = m_objects[objIdx];
         if (!obj.inUse) return;
         if (obj.handleCount == 0 && obj.pointerCount == 0 && !obj.permanent) {
+            if (obj.sdSlot >= 0 && static_cast<size_t>(obj.sdSlot) < MAX_SECURITY_DESCS) {
+                if (m_sdPool[obj.sdSlot].inUse) {
+                    m_sdPool[obj.sdSlot] = ObSdSlot{};
+                    if (m_activeSecurityDescriptors > 0u) m_activeSecurityDescriptors--;
+                }
+            }
             obj = KernelSyncObject{};
             if (m_activeObjects > 0) m_activeObjects--;
             m_totalDestroyed++;
@@ -488,6 +566,69 @@ private:
         return static_cast<int>(slot);
     }
 
+    HandleEntry* getSlotEntryPtrLocked(ProcessHandleTable& tbl, size_t slot) noexcept {
+        if (slot < L0_INLINE_HANDLES) {
+            return &tbl.entries[slot];
+        }
+        size_t rem   = slot - L0_INLINE_HANDLES;
+        size_t pgIdx = rem / L1_ENTRIES_PER_PAGE;
+        size_t off   = rem % L1_ENTRIES_PER_PAGE;
+        if (pgIdx >= MAX_L1_PAGES || tbl.l1PagesPhys[pgIdx] == 0ULL) return nullptr;
+        auto* arr = reinterpret_cast<HandleEntry*>(tbl.l1PagesPhys[pgIdx]);
+        return &arr[off];
+    }
+
+    HandleEntry* ensureSlotEntryPtrLocked(ProcessHandleTable& tbl, size_t slot) noexcept {
+        if (slot < L0_INLINE_HANDLES) {
+            return &tbl.entries[slot];
+        }
+        size_t rem   = slot - L0_INLINE_HANDLES;
+        size_t pgIdx = rem / L1_ENTRIES_PER_PAGE;
+        size_t off   = rem % L1_ENTRIES_PER_PAGE;
+        if (pgIdx >= MAX_L1_PAGES) return nullptr;
+        if (tbl.l1PagesPhys[pgIdx] == 0ULL) {
+            uint64_t phys = micant::km::mm_baremetal::BareMetalPfnAllocator::get().allocatePage();
+            if (phys == 0ULL) return nullptr;
+            tbl.l1PagesPhys[pgIdx]       = phys;
+            tbl.l1PageActiveCount[pgIdx] = 0u;
+            m_activeL1HandlePages++;
+            if (m_activeL1HandlePages > m_peakL1HandlePages) m_peakL1HandlePages = m_activeL1HandlePages;
+            m_totalL1PagesAllocated++;
+        }
+        auto* arr = reinterpret_cast<HandleEntry*>(tbl.l1PagesPhys[pgIdx]);
+        return &arr[off];
+    }
+
+    void closeSlotInTableLocked(ProcessHandleTable& tbl, size_t slot) noexcept {
+        HandleEntry* ent = getSlotEntryPtrLocked(tbl, slot);
+        if (!ent || !ent->inUse) return;
+        *ent = HandleEntry{};
+        if (slot >= L0_INLINE_HANDLES) {
+            size_t pgIdx = (slot - L0_INLINE_HANDLES) / L1_ENTRIES_PER_PAGE;
+            if (pgIdx < MAX_L1_PAGES && tbl.l1PagesPhys[pgIdx] != 0ULL) {
+                if (tbl.l1PageActiveCount[pgIdx] > 0u) tbl.l1PageActiveCount[pgIdx]--;
+                if (tbl.l1PageActiveCount[pgIdx] == 0u) {
+                    micant::km::mm_baremetal::BareMetalPfnAllocator::get().freePage(tbl.l1PagesPhys[pgIdx]);
+                    tbl.l1PagesPhys[pgIdx] = 0ULL;
+                    if (m_activeL1HandlePages > 0u) m_activeL1HandlePages--;
+                    m_totalL1PagesFreed++;
+                }
+            }
+        }
+    }
+
+    void freeAllL1PagesForTableLocked(ProcessHandleTable& tbl) noexcept {
+        for (size_t p = 0; p < MAX_L1_PAGES; ++p) {
+            if (tbl.l1PagesPhys[p] != 0ULL) {
+                micant::km::mm_baremetal::BareMetalPfnAllocator::get().freePage(tbl.l1PagesPhys[p]);
+                tbl.l1PagesPhys[p]       = 0ULL;
+                tbl.l1PageActiveCount[p] = 0u;
+                if (m_activeL1HandlePages > 0u) m_activeL1HandlePages--;
+                m_totalL1PagesFreed++;
+            }
+        }
+    }
+
     uint64_t openHandleInTableLocked(
         int tableIdx,
         uint32_t objIdx,
@@ -500,24 +641,63 @@ private:
         }
         auto& tbl = m_tables[tableIdx];
         int chosen = -1;
-        if (preferredSlot >= 0 && static_cast<size_t>(preferredSlot) < HANDLES_PER_PROC &&
-            !tbl.entries[preferredSlot].inUse) {
-            chosen = preferredSlot;
-        } else {
-            for (size_t s = 0; s < HANDLES_PER_PROC; ++s) {
+        HandleEntry* chosenEnt = nullptr;
+
+        if (preferredSlot >= 0 && static_cast<size_t>(preferredSlot) < HANDLES_PER_PROC) {
+            HandleEntry* pref = ensureSlotEntryPtrLocked(tbl, static_cast<size_t>(preferredSlot));
+            if (pref && !pref->inUse) {
+                chosen    = preferredSlot;
+                chosenEnt = pref;
+            }
+        }
+        if (chosen < 0) {
+            // 1. Fast L0 inline table (slots 0..31 -> zero PFN allocation!)
+            for (size_t s = 0; s < L0_INLINE_HANDLES; ++s) {
                 if (!tbl.entries[s].inUse) {
-                    chosen = static_cast<int>(s);
+                    chosen    = static_cast<int>(s);
+                    chosenEnt = &tbl.entries[s];
                     break;
                 }
             }
         }
-        if (chosen < 0) return 0;
+        if (chosen < 0) {
+            // 2. Scan already-allocated L1 expansion pages
+            for (size_t p = 0; p < MAX_L1_PAGES && chosen < 0; ++p) {
+                if (tbl.l1PagesPhys[p] == 0ULL || tbl.l1PageActiveCount[p] >= L1_ENTRIES_PER_PAGE) continue;
+                auto* arr = reinterpret_cast<HandleEntry*>(tbl.l1PagesPhys[p]);
+                for (size_t off = 0; off < L1_ENTRIES_PER_PAGE; ++off) {
+                    if (!arr[off].inUse) {
+                        chosen    = static_cast<int>(L0_INLINE_HANDLES + (p * L1_ENTRIES_PER_PAGE) + off);
+                        chosenEnt = &arr[off];
+                        break;
+                    }
+                }
+            }
+        }
+        if (chosen < 0) {
+            // 3. Dynamically expand L1 table by allocating a fresh 4 KiB PFN page (256 new handle slots!)
+            for (size_t p = 0; p < MAX_L1_PAGES; ++p) {
+                if (tbl.l1PagesPhys[p] == 0ULL) {
+                    size_t baseSlot = L0_INLINE_HANDLES + (p * L1_ENTRIES_PER_PAGE);
+                    HandleEntry* firstEnt = ensureSlotEntryPtrLocked(tbl, baseSlot);
+                    if (firstEnt) {
+                        chosen    = static_cast<int>(baseSlot);
+                        chosenEnt = firstEnt;
+                    }
+                    break;
+                }
+            }
+        }
+        if (chosen < 0 || !chosenEnt) return 0;
 
-        auto& ent = tbl.entries[chosen];
-        ent.inUse         = true;
-        ent.objectIdx     = objIdx;
-        ent.grantedAccess = access;
-        ent.attributes    = attrs & (micant::abi::MICA_OBJ_INHERIT | micant::abi::MICA_OBJ_PROTECT_FROM_CLOSE);
+        chosenEnt->inUse         = true;
+        chosenEnt->objectIdx     = objIdx;
+        chosenEnt->grantedAccess = access;
+        chosenEnt->attributes    = attrs & (micant::abi::MICA_OBJ_INHERIT | micant::abi::MICA_OBJ_PROTECT_FROM_CLOSE);
+        if (static_cast<size_t>(chosen) >= L0_INLINE_HANDLES) {
+            size_t pgIdx = (static_cast<size_t>(chosen) - L0_INLINE_HANDLES) / L1_ENTRIES_PER_PAGE;
+            tbl.l1PageActiveCount[pgIdx]++;
+        }
 
         m_objects[objIdx].handleCount++;
         m_objects[objIdx].pointerCount++;
@@ -532,11 +712,148 @@ private:
         if (slot < 0) return nullptr;
         int tblIdx = findProcTableLocked(pid);
         if (tblIdx < 0) return nullptr;
-        auto& ent = m_tables[tblIdx].entries[slot];
-        if (!ent.inUse || ent.objectIdx >= MAX_OBJECTS || !m_objects[ent.objectIdx].inUse) {
+        HandleEntry* ent = getSlotEntryPtrLocked(m_tables[tblIdx], static_cast<size_t>(slot));
+        if (!ent || !ent->inUse || ent->objectIdx >= MAX_OBJECTS || !m_objects[ent->objectIdx].inUse) {
             return nullptr;
         }
-        return &ent;
+        return ent;
+    }
+
+    // --- Milestone 50: ObRegisterCallbacks Altitude-Sorted Pre/Post Dispatcher (Called OUTSIDE m_lock!) ---
+    void runObPreOpCallbacks(
+        uint32_t operation,
+        micant::abi::MicaDispatcherType objType,
+        uint32_t callerPid,
+        const char* objName,
+        uint32_t& inOutAccess
+    ) noexcept {
+        if (__atomic_load_n(&m_activeObCallbacks, __ATOMIC_ACQUIRE) == 0u) return;
+
+        micant::abi::MicaObCallbackRegistration snap[MAX_OB_CALLBACKS]{};
+        size_t count = 0;
+        uint32_t typeBit = (1u << static_cast<uint32_t>(objType));
+
+        uint64_t flags = lockIrqSave();
+        for (size_t i = 0; i < MAX_OB_CALLBACKS; ++i) {
+            if (!m_obCallbacks[i].inUse) continue;
+            const auto& r = m_obCallbacks[i].reg;
+            if ((r.operations & operation) == 0u) continue;
+            if (r.objectTypeMask != 0u && (r.objectTypeMask & typeBit) == 0u) continue;
+            if (!r.preOperation) continue;
+            snap[count++] = r;
+        }
+        unlockIrqRestore(flags);
+
+        // Sort descending by altitude (highest altitude executes first — authentic NT Ob rule!)
+        for (size_t i = 0; i < count; ++i) {
+            for (size_t j = i + 1; j < count; ++j) {
+                if (snap[j].altitude > snap[i].altitude) {
+                    auto tmp = snap[i];
+                    snap[i] = snap[j];
+                    snap[j] = tmp;
+                }
+            }
+        }
+
+        uint32_t origAccess = inOutAccess;
+        for (size_t i = 0; i < count; ++i) {
+            micant::abi::MicaObPreOpInfo info{};
+            info.operation             = operation;
+            info.objectType            = static_cast<uint32_t>(objType);
+            info.callerPid             = callerPid;
+            info.originalDesiredAccess = origAccess;
+            info.desiredAccess         = inOutAccess;
+            info.objectName            = objName;
+            (void)snap[i].preOperation(snap[i].registrationContext, &info);
+            // Security invariant: Pre-Op may narrow access rights, NEVER escalate!
+            uint32_t narrowed = info.desiredAccess & inOutAccess;
+            __atomic_fetch_add(&m_totalObPreOpCalls, 1ULL, __ATOMIC_RELAXED);
+            if (narrowed != inOutAccess) {
+                __atomic_fetch_add(&m_totalObAccessStrips, 1ULL, __ATOMIC_RELAXED);
+                inOutAccess = narrowed;
+            }
+        }
+    }
+
+    void runObPostOpCallbacks(
+        uint32_t operation,
+        micant::abi::MicaDispatcherType objType,
+        uint32_t callerPid,
+        const char* objName,
+        uint32_t grantedAccess,
+        uint32_t status
+    ) noexcept {
+        if (__atomic_load_n(&m_activeObCallbacks, __ATOMIC_ACQUIRE) == 0u) return;
+
+        micant::abi::MicaObCallbackRegistration snap[MAX_OB_CALLBACKS]{};
+        size_t count = 0;
+        uint32_t typeBit = (1u << static_cast<uint32_t>(objType));
+
+        uint64_t flags = lockIrqSave();
+        for (size_t i = 0; i < MAX_OB_CALLBACKS; ++i) {
+            if (!m_obCallbacks[i].inUse) continue;
+            const auto& r = m_obCallbacks[i].reg;
+            if ((r.operations & operation) == 0u) continue;
+            if (r.objectTypeMask != 0u && (r.objectTypeMask & typeBit) == 0u) continue;
+            if (!r.postOperation) continue;
+            snap[count++] = r;
+        }
+        unlockIrqRestore(flags);
+
+        for (size_t i = 0; i < count; ++i) {
+            for (size_t j = i + 1; j < count; ++j) {
+                if (snap[j].altitude > snap[i].altitude) {
+                    auto tmp = snap[i];
+                    snap[i] = snap[j];
+                    snap[j] = tmp;
+                }
+            }
+        }
+
+        for (size_t i = 0; i < count; ++i) {
+            micant::abi::MicaObPostOpInfo info{};
+            info.operation     = operation;
+            info.objectType    = static_cast<uint32_t>(objType);
+            info.callerPid     = callerPid;
+            info.grantedAccess = grantedAccess;
+            info.status        = status;
+            info.objectName    = objName;
+            snap[i].postOperation(snap[i].registrationContext, &info);
+            __atomic_fetch_add(&m_totalObPostOpCalls, 1ULL, __ATOMIC_RELAXED);
+        }
+    }
+
+    // --- Milestone 50: Per-Object Security Descriptor Check (Unlocks m_lock while calling SeAccessCheck!) ---
+    uint32_t checkObjectAclWhileLocked(
+        uint64_t& irqFlags,
+        uint32_t callerPid,
+        uint32_t objIdx,
+        uint32_t desiredAccess
+    ) noexcept {
+        if (objIdx >= MAX_OBJECTS || !m_objects[objIdx].inUse) return micant::abi::MICA_STATUS_INVALID_HANDLE;
+        int16_t sdSlot = m_objects[objIdx].sdSlot;
+        if (sdSlot < 0 || static_cast<size_t>(sdSlot) >= MAX_SECURITY_DESCS || !m_sdPool[sdSlot].inUse) {
+            return micant::abi::MICA_STATUS_SUCCESS;
+        }
+        micant::abi::MicaSecurityDescriptor sdCopy = m_sdPool[sdSlot].sd;
+        m_objects[objIdx].pointerCount++; // Pin across unlocked SRM check
+        unlockIrqRestore(irqFlags);
+
+        uint32_t granted = 0u;
+        uint32_t st = micant::km::srm_baremetal::BareMetalSecurityMonitor::get().seAccessCheckForProcess(
+            callerPid, sdCopy, desiredAccess, &granted);
+
+        irqFlags = lockIrqSave();
+        if (m_objects[objIdx].inUse && m_objects[objIdx].pointerCount > 0u) {
+            m_objects[objIdx].pointerCount--;
+        }
+        m_totalAclChecks++;
+        if (st != micant::abi::MICA_STATUS_SUCCESS) {
+            m_totalAclDenials++;
+            maybeDestroyObjectLocked(objIdx);
+            return micant::abi::MICA_STATUS_ACCESS_DENIED;
+        }
+        return micant::abi::MICA_STATUS_SUCCESS;
     }
 
     bool isSignaledForLocked(const KernelSyncObject& obj, uint32_t waiterTid) const noexcept {
@@ -595,36 +912,54 @@ public:
 
     void initialize() noexcept {
         uint64_t flags = lockIrqSave();
+        for (size_t i = 0; i < MAX_PROC_TABLES; ++i) {
+            if (m_tables[i].inUse) freeAllL1PagesForTableLocked(m_tables[i]);
+            m_tables[i] = ProcessHandleTable{};
+        }
         for (size_t i = 0; i < MAX_OBJECTS; ++i) m_objects[i] = KernelSyncObject{};
-        for (size_t i = 0; i < MAX_PROC_TABLES; ++i) m_tables[i] = ProcessHandleTable{};
         for (size_t i = 0; i < MAX_ADDR_WAITERS; ++i) m_addrWaiters[i] = AddressWaitEntry{};
+        for (size_t i = 0; i < MAX_SECURITY_DESCS; ++i) m_sdPool[i] = ObSdSlot{};
+        for (size_t i = 0; i < MAX_OB_CALLBACKS; ++i) m_obCallbacks[i] = ObCallbackSlot{};
         for (size_t i = 0; i < NUM_OBJECT_TYPES; ++i) {
             m_typePeakObjects[i] = 0;
             m_typePeakHandles[i] = 0;
         }
-        m_activeObjects        = 0;
-        m_activeHandles        = 0;
-        m_activeAddressWaiters = 0;
-        m_nextAddrSeq          = 1;
-        m_totalCreated         = 0;
-        m_totalDestroyed       = 0;
-        m_totalHandlesOpened   = 0;
-        m_totalHandlesClosed   = 0;
-        m_totalDuplicated      = 0;
-        m_totalInherited       = 0;
-        m_totalWaitBlocks      = 0;
-        m_totalWaitWakeups     = 0;
-        m_totalTimeouts        = 0;
-        m_totalAbandoned       = 0;
-        m_totalTimerFires      = 0;
-        m_totalPulseEvents     = 0;
-        m_totalSignalAndWaits  = 0;
-        m_totalAddressWaits    = 0;
-        m_totalAddressWakes    = 0;
-        m_totalSymlinkResolves = 0;
-        m_totalHandleCompares  = 0;
-        m_totalMakePermanent   = 0;
-        m_totalMakeTemporary   = 0;
+        m_activeObjects             = 0;
+        m_activeHandles             = 0;
+        m_activeAddressWaiters      = 0;
+        m_activeL1HandlePages       = 0;
+        m_peakL1HandlePages         = 0;
+        m_activeSecurityDescriptors = 0;
+        m_activeObCallbacks         = 0;
+        m_nextAddrSeq               = 1;
+        m_nextObCbId                = 1;
+        m_totalCreated              = 0;
+        m_totalDestroyed            = 0;
+        m_totalHandlesOpened        = 0;
+        m_totalHandlesClosed        = 0;
+        m_totalDuplicated           = 0;
+        m_totalInherited            = 0;
+        m_totalWaitBlocks           = 0;
+        m_totalWaitWakeups          = 0;
+        m_totalTimeouts             = 0;
+        m_totalAbandoned            = 0;
+        m_totalTimerFires           = 0;
+        m_totalPulseEvents          = 0;
+        m_totalSignalAndWaits       = 0;
+        m_totalAddressWaits         = 0;
+        m_totalAddressWakes         = 0;
+        m_totalSymlinkResolves      = 0;
+        m_totalHandleCompares       = 0;
+        m_totalMakePermanent        = 0;
+        m_totalMakeTemporary        = 0;
+        m_totalL1PagesAllocated     = 0;
+        m_totalL1PagesFreed         = 0;
+        m_totalAclSets              = 0;
+        m_totalAclChecks            = 0;
+        m_totalAclDenials           = 0;
+        m_totalObPreOpCalls         = 0;
+        m_totalObPostOpCalls        = 0;
+        m_totalObAccessStrips       = 0;
         unlockIrqRestore(flags);
     }
 
@@ -643,11 +978,14 @@ public:
         uint32_t eventType,
         uint32_t initialState,
         uint32_t handleAttrs,
-        uint64_t& outHandle
+        uint64_t& outHandle,
+        uint32_t callerSessionId = 0
     ) noexcept {
         outHandle = 0;
         char norm[64]{};
+        char fullPath[128]{};
         normalizeObjectName(norm, sizeof(norm), rawName);
+        buildCanonicalFullPathForSession(fullPath, sizeof(fullPath), rawName, norm, callerSessionId);
         if (desiredAccess == 0) desiredAccess = micant::abi::MICA_EVENT_ALL_ACCESS;
 
         uint64_t flags = lockIrqSave();
@@ -657,18 +995,36 @@ public:
             return micant::abi::MICA_STATUS_INSUFFICIENT_RESOURCES;
         }
 
-        if (norm[0] != '\0') {
-            int existing = findObjectByNameLocked(norm);
+        if (fullPath[0] != '\0') {
+            int existing = findObjectByFullPathLocked(fullPath);
             if (existing >= 0) {
                 if (!isEventType(m_objects[existing].type)) {
                     unlockIrqRestore(flags);
                     return micant::abi::MICA_STATUS_OBJECT_TYPE_MISMATCH;
                 }
-                uint64_t h = openHandleInTableLocked(tblIdx, static_cast<uint32_t>(existing), desiredAccess, handleAttrs);
+                uint32_t aclSt = checkObjectAclWhileLocked(flags, callerPid, static_cast<uint32_t>(existing), desiredAccess);
+                if (aclSt != micant::abi::MICA_STATUS_SUCCESS) {
+                    unlockIrqRestore(flags);
+                    return aclSt;
+                }
+                auto exType = m_objects[existing].type;
+                m_objects[existing].pointerCount++;
                 unlockIrqRestore(flags);
-                if (h == 0) return micant::abi::MICA_STATUS_INSUFFICIENT_RESOURCES;
+                uint32_t filteredAccess = desiredAccess;
+                runObPreOpCallbacks(micant::abi::MICA_OB_OPERATION_HANDLE_CREATE, exType, callerPid, fullPath, filteredAccess);
+                flags = lockIrqSave();
+                if (m_objects[existing].pointerCount > 0u) m_objects[existing].pointerCount--;
+                tblIdx = getOrCreateProcTableLocked(callerPid);
+                uint64_t h = (tblIdx >= 0 && m_objects[existing].inUse)
+                    ? openHandleInTableLocked(tblIdx, static_cast<uint32_t>(existing), filteredAccess, handleAttrs)
+                    : 0ULL;
+                maybeDestroyObjectLocked(static_cast<uint32_t>(existing));
+                unlockIrqRestore(flags);
+                uint32_t st = (h != 0) ? micant::abi::MICA_STATUS_OBJECT_NAME_EXISTS : micant::abi::MICA_STATUS_INSUFFICIENT_RESOURCES;
+                runObPostOpCallbacks(micant::abi::MICA_OB_OPERATION_HANDLE_CREATE, exType, callerPid, fullPath, filteredAccess, st);
+                if (h == 0) return st;
                 outHandle = h;
-                return micant::abi::MICA_STATUS_OBJECT_NAME_EXISTS;
+                return st;
             }
         }
 
@@ -681,8 +1037,9 @@ public:
         obj.type = (eventType == 0)
             ? micant::abi::MicaDispatcherType::EventNotification
             : micant::abi::MicaDispatcherType::EventSynchronization;
+        obj.sessionId = callerSessionId;
         std::memcpy(obj.name, norm, sizeof(obj.name));
-        buildCanonicalFullPath(obj.fullPath, sizeof(obj.fullPath), rawName, norm);
+        copyStrSafe(obj.fullPath, sizeof(obj.fullPath), fullPath);
         obj.signalState = initialState ? 1 : 0;
         if ((handleAttrs & micant::abi::MICA_OBJ_PERMANENT) != 0) {
             obj.permanent = true;
@@ -709,12 +1066,15 @@ public:
         uint32_t initialOwner,
         uint32_t handleAttrs,
         uint64_t& outHandle,
-        uint32_t callerTid = 0
+        uint32_t callerTid = 0,
+        uint32_t callerSessionId = 0
     ) noexcept {
         outHandle = 0;
         uint32_t effTid = callerTid ? callerTid : callerPid;
         char norm[64]{};
+        char fullPath[128]{};
         normalizeObjectName(norm, sizeof(norm), rawName);
+        buildCanonicalFullPathForSession(fullPath, sizeof(fullPath), rawName, norm, callerSessionId);
         if (desiredAccess == 0) desiredAccess = micant::abi::MICA_MUTANT_ALL_ACCESS;
 
         uint64_t flags = lockIrqSave();
@@ -724,12 +1084,17 @@ public:
             return micant::abi::MICA_STATUS_INSUFFICIENT_RESOURCES;
         }
 
-        if (norm[0] != '\0') {
-            int existing = findObjectByNameLocked(norm);
+        if (fullPath[0] != '\0') {
+            int existing = findObjectByFullPathLocked(fullPath);
             if (existing >= 0) {
                 if (m_objects[existing].type != micant::abi::MicaDispatcherType::Mutant) {
                     unlockIrqRestore(flags);
                     return micant::abi::MICA_STATUS_OBJECT_TYPE_MISMATCH;
+                }
+                uint32_t aclSt = checkObjectAclWhileLocked(flags, callerPid, static_cast<uint32_t>(existing), desiredAccess);
+                if (aclSt != micant::abi::MICA_STATUS_SUCCESS) {
+                    unlockIrqRestore(flags);
+                    return aclSt;
                 }
                 uint64_t h = openHandleInTableLocked(tblIdx, static_cast<uint32_t>(existing), desiredAccess, handleAttrs);
                 unlockIrqRestore(flags);
@@ -746,8 +1111,9 @@ public:
         }
         auto& obj = m_objects[objIdx];
         obj.type = micant::abi::MicaDispatcherType::Mutant;
+        obj.sessionId = callerSessionId;
         std::memcpy(obj.name, norm, sizeof(obj.name));
-        buildCanonicalFullPath(obj.fullPath, sizeof(obj.fullPath), rawName, norm);
+        copyStrSafe(obj.fullPath, sizeof(obj.fullPath), fullPath);
         if (initialOwner) {
             obj.signalState = 0; // Owned, recursion = 1
             obj.ownerPid    = callerPid;
@@ -783,14 +1149,17 @@ public:
         int32_t initialCount,
         int32_t maximumCount,
         uint32_t handleAttrs,
-        uint64_t& outHandle
+        uint64_t& outHandle,
+        uint32_t callerSessionId = 0
     ) noexcept {
         outHandle = 0;
         if (maximumCount <= 0 || initialCount < 0 || initialCount > maximumCount) {
             return micant::abi::MICA_STATUS_INVALID_PARAMETER;
         }
         char norm[64]{};
+        char fullPath[128]{};
         normalizeObjectName(norm, sizeof(norm), rawName);
+        buildCanonicalFullPathForSession(fullPath, sizeof(fullPath), rawName, norm, callerSessionId);
         if (desiredAccess == 0) desiredAccess = micant::abi::MICA_SEMAPHORE_ALL_ACCESS;
 
         uint64_t flags = lockIrqSave();
@@ -800,12 +1169,17 @@ public:
             return micant::abi::MICA_STATUS_INSUFFICIENT_RESOURCES;
         }
 
-        if (norm[0] != '\0') {
-            int existing = findObjectByNameLocked(norm);
+        if (fullPath[0] != '\0') {
+            int existing = findObjectByFullPathLocked(fullPath);
             if (existing >= 0) {
                 if (m_objects[existing].type != micant::abi::MicaDispatcherType::Semaphore) {
                     unlockIrqRestore(flags);
                     return micant::abi::MICA_STATUS_OBJECT_TYPE_MISMATCH;
+                }
+                uint32_t aclSt = checkObjectAclWhileLocked(flags, callerPid, static_cast<uint32_t>(existing), desiredAccess);
+                if (aclSt != micant::abi::MICA_STATUS_SUCCESS) {
+                    unlockIrqRestore(flags);
+                    return aclSt;
                 }
                 uint64_t h = openHandleInTableLocked(tblIdx, static_cast<uint32_t>(existing), desiredAccess, handleAttrs);
                 unlockIrqRestore(flags);
@@ -822,8 +1196,9 @@ public:
         }
         auto& obj = m_objects[objIdx];
         obj.type         = micant::abi::MicaDispatcherType::Semaphore;
+        obj.sessionId    = callerSessionId;
         std::memcpy(obj.name, norm, sizeof(obj.name));
-        buildCanonicalFullPath(obj.fullPath, sizeof(obj.fullPath), rawName, norm);
+        copyStrSafe(obj.fullPath, sizeof(obj.fullPath), fullPath);
         obj.signalState  = initialCount;
         obj.maximumCount = maximumCount;
         if ((handleAttrs & micant::abi::MICA_OBJ_PERMANENT) != 0) {
@@ -850,11 +1225,14 @@ public:
         uint32_t desiredAccess,
         uint32_t timerType,
         uint32_t handleAttrs,
-        uint64_t& outHandle
+        uint64_t& outHandle,
+        uint32_t callerSessionId = 0
     ) noexcept {
         outHandle = 0;
         char norm[64]{};
+        char fullPath[128]{};
         normalizeObjectName(norm, sizeof(norm), rawName);
+        buildCanonicalFullPathForSession(fullPath, sizeof(fullPath), rawName, norm, callerSessionId);
         if (desiredAccess == 0) desiredAccess = micant::abi::MICA_TIMER_ALL_ACCESS;
 
         uint64_t flags = lockIrqSave();
@@ -864,12 +1242,17 @@ public:
             return micant::abi::MICA_STATUS_INSUFFICIENT_RESOURCES;
         }
 
-        if (norm[0] != '\0') {
-            int existing = findObjectByNameLocked(norm);
+        if (fullPath[0] != '\0') {
+            int existing = findObjectByFullPathLocked(fullPath);
             if (existing >= 0) {
                 if (!isTimerType(m_objects[existing].type)) {
                     unlockIrqRestore(flags);
                     return micant::abi::MICA_STATUS_OBJECT_TYPE_MISMATCH;
+                }
+                uint32_t aclSt = checkObjectAclWhileLocked(flags, callerPid, static_cast<uint32_t>(existing), desiredAccess);
+                if (aclSt != micant::abi::MICA_STATUS_SUCCESS) {
+                    unlockIrqRestore(flags);
+                    return aclSt;
                 }
                 uint64_t h = openHandleInTableLocked(tblIdx, static_cast<uint32_t>(existing), desiredAccess, handleAttrs);
                 unlockIrqRestore(flags);
@@ -888,8 +1271,9 @@ public:
         obj.type = (timerType == 0)
             ? micant::abi::MicaDispatcherType::TimerNotification
             : micant::abi::MicaDispatcherType::TimerSynchronization;
+        obj.sessionId = callerSessionId;
         std::memcpy(obj.name, norm, sizeof(obj.name));
-        buildCanonicalFullPath(obj.fullPath, sizeof(obj.fullPath), rawName, norm);
+        copyStrSafe(obj.fullPath, sizeof(obj.fullPath), fullPath);
         obj.signalState = 0;
         obj.timerActive = false;
         if ((handleAttrs & micant::abi::MICA_OBJ_PERMANENT) != 0) {
@@ -916,19 +1300,20 @@ public:
         uint32_t desiredAccess,
         uint32_t expectedKind,
         uint32_t handleAttrs,
-        uint64_t& outHandle
+        uint64_t& outHandle,
+        uint32_t callerSessionId = 0
     ) noexcept {
         outHandle = 0;
         char norm[64]{};
+        char fullPath[128]{};
         normalizeObjectName(norm, sizeof(norm), rawName);
-        if (norm[0] == '\0') return micant::abi::MICA_STATUS_OBJECT_NAME_NOT_FOUND;
+        buildCanonicalFullPathForSession(fullPath, sizeof(fullPath), rawName, norm, callerSessionId);
+        if (fullPath[0] == '\0') return micant::abi::MICA_STATUS_OBJECT_NAME_NOT_FOUND;
 
         uint64_t flags = lockIrqSave();
-        int objIdx = findObjectByNameLocked(norm);
-        if (objIdx < 0 && rawName && (rawName[0] == '\\' || rawName[0] == '/')) {
-            char canonPath[128]{};
-            canonicalizeNtPath(canonPath, sizeof(canonPath), rawName);
-            objIdx = findObjectByFullPathLocked(canonPath);
+        int objIdx = findObjectByFullPathLocked(fullPath);
+        if (objIdx < 0 && callerSessionId == 0u && norm[0] != '\0') {
+            objIdx = findObjectByNameLocked(norm);
         }
         if (objIdx < 0) {
             unlockIrqRestore(flags);
@@ -938,16 +1323,45 @@ public:
             unlockIrqRestore(flags);
             return micant::abi::MICA_STATUS_OBJECT_TYPE_MISMATCH;
         }
+        uint32_t effAccess = desiredAccess;
+        if (effAccess == 0) effAccess = micant::abi::MICA_SYNCHRONIZE;
+
+        // 1. Live Per-Object Security Descriptor check via Ring-0 SeAccessCheck!
+        uint32_t aclSt = checkObjectAclWhileLocked(flags, callerPid, static_cast<uint32_t>(objIdx), effAccess);
+        if (aclSt != micant::abi::MICA_STATUS_SUCCESS) {
+            unlockIrqRestore(flags);
+            return aclSt;
+        }
+
+        // 2. Live Ring-0 ObRegisterCallbacks Pre-Op filtering (outside m_lock!)
+        auto objType = m_objects[objIdx].type;
+        char objPathCopy[128]{};
+        copyStrSafe(objPathCopy, sizeof(objPathCopy), m_objects[objIdx].fullPath);
+        m_objects[objIdx].pointerCount++;
+        unlockIrqRestore(flags);
+
+        uint32_t filteredAccess = effAccess;
+        runObPreOpCallbacks(micant::abi::MICA_OB_OPERATION_HANDLE_CREATE, objType, callerPid, objPathCopy, filteredAccess);
+
+        flags = lockIrqSave();
+        if (m_objects[objIdx].pointerCount > 0u) m_objects[objIdx].pointerCount--;
+        if (!m_objects[objIdx].inUse) {
+            unlockIrqRestore(flags);
+            return micant::abi::MICA_STATUS_OBJECT_NAME_NOT_FOUND;
+        }
         int tblIdx = getOrCreateProcTableLocked(callerPid);
         if (tblIdx < 0) {
+            maybeDestroyObjectLocked(static_cast<uint32_t>(objIdx));
             unlockIrqRestore(flags);
             return micant::abi::MICA_STATUS_INSUFFICIENT_RESOURCES;
         }
-        uint32_t effAccess = desiredAccess;
-        if (effAccess == 0) effAccess = micant::abi::MICA_SYNCHRONIZE;
-        uint64_t h = openHandleInTableLocked(tblIdx, static_cast<uint32_t>(objIdx), effAccess, handleAttrs);
+        uint64_t h = openHandleInTableLocked(tblIdx, static_cast<uint32_t>(objIdx), filteredAccess, handleAttrs);
+        maybeDestroyObjectLocked(static_cast<uint32_t>(objIdx));
         unlockIrqRestore(flags);
-        if (h == 0) return micant::abi::MICA_STATUS_INSUFFICIENT_RESOURCES;
+
+        uint32_t st = (h != 0) ? micant::abi::MICA_STATUS_SUCCESS : micant::abi::MICA_STATUS_INSUFFICIENT_RESOURCES;
+        runObPostOpCallbacks(micant::abi::MICA_OB_OPERATION_HANDLE_CREATE, objType, callerPid, objPathCopy, filteredAccess, st);
+        if (h == 0) return st;
         outHandle = h;
         return micant::abi::MICA_STATUS_SUCCESS;
     }
@@ -1149,9 +1563,17 @@ public:
     }
 
     uint32_t closeHandle(uint32_t callerPid, uint64_t handle) noexcept {
+        int slot = decodeHandleSlot(handle);
+        if (slot < 0) return micant::abi::MICA_STATUS_INVALID_HANDLE;
         uint64_t flags = lockIrqSave();
-        auto* ent = resolveHandleLocked(callerPid, handle);
-        if (!ent) {
+        int tblIdx = findProcTableLocked(callerPid);
+        if (tblIdx < 0) {
+            unlockIrqRestore(flags);
+            return micant::abi::MICA_STATUS_INVALID_HANDLE;
+        }
+        auto& tbl = m_tables[tblIdx];
+        HandleEntry* ent = getSlotEntryPtrLocked(tbl, static_cast<size_t>(slot));
+        if (!ent || !ent->inUse || ent->objectIdx >= MAX_OBJECTS || !m_objects[ent->objectIdx].inUse) {
             unlockIrqRestore(flags);
             return micant::abi::MICA_STATUS_INVALID_HANDLE;
         }
@@ -1160,7 +1582,7 @@ public:
             return micant::abi::MICA_STATUS_HANDLE_NOT_CLOSABLE;
         }
         uint32_t objIdx = ent->objectIdx;
-        *ent = HandleEntry{};
+        closeSlotInTableLocked(tbl, static_cast<size_t>(slot));
         if (m_activeHandles > 0) m_activeHandles--;
         m_totalHandlesClosed++;
         auto& obj = m_objects[objIdx];
@@ -1184,10 +1606,17 @@ public:
         outDstHandle = 0;
         uint32_t effSrcPid = (srcPid == 0 || srcPid == ~0u) ? callerPid : srcPid;
         uint32_t effDstPid = (dstPid == 0 || dstPid == ~0u) ? callerPid : dstPid;
+        int srcSlot = decodeHandleSlot(srcHandle);
+        if (srcSlot < 0) return micant::abi::MICA_STATUS_INVALID_HANDLE;
 
         uint64_t flags = lockIrqSave();
-        auto* srcEnt = resolveHandleLocked(effSrcPid, srcHandle);
-        if (!srcEnt) {
+        int srcTblIdx = findProcTableLocked(effSrcPid);
+        if (srcTblIdx < 0) {
+            unlockIrqRestore(flags);
+            return micant::abi::MICA_STATUS_INVALID_HANDLE;
+        }
+        HandleEntry* srcEnt = getSlotEntryPtrLocked(m_tables[srcTblIdx], static_cast<size_t>(srcSlot));
+        if (!srcEnt || !srcEnt->inUse || srcEnt->objectIdx >= MAX_OBJECTS || !m_objects[srcEnt->objectIdx].inUse) {
             unlockIrqRestore(flags);
             return micant::abi::MICA_STATUS_INVALID_HANDLE;
         }
@@ -1202,31 +1631,57 @@ public:
             granted = desiredAccess;
         }
 
+        uint32_t objIdx = srcEnt->objectIdx;
+        auto objType = m_objects[objIdx].type;
+        char objPathCopy[128]{};
+        copyStrSafe(objPathCopy, sizeof(objPathCopy), m_objects[objIdx].fullPath);
+        bool canCloseSrc = ((options & micant::abi::MICA_DUPLICATE_CLOSE_SOURCE) != 0 &&
+                            (srcEnt->attributes & micant::abi::MICA_OBJ_PROTECT_FROM_CLOSE) == 0);
+        m_objects[objIdx].pointerCount++; // Pin across unlocked ObRegisterCallbacks
+        unlockIrqRestore(flags);
+
+        uint32_t filteredAccess = granted;
+        runObPreOpCallbacks(micant::abi::MICA_OB_OPERATION_HANDLE_DUPLICATE, objType, callerPid, objPathCopy, filteredAccess);
+
+        flags = lockIrqSave();
+        if (m_objects[objIdx].pointerCount > 0u) m_objects[objIdx].pointerCount--;
+        if (!m_objects[objIdx].inUse) {
+            unlockIrqRestore(flags);
+            return micant::abi::MICA_STATUS_INVALID_HANDLE;
+        }
         int dstTblIdx = getOrCreateProcTableLocked(effDstPid);
         if (dstTblIdx < 0) {
+            maybeDestroyObjectLocked(objIdx);
             unlockIrqRestore(flags);
             return micant::abi::MICA_STATUS_INSUFFICIENT_RESOURCES;
         }
 
-        uint32_t objIdx = srcEnt->objectIdx;
-        uint64_t newH = openHandleInTableLocked(dstTblIdx, objIdx, granted, handleAttrs);
+        uint64_t newH = openHandleInTableLocked(dstTblIdx, objIdx, filteredAccess, handleAttrs);
         if (newH == 0) {
+            maybeDestroyObjectLocked(objIdx);
             unlockIrqRestore(flags);
             return micant::abi::MICA_STATUS_INSUFFICIENT_RESOURCES;
         }
         m_totalDuplicated++;
 
-        if ((options & micant::abi::MICA_DUPLICATE_CLOSE_SOURCE) != 0 &&
-            (srcEnt->attributes & micant::abi::MICA_OBJ_PROTECT_FROM_CLOSE) == 0) {
-            *srcEnt = HandleEntry{};
-            if (m_activeHandles > 0) m_activeHandles--;
-            m_totalHandlesClosed++;
-            auto& obj = m_objects[objIdx];
-            if (obj.handleCount > 0) obj.handleCount--;
-            if (obj.pointerCount > 0) obj.pointerCount--;
+        if (canCloseSrc) {
+            int curSrcTbl = findProcTableLocked(effSrcPid);
+            if (curSrcTbl >= 0) {
+                HandleEntry* curSrcEnt = getSlotEntryPtrLocked(m_tables[curSrcTbl], static_cast<size_t>(srcSlot));
+                if (curSrcEnt && curSrcEnt->inUse && curSrcEnt->objectIdx == objIdx) {
+                    closeSlotInTableLocked(m_tables[curSrcTbl], static_cast<size_t>(srcSlot));
+                    if (m_activeHandles > 0) m_activeHandles--;
+                    m_totalHandlesClosed++;
+                    auto& obj = m_objects[objIdx];
+                    if (obj.handleCount > 0) obj.handleCount--;
+                    if (obj.pointerCount > 0) obj.pointerCount--;
+                }
+            }
         }
 
         unlockIrqRestore(flags);
+        runObPostOpCallbacks(
+            micant::abi::MICA_OB_OPERATION_HANDLE_DUPLICATE, objType, callerPid, objPathCopy, filteredAccess, micant::abi::MICA_STATUS_SUCCESS);
         outDstHandle = newH;
         return micant::abi::MICA_STATUS_SUCCESS;
     }
@@ -1314,17 +1769,26 @@ public:
         }
         int cIdx = -1;
         size_t inherited = 0;
-        for (size_t s = 0; s < HANDLES_PER_PROC; ++s) {
-            const auto& ent = m_tables[pIdx].entries[s];
-            if (!ent.inUse || (ent.attributes & micant::abi::MICA_OBJ_INHERIT) == 0) continue;
+        auto inheritEntry = [&](size_t s, const HandleEntry& ent) {
+            if (!ent.inUse || (ent.attributes & micant::abi::MICA_OBJ_INHERIT) == 0) return;
             if (cIdx < 0) {
                 cIdx = getOrCreateProcTableLocked(childPid);
-                if (cIdx < 0) break;
+                if (cIdx < 0) return;
             }
             uint64_t h = openHandleInTableLocked(cIdx, ent.objectIdx, ent.grantedAccess, ent.attributes, static_cast<int>(s));
             if (h != 0) {
                 inherited++;
                 m_totalInherited++;
+            }
+        };
+        for (size_t s = 0; s < L0_INLINE_HANDLES; ++s) {
+            inheritEntry(s, m_tables[pIdx].entries[s]);
+        }
+        for (size_t p = 0; p < MAX_L1_PAGES; ++p) {
+            if (m_tables[pIdx].l1PagesPhys[p] == 0ULL) continue;
+            const auto* arr = reinterpret_cast<const HandleEntry*>(m_tables[pIdx].l1PagesPhys[p]);
+            for (size_t off = 0; off < L1_ENTRIES_PER_PAGE; ++off) {
+                inheritEntry(L0_INLINE_HANDLES + (p * L1_ENTRIES_PER_PAGE) + off, arr[off]);
             }
         }
         unlockIrqRestore(flags);
@@ -1536,14 +2000,14 @@ public:
             }
         }
 
-        // Phase 2: Force-close every open handle in dyingPid's per-process handle table
+        // Phase 2: Force-close every open handle in dyingPid's L0 + L1 dynamic handle tables
         int tblIdx = findProcTableLocked(dyingPid);
         if (tblIdx >= 0) {
             auto& tbl = m_tables[tblIdx];
-            for (size_t s = 0; s < HANDLES_PER_PROC; ++s) {
-                if (!tbl.entries[s].inUse) continue;
-                uint32_t objIdx = tbl.entries[s].objectIdx;
-                tbl.entries[s] = HandleEntry{};
+            auto forceClose = [&](HandleEntry& ent) {
+                if (!ent.inUse) return;
+                uint32_t objIdx = ent.objectIdx;
+                ent = HandleEntry{};
                 if (m_activeHandles > 0) m_activeHandles--;
                 m_totalHandlesClosed++;
                 if (objIdx < MAX_OBJECTS && m_objects[objIdx].inUse) {
@@ -1552,7 +2016,18 @@ public:
                     if (obj.pointerCount > 0) obj.pointerCount--;
                     maybeDestroyObjectLocked(objIdx);
                 }
+            };
+            for (size_t s = 0; s < L0_INLINE_HANDLES; ++s) {
+                forceClose(tbl.entries[s]);
             }
+            for (size_t p = 0; p < MAX_L1_PAGES; ++p) {
+                if (tbl.l1PagesPhys[p] == 0ULL) continue;
+                auto* arr = reinterpret_cast<HandleEntry*>(tbl.l1PagesPhys[p]);
+                for (size_t off = 0; off < L1_ENTRIES_PER_PAGE; ++off) {
+                    forceClose(arr[off]);
+                }
+            }
+            freeAllL1PagesForTableLocked(tbl);
             tbl = ProcessHandleTable{};
         }
 
@@ -1683,22 +2158,33 @@ public:
                 unlockIrqRestore(flags);
                 return micant::abi::MICA_STATUS_OBJECT_TYPE_MISMATCH;
             }
-            uint64_t h = openHandleInTableLocked(tblIdx, static_cast<uint32_t>(existing), desiredAccess, handleAttrs);
+            uint32_t aclSt = checkObjectAclWhileLocked(flags, callerPid, static_cast<uint32_t>(existing), desiredAccess);
+            if (aclSt != micant::abi::MICA_STATUS_SUCCESS) {
+                unlockIrqRestore(flags);
+                return aclSt;
+            }
+            tblIdx = getOrCreateProcTableLocked(callerPid);
+            uint64_t h = (tblIdx >= 0)
+                ? openHandleInTableLocked(tblIdx, static_cast<uint32_t>(existing), desiredAccess, handleAttrs)
+                : 0ULL;
             unlockIrqRestore(flags);
             if (h == 0) return micant::abi::MICA_STATUS_INSUFFICIENT_RESOURCES;
             outHandle = h;
             return micant::abi::MICA_STATUS_SUCCESS;
         }
 
-        // Fall back to canonical static boot namespace (\, \Device, \DosDevices, \Driver, \BaseNamedObjects, \KernelObjects)
-        micant::km::ob_baremetal::ObjectHeader bootHdr{};
-        if (!micant::km::ob_baremetal::BareMetalObjectManager::get().lookupSnapshot(canon, bootHdr, nullptr, 0)) {
-            unlockIrqRestore(flags);
-            return micant::abi::MICA_STATUS_OBJECT_NAME_NOT_FOUND;
-        }
-        if (bootHdr.type != micant::km::ob_baremetal::ObjectType::Directory) {
-            unlockIrqRestore(flags);
-            return micant::abi::MICA_STATUS_OBJECT_TYPE_MISMATCH;
+        // Fall back to canonical static boot namespace OR virtual \Sessions\<N>\BaseNamedObjects
+        bool isVirtSess = isVirtualSessionDirectory(canon);
+        if (!isVirtSess) {
+            micant::km::ob_baremetal::ObjectHeader bootHdr{};
+            if (!micant::km::ob_baremetal::BareMetalObjectManager::get().lookupSnapshot(canon, bootHdr, nullptr, 0)) {
+                unlockIrqRestore(flags);
+                return micant::abi::MICA_STATUS_OBJECT_NAME_NOT_FOUND;
+            }
+            if (bootHdr.type != micant::km::ob_baremetal::ObjectType::Directory) {
+                unlockIrqRestore(flags);
+                return micant::abi::MICA_STATUS_OBJECT_TYPE_MISMATCH;
+            }
         }
 
         int objIdx = allocObjectLocked();
@@ -1890,7 +2376,15 @@ public:
                 unlockIrqRestore(flags);
                 return micant::abi::MICA_STATUS_OBJECT_TYPE_MISMATCH;
             }
-            uint64_t h = openHandleInTableLocked(tblIdx, static_cast<uint32_t>(existing), desiredAccess, handleAttrs);
+            uint32_t aclSt = checkObjectAclWhileLocked(flags, callerPid, static_cast<uint32_t>(existing), desiredAccess);
+            if (aclSt != micant::abi::MICA_STATUS_SUCCESS) {
+                unlockIrqRestore(flags);
+                return aclSt;
+            }
+            tblIdx = getOrCreateProcTableLocked(callerPid);
+            uint64_t h = (tblIdx >= 0)
+                ? openHandleInTableLocked(tblIdx, static_cast<uint32_t>(existing), desiredAccess, handleAttrs)
+                : 0ULL;
             unlockIrqRestore(flags);
             if (h == 0) return micant::abi::MICA_STATUS_INSUFFICIENT_RESOURCES;
             outHandle = h;
@@ -2411,6 +2905,152 @@ public:
         }
         unlockAddrIrqRestore(af);
         return wokenCount;
+    }
+
+    // ========================================================================
+    // Milestone 50: Per-Object Security Descriptors (NtSet/QuerySecurityObject),
+    // Ring-0 ObRegisterCallbacks / ObUnRegisterCallbacks, & Scale Telemetry
+    // ========================================================================
+
+    uint32_t setObjectSecurity(
+        uint32_t callerPid,
+        uint64_t handle,
+        const micant::abi::MicaSecurityDescriptor& sd
+    ) noexcept {
+        uint64_t flags = lockIrqSave();
+        HandleEntry* ent = resolveHandleLocked(callerPid, handle);
+        if (!ent) {
+            unlockIrqRestore(flags);
+            return micant::abi::MICA_STATUS_INVALID_HANDLE;
+        }
+        // Require WRITE_DAC (0x00040000) or STANDARD_RIGHTS_REQUIRED
+        if ((ent->grantedAccess & micant::abi::MICA_ACCESS_WRITE_DAC) == 0u) {
+            unlockIrqRestore(flags);
+            return micant::abi::MICA_STATUS_ACCESS_DENIED;
+        }
+        auto& obj = m_objects[ent->objectIdx];
+        if (obj.sdSlot < 0) {
+            int freeSd = -1;
+            for (size_t i = 0; i < MAX_SECURITY_DESCS; ++i) {
+                if (!m_sdPool[i].inUse) {
+                    freeSd = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (freeSd < 0) {
+                unlockIrqRestore(flags);
+                return micant::abi::MICA_STATUS_INSUFFICIENT_RESOURCES;
+            }
+            m_sdPool[freeSd].inUse = true;
+            m_sdPool[freeSd].sd    = sd;
+            obj.sdSlot             = static_cast<int16_t>(freeSd);
+            m_activeSecurityDescriptors++;
+        } else {
+            m_sdPool[obj.sdSlot].sd = sd;
+        }
+        m_totalAclSets++;
+        unlockIrqRestore(flags);
+        return micant::abi::MICA_STATUS_SUCCESS;
+    }
+
+    uint32_t queryObjectSecurity(
+        uint32_t callerPid,
+        uint64_t handle,
+        micant::abi::MicaSecurityDescriptor& outSd
+    ) noexcept {
+        outSd = micant::abi::MicaSecurityDescriptor{};
+        uint64_t flags = lockIrqSave();
+        HandleEntry* ent = resolveHandleLocked(callerPid, handle);
+        if (!ent) {
+            unlockIrqRestore(flags);
+            return micant::abi::MICA_STATUS_INVALID_HANDLE;
+        }
+        const auto& obj = m_objects[ent->objectIdx];
+        if (obj.sdSlot >= 0 && static_cast<size_t>(obj.sdSlot) < MAX_SECURITY_DESCS && m_sdPool[obj.sdSlot].inUse) {
+            outSd = m_sdPool[obj.sdSlot].sd;
+        } else {
+            outSd.revision = 1u;
+            outSd.control  = 0u; // Default NULL DACL
+        }
+        unlockIrqRestore(flags);
+        return micant::abi::MICA_STATUS_SUCCESS;
+    }
+
+    int32_t registerObCallback(
+        const micant::abi::MicaObCallbackRegistration& reg,
+        void*& outRegHandle
+    ) noexcept {
+        outRegHandle = nullptr;
+        if (!reg.preOperation && !reg.postOperation) {
+            return static_cast<int32_t>(micant::abi::MICA_STATUS_INVALID_PARAMETER);
+        }
+        uint64_t flags = lockIrqSave();
+        int freeIdx = -1;
+        for (size_t i = 0; i < MAX_OB_CALLBACKS; ++i) {
+            if (!m_obCallbacks[i].inUse) {
+                freeIdx = static_cast<int>(i);
+                break;
+            }
+        }
+        if (freeIdx < 0) {
+            unlockIrqRestore(flags);
+            return static_cast<int32_t>(micant::abi::MICA_STATUS_INSUFFICIENT_RESOURCES);
+        }
+        uint32_t id = m_nextObCbId++;
+        if (id == 0u) id = m_nextObCbId++;
+        m_obCallbacks[freeIdx].inUse    = true;
+        m_obCallbacks[freeIdx].handleId = id;
+        m_obCallbacks[freeIdx].reg      = reg;
+        __atomic_fetch_add(&m_activeObCallbacks, 1u, __ATOMIC_RELEASE);
+        unlockIrqRestore(flags);
+        outRegHandle = reinterpret_cast<void*>(0x0B500000ULL | static_cast<uint64_t>(id));
+        return 0; // STATUS_SUCCESS
+    }
+
+    void unregisterObCallback(void* regHandle) noexcept {
+        uint64_t raw = reinterpret_cast<uint64_t>(regHandle);
+        if ((raw & 0xFFFF0000ULL) != 0x0B500000ULL) return;
+        uint32_t id = static_cast<uint32_t>(raw & 0xFFFFULL);
+        uint64_t flags = lockIrqSave();
+        for (size_t i = 0; i < MAX_OB_CALLBACKS; ++i) {
+            if (m_obCallbacks[i].inUse && m_obCallbacks[i].handleId == id) {
+                m_obCallbacks[i] = ObCallbackSlot{};
+                if (m_activeObCallbacks > 0u) {
+                    __atomic_fetch_sub(&m_activeObCallbacks, 1u, __ATOMIC_RELEASE);
+                }
+                break;
+            }
+        }
+        unlockIrqRestore(flags);
+    }
+
+    void queryScaleTelemetry(uint32_t callerSessionId, micant::abi::MicaObScaleTelemetry& out) noexcept {
+        out = micant::abi::MicaObScaleTelemetry{};
+        out.magic             = 0x4F423530u; // 'OB50'
+        out.maxObjects        = static_cast<uint32_t>(MAX_OBJECTS);
+        out.maxHandlesPerProc = static_cast<uint32_t>(HANDLES_PER_PROC);
+        out.callerSessionId   = callerSessionId;
+        uint64_t flags = lockIrqSave();
+        out.activeL1HandlePages       = m_activeL1HandlePages;
+        out.peakL1HandlePages         = m_peakL1HandlePages;
+        out.activeSecurityDescriptors = m_activeSecurityDescriptors;
+        out.activeObCallbacks         = __atomic_load_n(&m_activeObCallbacks, __ATOMIC_ACQUIRE);
+        out.totalL1PagesAllocated     = m_totalL1PagesAllocated;
+        out.totalL1PagesFreed         = m_totalL1PagesFreed;
+        out.totalAclSets              = m_totalAclSets;
+        out.totalAclChecks            = m_totalAclChecks;
+        out.totalAclDenials           = m_totalAclDenials;
+        out.totalObPreOpCalls         = __atomic_load_n(&m_totalObPreOpCalls, __ATOMIC_RELAXED);
+        out.totalObPostOpCalls        = __atomic_load_n(&m_totalObPostOpCalls, __ATOMIC_RELAXED);
+        out.totalObAccessStrips       = __atomic_load_n(&m_totalObAccessStrips, __ATOMIC_RELAXED);
+        uint32_t sessObjs = 0u;
+        for (size_t i = 0; i < MAX_OBJECTS; ++i) {
+            if (m_objects[i].inUse && startsWithIgnoreCase(m_objects[i].fullPath, "\\Sessions\\")) {
+                sessObjs++;
+            }
+        }
+        out.activeSessionObjects = sessObjs;
+        unlockIrqRestore(flags);
     }
 };
 

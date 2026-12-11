@@ -454,6 +454,7 @@ def main():
     if kernel32_implib.exists() and advapi32_implib.exists():
         for rel_src, exe_name, use_seh in [
             ("tools/win32_srm_security_test.cpp", "win32_srm_security_test.exe", False),
+            ("tools/win32_ob_scale_test.cpp",     "win32_ob_scale_test.exe",     False),
             ("tools/smss_app.cpp",                "smss.exe",                    False),
             ("tools/services_app.cpp",            "services.exe",                False),
             ("tools/winlogon_app.cpp",            "winlogon.exe",                False),

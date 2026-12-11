@@ -1788,7 +1788,8 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
          ssn == 0xB3 || ssn == 0xB4 || ssn == 0xB5 || ssn == 0xB6 || ssn == 0xB7 ||
          ssn == 0xB8 || ssn == 0xB9 || ssn == 0xBA || ssn == 0xBB ||
          ssn == 0xBC || ssn == 0xBD || ssn == 0xBE || ssn == 0xBF ||
-         ssn == 0xC0 || ssn == 0xC1 || ssn == 0xC2 || ssn == 0xC3);
+         ssn == 0xC0 || ssn == 0xC1 || ssn == 0xC2 || ssn == 0xC3 ||
+         ssn == 0xC4 || ssn == 0xC5 || ssn == 0xC6);
     {
         auto& mpAcc = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
         if (mpAcc.isActive()) mpAcc.noteCurrentProcessSyscall(mpAcc.getCurrentIndex());
@@ -2354,10 +2355,12 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
         req.name[sizeof(req.name) - 1] = '\0';
         auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
-        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        auto* curP = mp.getCurrentProcess();
+        uint32_t callerPid = curP ? curP->pid : 4u;
+        uint32_t callerSid = curP ? curP->sessionId : 0u;
         uint64_t outH = 0;
         uint32_t st = micant::km::ob_sync::BareMetalDispatcherManager::get().createEvent(
-            callerPid, req.name, req.desiredAccess, req.eventType, req.initialState, req.handleAttributes, outH
+            callerPid, req.name, req.desiredAccess, req.eventType, req.initialState, req.handleAttributes, outH, callerSid
         );
         if (st == 0 || st == micant::abi::MICA_STATUS_OBJECT_NAME_EXISTS) {
             req.outHandle = outH;
@@ -2373,12 +2376,14 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
         req.name[sizeof(req.name) - 1] = '\0';
         auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
-        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        auto* curP = mp.getCurrentProcess();
+        uint32_t callerPid = curP ? curP->pid : 4u;
+        uint32_t callerSid = curP ? curP->sessionId : 0u;
         uint32_t expectedKind = (ssn == 0x40) ? 1u : ((ssn == 0x4C) ? 2u : 3u);
         if (req.expectedKind != 0) expectedKind = req.expectedKind;
         uint64_t outH = 0;
         uint32_t st = micant::km::ob_sync::BareMetalDispatcherManager::get().openNamedObject(
-            callerPid, req.name, req.desiredAccess, expectedKind, req.handleAttributes, outH
+            callerPid, req.name, req.desiredAccess, expectedKind, req.handleAttributes, outH, callerSid
         );
         if (st == 0) {
             req.outHandle = outH;
@@ -2417,9 +2422,10 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         auto* curP = mp.getCurrentProcess();
         uint32_t callerPid = curP ? curP->pid : 4u;
         uint32_t callerTid = curP ? curP->tid : 4u;
+        uint32_t callerSid = curP ? curP->sessionId : 0u;
         uint64_t outH = 0;
         uint32_t st = micant::km::ob_sync::BareMetalDispatcherManager::get().createMutant(
-            callerPid, req.name, req.desiredAccess, req.initialOwner, req.handleAttributes, outH, callerTid
+            callerPid, req.name, req.desiredAccess, req.initialOwner, req.handleAttributes, outH, callerTid, callerSid
         );
         if (st == 0 || st == micant::abi::MICA_STATUS_OBJECT_NAME_EXISTS) {
             req.outHandle = outH;
@@ -2454,10 +2460,12 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
         req.name[sizeof(req.name) - 1] = '\0';
         auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
-        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        auto* curP = mp.getCurrentProcess();
+        uint32_t callerPid = curP ? curP->pid : 4u;
+        uint32_t callerSid = curP ? curP->sessionId : 0u;
         uint64_t outH = 0;
         uint32_t st = micant::km::ob_sync::BareMetalDispatcherManager::get().createSemaphore(
-            callerPid, req.name, req.desiredAccess, req.initialCount, req.maximumCount, req.handleAttributes, outH
+            callerPid, req.name, req.desiredAccess, req.initialCount, req.maximumCount, req.handleAttributes, outH, callerSid
         );
         if (st == 0 || st == micant::abi::MICA_STATUS_OBJECT_NAME_EXISTS) {
             req.outHandle = outH;
@@ -2487,10 +2495,12 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
         req.name[sizeof(req.name) - 1] = '\0';
         auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
-        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        auto* curP = mp.getCurrentProcess();
+        uint32_t callerPid = curP ? curP->pid : 4u;
+        uint32_t callerSid = curP ? curP->sessionId : 0u;
         uint64_t outH = 0;
         uint32_t st = micant::km::ob_sync::BareMetalDispatcherManager::get().createTimer(
-            callerPid, req.name, req.desiredAccess, req.timerType, req.handleAttributes, outH
+            callerPid, req.name, req.desiredAccess, req.timerType, req.handleAttributes, outH, callerSid
         );
         if (st == 0 || st == micant::abi::MICA_STATUS_OBJECT_NAME_EXISTS) {
             req.outHandle = outH;
@@ -3395,6 +3405,15 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             UartSerial::print(" -> STATUS_SUCCESS\r\n");
             return 0ULL;
         }
+        if (arg2 == micant::abi::MICA_PROCESS_INFO_SESSION_ID) {
+            if (arg3 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            uint32_t newSessionId = 0u;
+            if (!micant::km::smap::copyFromUser(&newSessionId, arg3, sizeof(newSessionId))) return 0xC0000005ULL;
+            if (!mp.setProcessSessionId(targetPid, newSessionId)) {
+                return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            }
+            return 0ULL;
+        }
         if (arg2 != micant::abi::MICA_PROCESS_INFO_AFFINITY_MASK || arg3 == 0) {
             return micant::abi::MICA_STATUS_INVALID_PARAMETER;
         }
@@ -3749,6 +3768,33 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         bool wakeAll = (arg2 == micant::abi::MICA_WAKE_ADDR_ALL);
         (void)micant::km::ob_sync::BareMetalDispatcherManager::get().wakeByAddress(callerPid, arg1, wakeAll);
         return micant::abi::MICA_STATUS_SUCCESS;
+    }
+
+    // --- Milestone 50: Per-Object Security Descriptors (0xC4/0xC5) & Ob Scale Telemetry (0xC6) ---
+    if (ssn == 0xC4) { // NtSetSecurityObject (arg1=handle, arg2=const MicaSecurityDescriptor*)
+        if (arg2 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaSecurityDescriptor sd{};
+        if (!micant::km::smap::copyFromUser(&sd, arg2, sizeof(sd))) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        return micant::km::ob_sync::BareMetalDispatcherManager::get().setObjectSecurity(callerPid, arg1, sd);
+    }
+    if (ssn == 0xC5) { // NtQuerySecurityObject (arg1=handle, arg2=MicaSecurityDescriptor*)
+        if (arg2 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        micant::abi::MicaSecurityDescriptor sd{};
+        uint32_t st = micant::km::ob_sync::BareMetalDispatcherManager::get().queryObjectSecurity(callerPid, arg1, sd);
+        if (st != 0) return st;
+        return micant::km::smap::copyToUser(arg2, &sd, sizeof(sd)) ? 0ULL : 0xC0000005ULL;
+    }
+    if (ssn == 0xC6) { // NtQueryObScaleTelemetry (arg1=MicaObScaleTelemetry*)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerSid = mp.getCurrentProcess() ? mp.getCurrentProcess()->sessionId : 0u;
+        micant::abi::MicaObScaleTelemetry tel{};
+        micant::km::ob_sync::BareMetalDispatcherManager::get().queryScaleTelemetry(callerSid, tel);
+        return micant::km::smap::copyToUser(arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
     }
 
     // Scoped STAC/CLAC guard for legacy user-buffer syscalls; CLAC automatically executes on return!
@@ -4307,6 +4353,15 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                     return 0xC0000008ULL;
                 }
                 std::memcpy(reinterpret_cast<void*>(arg3), &info, sizeof(info));
+                return 0;
+            }
+            if (arg2 == micant::abi::MICA_PROCESS_INFO_SESSION_ID) {
+                const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg3);
+                if (!vad || arg3 == 0 || arg3 + sizeof(uint32_t) > vad->endVa) {
+                    return 0xC0000005ULL;
+                }
+                uint32_t sid = mp.getProcessSessionId(targetPid);
+                *reinterpret_cast<uint32_t*>(arg3) = sid;
                 return 0;
             }
             const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg3);
@@ -11113,6 +11168,19 @@ extern "C" micant::NtStatus KiSystemStartup(
                 },
                 [](micant::abi::MicaIpiBroadcastFn fn, uint64_t ctx) noexcept -> uint64_t {
                     return micant::km::smp_baremetal::BareMetalSmpEngine::get().executeIpiGenericCall(fn, ctx);
+                }
+            );
+            // Milestone 50: Wire Ring-0 ObRegisterCallbacks / ObUnRegisterCallbacks WDK sinks (62 exports total!)
+            sysLdr.setObCallbackSinks(
+                [](const micant::abi::MicaObCallbackRegistration* reg, void** outHandle) noexcept -> int32_t {
+                    if (!reg || !outHandle) return static_cast<int32_t>(0xC000000Du);
+                    void* h = nullptr;
+                    int32_t st = micant::km::ob_sync::BareMetalDispatcherManager::get().registerObCallback(*reg, h);
+                    *outHandle = h;
+                    return st;
+                },
+                [](void* regHandle) noexcept {
+                    micant::km::ob_sync::BareMetalDispatcherManager::get().unregisterObCallback(regHandle);
                 }
             );
             const char* bootDrivers[][2] = {

@@ -2995,6 +2995,31 @@ __declspec(dllexport) uint64_t NtWakeByAddressAll(const void* address) noexcept 
     return NtSyscall3(0xC3, reinterpret_cast<uint64_t>(address), micant::abi::MICA_WAKE_ADDR_ALL, 0);
 }
 
+// ============================================================================
+// 18. Milestone 50: Ob Per-Object Security & Scale Telemetry (0xC4..0xC6)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtSetSecurityObject(
+    void* handle,
+    const micant::abi::MicaSecurityDescriptor* securityDescriptor
+) noexcept {
+    if (!securityDescriptor) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xC4, reinterpret_cast<uint64_t>(handle), reinterpret_cast<uint64_t>(securityDescriptor), 0);
+}
+
+__declspec(dllexport) uint64_t NtQuerySecurityObject(
+    void* handle,
+    micant::abi::MicaSecurityDescriptor* outSecurityDescriptor
+) noexcept {
+    if (!outSecurityDescriptor) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xC5, reinterpret_cast<uint64_t>(handle), reinterpret_cast<uint64_t>(outSecurityDescriptor), 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryObScaleTelemetry(micant::abi::MicaObScaleTelemetry* outTel) noexcept {
+    if (!outTel) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xC6, reinterpret_cast<uint64_t>(outTel), 0, 0);
+}
+
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).
 // Chains all queued FIFO user-mode APCs with O(1) stack depth via NtContinue(ctx, testAlert=1).
 __declspec(dllexport) void KiUserApcDispatcher(

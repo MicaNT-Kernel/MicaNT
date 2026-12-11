@@ -28,6 +28,7 @@ namespace micant::abi {
 // Canonical NT Process Information Classes (NtQueryInformationProcess 0x19 / NtSetInformationProcess 0x1C)
 inline constexpr uint32_t MICA_PROCESS_INFO_EXIT_CODE      = 0u;
 inline constexpr uint32_t MICA_PROCESS_INFO_AFFINITY_MASK  = 21u;
+inline constexpr uint32_t MICA_PROCESS_INFO_SESSION_ID     = 24u; // ProcessSessionInformation
 
 // Win32 CreateProcessW creation flag & MicaStartupStdio::flags bit for immediate SMP AP dispatch
 inline constexpr uint32_t MICA_CREATE_SMP_PARALLEL         = 0x02000000u;

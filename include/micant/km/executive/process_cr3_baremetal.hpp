@@ -134,6 +134,7 @@ struct Cr3ProcessSlot {
     uint32_t     pid{0};
     uint32_t     tid{0};
     uint32_t     parentPid{0};
+    uint32_t     sessionId{0};
     uint32_t     exitCode{NT_STILL_ACTIVE};
     uint32_t     waitTargetPid{0};
     uint32_t     waitObjCount{0};
@@ -1488,6 +1489,7 @@ public:
         slot.pid = pid;
         slot.tid = tid;
         slot.parentPid = parentPid;
+        slot.sessionId = getProcessSessionId(parentPid);
         slot.exitCode = NT_STILL_ACTIVE;
         slot.waitTargetPid = 0;
         copyShortName(slot.imageName, ntfsExePath, sizeof(slot.imageName));
@@ -2865,6 +2867,33 @@ public:
                         unlockSchedIrqRestore(f);
                         return false;
                 }
+                unlockSchedIrqRestore(f);
+                return true;
+            }
+        }
+        unlockSchedIrqRestore(f);
+        return false;
+    }
+
+    uint32_t getProcessSessionId(uint32_t pid) noexcept {
+        uint64_t f = lockSchedIrqSave();
+        uint32_t sid = 0u;
+        for (size_t i = 0; i < MAX_PROCS; ++i) {
+            if (m_procs[i].inUse && m_procs[i].pid == pid) {
+                sid = m_procs[i].sessionId;
+                break;
+            }
+        }
+        unlockSchedIrqRestore(f);
+        return sid;
+    }
+
+    bool setProcessSessionId(uint32_t pid, uint32_t newSessionId) noexcept {
+        if (newSessionId > 64u) return false;
+        uint64_t f = lockSchedIrqSave();
+        for (size_t i = 0; i < MAX_PROCS; ++i) {
+            if (m_procs[i].inUse && m_procs[i].pid == pid) {
+                m_procs[i].sessionId = newSessionId;
                 unlockSchedIrqRestore(f);
                 return true;
             }
