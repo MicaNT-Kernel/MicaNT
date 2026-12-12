@@ -84,6 +84,13 @@ public:
     using ObUnregCallbackSinkFn = void (*)(void* regHandle) noexcept;
     using SetGroupAffSinkFn     = void (*)(const micant::abi::MicaDdkGroupAffinity* newAff, micant::abi::MicaDdkGroupAffinity* prevAff) noexcept;
     using RevertGroupAffSinkFn  = void (*)(const micant::abi::MicaDdkGroupAffinity* prevAff) noexcept;
+    using DriverKaslrEntropyFn  = uint64_t (*)() noexcept;
+    using QueryIommuSinkFn      = int32_t (*)(micant::abi::MicaDdkIommuInfo* outInfo) noexcept;
+    using QueryMsixSinkFn       = int32_t (*)(micant::abi::MicaDdkMsixInfo* outInfo) noexcept;
+    using VerifyKppSinkFn       = int32_t (*)(uint32_t* outSweepCount) noexcept;
+    using CheckCfgSinkFn        = int32_t (*)(uint64_t targetVa) noexcept;
+    using RegKernelCfgSinkFn    = void (*)(uint64_t targetVa) noexcept;
+    using UnregKernelCfgSinkFn  = void (*)(uint64_t baseVa, uint64_t sizeBytes) noexcept;
 
 private:
     struct ContigAllocEntry {
@@ -134,6 +141,13 @@ private:
     ObUnregCallbackSinkFn         m_obUnregCbSink{nullptr};
     SetGroupAffSinkFn             m_setGroupAffSink{nullptr};
     RevertGroupAffSinkFn          m_revertGroupAffSink{nullptr};
+    DriverKaslrEntropyFn          m_driverKaslrEntropySink{nullptr};
+    QueryIommuSinkFn              m_queryIommuSink{nullptr};
+    QueryMsixSinkFn               m_queryMsixSink{nullptr};
+    VerifyKppSinkFn               m_verifyKppSink{nullptr};
+    CheckCfgSinkFn                m_checkCfgSink{nullptr};
+    RegKernelCfgSinkFn            m_regKernelCfgSink{nullptr};
+    UnregKernelCfgSinkFn          m_unregKernelCfgSink{nullptr};
 
     static inline char toLowerAscii(char c) noexcept {
         return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
@@ -980,6 +994,31 @@ private:
         }
     }
 
+    // Milestone 52: 4 New Ring-0 WDK HAL IOMMU / MSI-X / KPP / CFG Exports (70 -> 74!)
+    static int32_t kHalQueryIommuInfo(micant::abi::MicaDdkIommuInfo* outInfo) noexcept {
+        auto& self = get();
+        if (!outInfo || !self.m_queryIommuSink) return static_cast<int32_t>(0xC000000Du);
+        return self.m_queryIommuSink(outInfo);
+    }
+
+    static int32_t kHalQueryMsixInfo(micant::abi::MicaDdkMsixInfo* outInfo) noexcept {
+        auto& self = get();
+        if (!outInfo || !self.m_queryMsixSink) return static_cast<int32_t>(0xC000000Du);
+        return self.m_queryMsixSink(outInfo);
+    }
+
+    static int32_t kKeVerifyKernelIntegrity(uint32_t* outSweepCount) noexcept {
+        auto& self = get();
+        if (!self.m_verifyKppSink) return 0;
+        return self.m_verifyKppSink(outSweepCount);
+    }
+
+    static int32_t kKeCheckCfgTarget(uint64_t targetVa) noexcept {
+        auto& self = get();
+        if (!self.m_checkCfgSink) return 0;
+        return self.m_checkCfgSink(targetVa);
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -1052,6 +1091,10 @@ private:
         if (equalExact(funcName, "KeGetCurrentProcessorNumberEx")) return reinterpret_cast<uint64_t>(&kKeGetCurrentProcessorNumberEx);
         if (equalExact(funcName, "KeSetSystemGroupAffinityThread")) return reinterpret_cast<uint64_t>(&kKeSetSystemGroupAffinityThread);
         if (equalExact(funcName, "KeRevertToUserGroupAffinityThread")) return reinterpret_cast<uint64_t>(&kKeRevertToUserGroupAffinityThread);
+        if (equalExact(funcName, "HalQueryIommuInfo"))         return reinterpret_cast<uint64_t>(&kHalQueryIommuInfo);
+        if (equalExact(funcName, "HalQueryMsixInfo"))          return reinterpret_cast<uint64_t>(&kHalQueryMsixInfo);
+        if (equalExact(funcName, "KeVerifyKernelIntegrity"))   return reinterpret_cast<uint64_t>(&kKeVerifyKernelIntegrity);
+        if (equalExact(funcName, "KeCheckCfgTarget"))          return reinterpret_cast<uint64_t>(&kKeCheckCfgTarget);
         return 0;
     }
 
@@ -1196,6 +1239,24 @@ public:
         m_revertGroupAffSink = revertSink;
     }
 
+    void setBootHalSecScaleSinks(
+        DriverKaslrEntropyFn kaslrEntropy,
+        QueryIommuSinkFn queryIommu,
+        QueryMsixSinkFn queryMsix,
+        VerifyKppSinkFn verifyKpp,
+        CheckCfgSinkFn checkCfg,
+        RegKernelCfgSinkFn regKernelCfg,
+        UnregKernelCfgSinkFn unregKernelCfg
+    ) noexcept {
+        m_driverKaslrEntropySink = kaslrEntropy;
+        m_queryIommuSink         = queryIommu;
+        m_queryMsixSink          = queryMsix;
+        m_verifyKppSink          = verifyKpp;
+        m_checkCfgSink           = checkCfg;
+        m_regKernelCfgSink       = regKernelCfg;
+        m_unregKernelCfgSink     = unregKernelCfg;
+    }
+
     const LoadedSysDriver* findDriverByName(const char* name) const noexcept {
         if (!name) return nullptr;
         for (size_t i = 0; i < MAX_SYS_DRIVERS; ++i) {
@@ -1239,8 +1300,9 @@ public:
         uint32_t imgSize = nt->optionalHeader.sizeOfImage;
         if (imgSize == 0 || imgSize > 262144u) return nullptr;
 
-        // 1. Allocate canonical high-half Ring-0 pages in PML4[501] (0xFFFFFA80'00000000+, U/S=0)
-        uint64_t baseVa = mm_baremetal::BareMetalPaging::allocKernelModuleRegion(imgSize);
+        // 1. Allocate canonical high-half Ring-0 pages in PML4[501] with Per-Driver KASLR!
+        uint64_t kaslrEntropy = m_driverKaslrEntropySink ? m_driverKaslrEntropySink() : 0ULL;
+        uint64_t baseVa = mm_baremetal::BareMetalPaging::allocKernelModuleRegion(imgSize, kaslrEntropy);
         if (baseVa == 0) return nullptr;
         auto* mappedBase = reinterpret_cast<uint8_t*>(baseVa);
 
@@ -1334,8 +1396,21 @@ public:
         }
         regPath[rLen] = '\0';
 
+        if (m_regKernelCfgSink && slot.entryVa != 0ULL) {
+            m_regKernelCfgSink(slot.entryVa);
+        }
         auto entryFn = reinterpret_cast<micant::abi::MicaDriverEntryFn>(peMod.entryPointVa);
         slot.initStatus = entryFn(&slot.driverObj, regPath);
+        if (m_regKernelCfgSink) {
+            for (size_t m = 0; m < micant::abi::MICA_IRP_MJ_MAXIMUM; ++m) {
+                if (slot.driverObj.majorFunction[m]) {
+                    m_regKernelCfgSink(reinterpret_cast<uint64_t>(slot.driverObj.majorFunction[m]));
+                }
+            }
+            if (slot.driverObj.driverUnload) {
+                m_regKernelCfgSink(reinterpret_cast<uint64_t>(slot.driverObj.driverUnload));
+            }
+        }
         return &slot;
     }
 
@@ -1457,7 +1532,10 @@ public:
             }
             slot.driverObj.deviceObject = nullptr;
 
-            // 3. Unmap canonical high-half PML4[501] PTEs & return physical PFNs to PFN allocator
+            // 3. Unregister Ring-0 CFG targets, unmap PML4[501] PTEs, reclaim KASLR slot & PFNs
+            if (m_unregKernelCfgSink) {
+                m_unregKernelCfgSink(slot.baseVa, slot.imageSize);
+            }
             outReclaimedPages = mm_baremetal::BareMetalPaging::freeKernelModuleRegion(slot.baseVa, slot.imageSize);
             m_reclaimedDriverPages += static_cast<uint32_t>(outReclaimedPages);
             m_totalUnloads++;

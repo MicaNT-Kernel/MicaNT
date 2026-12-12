@@ -53,6 +53,14 @@ private:
     uint32_t m_msiCapCount{0};
     uint32_t m_pcieCapCount{0};
     uint32_t m_msixCapCount{0};
+    // Milestone 52: Full PCIe MSI-X Table & Pending Bit Array (PBA) Hardware State
+    uint32_t m_msixFirstVendorDev{0};
+    uint32_t m_msixActiveTableSize{0};
+    uint32_t m_msixTableBar{0};
+    uint32_t m_msixPbaBar{0};
+    bool     m_msixMaskRoundtripOk{false};
+    bool     m_msixPbaReadOk{false};
+    uint64_t m_msixPbaQword0{0};
     micant::abi::MicaPciDeviceDesc m_devices[MAX_PCI_DEVICES]{};
     mutable volatile uint32_t m_lock{0};
 
@@ -224,6 +232,9 @@ public:
         m_ecamEndBus = endBus;
         m_ecamMappedBuses = 0;
         m_deviceCount = m_pmCapCount = m_msiCapCount = m_pcieCapCount = m_msixCapCount = 0;
+        m_msixFirstVendorDev = m_msixActiveTableSize = m_msixTableBar = m_msixPbaBar = 0;
+        m_msixMaskRoundtripOk = m_msixPbaReadOk = false;
+        m_msixPbaQword0 = 0;
 
 #if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
         if (hasMcfg && mcfgEcamPhys != 0 && endBus >= startBus) {
@@ -256,6 +267,68 @@ public:
             }
         }
         m_initialized = (m_deviceCount > 0u);
+        // Milestone 52: Probe & verify real PCIe MSI-X Table + Pending Bit Array (PBA) MMIO!
+        for (uint32_t i = 0; i < m_deviceCount; ++i) {
+            const auto& d = m_devices[i];
+            if (d.msixCapOffset == 0u) continue;
+            uint32_t capDw0 = readConfig32Locked(d.bus, d.device, d.function, d.msixCapOffset);
+            uint32_t tblDw1 = readConfig32Locked(d.bus, d.device, d.function, static_cast<uint16_t>(d.msixCapOffset + 4u));
+            uint32_t pbaDw2 = readConfig32Locked(d.bus, d.device, d.function, static_cast<uint16_t>(d.msixCapOffset + 8u));
+            uint32_t tblSize = ((capDw0 >> 16) & 0x7FFu) + 1u;
+            uint32_t tblBir  = tblDw1 & 0x7u;
+            uint32_t tblOff  = tblDw1 & ~0x7u;
+            uint32_t pbaBir  = pbaDw2 & 0x7u;
+            uint32_t pbaOff  = pbaDw2 & ~0x7u;
+            if (tblBir >= 6u || pbaBir >= 6u) continue;
+            uint64_t tblBarPhys = d.bars[tblBir];
+            uint64_t pbaBarPhys = d.bars[pbaBir];
+            if (tblBarPhys == 0ULL || pbaBarPhys == 0ULL) continue;
+
+            // Ensure Memory Space Enable (bit 1) is active so MSI-X Table & PBA BARs respond
+            uint32_t cmd = readConfig32Locked(d.bus, d.device, d.function, 0x04u);
+            if ((cmd & 0x2u) == 0u) {
+                writeConfig32Locked(d.bus, d.device, d.function, 0x04u, (cmd & 0xFFFFu) | 0x2u);
+            }
+
+            uint64_t tblPagePhys = (tblBarPhys + tblOff) & ~0xFFFULL;
+            uint64_t tblInPage   = (tblBarPhys + tblOff) & 0xFFFULL;
+            size_t   tblBytes    = static_cast<size_t>(tblSize) * 16u;
+            if (tblBytes > 4096u) tblBytes = 4096u;
+            uint64_t tblVa = micant::km::mm_baremetal::BareMetalPaging::mapKernelMmio(
+                tblPagePhys, static_cast<size_t>((tblInPage + tblBytes + 4095ULL) & ~4095ULL)
+            );
+            uint64_t pbaPagePhys = (pbaBarPhys + pbaOff) & ~0xFFFULL;
+            uint64_t pbaInPage   = (pbaBarPhys + pbaOff) & 0xFFFULL;
+            uint64_t pbaVa = (pbaPagePhys == tblPagePhys && tblVa != 0ULL)
+                ? tblVa
+                : micant::km::mm_baremetal::BareMetalPaging::mapKernelMmio(pbaPagePhys, 4096u);
+
+            if (tblVa != 0ULL) {
+                m_msixFirstVendorDev  = (static_cast<uint32_t>(d.vendorId) << 16) | d.deviceId;
+                m_msixActiveTableSize = tblSize;
+                m_msixTableBar        = tblBir;
+                m_msixPbaBar          = pbaBir;
+
+                // Test vector mask/unmask hardware roundtrip on an UNUSED upper slot (never disrupting active NVMe IV 0/1!)
+                uint32_t testIdx = (tblSize > 2u) ? (tblSize - 1u) : ((tblSize > 1u) ? 1u : 0u);
+                if (testIdx * 16u + 16u <= tblBytes) {
+                    auto* vecCtrl = reinterpret_cast<volatile uint32_t*>(tblVa + tblInPage + testIdx * 16u + 12u);
+                    uint32_t orig = *vecCtrl;
+                    uint32_t flipped = orig ^ 1u;
+                    *vecCtrl = flipped;
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                    uint32_t rb = *vecCtrl;
+                    *vecCtrl = orig;
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                    m_msixMaskRoundtripOk = ((rb & 1u) == (flipped & 1u));
+                }
+                if (pbaVa != 0ULL) {
+                    m_msixPbaQword0 = *reinterpret_cast<const volatile uint64_t*>(pbaVa + pbaInPage);
+                    m_msixPbaReadOk = true;
+                }
+                break;
+            }
+        }
 #else
         (void)hasMcfg; (void)mcfgEcamPhys; (void)startBus; (void)endBus;
 #endif
@@ -338,6 +411,13 @@ public:
     [[nodiscard]] uint32_t getMsiCapCount() const noexcept { return m_msiCapCount; }
     [[nodiscard]] uint32_t getPcieCapCount() const noexcept { return m_pcieCapCount; }
     [[nodiscard]] uint32_t getMsixCapCount() const noexcept { return m_msixCapCount; }
+    [[nodiscard]] uint32_t getMsixFirstVendorDev() const noexcept { return m_msixFirstVendorDev; }
+    [[nodiscard]] uint32_t getMsixActiveTableSize() const noexcept { return m_msixActiveTableSize; }
+    [[nodiscard]] uint32_t getMsixTableBar() const noexcept { return m_msixTableBar; }
+    [[nodiscard]] uint32_t getMsixPbaBar() const noexcept { return m_msixPbaBar; }
+    [[nodiscard]] bool     isMsixMaskRoundtripOk() const noexcept { return m_msixMaskRoundtripOk; }
+    [[nodiscard]] bool     isMsixPbaReadOk() const noexcept { return m_msixPbaReadOk; }
+    [[nodiscard]] uint64_t getMsixPbaQword0() const noexcept { return m_msixPbaQword0; }
     [[nodiscard]] const micant::abi::MicaPciDeviceDesc* getDevice(size_t idx) const noexcept {
         return (idx < m_deviceCount) ? &m_devices[idx] : nullptr;
     }

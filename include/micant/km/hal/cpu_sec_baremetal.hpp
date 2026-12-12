@@ -55,7 +55,7 @@ alignas(4096) static uint64_t s_kptiUserPd0[512]{};
 alignas(4096) static uint64_t s_kptiUserPt0[512]{};
 
 alignas(4096) static uint64_t s_kptiShadowPdpt496[512]{};
-alignas(4096) static uint64_t s_kptiShadowPd496[4][512]{};
+alignas(4096) static uint64_t s_kptiShadowPd496[8][512]{};
 alignas(4096) static uint64_t s_kptiSecretShadowPt[512]{};
 
 // Per-process shadow User PML4s (one 4 KiB page per process slot, 0 dynamic PFNs!)
@@ -86,6 +86,47 @@ private:
     std::atomic<uint64_t> m_ibpbBarriersTotal{0};
     std::atomic<uint32_t> m_maliciousContextBlocked{0};
     std::atomic<uint32_t> m_acgViolationsBlocked{0};
+
+    // Milestone 52: Control Flow Guard (CFG) Indirect-Call Guard Bitmaps (Ring-3 + Ring-0 .sys)
+    static constexpr size_t MAX_CFG_PROCESS_SLOTS = 16u;
+    static constexpr size_t MAX_R0_CFG_TARGETS    = 64u;
+    struct ProcessCfgSlot {
+        uint32_t pid{0};
+        bool     enabled{false};
+        uint64_t regionBase{0};
+        uint64_t regionSize{0};
+        uint64_t bitmap[16]{}; // 1,024 bits x 16-byte CFG granule = 16 KiB guarded code window
+        uint32_t validTargetCount{0};
+    };
+    ProcessCfgSlot        m_cfgSlots[MAX_CFG_PROCESS_SLOTS]{};
+    uint64_t              m_r0CfgTargets[MAX_R0_CFG_TARGETS]{};
+    volatile uint32_t     m_cfgLock{0};
+    std::atomic<uint64_t> m_cfgChecksPassed{0};
+    std::atomic<uint64_t> m_cfgViolationsBlocked{0};
+
+    uint64_t lockCfgIrqSave() const noexcept {
+        uint64_t flags = 0;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        __asm__ __volatile__("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
+#endif
+        auto* lk = const_cast<volatile uint32_t*>(&m_cfgLock);
+        while (__atomic_exchange_n(lk, 1u, __ATOMIC_ACQUIRE) != 0u) {
+#if defined(__x86_64__)
+            __asm__ __volatile__("pause" ::: "memory");
+#endif
+        }
+        return flags;
+    }
+
+    void unlockCfgIrqRestore(uint64_t flags) const noexcept {
+        auto* lk = const_cast<volatile uint32_t*>(&m_cfgLock);
+        __atomic_store_n(lk, 0u, __ATOMIC_RELEASE);
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        if (flags & 0x200ULL) __asm__ __volatile__("sti" ::: "memory");
+#else
+        (void)flags;
+#endif
+    }
 
     static inline uint64_t vaToPhys(uint64_t cr3Phys, const void* ptr) noexcept {
         uint64_t va = reinterpret_cast<uint64_t>(ptr);
@@ -186,7 +227,7 @@ public:
             while (cur < vaEnd) {
                 uint64_t pdptIdx = (cur >> 30) & 0x1FFULL;
                 uint64_t pdIdx   = (cur >> 21) & 0x1FFULL;
-                if (pdptIdx < 4 && (bootPdpt496[pdptIdx] & PTE_PRESENT) && !(bootPdpt496[pdptIdx] & PTE_LARGE_PAGE)) {
+                if (pdptIdx < 8 && (bootPdpt496[pdptIdx] & PTE_PRESENT) && !(bootPdpt496[pdptIdx] & PTE_LARGE_PAGE)) {
                     auto* bootPd = reinterpret_cast<const uint64_t*>(bootPdpt496[pdptIdx] & PTE_PHYS_MASK);
                     if (bootPd[pdIdx] & PTE_PRESENT) {
                         s_kptiShadowPd496[pdptIdx][pdIdx] = bootPd[pdIdx];
@@ -208,7 +249,7 @@ public:
         uint64_t secPdptIdx = (secretVa >> 30) & 0x1FFULL;
         uint64_t secPdIdx   = (secretVa >> 21) & 0x1FFULL;
         uint64_t secPtIdx   = (secretVa >> 12) & 0x1FFULL;
-        if (secPdptIdx < 4) {
+        if (secPdptIdx < 8) {
             uint64_t pdEntry = s_kptiShadowPd496[secPdptIdx][secPdIdx];
             if ((pdEntry & PTE_PRESENT) && !(pdEntry & PTE_LARGE_PAGE)) {
                 const auto* origPt = reinterpret_cast<const uint64_t*>(pdEntry & PTE_PHYS_MASK);
@@ -415,6 +456,207 @@ public:
     [[nodiscard]] uint64_t getKptiEntriesTotal() const noexcept { return m_kptiEntriesTotal.load(std::memory_order_relaxed); }
     [[nodiscard]] uint64_t getKptiExitsTotal() const noexcept { return m_kptiExitsTotal.load(std::memory_order_relaxed); }
     [[nodiscard]] uint64_t getRsbStuffsTotal() const noexcept { return m_rsbStuffsTotal.load(std::memory_order_relaxed); }
+
+    // ========================================================================
+    // Milestone 52: Control Flow Guard (CFG) Indirect-Call Guard Bitmap Engine
+    // ========================================================================
+
+    bool enableProcessCfg(uint32_t pid) noexcept {
+        if (pid == 0u) return false;
+        uint64_t f = lockCfgIrqSave();
+        int freeIdx = -1;
+        for (size_t i = 0; i < MAX_CFG_PROCESS_SLOTS; ++i) {
+            if (m_cfgSlots[i].pid == pid) {
+                m_cfgSlots[i].enabled = true;
+                unlockCfgIrqRestore(f);
+                return true;
+            }
+            if (freeIdx < 0 && m_cfgSlots[i].pid == 0u) freeIdx = static_cast<int>(i);
+        }
+        if (freeIdx >= 0) {
+            m_cfgSlots[freeIdx] = ProcessCfgSlot{};
+            m_cfgSlots[freeIdx].pid = pid;
+            m_cfgSlots[freeIdx].enabled = true;
+            unlockCfgIrqRestore(f);
+            return true;
+        }
+        unlockCfgIrqRestore(f);
+        return false;
+    }
+
+    void unbindProcessCfg(uint32_t pid) noexcept {
+        if (pid == 0u) return;
+        uint64_t f = lockCfgIrqSave();
+        for (size_t i = 0; i < MAX_CFG_PROCESS_SLOTS; ++i) {
+            if (m_cfgSlots[i].pid == pid) {
+                m_cfgSlots[i] = ProcessCfgSlot{};
+                break;
+            }
+        }
+        unlockCfgIrqRestore(f);
+    }
+
+    uint32_t setProcessValidCallTargets(
+        uint32_t pid,
+        uint64_t regionBase,
+        uint64_t regionSize,
+        const micant::abi::MicaCfgCallTargetEntry* entries,
+        uint32_t count
+    ) noexcept {
+        if (pid == 0u || regionBase == 0ULL || regionSize == 0ULL || !entries || count == 0u) return 0u;
+        if (count > 8u) count = 8u;
+        uint64_t f = lockCfgIrqSave();
+        ProcessCfgSlot* slot = nullptr;
+        for (size_t i = 0; i < MAX_CFG_PROCESS_SLOTS; ++i) {
+            if (m_cfgSlots[i].pid == pid) { slot = &m_cfgSlots[i]; break; }
+        }
+        if (!slot) {
+            for (size_t i = 0; i < MAX_CFG_PROCESS_SLOTS; ++i) {
+                if (m_cfgSlots[i].pid == 0u) {
+                    m_cfgSlots[i] = ProcessCfgSlot{};
+                    m_cfgSlots[i].pid = pid;
+                    m_cfgSlots[i].enabled = true;
+                    slot = &m_cfgSlots[i];
+                    break;
+                }
+            }
+        }
+        if (!slot) {
+            unlockCfgIrqRestore(f);
+            return 0u;
+        }
+        if (slot->regionBase != regionBase || slot->regionSize != regionSize) {
+            slot->regionBase = regionBase;
+            slot->regionSize = regionSize;
+            for (size_t w = 0; w < 16u; ++w) slot->bitmap[w] = 0ULL;
+            slot->validTargetCount = 0u;
+        }
+        uint32_t processed = 0u;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint64_t off = entries[i].offset;
+            if (off >= regionSize) continue;
+            uint64_t bitIdx = (off >> 4u);
+            if (bitIdx >= 1024ULL) continue;
+            size_t wordIdx = static_cast<size_t>(bitIdx >> 6u);
+            uint64_t mask = 1ULL << (bitIdx & 63ULL);
+            bool setValid = (entries[i].flags & 1ULL) != 0ULL;
+            bool wasSet   = (slot->bitmap[wordIdx] & mask) != 0ULL;
+            if (setValid && !wasSet) {
+                slot->bitmap[wordIdx] |= mask;
+                slot->validTargetCount++;
+            } else if (!setValid && wasSet) {
+                slot->bitmap[wordIdx] &= ~mask;
+                if (slot->validTargetCount > 0u) slot->validTargetCount--;
+            }
+            processed++;
+        }
+        unlockCfgIrqRestore(f);
+        return processed;
+    }
+
+    bool checkProcessCfgTarget(uint32_t pid, uint64_t targetVa, uint32_t& outStatus) noexcept {
+        outStatus = 0u; // STATUS_SUCCESS
+        uint64_t f = lockCfgIrqSave();
+        const ProcessCfgSlot* slot = nullptr;
+        for (size_t i = 0; i < MAX_CFG_PROCESS_SLOTS; ++i) {
+            if (m_cfgSlots[i].pid == pid && m_cfgSlots[i].enabled) {
+                slot = &m_cfgSlots[i];
+                break;
+            }
+        }
+        if (!slot) {
+            unlockCfgIrqRestore(f);
+            m_cfgChecksPassed.fetch_add(1ULL, std::memory_order_relaxed);
+            return true; // CFG not enabled for this process
+        }
+        bool allowed = false;
+        if (targetVa >= slot->regionBase &&
+            targetVa < (slot->regionBase + slot->regionSize) &&
+            ((targetVa - slot->regionBase) & 0xFULL) == 0ULL) {
+            uint64_t bitIdx = (targetVa - slot->regionBase) >> 4u;
+            if (bitIdx < 1024ULL) {
+                allowed = (slot->bitmap[bitIdx >> 6u] & (1ULL << (bitIdx & 63ULL))) != 0ULL;
+            }
+        }
+        unlockCfgIrqRestore(f);
+        if (allowed) {
+            m_cfgChecksPassed.fetch_add(1ULL, std::memory_order_relaxed);
+            outStatus = 0u;
+            return true;
+        }
+        m_cfgViolationsBlocked.fetch_add(1ULL, std::memory_order_relaxed);
+        outStatus = micant::abi::MICA_STATUS_CONTROL_FLOW_VIOLATION;
+        return false;
+    }
+
+    void registerKernelCfgTarget(uint64_t va) noexcept {
+        if (va == 0ULL) return;
+        uint64_t f = lockCfgIrqSave();
+        for (size_t i = 0; i < MAX_R0_CFG_TARGETS; ++i) {
+            if (m_r0CfgTargets[i] == va) { unlockCfgIrqRestore(f); return; }
+        }
+        for (size_t i = 0; i < MAX_R0_CFG_TARGETS; ++i) {
+            if (m_r0CfgTargets[i] == 0ULL) { m_r0CfgTargets[i] = va; break; }
+        }
+        unlockCfgIrqRestore(f);
+    }
+
+    void unregisterKernelCfgRange(uint64_t baseVa, uint64_t sizeBytes) noexcept {
+        if (baseVa == 0ULL || sizeBytes == 0ULL) return;
+        uint64_t endVa = baseVa + sizeBytes;
+        uint64_t f = lockCfgIrqSave();
+        for (size_t i = 0; i < MAX_R0_CFG_TARGETS; ++i) {
+            if (m_r0CfgTargets[i] >= baseVa && m_r0CfgTargets[i] < endVa) {
+                m_r0CfgTargets[i] = 0ULL;
+            }
+        }
+        unlockCfgIrqRestore(f);
+    }
+
+    bool checkKernelCfgTarget(uint64_t va) noexcept {
+        if (va == 0ULL) {
+            m_cfgViolationsBlocked.fetch_add(1ULL, std::memory_order_relaxed);
+            return false;
+        }
+        uint64_t f = lockCfgIrqSave();
+        bool found = false;
+        for (size_t i = 0; i < MAX_R0_CFG_TARGETS; ++i) {
+            if (m_r0CfgTargets[i] == va) { found = true; break; }
+        }
+        unlockCfgIrqRestore(f);
+        if (found) {
+            m_cfgChecksPassed.fetch_add(1ULL, std::memory_order_relaxed);
+            return true;
+        }
+        m_cfgViolationsBlocked.fetch_add(1ULL, std::memory_order_relaxed);
+        return false;
+    }
+
+    [[nodiscard]] bool isProcessCfgEnabled(uint32_t pid) const noexcept {
+        uint64_t f = lockCfgIrqSave();
+        bool en = false;
+        for (size_t i = 0; i < MAX_CFG_PROCESS_SLOTS; ++i) {
+            if (m_cfgSlots[i].pid == pid && m_cfgSlots[i].enabled) { en = true; break; }
+        }
+        unlockCfgIrqRestore(f);
+        return en;
+    }
+
+    [[nodiscard]] uint32_t getProcessCfgValidTargetCount(uint32_t pid) const noexcept {
+        uint64_t f = lockCfgIrqSave();
+        uint32_t cnt = 0u;
+        for (size_t i = 0; i < MAX_CFG_PROCESS_SLOTS; ++i) {
+            if (m_cfgSlots[i].pid == pid && m_cfgSlots[i].enabled) {
+                cnt = m_cfgSlots[i].validTargetCount;
+                break;
+            }
+        }
+        unlockCfgIrqRestore(f);
+        return cnt;
+    }
+
+    [[nodiscard]] uint64_t getCfgChecksPassed() const noexcept { return m_cfgChecksPassed.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint64_t getCfgViolationsBlocked() const noexcept { return m_cfgViolationsBlocked.load(std::memory_order_relaxed); }
 };
 
 } // namespace micant::km::cpu_sec_baremetal

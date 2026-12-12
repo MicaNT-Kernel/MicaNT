@@ -237,4 +237,113 @@ struct MicaBootHalSecTelemetry {
     char     bootLoadOptions[72]{};
 };
 
+// ============================================================================
+// Milestone 52: Boot + HAL + CPU Security Production-Scale Max-Out ABI
+// ============================================================================
+
+inline constexpr uint64_t MICA_BOOT_SCALE_EXT_MAGIC  = 0x4D533532424F4F54ULL; // "MS52BOOT"
+inline constexpr uint32_t MICA_BOOT_HAL_SEC_52_MAGIC = 0x42483532u;           // "BH52"
+
+inline constexpr uint32_t MICA_BCD_FLAG_DEFAULT      = (1u << 0);
+inline constexpr uint32_t MICA_BCD_FLAG_SAFEBOOT     = (1u << 1);
+inline constexpr uint32_t MICA_BCD_FLAG_DEBUG        = (1u << 2);
+
+struct MicaBcdEntry {
+    uint32_t entryIndex{0};
+    uint32_t flags{0};
+    char     description[32]{};
+    char     kernelPath[32]{};
+    char     loadOptions[56]{};
+};
+static_assert(sizeof(MicaBcdEntry) == 128, "MicaBcdEntry must be 128 bytes");
+
+struct MicaBootScaleExtension {
+    uint64_t     magic{0};            // MICA_BOOT_SCALE_EXT_MAGIC ("MS52BOOT")
+    uint32_t     version{1};
+    uint32_t     bcdEntryCount{0};
+    uint32_t     bcdSelectedEntry{0};
+    uint32_t     pcrValidMask{0};     // Bitmask of extended SHA-256 PCRs (0..8)
+    uint32_t     pcrExtendCount{0};
+    uint32_t     reserved0{0};
+    MicaBcdEntry bcdEntries[3]{};
+    uint8_t      pcrBank[9][32]{};    // Cryptographically chained SHA-256 PCR[0..8]
+};
+static_assert(sizeof(MicaBootScaleExtension) == 704, "MicaBootScaleExtension must be 704 bytes");
+
+#pragma pack(push, 1)
+struct MicaBootHalCpuScaleTelemetry {
+    uint32_t magic;                   // 0x42483532 ('BH52')
+    // 1. Boot: Multi-Entry BCD + Measured Boot PCR0-8 Chain
+    uint32_t bootScaleValid;
+    uint32_t bcdEntryCount;
+    uint32_t bcdSelectedEntry;
+    uint32_t pcrValidMask;
+    uint32_t pcrExtendCount;
+    uint32_t pcr8ChainVerified;
+    uint32_t bootPad0;
+    char     bcdSelectedDesc[32];
+    uint8_t  pcr0Prefix[8];
+    uint8_t  pcr8Digest[32];
+
+    // 2. HAL: Clean-Room ACPI DSDT AML Bytecode Interpreter
+    uint32_t amlParsedOk;
+    uint32_t amlNamespaceObjects;
+    uint32_t amlScopeCount;
+    uint32_t amlDeviceCount;
+    uint32_t amlMethodCount;
+    uint32_t amlNameOpCount;
+    uint32_t amlPciRootFound;
+    uint16_t amlS5SlpTypA;
+    uint16_t amlS5SlpTypB;
+    char     amlPciRootHid[16];
+
+    // 3. HAL: Hardware x2APIC (4/4 Cores), PCIe MSI-X Table/PBA & Intel VT-d DMAR MMIO
+    uint32_t x2ApicSupported;
+    uint32_t x2ApicActive;
+    uint32_t x2ApicCoresMask;
+    uint32_t msixDeviceCount;
+    uint32_t msixActiveTableSize;
+    uint32_t msixTableBar;
+    uint32_t msixPbaBar;
+    uint32_t msixMaskRoundtripOk;
+    uint32_t msixPbaReadOk;
+    uint32_t msixFirstVendorDev;
+    uint64_t msixPbaQword0;
+    uint32_t vtdDmarFound;
+    uint32_t vtdDrhdCount;
+    uint32_t vtdMmioMapped;
+    uint32_t vtdHostAddrWidth;
+    uint64_t vtdDrhdPhys;
+    uint32_t vtdVersionReg;
+    uint32_t vtdGstsReg;
+    uint64_t vtdCapReg;
+    uint64_t vtdEcapReg;
+
+    // 4. CPU Security: Per-Driver KASLR, CFG Indirect-Call Bitmaps, CET & KPP Watchdog
+    uint32_t driverKaslrActive;
+    uint32_t driverKaslrSlotsAllocated;
+    uint64_t driverKaslrBase0;
+    uint64_t driverKaslrBase1;
+    uint32_t cfgProcessEnabled;
+    uint32_t cfgValidTargetsCount;
+    uint64_t cfgChecksPassed;
+    uint64_t cfgViolationsBlocked;
+    uint32_t cetSsSupported;
+    uint32_t cetIbtSupported;
+    uint32_t cetCr4Enabled;
+    uint32_t cetShadowStackReady;
+    uint32_t kppInitialized;
+    uint32_t kppBaselineCount;
+    uint32_t kppSweepCount;
+    uint32_t kppAllBaselinesIntact;
+    uint32_t kppTamperDetections;
+    uint32_t kppLastSweepOk;
+    uint64_t kppTextHashPrefix;
+    uint64_t kppIdtHashPrefix;
+    uint64_t kppGdtHashPrefix;
+    uint64_t kppMsrHashPrefix;
+};
+#pragma pack(pop)
+static_assert(sizeof(MicaBootHalCpuScaleTelemetry) == 368, "MicaBootHalCpuScaleTelemetry ABI mismatch");
+
 } // namespace micant::abi

@@ -173,7 +173,24 @@ private:
     uint8_t  m_mcfgEndBus{0};
     bool     m_hasDmar{false};
     uint32_t m_dmarDrhdCount{0};
+    uint32_t m_dmarHostAddrWidth{0};
     uint64_t m_dmarDrhdPhys[4]{};
+    bool     m_vtdMmioMapped{false};
+    uint64_t m_vtdMmioVa{0};
+    uint32_t m_vtdVersionReg{0};
+    uint32_t m_vtdGstsReg{0};
+    uint64_t m_vtdCapReg{0};
+    uint64_t m_vtdEcapReg{0};
+
+    // Milestone 52: Clean-Room ACPI 6.x DSDT AML Bytecode Namespace Interpreter Telemetry
+    bool     m_amlParsedOk{false};
+    uint32_t m_amlNamespaceObjects{0};
+    uint32_t m_amlScopeCount{0};
+    uint32_t m_amlDeviceCount{0};
+    uint32_t m_amlMethodCount{0};
+    uint32_t m_amlNameOpCount{0};
+    bool     m_amlPciRootFound{false};
+    char     m_amlPciRootHid[16]{};
     struct SratCpuAffinity {
         uint32_t apicId{0};
         uint32_t proximityDomain{0};
@@ -305,6 +322,273 @@ private:
         return false;
     }
 
+    static bool isAmlLeadNameChar(uint8_t c) noexcept {
+        return (c >= 'A' && c <= 'Z') || c == '_';
+    }
+    static bool isAmlNameChar(uint8_t c) noexcept {
+        return isAmlLeadNameChar(c) || (c >= '0' && c <= '9');
+    }
+
+    static bool readAmlPkgLength(const uint8_t* aml, size_t end, size_t& pos, size_t& outPkgEnd) noexcept {
+        if (pos >= end) return false;
+        size_t pkgStart = pos;
+        uint8_t b0 = aml[pos++];
+        uint32_t extra = (b0 >> 6) & 0x3u;
+        if (pos + extra > end) return false;
+        size_t pkgLen = 0;
+        if (extra == 0u) {
+            pkgLen = static_cast<size_t>(b0 & 0x3Fu);
+        } else {
+            pkgLen = static_cast<size_t>(b0 & 0x0Fu);
+            for (uint32_t i = 0; i < extra; ++i) {
+                pkgLen |= static_cast<size_t>(aml[pos++]) << (4u + i * 8u);
+            }
+        }
+        if (pkgLen == 0 || pkgStart + pkgLen > end || pkgStart + pkgLen < pos) return false;
+        outPkgEnd = pkgStart + pkgLen;
+        return true;
+    }
+
+    static bool readAmlNameString(const uint8_t* aml, size_t end, size_t& pos, char outLastSeg[5]) noexcept {
+        outLastSeg[0] = '\0';
+        if (pos >= end) return false;
+        while (pos < end && (aml[pos] == 0x5Cu || aml[pos] == 0x5Eu)) ++pos; // RootChar '\' or ParentPrefix '^'
+        if (pos >= end) return false;
+        if (aml[pos] == 0x00u) { // NullName
+            ++pos;
+            return true;
+        }
+        uint32_t segs = 1u;
+        if (aml[pos] == 0x2Eu) { // DualNamePrefix
+            ++pos;
+            segs = 2u;
+        } else if (aml[pos] == 0x2Fu) { // MultiNamePrefix
+            ++pos;
+            if (pos >= end) return false;
+            segs = aml[pos++];
+            if (segs == 0u || segs > 16u) return false;
+        }
+        if (pos + static_cast<size_t>(segs) * 4u > end) return false;
+        for (uint32_t s = 0; s < segs; ++s) {
+            if (!isAmlLeadNameChar(aml[pos]) || !isAmlNameChar(aml[pos + 1]) ||
+                !isAmlNameChar(aml[pos + 2]) || !isAmlNameChar(aml[pos + 3])) {
+                return false;
+            }
+            if (s + 1u == segs) {
+                outLastSeg[0] = static_cast<char>(aml[pos]);
+                outLastSeg[1] = static_cast<char>(aml[pos + 1]);
+                outLastSeg[2] = static_cast<char>(aml[pos + 2]);
+                outLastSeg[3] = static_cast<char>(aml[pos + 3]);
+                outLastSeg[4] = '\0';
+            }
+            pos += 4u;
+        }
+        return true;
+    }
+
+    static void decodeEisaId(uint32_t eisa, char outBuf[16]) noexcept {
+        // ACPI EISAID packed big-endian 3-letter vendor + 4-hex product
+        uint32_t be = ((eisa & 0x000000FFu) << 24) | ((eisa & 0x0000FF00u) << 8) |
+                      ((eisa & 0x00FF0000u) >> 8)  | ((eisa & 0xFF000000u) >> 24);
+        static constexpr char kHex[] = "0123456789ABCDEF";
+        outBuf[0] = static_cast<char>('@' + ((be >> 26) & 0x1Fu));
+        outBuf[1] = static_cast<char>('@' + ((be >> 21) & 0x1Fu));
+        outBuf[2] = static_cast<char>('@' + ((be >> 16) & 0x1Fu));
+        outBuf[3] = kHex[(be >> 12) & 0xFu];
+        outBuf[4] = kHex[(be >> 8) & 0xFu];
+        outBuf[5] = kHex[(be >> 4) & 0xFu];
+        outBuf[6] = kHex[be & 0xFu];
+        outBuf[7] = '\0';
+    }
+
+    static bool readAmlInteger64(const uint8_t* aml, size_t end, size_t& pos, uint64_t& outVal) noexcept {
+        if (pos >= end) return false;
+        uint8_t op = aml[pos];
+        if (op == 0x00u) { ++pos; outVal = 0ULL; return true; }
+        if (op == 0x01u) { ++pos; outVal = 1ULL; return true; }
+        if (op == 0xFFu) { ++pos; outVal = ~0ULL; return true; }
+        if (op == 0x0Au && pos + 2 <= end) { ++pos; outVal = aml[pos++]; return true; }
+        if (op == 0x0Bu && pos + 3 <= end) {
+            ++pos;
+            uint16_t v = 0; std::memcpy(&v, aml + pos, 2); pos += 2;
+            outVal = v; return true;
+        }
+        if (op == 0x0Cu && pos + 5 <= end) {
+            ++pos;
+            uint32_t v = 0; std::memcpy(&v, aml + pos, 4); pos += 4;
+            outVal = v; return true;
+        }
+        if (op == 0x0Eu && pos + 9 <= end) {
+            ++pos;
+            uint64_t v = 0; std::memcpy(&v, aml + pos, 8); pos += 8;
+            outVal = v; return true;
+        }
+        return false;
+    }
+
+    static bool segEq(const char seg[5], const char lit[5]) noexcept {
+        return seg[0] == lit[0] && seg[1] == lit[1] && seg[2] == lit[2] && seg[3] == lit[3];
+    }
+
+    void walkAmlBlock(const uint8_t* aml, size_t start, size_t end, uint32_t depth, bool inPciDev) noexcept {
+        if (depth > 8u || start >= end) return;
+        size_t pos = start;
+        uint32_t guardSteps = 0;
+        while (pos < end && ++guardSteps < 4096u) {
+            uint8_t op = aml[pos];
+            if (op == 0x10u) { // ScopeOp
+                ++pos;
+                size_t pkgEnd = 0;
+                char seg[5]{};
+                if (!readAmlPkgLength(aml, end, pos, pkgEnd) || !readAmlNameString(aml, pkgEnd, pos, seg)) {
+                    break;
+                }
+                m_amlScopeCount++;
+                m_amlNamespaceObjects++;
+                walkAmlBlock(aml, pos, pkgEnd, depth + 1u, inPciDev || segEq(seg, "PCI0") || segEq(seg, "PC00"));
+                pos = pkgEnd;
+                continue;
+            }
+            if (op == 0x14u) { // MethodOp
+                ++pos;
+                size_t pkgEnd = 0;
+                char seg[5]{};
+                if (!readAmlPkgLength(aml, end, pos, pkgEnd) || !readAmlNameString(aml, pkgEnd, pos, seg)) {
+                    break;
+                }
+                m_amlMethodCount++;
+                m_amlNamespaceObjects++;
+                pos = pkgEnd;
+                continue;
+            }
+            if (op == 0x08u) { // NameOp
+                ++pos;
+                char seg[5]{};
+                if (!readAmlNameString(aml, end, pos, seg)) {
+                    continue;
+                }
+                m_amlNameOpCount++;
+                m_amlNamespaceObjects++;
+                if (pos >= end) break;
+                uint8_t valOp = aml[pos];
+                if (valOp == 0x12u || valOp == 0x13u) { // PackageOp / VarPackageOp
+                    ++pos;
+                    size_t pkgEnd = 0;
+                    if (!readAmlPkgLength(aml, end, pos, pkgEnd)) break;
+                    pos = pkgEnd;
+                } else if (valOp == 0x11u) { // BufferOp
+                    ++pos;
+                    size_t pkgEnd = 0;
+                    if (!readAmlPkgLength(aml, end, pos, pkgEnd)) break;
+                    pos = pkgEnd;
+                } else if (valOp == 0x0Du) { // StringPrefix
+                    ++pos;
+                    size_t strStart = pos;
+                    while (pos < end && aml[pos] != 0u) ++pos;
+                    if (segEq(seg, "_HID") && inPciDev && !m_amlPciRootFound && pos > strStart) {
+                        size_t n = pos - strStart;
+                        if (n > 15u) n = 15u;
+                        for (size_t k = 0; k < n; ++k) m_amlPciRootHid[k] = static_cast<char>(aml[strStart + k]);
+                        m_amlPciRootHid[n] = '\0';
+                        m_amlPciRootFound = true;
+                    }
+                    if (pos < end) ++pos; // consume NUL
+                } else {
+                    uint64_t ival = 0;
+                    if (readAmlInteger64(aml, end, pos, ival)) {
+                        if (segEq(seg, "_HID") && !m_amlPciRootFound) {
+                            char hid[16]{};
+                            decodeEisaId(static_cast<uint32_t>(ival), hid);
+                            if (inPciDev ||
+                                (hid[0] == 'P' && hid[1] == 'N' && hid[2] == 'P' &&
+                                 hid[3] == '0' && hid[4] == 'A' && hid[5] == '0' &&
+                                 (hid[6] == '8' || hid[6] == '3'))) {
+                                std::memcpy(m_amlPciRootHid, hid, sizeof(m_amlPciRootHid));
+                                m_amlPciRootFound = true;
+                            }
+                        }
+                    } else {
+                        ++pos;
+                    }
+                }
+                continue;
+            }
+            if (op == 0x5Bu && pos + 1 < end) { // ExtOpPrefix
+                uint8_t ext = aml[pos + 1];
+                pos += 2u;
+                if (ext == 0x82u) { // DeviceOp
+                    size_t pkgEnd = 0;
+                    char seg[5]{};
+                    if (!readAmlPkgLength(aml, end, pos, pkgEnd) || !readAmlNameString(aml, pkgEnd, pos, seg)) {
+                        break;
+                    }
+                    m_amlDeviceCount++;
+                    m_amlNamespaceObjects++;
+                    bool isPci = inPciDev || segEq(seg, "PCI0") || segEq(seg, "PC00");
+                    walkAmlBlock(aml, pos, pkgEnd, depth + 1u, isPci);
+                    pos = pkgEnd;
+                    continue;
+                }
+                if (ext == 0x83u) { // ProcessorOp
+                    size_t pkgEnd = 0;
+                    char seg[5]{};
+                    if (!readAmlPkgLength(aml, end, pos, pkgEnd) || !readAmlNameString(aml, pkgEnd, pos, seg)) {
+                        break;
+                    }
+                    m_amlNamespaceObjects++;
+                    if (pos + 6u <= pkgEnd) {
+                        walkAmlBlock(aml, pos + 6u, pkgEnd, depth + 1u, false);
+                    }
+                    pos = pkgEnd;
+                    continue;
+                }
+                if (ext == 0x81u || ext == 0x84u || ext == 0x85u || ext == 0x86u || ext == 0x87u) {
+                    // FieldOp / PowerResOp / ThermalZoneOp / IndexFieldOp / BankFieldOp
+                    size_t pkgEnd = 0;
+                    if (!readAmlPkgLength(aml, end, pos, pkgEnd)) break;
+                    pos = pkgEnd;
+                    continue;
+                }
+                if (ext == 0x80u) { // OpRegionOp: NameString RegionSpace RegionOffset RegionLen
+                    char seg[5]{};
+                    if (readAmlNameString(aml, end, pos, seg) && pos < end) {
+                        ++pos; // RegionSpace
+                        uint64_t dummy = 0;
+                        (void)readAmlInteger64(aml, end, pos, dummy);
+                        (void)readAmlInteger64(aml, end, pos, dummy);
+                    }
+                    continue;
+                }
+                if (ext == 0x01u) { // MutexOp: NameString SyncFlags
+                    char seg[5]{};
+                    if (readAmlNameString(aml, end, pos, seg) && pos < end) ++pos;
+                    continue;
+                }
+                if (ext == 0x02u) { // EventOp: NameString
+                    char seg[5]{};
+                    (void)readAmlNameString(aml, end, pos, seg);
+                    continue;
+                }
+                continue;
+            }
+            if (op == 0xA0u || op == 0xA1u || op == 0xA2u) { // IfOp / ElseOp / WhileOp
+                ++pos;
+                size_t pkgEnd = 0;
+                if (!readAmlPkgLength(aml, end, pos, pkgEnd)) break;
+                pos = pkgEnd;
+                continue;
+            }
+            if (op == 0x11u || op == 0x12u || op == 0x13u) { // Standalone Buffer/Package
+                ++pos;
+                size_t pkgEnd = 0;
+                if (!readAmlPkgLength(aml, end, pos, pkgEnd)) break;
+                pos = pkgEnd;
+                continue;
+            }
+            ++pos;
+        }
+    }
+
     void parseDsdtS5(uint64_t dsdtPhys) noexcept {
         if (dsdtPhys == 0) return;
         const auto* hdr = reinterpret_cast<const AcpiSdtHeaderRaw*>(dsdtPhys);
@@ -316,6 +600,14 @@ private:
         m_dsdtPhys = dsdtPhys;
 
         size_t len = hdr->length;
+        // Milestone 52: Walk full ACPI DSDT AML bytecode namespace!
+        m_amlParsedOk = false;
+        m_amlNamespaceObjects = m_amlScopeCount = m_amlDeviceCount = m_amlMethodCount = m_amlNameOpCount = 0;
+        m_amlPciRootFound = false;
+        std::memset(m_amlPciRootHid, 0, sizeof(m_amlPciRootHid));
+        walkAmlBlock(aml, sizeof(AcpiSdtHeaderRaw), len, 0u, false);
+        m_amlParsedOk = (m_amlNamespaceObjects > 0u);
+
         uint16_t dummyA = 0, dummyB = 0;
         if (findDsdtSleepPackage(aml, len, "_S5_", m_s5SlpTypA, m_s5SlpTypB)) {
             m_hasS5 = true;
@@ -473,6 +765,7 @@ private:
         if (!hdr || hdr->length < 48) return;
         m_hasDmar = true;
         const auto* b = reinterpret_cast<const uint8_t*>(hdr);
+        m_dmarHostAddrWidth = static_cast<uint32_t>(b[36]) + 1u;
         size_t pos = 48;
         while (pos + 4 <= hdr->length) {
             uint16_t rType = 0, rLen = 0;
@@ -486,6 +779,20 @@ private:
             }
             pos += rLen;
         }
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        // Milestone 52: Map Intel VT-d DRHD[0] MMIO unit (UC+NX in PML4[500]) & read live hardware registers!
+        if (m_dmarDrhdCount > 0u && m_dmarDrhdPhys[0] != 0ULL) {
+            uint64_t va = micant::km::mm_baremetal::BareMetalPaging::mapKernelMmio(m_dmarDrhdPhys[0], 4096u);
+            if (va != 0ULL) {
+                m_vtdMmioVa     = va;
+                m_vtdMmioMapped = true;
+                m_vtdVersionReg = *reinterpret_cast<const volatile uint32_t*>(va + 0x00u);
+                m_vtdCapReg     = *reinterpret_cast<const volatile uint64_t*>(va + 0x08u);
+                m_vtdEcapReg    = *reinterpret_cast<const volatile uint64_t*>(va + 0x10u);
+                m_vtdGstsReg    = *reinterpret_cast<const volatile uint32_t*>(va + 0x1Cu);
+            }
+        }
+#endif
     }
 
     void parseSrat(const AcpiSdtHeaderRaw* hdr) noexcept {
@@ -592,7 +899,13 @@ public:
         m_dsdtPhys = 0;
         m_s5SlpTypA = m_s5SlpTypB = 0;
         m_madtCpuCount = m_ioApicCount = m_isoCount = m_lapicNmiCount = 0;
-        m_dmarDrhdCount = m_sratNumaNodes = 0;
+        m_dmarDrhdCount = m_dmarHostAddrWidth = m_sratNumaNodes = 0;
+        m_vtdMmioMapped = false;
+        m_vtdMmioVa = m_vtdCapReg = m_vtdEcapReg = 0;
+        m_vtdVersionReg = m_vtdGstsReg = 0;
+        m_amlParsedOk = m_amlPciRootFound = false;
+        m_amlNamespaceObjects = m_amlScopeCount = m_amlDeviceCount = m_amlMethodCount = m_amlNameOpCount = 0;
+        std::memset(m_amlPciRootHid, 0, sizeof(m_amlPciRootHid));
         m_sratCpuCount = m_sratMemCount = 0;
         std::memset(m_oemId, 0, sizeof(m_oemId));
 
@@ -804,6 +1117,23 @@ public:
     [[nodiscard]] bool     hasWaet() const noexcept { return m_hasWaet; }
     [[nodiscard]] bool     hasDmar() const noexcept { return m_hasDmar; }
     [[nodiscard]] uint32_t getDmarDrhdCount() const noexcept { return m_dmarDrhdCount; }
+    [[nodiscard]] uint32_t getDmarHostAddrWidth() const noexcept { return m_dmarHostAddrWidth; }
+    [[nodiscard]] uint64_t getDmarDrhdPhys(size_t idx = 0) const noexcept {
+        return (idx < m_dmarDrhdCount) ? m_dmarDrhdPhys[idx] : 0ULL;
+    }
+    [[nodiscard]] bool     isVtdMmioMapped() const noexcept { return m_vtdMmioMapped; }
+    [[nodiscard]] uint32_t getVtdVersionReg() const noexcept { return m_vtdVersionReg; }
+    [[nodiscard]] uint32_t getVtdGstsReg() const noexcept { return m_vtdGstsReg; }
+    [[nodiscard]] uint64_t getVtdCapReg() const noexcept { return m_vtdCapReg; }
+    [[nodiscard]] uint64_t getVtdEcapReg() const noexcept { return m_vtdEcapReg; }
+    [[nodiscard]] bool     isAmlParsedOk() const noexcept { return m_amlParsedOk; }
+    [[nodiscard]] uint32_t getAmlNamespaceObjects() const noexcept { return m_amlNamespaceObjects; }
+    [[nodiscard]] uint32_t getAmlScopeCount() const noexcept { return m_amlScopeCount; }
+    [[nodiscard]] uint32_t getAmlDeviceCount() const noexcept { return m_amlDeviceCount; }
+    [[nodiscard]] uint32_t getAmlMethodCount() const noexcept { return m_amlMethodCount; }
+    [[nodiscard]] uint32_t getAmlNameOpCount() const noexcept { return m_amlNameOpCount; }
+    [[nodiscard]] bool     isAmlPciRootFound() const noexcept { return m_amlPciRootFound; }
+    [[nodiscard]] const char* getAmlPciRootHid() const noexcept { return m_amlPciRootHid; }
     [[nodiscard]] bool     hasSrat() const noexcept { return m_hasSrat; }
     [[nodiscard]] uint32_t getSratNumaNodes() const noexcept { return m_sratNumaNodes; }
     [[nodiscard]] size_t   getSratCpuCount() const noexcept { return m_sratCpuCount; }

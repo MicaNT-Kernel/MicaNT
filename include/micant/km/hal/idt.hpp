@@ -185,6 +185,7 @@ private:
     bool                   m_apicInitialized{false};
     bool                   m_timerActive{false};
     bool                   m_isX2Apic{false};
+    bool                   m_x2ApicSupported{false};
 
     InterruptEngine64() = default;
 
@@ -205,6 +206,7 @@ public:
         m_apicInitialized = false;
         m_timerActive = false;
         m_isX2Apic = false;
+        m_x2ApicSupported = false;
     }
 
     /**
@@ -277,8 +279,21 @@ public:
     bool initializeLocalApic(uint64_t lapicBaseAddress = LAPIC_DEFAULT_PHYSICAL_BASE) noexcept {
         m_lapicVirtualBase = lapicBaseAddress;
 
-        // Query IA32_APIC_BASE MSR (0x1B)
+        // Query CPUID 0x1 ECX[21] (x2APIC) and IA32_APIC_BASE MSR (0x1B)
         uint64_t apicBase = micant::cpu::cpuRdmsr(micant::cpu::MSR_IA32_APIC_BASE);
+        m_x2ApicSupported = false;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        {
+            uint32_t eax = 1u, ebx = 0u, ecx = 0u, edx = 0u;
+            __asm__ __volatile__("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+            m_x2ApicSupported = ((ecx & (1u << 21)) != 0u);
+            if (m_x2ApicSupported && (apicBase & (1ULL << 11)) != 0ULL && (apicBase & (1ULL << 10)) == 0ULL) {
+                // Actively transition BSP Local APIC from xAPIC MMIO -> hardware x2APIC MSR mode!
+                micant::cpu::cpuWrmsr(micant::cpu::MSR_IA32_APIC_BASE, apicBase | (1ULL << 11) | (1ULL << 10));
+                apicBase = micant::cpu::cpuRdmsr(micant::cpu::MSR_IA32_APIC_BASE);
+            }
+        }
+#endif
         // Bit 10 = x2APIC Mode Enable (EXTD)
         m_isX2Apic = (apicBase & (1ULL << 10)) != 0;
 
@@ -507,6 +522,7 @@ public:
     [[nodiscard]] bool isApicInitialized() const noexcept { return m_apicInitialized; }
     [[nodiscard]] bool isTimerActive() const noexcept { return m_timerActive; }
     [[nodiscard]] bool isX2Apic() const noexcept { return m_isX2Apic; }
+    [[nodiscard]] bool isX2ApicSupported() const noexcept { return m_x2ApicSupported; }
     [[nodiscard]] bool isPitCalibrated() const noexcept { return m_pitCalibrated; }
     [[nodiscard]] uint32_t getCalibratedBusHz() const noexcept { return m_calibratedBusHz; }
     [[nodiscard]] uint64_t getLapicBase() const noexcept { return m_lapicVirtualBase; }

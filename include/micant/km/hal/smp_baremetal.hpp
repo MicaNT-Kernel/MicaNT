@@ -277,6 +277,8 @@ private:
     volatile uint32_t m_osxsaveCoresMask{0};
     volatile uint32_t m_pkeCoresMask{0};
     volatile uint32_t m_pcideCoresMask{0};
+    volatile uint32_t m_x2ApicCoresMask{0};
+    volatile uint32_t m_cetCoresMask{0};
     uint32_t          m_cpuSecurityCaps{0};
     uint32_t          m_extCpuSecurityCaps{0};
     uint64_t          m_archCapabilitiesMsr{0};
@@ -644,10 +646,17 @@ private:
     }
 
     void installTrampolineCode(uint64_t bspCr3Phys) noexcept {
+        constexpr uint64_t AP_BOOT_PML4_PHYS = 0x9000ULL;
         micant::km::mm_baremetal::BareMetalPaging::mapVirtualPage(
             bspCr3Phys,
             AP_TRAMPOLINE_PHYS,
             AP_TRAMPOLINE_PHYS,
+            micant::km::mm_baremetal::PTE_PRESENT | micant::km::mm_baremetal::PTE_WRITABLE
+        );
+        micant::km::mm_baremetal::BareMetalPaging::mapVirtualPage(
+            bspCr3Phys,
+            AP_BOOT_PML4_PHYS,
+            AP_BOOT_PML4_PHYS,
             micant::km::mm_baremetal::PTE_PRESENT | micant::km::mm_baremetal::PTE_WRITABLE
         );
 
@@ -719,7 +728,14 @@ private:
         std::memcpy(page + 0xA0, kStage64, sizeof(kStage64));
 
         auto* mb = reinterpret_cast<ApBootstrapMailbox*>(AP_MAILBOX_PHYS);
-        mb->cr3Phys = bspCr3Phys;
+        if (bspCr3Phys >= 0x100000000ULL) {
+            // Mirror top-level PML4 into <4 GiB low-RAM page 0x9000 for 32-bit AP trampoline CR3 load;
+            // onApEntry64 immediately reloads full 64-bit m_kernelCr3Phys upon entering Long Mode!
+            std::memcpy(reinterpret_cast<void*>(AP_BOOT_PML4_PHYS), reinterpret_cast<const void*>(bspCr3Phys), 4096);
+            mb->cr3Phys = AP_BOOT_PML4_PHYS;
+        } else {
+            mb->cr3Phys = bspCr3Phys;
+        }
         mb->entryRip = reinterpret_cast<uint64_t>(&KiApSystemStartup64);
         mb->stackTop = 0;
         mb->logicalCoreIdx = 0;
@@ -783,6 +799,31 @@ private:
         if (micant::cpu::enablePcideIfSupported()) {
             __atomic_fetch_or(&m_pcideCoresMask, bit, __ATOMIC_ACQ_REL);
         }
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        {
+            uint64_t ab = micant::cpu::cpuRdmsr(micant::cpu::MSR_IA32_APIC_BASE);
+            if ((ab & (1ULL << 10)) != 0ULL) {
+                __atomic_fetch_or(&m_x2ApicCoresMask, bit, __ATOMIC_ACQ_REL);
+            }
+            // Milestone 52: Probe CET_SS (CPUID 7.0 ECX[7]) and arm CR4.CET (bit 23) when supported
+            uint32_t maxLeaf = 0, b0 = 0, c0 = 0, d0 = 0;
+            __asm__ __volatile__("cpuid" : "=a"(maxLeaf), "=b"(b0), "=c"(c0), "=d"(d0) : "a"(0u), "c"(0u));
+            if (maxLeaf >= 7u) {
+                uint32_t a7 = 7u, b7 = 0u, c7 = 0u, d7 = 0u;
+                __asm__ __volatile__("cpuid" : "+a"(a7), "=b"(b7), "+c"(c7), "=d"(d7));
+                if ((c7 & (1u << 7)) != 0u) {
+                    uint64_t cr4Val = 0;
+                    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4Val));
+                    cr4Val |= (1ULL << 23); // CR4.CET
+                    __asm__ __volatile__("mov %0, %%cr4" : : "r"(cr4Val) : "memory");
+                    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4Val));
+                    if ((cr4Val & (1ULL << 23)) != 0ULL) {
+                        __atomic_fetch_or(&m_cetCoresMask, bit, __ATOMIC_ACQ_REL);
+                    }
+                }
+            }
+        }
+#endif
         bool istOk = false;
         if (logicalCoreIdx == 0) {
             istOk = micant::cpu::CpuHardwareEngine::get().hasDisjointIst123();
@@ -883,6 +924,8 @@ public:
         __atomic_store_n(&m_osxsaveCoresMask, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&m_pkeCoresMask, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&m_pcideCoresMask, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&m_x2ApicCoresMask, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&m_cetCoresMask, 0u, __ATOMIC_RELAXED);
         m_cpuSecurityCaps = 0u;
         m_extCpuSecurityCaps = 0u;
         m_archCapabilitiesMsr = 0ULL;
@@ -895,7 +938,7 @@ public:
 #endif
         uint64_t bspCr3Phys = bspCr3 & micant::km::mm_baremetal::PTE_PHYS_MASK;
         m_kernelCr3Phys = bspCr3Phys;
-        if (bspCr3Phys == 0 || bspCr3Phys >= 0x100000000ULL || m_madtCoreCount <= 1) {
+        if (bspCr3Phys == 0 || m_madtCoreCount <= 1) {
             return m_onlineCoreCount;
         }
 
@@ -1755,6 +1798,13 @@ public:
         }
         auto& kpcr = m_kpcrs[logicalCoreIdx];
 
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        // Switch from <4 GiB trampoline PML4 mirror to the canonical 64-bit BSP kernel CR3!
+        if (m_kernelCr3Phys != 0) {
+            __asm__ __volatile__("mov %0, %%cr3" : : "r"(m_kernelCr3Phys) : "memory");
+        }
+#endif
+
         // 1. Enable this AP's own Local APIC (SVR = 0x1FF, TPR = 0x00)
         enableSelfLapic();
 
@@ -1938,6 +1988,12 @@ public:
     [[nodiscard]] uint64_t getLapicPhysBase() const noexcept { return m_lapicPhysBase; }
     [[nodiscard]] uint64_t getKernelCr3Phys() const noexcept { return m_kernelCr3Phys; }
     [[nodiscard]] bool     isX2Apic() const noexcept { return m_isX2Apic; }
+    [[nodiscard]] uint32_t getX2ApicCoresMask() const noexcept {
+        return __atomic_load_n(&m_x2ApicCoresMask, __ATOMIC_ACQUIRE);
+    }
+    [[nodiscard]] uint32_t getCetCoresMask() const noexcept {
+        return __atomic_load_n(&m_cetCoresMask, __ATOMIC_ACQUIRE);
+    }
     [[nodiscard]] bool     isMadtParsed() const noexcept { return m_madtParsed; }
     [[nodiscard]] bool     isBenchPassed() const noexcept { return m_benchPassed; }
     [[nodiscard]] uint64_t getSharedProtectedCounter() const noexcept { return m_sharedProtectedCounter; }

@@ -241,7 +241,142 @@ private:
     uint8_t  m_uefiRuntimeMonth{0};
     uint8_t  m_uefiRuntimeDay{0};
 
+    // Milestone 52: Multi-Entry BCD + Measured-Boot PCR0-8 Chain & Live KPP Watchdog
+    micant::abi::MicaBootScaleExtension m_bootScaleExt{};
+    bool     m_bootScaleValid{false};
+    bool     m_pcr8ChainVerified{false};
+
+    bool     m_kppInitialized{false};
+    uint32_t m_kppBaselineCount{0};
+    uint32_t m_kppSweepCount{0};
+    bool     m_kppAllBaselinesIntact{false};
+    bool     m_kppLastSweepOk{false};
+    uint32_t m_kppTamperDetections{0};
+    uint64_t m_kppTextVa{0};
+    size_t   m_kppTextLen{0};
+    size_t   m_kppGdtLen{0};
+    uint8_t  m_kppTextHash[32]{};
+    uint8_t  m_kppIdtHash[32]{};
+    uint8_t  m_kppGdtHash[32]{};
+    uint8_t  m_kppMsrHash[32]{};
+
     BareMetalCsprng m_csprng{};
+
+    // Clean-room freestanding FIPS 180-4 SHA-256 for Ring-0 PCR8 verification & KPP Watchdog
+    struct KppSha256 {
+        uint32_t h[8];
+        uint8_t  buf[64];
+        size_t   bufLen;
+        uint64_t totalBits;
+
+        static inline uint32_t rotr(uint32_t x, unsigned n) noexcept {
+            return (x >> n) | (x << (32u - n));
+        }
+
+        void init() noexcept {
+            h[0] = 0x6A09E667u; h[1] = 0xBB67AE85u; h[2] = 0x3C6EF372u; h[3] = 0xA54FF53Au;
+            h[4] = 0x510E527Fu; h[5] = 0x9B05688Cu; h[6] = 0x1F83D9ABu; h[7] = 0x5BE0CD19u;
+            bufLen = 0;
+            totalBits = 0;
+        }
+
+        void compress(const uint8_t blk[64]) noexcept {
+            static constexpr uint32_t K[64] = {
+                0x428A2F98u,0x71374491u,0xB5C0FBCFu,0xE9B5DBA5u,0x3956C25Bu,0x59F111F1u,0x923F82A4u,0xAB1C5ED5u,
+                0xD807AA98u,0x12835B01u,0x243185BEu,0x550C7DC3u,0x72BE5D74u,0x80DEB1FEu,0x9BDC06A7u,0xC19BF174u,
+                0xE49B69C1u,0xEFBE4786u,0x0FC19DC6u,0x240CA1CCu,0x2DE92C6Fu,0x4A7484AAu,0x5CB0A9DCu,0x76F988DAu,
+                0x983E5152u,0xA831C66Du,0xB00327C8u,0xBF597FC7u,0xC6E00BF3u,0xD5A79147u,0x06CA6351u,0x14292967u,
+                0x27B70A85u,0x2E1B2138u,0x4D2C6DFCu,0x53380D13u,0x650A7354u,0x766A0ABBu,0x81C2C92Eu,0x92722C85u,
+                0xA2BFE8A1u,0xA81A664Bu,0xC24B8B70u,0xC76C51A3u,0xD192E819u,0xD6990624u,0xF40E3585u,0x106AA070u,
+                0x19A4C116u,0x1E376C08u,0x2748774Cu,0x34B0BCB5u,0x391C0CB3u,0x4ED8AA4Au,0x5B9CCA4Fu,0x682E6FF3u,
+                0x748F82EEu,0x78A5636Fu,0x84C87814u,0x8CC70208u,0x90BEFFFAu,0xA4506CEBu,0xBEF9A3F7u,0xC67178F2u
+            };
+            uint32_t w[64];
+            for (int i = 0; i < 16; ++i) {
+                w[i] = (static_cast<uint32_t>(blk[i * 4 + 0]) << 24) |
+                       (static_cast<uint32_t>(blk[i * 4 + 1]) << 16) |
+                       (static_cast<uint32_t>(blk[i * 4 + 2]) << 8)  |
+                       (static_cast<uint32_t>(blk[i * 4 + 3]));
+            }
+            for (int i = 16; i < 64; ++i) {
+                uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+                uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+            }
+            uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+            for (int i = 0; i < 64; ++i) {
+                uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+                uint32_t ch = (e & f) ^ ((~e) & g);
+                uint32_t t1 = hh + S1 + ch + K[i] + w[i];
+                uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+                uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+                uint32_t t2 = S0 + maj;
+                hh = g; g = f; f = e; e = d + t1;
+                d = c; c = b; b = a; a = t1 + t2;
+            }
+            h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+            h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+        }
+
+        void update(const uint8_t* data, size_t len) noexcept {
+            for (size_t i = 0; i < len; ++i) {
+                buf[bufLen++] = data[i];
+                totalBits += 8ULL;
+                if (bufLen == 64u) {
+                    compress(buf);
+                    bufLen = 0;
+                }
+            }
+        }
+
+        void final(uint8_t out[32]) noexcept {
+            uint64_t bits = totalBits;
+            uint8_t pad = 0x80u;
+            update(&pad, 1);
+            uint8_t zero = 0u;
+            while (bufLen != 56u) update(&zero, 1);
+            uint8_t lenBe[8];
+            for (int i = 0; i < 8; ++i) lenBe[i] = static_cast<uint8_t>((bits >> (56 - i * 8)) & 0xFFu);
+            update(lenBe, 8);
+            for (int i = 0; i < 8; ++i) {
+                out[i * 4 + 0] = static_cast<uint8_t>((h[i] >> 24) & 0xFFu);
+                out[i * 4 + 1] = static_cast<uint8_t>((h[i] >> 16) & 0xFFu);
+                out[i * 4 + 2] = static_cast<uint8_t>((h[i] >> 8)  & 0xFFu);
+                out[i * 4 + 3] = static_cast<uint8_t>(h[i] & 0xFFu);
+            }
+        }
+
+        static void hashBuffer(const void* data, size_t len, uint8_t out[32]) noexcept {
+            KppSha256 ctx;
+            ctx.init();
+            if (data && len > 0) ctx.update(reinterpret_cast<const uint8_t*>(data), len);
+            ctx.final(out);
+        }
+    };
+
+    static inline uint64_t digestPrefix64(const uint8_t d[32]) noexcept {
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) v = (v << 8) | static_cast<uint64_t>(d[i]);
+        return v;
+    }
+
+    static inline uint64_t readMsrRaw(uint32_t msr) noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        uint32_t lo = 0, hi = 0;
+        __asm__ __volatile__("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+        return (static_cast<uint64_t>(hi) << 32) | lo;
+#else
+        (void)msr;
+        return 0ULL;
+#endif
+    }
+
+    static inline void captureArchMsrTuple(uint64_t outMsrs[4]) noexcept {
+        outMsrs[0] = readMsrRaw(0xC0000081u); // IA32_STAR
+        outMsrs[1] = readMsrRaw(0xC0000082u); // IA32_LSTAR
+        outMsrs[2] = readMsrRaw(0xC0000084u); // IA32_FMASK
+        outMsrs[3] = readMsrRaw(0xC0000080u); // IA32_EFER
+    }
 
     static inline uint64_t toPhys(uint64_t va) noexcept {
         if ((va & 0xFFFFFF8000000000ULL) == 0xFFFFF80000000000ULL) {
@@ -634,6 +769,169 @@ public:
         m_uefiRuntimeMonth      = month;
         m_uefiRuntimeDay        = day;
     }
+
+    /**
+     * @brief Milestone 52: Ingest MicaBootScaleExtension (multi-entry BCD + SHA-256 PCR0-8 chain)
+     *        from BOOTX64.EFI handover and independently cryptographically verify PCR[8] in Ring 0.
+     */
+    bool ingestBootScaleExtension(const void* ptr, size_t len) noexcept {
+        if (!ptr || len < sizeof(micant::abi::MicaBootScaleExtension)) return false;
+        micant::abi::MicaBootScaleExtension ext{};
+        std::memcpy(&ext, ptr, sizeof(ext));
+        if (ext.magic != micant::abi::MICA_BOOT_SCALE_EXT_MAGIC) return false;
+        m_bootScaleExt = ext;
+        m_bootScaleValid = true;
+        m_pcr8ChainVerified = false;
+        if (m_bootSecValid && ((ext.pcrValidMask & (1u << 8)) != 0u)) {
+            uint8_t combined[64]{};
+            // PCR[8] starts at 0^32 and was extended with ntoskrnl.exe SHA-256 digest
+            std::memcpy(combined + 32, m_bootSec.ntoskrnlSha256, 32);
+            uint8_t expected[32]{};
+            KppSha256::hashBuffer(combined, sizeof(combined), expected);
+            bool eq = true;
+            for (int i = 0; i < 32; ++i) {
+                if (expected[i] != ext.pcrBank[8][i]) { eq = false; break; }
+            }
+            m_pcr8ChainVerified = eq;
+        }
+        return true;
+    }
+
+    /**
+     * @brief Milestone 52: Capture golden FIPS 180-4 SHA-256 baselines for Live Kernel Patch
+     *        Protection (KPP / PatchGuard) over ntoskrnl.exe .text, Read-Only IDT, Read-Only GDT,
+     *        and architectural SYSCALL/EFER MSRs.
+     */
+    bool initializeKppBaselines(size_t gdtSizeBytes = 128u) noexcept {
+        m_kppInitialized = false;
+        m_kppBaselineCount = 0;
+        m_kppAllBaselinesIntact = false;
+        m_kppLastSweepOk = false;
+
+        // 1. Locate ntoskrnl.exe primary executable .text section (up to 256 KiB)
+        if (m_bootSecValid && m_bootSec.kernelImageBase != 0ULL) {
+            const auto* img = reinterpret_cast<const uint8_t*>(m_bootSec.kernelImageBase);
+            if (img[0] == 'M' && img[1] == 'Z') {
+                uint32_t peOff = 0;
+                std::memcpy(&peOff, img + 0x3C, sizeof(uint32_t));
+                if (peOff >= 0x40 && peOff <= 0x1000 && img[peOff] == 'P' && img[peOff + 1] == 'E') {
+                    uint16_t numSecs = 0, optSize = 0;
+                    std::memcpy(&numSecs, img + peOff + 6, sizeof(uint16_t));
+                    std::memcpy(&optSize, img + peOff + 20, sizeof(uint16_t));
+                    const uint8_t* shBase = img + peOff + 24 + optSize;
+                    for (uint16_t s = 0; s < numSecs && s < 64u; ++s) {
+                        const uint8_t* sh = shBase + static_cast<size_t>(s) * 40u;
+                        uint32_t vsz = 0, rva = 0, ch = 0;
+                        std::memcpy(&vsz, sh + 8,  sizeof(uint32_t));
+                        std::memcpy(&rva, sh + 12, sizeof(uint32_t));
+                        std::memcpy(&ch,  sh + 36, sizeof(uint32_t));
+                        if ((ch & 0x20000000u) != 0u && vsz >= 4096u) {
+                            m_kppTextVa  = m_bootSec.kernelImageBase + rva;
+                            m_kppTextLen = (vsz > 262144u) ? 262144u : static_cast<size_t>(vsz);
+                            KppSha256::hashBuffer(reinterpret_cast<const void*>(m_kppTextVa), m_kppTextLen, m_kppTextHash);
+                            m_kppBaselineCount++;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Hash locked 4 KiB 64-bit IDT
+        if (m_idtBaseVa != 0ULL) {
+            KppSha256::hashBuffer(reinterpret_cast<const void*>(m_idtBaseVa), 4096u, m_kppIdtHash);
+            m_kppBaselineCount++;
+        }
+
+        // 3. Hash locked GDT descriptor table
+        if (m_gdtBaseVa != 0ULL && gdtSizeBytes >= 48u && gdtSizeBytes <= 4096u) {
+            m_kppGdtLen = gdtSizeBytes;
+            KppSha256::hashBuffer(reinterpret_cast<const void*>(m_gdtBaseVa), m_kppGdtLen, m_kppGdtHash);
+            m_kppBaselineCount++;
+        }
+
+        // 4. Hash architectural SYSCALL/EFER MSRs (STAR, LSTAR, FMASK, EFER)
+        uint64_t msrs[4]{};
+        captureArchMsrTuple(msrs);
+        KppSha256::hashBuffer(msrs, sizeof(msrs), m_kppMsrHash);
+        m_kppBaselineCount++;
+
+        m_kppInitialized = (m_kppBaselineCount == 4u);
+        m_kppAllBaselinesIntact = m_kppInitialized;
+        m_kppLastSweepOk = m_kppInitialized;
+        return m_kppInitialized;
+    }
+
+    /**
+     * @brief Live KPP cryptographic integrity sweep over all 4 Ring-0 baselines.
+     *        When runTamperSelfTest == true, proves 1-bit tamper detection on a safe
+     *        local copy of the IDT without ever mutating live Ring-0 structures.
+     */
+    bool verifyKppIntegrity(bool runTamperSelfTest = false) noexcept {
+        if (!m_kppInitialized) return false;
+        uint8_t curText[32]{}, curIdt[32]{}, curGdt[32]{}, curMsr[32]{};
+        bool intact = true;
+
+        if (m_kppTextVa != 0ULL && m_kppTextLen > 0u) {
+            KppSha256::hashBuffer(reinterpret_cast<const void*>(m_kppTextVa), m_kppTextLen, curText);
+            for (int i = 0; i < 32; ++i) if (curText[i] != m_kppTextHash[i]) { intact = false; break; }
+        } else {
+            intact = false;
+        }
+
+        if (m_idtBaseVa != 0ULL) {
+            KppSha256::hashBuffer(reinterpret_cast<const void*>(m_idtBaseVa), 4096u, curIdt);
+            for (int i = 0; i < 32; ++i) if (curIdt[i] != m_kppIdtHash[i]) { intact = false; break; }
+        } else {
+            intact = false;
+        }
+
+        if (m_gdtBaseVa != 0ULL && m_kppGdtLen > 0u) {
+            KppSha256::hashBuffer(reinterpret_cast<const void*>(m_gdtBaseVa), m_kppGdtLen, curGdt);
+            for (int i = 0; i < 32; ++i) if (curGdt[i] != m_kppGdtHash[i]) { intact = false; break; }
+        } else {
+            intact = false;
+        }
+
+        uint64_t msrs[4]{};
+        captureArchMsrTuple(msrs);
+        KppSha256::hashBuffer(msrs, sizeof(msrs), curMsr);
+        for (int i = 0; i < 32; ++i) if (curMsr[i] != m_kppMsrHash[i]) { intact = false; break; }
+
+        if (runTamperSelfTest && m_idtBaseVa != 0ULL) {
+            static uint8_t s_idtSelfTestCopy[4096]{};
+            std::memcpy(s_idtSelfTestCopy, reinterpret_cast<const void*>(m_idtBaseVa), 4096u);
+            s_idtSelfTestCopy[224] ^= 0x01u; // Flip 1 bit in local copy of IDT vector 0x0E (#PF)
+            uint8_t tamperedHash[32]{};
+            KppSha256::hashBuffer(s_idtSelfTestCopy, 4096u, tamperedHash);
+            bool mismatchDetected = false;
+            for (int i = 0; i < 32; ++i) {
+                if (tamperedHash[i] != m_kppIdtHash[i]) { mismatchDetected = true; break; }
+            }
+            if (mismatchDetected) {
+                __atomic_fetch_add(&m_kppTamperDetections, 1u, __ATOMIC_RELAXED);
+            }
+        }
+
+        __atomic_fetch_add(&m_kppSweepCount, 1u, __ATOMIC_RELAXED);
+        m_kppLastSweepOk = intact;
+        m_kppAllBaselinesIntact = intact;
+        return intact;
+    }
+
+    [[nodiscard]] bool isBootScaleValid() const noexcept { return m_bootScaleValid; }
+    [[nodiscard]] bool isPcr8ChainVerified() const noexcept { return m_pcr8ChainVerified; }
+    [[nodiscard]] const micant::abi::MicaBootScaleExtension& getBootScaleExt() const noexcept { return m_bootScaleExt; }
+    [[nodiscard]] bool isKppInitialized() const noexcept { return m_kppInitialized; }
+    [[nodiscard]] uint32_t getKppBaselineCount() const noexcept { return m_kppBaselineCount; }
+    [[nodiscard]] uint32_t getKppSweepCount() const noexcept { return __atomic_load_n(&m_kppSweepCount, __ATOMIC_RELAXED); }
+    [[nodiscard]] bool isKppAllBaselinesIntact() const noexcept { return m_kppAllBaselinesIntact; }
+    [[nodiscard]] bool isKppLastSweepOk() const noexcept { return m_kppLastSweepOk; }
+    [[nodiscard]] uint32_t getKppTamperDetections() const noexcept { return __atomic_load_n(&m_kppTamperDetections, __ATOMIC_RELAXED); }
+    [[nodiscard]] uint64_t getKppTextHashPrefix() const noexcept { return digestPrefix64(m_kppTextHash); }
+    [[nodiscard]] uint64_t getKppIdtHashPrefix() const noexcept { return digestPrefix64(m_kppIdtHash); }
+    [[nodiscard]] uint64_t getKppGdtHashPrefix() const noexcept { return digestPrefix64(m_kppGdtHash); }
+    [[nodiscard]] uint64_t getKppMsrHashPrefix() const noexcept { return digestPrefix64(m_kppMsrHash); }
 
     [[nodiscard]] bool isBootSecValid() const noexcept { return m_bootSecValid; }
     [[nodiscard]] const micant::abi::MicaBootSecurityBlock& getBootSec() const noexcept { return m_bootSec; }

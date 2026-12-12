@@ -1486,7 +1486,9 @@ public:
                 m_procs[freeSlot].inUse = false;
                 uint64_t oldCr3 = m_procs[freeSlot].cr3Phys;
                 m_procs[freeSlot].cr3Phys = 0;
+                uint32_t oldPid = m_procs[freeSlot].pid;
                 micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessShadow(static_cast<size_t>(freeSlot));
+                micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessCfg(oldPid);
                 unlockSchedIrqRestore(fRec);
                 if (oldCr3 != 0) {
                     m_totalPagesReclaimed += mm_baremetal::BareMetalPaging::destroyProcessPml4(oldCr3);
@@ -2818,6 +2820,7 @@ public:
         target.cr3Phys = 0;
         micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessShadow(
             static_cast<size_t>(&target - m_procs));
+        micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessCfg(target.pid);
 
         for (size_t i = 0; i < MAX_PROCS; ++i) {
             if (m_procs[i].inUse && m_procs[i].state == Cr3ProcState::Waiting &&
@@ -2877,6 +2880,7 @@ public:
         uint64_t dyingCr3 = cur.cr3Phys;
         cur.cr3Phys = 0;
         micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessShadow(m_currentIdx);
+        micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessCfg(cur.pid);
 
         // Wake any parent process blocked in NtWaitForSingleObject(cur.pid)
         for (size_t i = 0; i < MAX_PROCS; ++i) {
@@ -2974,6 +2978,12 @@ public:
                     case micant::abi::MICA_MITIGATION_POLICY_IMAGE_LOAD:
                         if (reqFlags & 1u) m_procs[i].mitigationFlags |= micant::abi::MICA_MITFLAG_IMAGE_LOAD_NO_REMOTE;
                         break;
+                    case micant::abi::MICA_MITIGATION_POLICY_CFG:
+                        if (reqFlags & 1u) {
+                            m_procs[i].mitigationFlags |= micant::abi::MICA_MITFLAG_CFG_ENABLED;
+                            micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().enableProcessCfg(pid);
+                        }
+                        break;
                     default:
                         unlockSchedIrqRestore(f);
                         return false;
@@ -3004,6 +3014,9 @@ public:
                         break;
                     case micant::abi::MICA_MITIGATION_POLICY_IMAGE_LOAD:
                         outFlags = (mf & micant::abi::MICA_MITFLAG_IMAGE_LOAD_NO_REMOTE) ? 1u : 0u;
+                        break;
+                    case micant::abi::MICA_MITIGATION_POLICY_CFG:
+                        outFlags = (mf & micant::abi::MICA_MITFLAG_CFG_ENABLED) ? 1u : 0u;
                         break;
                     default:
                         unlockSchedIrqRestore(f);

@@ -260,6 +260,9 @@ __declspec(dllimport) uint64_t NtQuerySystemCpuSets(micant::abi::MicaCpuSetInfo*
 __declspec(dllimport) uint64_t NtSetCpuSetInformation(const micant::abi::MicaSetCpuSetsReq* req) noexcept;
 __declspec(dllimport) uint64_t NtQueryMmSchedScaleTelemetry(micant::abi::MicaMmSchedScaleTelemetry* outTel) noexcept;
 __declspec(dllimport) uint64_t NtFlushModifiedPagesMica(micant::abi::MicaFlushModifiedReq* req) noexcept;
+__declspec(dllimport) uint64_t NtQueryBootHalCpuScaleTelemetry(micant::abi::MicaBootHalCpuScaleTelemetry* outTel, uint32_t runKppSelfTest) noexcept;
+__declspec(dllimport) uint64_t NtSetProcessValidCallTargets(micant::abi::MicaCfgSetTargetsReq* req) noexcept;
+__declspec(dllimport) uint64_t NtCheckCfgCallTargetMica(micant::abi::MicaCfgCheckTargetReq* req) noexcept;
 __declspec(dllimport) void     RtlRaiseException(micant::abi::MicaExceptionRecord* excRec) noexcept;
 __declspec(dllimport) void     MicaNtCaptureContext(micant::abi::MicaContext64* ctx) noexcept;
 __declspec(dllimport) void     MicaNtRestoreContext(micant::abi::MicaContext64* ctx, micant::abi::MicaExceptionRecord* excRec) noexcept;
@@ -359,6 +362,7 @@ static inline uint32_t K32NtStatusToWin32(uint64_t status) noexcept {
         case micant::abi::MICA_STATUS_QUOTA_EXCEEDED:           return 1816u; // ERROR_NOT_ENOUGH_QUOTA
         case micant::abi::MICA_STATUS_COMMITMENT_LIMIT:         return 1455u; // ERROR_COMMITMENT_LIMIT
         case micant::abi::MICA_STATUS_DYNAMIC_CODE_BLOCKED:     return micant::abi::MICA_ERROR_DYNAMIC_CODE_BLOCKED; // 1655u
+        case micant::abi::MICA_STATUS_CONTROL_FLOW_VIOLATION:   return micant::abi::MICA_ERROR_CONTROL_FLOW_VIOLATION; // 1282u
         default:                                                return 31u;   // ERROR_GEN_FAILURE
     }
 }
@@ -3455,6 +3459,62 @@ __declspec(dllexport) int32_t SetThreadSelectedCpuSets(
     for (uint32_t i = 0; i < cpuSetIdCount; ++i) req.cpuSetIds[i] = cpuSetIds[i];
     uint64_t st = NtSetCpuSetInformation(&req);
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// ============================================================================
+// 22. Milestone 52: Boot + HAL + CPU Security Production-Scale APIs (0 syscalls)
+// ============================================================================
+
+__declspec(dllexport) int32_t QueryBootHalCpuScaleTelemetryMica(
+    micant::abi::MicaBootHalCpuScaleTelemetry* outTel,
+    uint32_t runKppSelfTest
+) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryBootHalCpuScaleTelemetry(outTel, runKppSelfTest);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t SetProcessValidCallTargets(
+    void* hProcess,
+    void* virtualAddress,
+    size_t regionSize,
+    uint32_t numberOfOffsets,
+    micant::abi::MicaCfgCallTargetEntry* offsetInformation
+) noexcept {
+    if (!virtualAddress || regionSize == 0 || numberOfOffsets == 0u || numberOfOffsets > 8u || !offsetInformation) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    micant::abi::MicaCfgSetTargetsReq req{};
+    req.processHandle = reinterpret_cast<uint64_t>(hProcess);
+    req.regionBase    = reinterpret_cast<uint64_t>(virtualAddress);
+    req.regionSize    = static_cast<uint64_t>(regionSize);
+    req.entryCount    = numberOfOffsets;
+    for (uint32_t i = 0; i < numberOfOffsets; ++i) {
+        req.entries[i] = offsetInformation[i];
+    }
+    uint64_t st = NtSetProcessValidCallTargets(&req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t CheckCfgCallTargetMica(
+    uint64_t targetVa,
+    uint32_t* outStatus
+) noexcept {
+    micant::abi::MicaCfgCheckTargetReq req{};
+    req.targetVa = targetVa;
+    uint64_t st = NtCheckCfgCallTargetMica(&req);
+    if (outStatus) *outStatus = req.outStatus;
+    if (!NtSucceeded(st) || req.outAllowed == 0u) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(st ? st : micant::abi::MICA_STATUS_CONTROL_FLOW_VIOLATION));
+        return 0;
+    }
     K32SetLastErrorRaw(0u);
     return 1;
 }

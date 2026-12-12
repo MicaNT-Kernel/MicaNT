@@ -1316,6 +1316,7 @@ static bool s_ntoskrnlLoadedFromDisk = false;
 static uint64_t s_ntoskrnlEntryPoint = 0;
 static micant::km::executive::NtoskrnlLoadedImageInfo s_loadedNtoskrnlInfo{};
 alignas(16) static micant::abi::MicaBootSecurityBlock s_bootSecBlock{};
+alignas(16) static micant::abi::MicaBootScaleExtension s_bootScaleExt{};
 
 // Milestone 44: Sovereign 100% Clean-Room winload.efi Boot Assets & 4-Level Boot Page Tables
 inline constexpr uint64_t kBootHighHalfBase   = 0xFFFFF80000000000ULL; // PML4[496]: Canonical NT Kernel High-Half
@@ -1340,7 +1341,10 @@ alignas(4096) static uint8_t  s_bootDriverBuffers[3][65536]{};
 struct BcdBootConfig {
     bool     loaded{false};
     uint32_t timeoutSec{2};
+    uint32_t defaultEntry{0};
+    uint32_t entryCount{0};
     char     loadOptions[72]{};
+    micant::abi::MicaBcdEntry entries[3]{};
 };
 static BcdBootConfig s_bcdConfig{};
 
@@ -1379,6 +1383,7 @@ static void parseBcdIniBuffer(const char* buf, size_t len, BcdBootConfig& outCfg
     outCfg = BcdBootConfig{};
     if (!buf || len == 0) return;
     outCfg.loaded = true;
+    int currentEntry = -1; // -1 = [MicaNT.BCD] global section, 0..2 = [Entry.N]
     size_t i = 0;
     while (i < len) {
         while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) ++i;
@@ -1388,7 +1393,26 @@ static void parseBcdIniBuffer(const char* buf, size_t len, BcdBootConfig& outCfg
         size_t lineEnd = i;
         while (lineEnd > lineStart && (buf[lineEnd - 1] == ' ' || buf[lineEnd - 1] == '\t')) --lineEnd;
         if (lineEnd <= lineStart) continue;
-        if (buf[lineStart] == '[' || buf[lineStart] == '#' || buf[lineStart] == ';') continue;
+        if (buf[lineStart] == '#' || buf[lineStart] == ';') continue;
+        if (buf[lineStart] == '[') {
+            // Check for [Entry.0], [Entry.1], [Entry.2]
+            if (lineEnd - lineStart >= 9 &&
+                (buf[lineStart + 1] == 'E' || buf[lineStart + 1] == 'e') &&
+                (buf[lineStart + 2] == 'n' || buf[lineStart + 2] == 'N') &&
+                (buf[lineStart + 3] == 't' || buf[lineStart + 3] == 'T') &&
+                (buf[lineStart + 4] == 'r' || buf[lineStart + 4] == 'R') &&
+                (buf[lineStart + 5] == 'y' || buf[lineStart + 5] == 'Y') &&
+                buf[lineStart + 6] == '.' &&
+                buf[lineStart + 7] >= '0' && buf[lineStart + 7] <= '2') {
+                currentEntry = static_cast<int>(buf[lineStart + 7] - '0');
+                uint32_t idx = static_cast<uint32_t>(currentEntry);
+                outCfg.entries[idx].entryIndex = idx;
+                if (idx + 1u > outCfg.entryCount) outCfg.entryCount = idx + 1u;
+            } else {
+                currentEntry = -1;
+            }
+            continue;
+        }
 
         size_t eqPos = lineStart;
         while (eqPos < lineEnd && buf[eqPos] != '=') ++eqPos;
@@ -1412,16 +1436,57 @@ static void parseBcdIniBuffer(const char* buf, size_t len, BcdBootConfig& outCfg
             return k[j] == '\0' && j == kLen;
         };
 
-        if (keyEquals("timeout")) {
-            uint32_t t = 0;
-            for (size_t d = 0; d < vLen; ++d) {
-                if (val[d] >= '0' && val[d] <= '9') t = t * 10u + static_cast<uint32_t>(val[d] - '0');
+        auto copyField = [&](char* dst, size_t cap) noexcept {
+            size_t copyN = (vLen < cap - 1) ? vLen : (cap - 1);
+            for (size_t c = 0; c < copyN; ++c) dst[c] = val[c];
+            dst[copyN] = '\0';
+        };
+
+        if (currentEntry < 0) {
+            if (keyEquals("timeout")) {
+                uint32_t t = 0;
+                for (size_t d = 0; d < vLen; ++d) {
+                    if (val[d] >= '0' && val[d] <= '9') t = t * 10u + static_cast<uint32_t>(val[d] - '0');
+                }
+                outCfg.timeoutSec = (t <= 30u) ? t : 30u;
+            } else if (keyEquals("defaultentry")) {
+                uint32_t def = 0;
+                for (size_t d = 0; d < vLen; ++d) {
+                    if (val[d] >= '0' && val[d] <= '9') def = def * 10u + static_cast<uint32_t>(val[d] - '0');
+                }
+                outCfg.defaultEntry = (def < 3u) ? def : 0u;
+            } else if (keyEquals("loadoptions")) {
+                copyField(outCfg.loadOptions, sizeof(outCfg.loadOptions));
             }
-            outCfg.timeoutSec = (t <= 30u) ? t : 30u;
-        } else if (keyEquals("loadoptions")) {
-            size_t copyN = (vLen < sizeof(outCfg.loadOptions) - 1) ? vLen : (sizeof(outCfg.loadOptions) - 1);
-            for (size_t c = 0; c < copyN; ++c) outCfg.loadOptions[c] = val[c];
-            outCfg.loadOptions[copyN] = '\0';
+        } else if (currentEntry >= 0 && currentEntry < 3) {
+            auto& ent = outCfg.entries[currentEntry];
+            if (keyEquals("description")) {
+                copyField(ent.description, sizeof(ent.description));
+            } else if (keyEquals("kernel")) {
+                copyField(ent.kernelPath, sizeof(ent.kernelPath));
+            } else if (keyEquals("loadoptions")) {
+                copyField(ent.loadOptions, sizeof(ent.loadOptions));
+                // Detect /SAFEBOOT and /DEBUG flags in entry options
+                for (size_t c = 0; c + 8 <= vLen; ++c) {
+                    if (val[c] == '/' && (val[c + 1] == 'S' || val[c + 1] == 's') &&
+                        (val[c + 2] == 'A' || val[c + 2] == 'a') && (val[c + 3] == 'F' || val[c + 3] == 'f')) {
+                        ent.flags |= micant::abi::MICA_BCD_FLAG_SAFEBOOT;
+                    }
+                    if (val[c] == '/' && (val[c + 1] == 'D' || val[c + 1] == 'd') &&
+                        (val[c + 2] == 'E' || val[c + 2] == 'e') && (val[c + 3] == 'B' || val[c + 3] == 'b')) {
+                        ent.flags |= micant::abi::MICA_BCD_FLAG_DEBUG;
+                    }
+                }
+            }
+        }
+    }
+    if (outCfg.entryCount > 0u) {
+        if (outCfg.defaultEntry >= outCfg.entryCount) outCfg.defaultEntry = 0u;
+        outCfg.entries[outCfg.defaultEntry].flags |= micant::abi::MICA_BCD_FLAG_DEFAULT;
+        if (outCfg.loadOptions[0] == '\0' && outCfg.entries[outCfg.defaultEntry].loadOptions[0] != '\0') {
+            for (size_t c = 0; c < sizeof(outCfg.loadOptions) - 1 && outCfg.entries[outCfg.defaultEntry].loadOptions[c]; ++c) {
+                outCfg.loadOptions[c] = outCfg.entries[outCfg.defaultEntry].loadOptions[c];
+            }
         }
     }
 }
@@ -1611,6 +1676,27 @@ struct BootSha256 {
         }
     }
 };
+
+// Milestone 52: Authentic TCG 2.0 SHA-256 PCR Extend (PCR_new = SHA-256(PCR_old || SHA-256(event)))
+static void extendBootPcrSha256(uint32_t pcrIndex, const uint8_t* data, size_t len) noexcept {
+    if (pcrIndex >= 9u || !data || len == 0u) return;
+    uint8_t eventDigest[32]{};
+    {
+        BootSha256 evH{};
+        evH.update(data, len);
+        evH.finalize(eventDigest);
+    }
+    uint8_t nextPcr[32]{};
+    {
+        BootSha256 chainH{};
+        chainH.update(s_bootScaleExt.pcrBank[pcrIndex], 32u);
+        chainH.update(eventDigest, 32u);
+        chainH.finalize(nextPcr);
+    }
+    std::memcpy(s_bootScaleExt.pcrBank[pcrIndex], nextPcr, 32u);
+    s_bootScaleExt.pcrValidMask |= (1u << pcrIndex);
+    s_bootScaleExt.pcrExtendCount++;
+}
 
 static inline bool tryHwRdrand64(uint64_t& out) noexcept {
 #if defined(__x86_64__)
@@ -2683,16 +2769,53 @@ extern "C" micant::uefi::EfiStatus EfiMain(
             // measure ntoskrnl.exe SHA-256, verify RFC 8032 Ed25519 signature (ntoskrnl.sig),
             // probe TPM 2.0 EFI_TCG2_PROTOCOL, & relocate natively into High-Half 0xFFFFF800'xxxxxxxx!
             micant::bootloader::s_bootSecBlock = micant::abi::MicaBootSecurityBlock{};
+            micant::bootloader::s_bootScaleExt = micant::abi::MicaBootScaleExtension{};
+            micant::bootloader::s_bootScaleExt.magic   = micant::abi::MICA_BOOT_SCALE_EXT_MAGIC;
+            micant::bootloader::s_bootScaleExt.version = 1u;
             micant::bootloader::harvestBootEntropyAndFirmwareSec(
                 systemTable, s_memoryMapBuffer, memoryMapSize, micant::bootloader::s_bootSecBlock
             );
+            // Milestone 52: Measured Boot SHA-256 PCR[0..8] Cryptographic Chain
+            // PCR 0: Firmware / SMBIOS + UEFI revision
+            {
+                uint64_t fwRec[2] = {
+                    micant::bootloader::s_bootSecBlock.smbiosPhys,
+                    static_cast<uint64_t>(systemTable->hdr.revision)
+                };
+                micant::bootloader::extendBootPcrSha256(0u, reinterpret_cast<const uint8_t*>(fwRec), sizeof(fwRec));
+            }
+            // PCR 1: UEFI Memory Map + ACPI RSDP topology
+            {
+                uint64_t rsdpVal = engine.getLpb().acpiTablePhysicalAddress;
+                micant::bootloader::extendBootPcrSha256(1u, reinterpret_cast<const uint8_t*>(&rsdpVal), sizeof(rsdpVal));
+                if (memoryMapSize > 0u) {
+                    size_t sampleLen = (memoryMapSize < 4096u) ? static_cast<size_t>(memoryMapSize) : 4096u;
+                    micant::bootloader::extendBootPcrSha256(1u, s_memoryMapBuffer, sampleLen);
+                }
+            }
+            // PCR 4: Multi-Entry BCD Store
+            if (bcdBytes > 0u) {
+                micant::bootloader::extendBootPcrSha256(
+                    4u, reinterpret_cast<const uint8_t*>(micant::bootloader::s_bcdIniBuffer), bcdBytes
+                );
+            }
+            // PCR 7: UEFI SecureBoot / SetupMode Policy + Embedded Ed25519 Root Public Key
+            {
+                uint8_t polBuf[40]{};
+                std::memcpy(polBuf, &micant::bootloader::s_bootSecBlock.uefiSecureBoot, 4u);
+                std::memcpy(polBuf + 4u, &micant::bootloader::s_bootSecBlock.uefiSetupMode, 4u);
+                std::memcpy(polBuf + 8u, micant::crypto::boot_ed25519::kMicaBootSigningPublicKey, 32u);
+                micant::bootloader::extendBootPcrSha256(7u, polBuf, sizeof(polBuf));
+            }
             {
                 micant::bootloader::BootSha256 kHash{};
                 kHash.update(rawKrnl.data(), rawKrnl.size());
                 kHash.finalize(micant::bootloader::s_bootSecBlock.ntoskrnlSha256);
+                // PCR 8: ntoskrnl.exe binary measurement (cryptographically re-verifiable in Ring 0!)
+                micant::bootloader::extendBootPcrSha256(8u, rawKrnl.data(), rawKrnl.size());
             }
 
-            // Copy parsed BCD.ini fields into MicaBootSecurityBlock
+            // Copy parsed multi-entry BCD.ini fields into MicaBootSecurityBlock & MicaBootScaleExtension
             if (micant::bootloader::s_bcdConfig.loaded) {
                 micant::bootloader::s_bootSecBlock.bcdLoaded     = 1u;
                 micant::bootloader::s_bootSecBlock.bcdTimeoutSec = micant::bootloader::s_bcdConfig.timeoutSec;
@@ -2701,6 +2824,11 @@ extern "C" micant::uefi::EfiStatus EfiMain(
                     micant::bootloader::s_bcdConfig.loadOptions,
                     sizeof(micant::bootloader::s_bootSecBlock.bootLoadOptions)
                 );
+                micant::bootloader::s_bootScaleExt.bcdEntryCount    = micant::bootloader::s_bcdConfig.entryCount;
+                micant::bootloader::s_bootScaleExt.bcdSelectedEntry = micant::bootloader::s_bcdConfig.defaultEntry;
+                for (uint32_t bi = 0; bi < 3u; ++bi) {
+                    micant::bootloader::s_bootScaleExt.bcdEntries[bi] = micant::bootloader::s_bcdConfig.entries[bi];
+                }
             }
 
             // Verify Clean-Room RFC 8032 Ed25519 Kernel Manifest (\EFI\MicaNT\ntoskrnl.sig)
@@ -2799,6 +2927,7 @@ extern "C" micant::uefi::EfiStatus EfiMain(
                 micant::bootloader::s_bootHiveBuffer[3] == 'f') {
                 micant::bootloader::s_bootSecBlock.bootHivePreloaded = 1u;
                 micant::bootloader::s_bootSecBlock.bootHiveSize      = static_cast<uint32_t>(hiveSz);
+                micant::bootloader::extendBootPcrSha256(5u, micant::bootloader::s_bootHiveBuffer, hiveSz);
                 engine.getLpb().bootModules.push_back({
                     .baseDllName = L"BootSystemHive",
                     .fullDllName = L"\\EFI\\MicaNT\\SYSTEM",
@@ -2842,6 +2971,7 @@ extern "C" micant::uefi::EfiStatus EfiMain(
                 }
                 if (dSz > 0 && micant::bootloader::verifyPe32PlusBuffer(micant::bootloader::s_bootDriverBuffers[di], dSz)) {
                     preloadedDrvs++;
+                    micant::bootloader::extendBootPcrSha256(2u, micant::bootloader::s_bootDriverBuffers[di], dSz);
                     engine.getLpb().bootModules.push_back({
                         .baseDllName = kBootDrivers[di].modName,
                         .fullDllName = kBootDrivers[di].path1,
@@ -2893,6 +3023,22 @@ extern "C" micant::uefi::EfiStatus EfiMain(
                     .sizeOfImage = sizeof(micant::bootloader::s_bootSecBlock),
                     .entryPoint  = 0
                 });
+                engine.getLpb().bootModules.push_back({
+                    .baseDllName = L"MicaBootScale52",
+                    .fullDllName = L"\\MicaBootScale52",
+                    .dllBase     = micant::bootloader::kBootHighHalfBase + reinterpret_cast<uint64_t>(&micant::bootloader::s_bootScaleExt),
+                    .sizeOfImage = sizeof(micant::bootloader::s_bootScaleExt),
+                    .entryPoint  = 0
+                });
+                micant::bootloader::UartSerial::print("[MicaNT Boot52] Multi-Entry BCD Entries=");
+                micant::bootloader::UartSerial::printDec(micant::bootloader::s_bootScaleExt.bcdEntryCount);
+                micant::bootloader::UartSerial::print(" Selected=");
+                micant::bootloader::UartSerial::printDec(micant::bootloader::s_bootScaleExt.bcdSelectedEntry);
+                micant::bootloader::UartSerial::print(" PCRMask=0x");
+                micant::bootloader::UartSerial::printHex32(micant::bootloader::s_bootScaleExt.pcrValidMask);
+                micant::bootloader::UartSerial::print(" Extends=");
+                micant::bootloader::UartSerial::printDec(micant::bootloader::s_bootScaleExt.pcrExtendCount);
+                micant::bootloader::UartSerial::print("\r\n");
                 if (systemTable->conOut) {
                     systemTable->conOut->outputString(systemTable->conOut, L"[MicaNT Boot] High-Half ntoskrnl.exe relocated (0xFFFFF800'...) & Ed25519 verified!\r\n");
                 }

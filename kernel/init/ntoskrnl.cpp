@@ -1790,7 +1790,8 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
          ssn == 0xBC || ssn == 0xBD || ssn == 0xBE || ssn == 0xBF ||
          ssn == 0xC0 || ssn == 0xC1 || ssn == 0xC2 || ssn == 0xC3 ||
          ssn == 0xC4 || ssn == 0xC5 || ssn == 0xC6 || ssn == 0xC7 ||
-         ssn == 0xC8 || ssn == 0xC9 || ssn == 0xCA || ssn == 0xCB);
+         ssn == 0xC8 || ssn == 0xC9 || ssn == 0xCA || ssn == 0xCB ||
+         ssn == 0xCC || ssn == 0xCD || ssn == 0xCE);
     {
         auto& mpAcc = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
         if (mpAcc.isActive()) mpAcc.noteCurrentProcessSyscall(mpAcc.getCurrentIndex());
@@ -4015,6 +4016,135 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             req.outPagesZeroed = micant::km::mm_baremetal::BareMetalPfnAllocator::get().runZeroPageThread(32u);
         }
         return micant::km::smap::copyToUser(arg1, &req, sizeof(req)) ? 0ULL : 0xC0000005ULL;
+    }
+    // --- Milestone 52: Boot + HAL + CPU Security Scale Telemetry (0xCC) & CFG Bitmaps (0xCD/0xCE) ---
+    if (ssn == 0xCC) { // NtQueryBootHalCpuScaleTelemetry (arg1=MicaBootHalCpuScaleTelemetry*, arg2=runKppSelfTest)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        auto& ksec    = micant::km::sec_baremetal::BareMetalKernelSec::get();
+        auto& acpiHal = micant::km::acpi_baremetal::BareMetalAcpiHal::get();
+        auto& pciHal  = micant::km::hal_pci_dma::BareMetalHalPciEngine::get();
+        auto& intEng  = micant::hal::idt::InterruptEngine64::get();
+        auto& hwSmp   = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+        auto& cpuSec  = micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get();
+        auto& mp      = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+
+        if (arg2 != 0ULL) {
+            (void)ksec.verifyKppIntegrity(true);
+        }
+
+        uint32_t curPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 0u;
+        uint32_t extCaps = hwSmp.getExtCpuSecurityCaps();
+
+        micant::abi::MicaBootHalCpuScaleTelemetry tel{};
+        tel.magic = micant::abi::MICA_BOOT_HAL_SEC_52_MAGIC;
+
+        // 1. Boot: Multi-Entry BCD + Measured-Boot SHA-256 PCR0-8 Chain
+        tel.bootScaleValid = ksec.isBootScaleValid() ? 1u : 0u;
+        if (ksec.isBootScaleValid()) {
+            const auto& ext = ksec.getBootScaleExt();
+            tel.bcdEntryCount     = ext.bcdEntryCount;
+            tel.bcdSelectedEntry  = ext.bcdSelectedEntry;
+            tel.pcrValidMask      = ext.pcrValidMask;
+            tel.pcrExtendCount    = ext.pcrExtendCount;
+            tel.pcr8ChainVerified = ksec.isPcr8ChainVerified() ? 1u : 0u;
+            uint32_t sel = (ext.bcdSelectedEntry < 3u) ? ext.bcdSelectedEntry : 0u;
+            std::memcpy(tel.bcdSelectedDesc, ext.bcdEntries[sel].description, sizeof(tel.bcdSelectedDesc));
+            std::memcpy(tel.pcr0Prefix, ext.pcrBank[0], sizeof(tel.pcr0Prefix));
+            std::memcpy(tel.pcr8Digest, ext.pcrBank[8], sizeof(tel.pcr8Digest));
+        }
+
+        // 2. HAL: Clean-Room ACPI DSDT AML Bytecode Interpreter
+        tel.amlParsedOk         = acpiHal.isAmlParsedOk() ? 1u : 0u;
+        tel.amlNamespaceObjects = acpiHal.getAmlNamespaceObjects();
+        tel.amlScopeCount       = acpiHal.getAmlScopeCount();
+        tel.amlDeviceCount      = acpiHal.getAmlDeviceCount();
+        tel.amlMethodCount      = acpiHal.getAmlMethodCount();
+        tel.amlNameOpCount      = acpiHal.getAmlNameOpCount();
+        tel.amlPciRootFound     = acpiHal.isAmlPciRootFound() ? 1u : 0u;
+        tel.amlS5SlpTypA        = acpiHal.getS5SlpTypA();
+        tel.amlS5SlpTypB        = acpiHal.getS5SlpTypB();
+        copyStr(tel.amlPciRootHid, acpiHal.getAmlPciRootHid(), sizeof(tel.amlPciRootHid));
+
+        // 3. HAL: Hardware x2APIC (4/4 Cores), PCIe MSI-X Table/PBA & Intel VT-d DMAR MMIO
+        tel.x2ApicSupported     = intEng.isX2ApicSupported() ? 1u : 0u;
+        tel.x2ApicActive        = intEng.isX2Apic() ? 1u : 0u;
+        tel.x2ApicCoresMask     = hwSmp.getX2ApicCoresMask();
+        tel.msixDeviceCount     = pciHal.getMsixCapCount();
+        tel.msixActiveTableSize = pciHal.getMsixActiveTableSize();
+        tel.msixTableBar        = pciHal.getMsixTableBar();
+        tel.msixPbaBar          = pciHal.getMsixPbaBar();
+        tel.msixMaskRoundtripOk = pciHal.isMsixMaskRoundtripOk() ? 1u : 0u;
+        tel.msixPbaReadOk       = pciHal.isMsixPbaReadOk() ? 1u : 0u;
+        tel.msixFirstVendorDev  = pciHal.getMsixFirstVendorDev();
+        tel.msixPbaQword0       = pciHal.getMsixPbaQword0();
+        tel.vtdDmarFound        = acpiHal.hasDmar() ? 1u : 0u;
+        tel.vtdDrhdCount        = acpiHal.getDmarDrhdCount();
+        tel.vtdMmioMapped       = acpiHal.isVtdMmioMapped() ? 1u : 0u;
+        tel.vtdHostAddrWidth    = acpiHal.getDmarHostAddrWidth();
+        tel.vtdDrhdPhys         = acpiHal.getDmarDrhdPhys(0);
+        tel.vtdVersionReg       = acpiHal.getVtdVersionReg();
+        tel.vtdGstsReg          = acpiHal.getVtdGstsReg();
+        tel.vtdCapReg           = acpiHal.getVtdCapReg();
+        tel.vtdEcapReg          = acpiHal.getVtdEcapReg();
+
+        // 4. CPU Security: Per-Driver KASLR, CFG Indirect-Call Bitmaps, CET & KPP Watchdog
+        tel.driverKaslrActive         = micant::km::mm_baremetal::BareMetalPaging::isDriverKaslrActive();
+        tel.driverKaslrSlotsAllocated = micant::km::mm_baremetal::BareMetalPaging::getDriverKaslrSlotsAllocated();
+        tel.driverKaslrBase0          = micant::km::mm_baremetal::BareMetalPaging::getDriverKaslrBase0();
+        tel.driverKaslrBase1          = micant::km::mm_baremetal::BareMetalPaging::getDriverKaslrBase1();
+        tel.cfgProcessEnabled         = cpuSec.isProcessCfgEnabled(curPid) ? 1u : 0u;
+        tel.cfgValidTargetsCount      = cpuSec.getProcessCfgValidTargetCount(curPid);
+        tel.cfgChecksPassed           = cpuSec.getCfgChecksPassed();
+        tel.cfgViolationsBlocked      = cpuSec.getCfgViolationsBlocked();
+        tel.cetSsSupported            = (extCaps & micant::abi::MICA_EXTCAP_CET_SS) ? 1u : 0u;
+        tel.cetIbtSupported           = (extCaps & micant::abi::MICA_EXTCAP_CET_IBT) ? 1u : 0u;
+        tel.cetCr4Enabled             = (hwSmp.getCetCoresMask() != 0u) ? 1u : 0u;
+        tel.cetShadowStackReady       = (tel.cetSsSupported && tel.cetCr4Enabled) ? 1u : 0u;
+        tel.kppInitialized            = ksec.isKppInitialized() ? 1u : 0u;
+        tel.kppBaselineCount          = ksec.getKppBaselineCount();
+        tel.kppSweepCount             = ksec.getKppSweepCount();
+        tel.kppAllBaselinesIntact     = ksec.isKppAllBaselinesIntact() ? 1u : 0u;
+        tel.kppTamperDetections       = ksec.getKppTamperDetections();
+        tel.kppLastSweepOk            = ksec.isKppLastSweepOk() ? 1u : 0u;
+        tel.kppTextHashPrefix         = ksec.getKppTextHashPrefix();
+        tel.kppIdtHashPrefix          = ksec.getKppIdtHashPrefix();
+        tel.kppGdtHashPrefix          = ksec.getKppGdtHashPrefix();
+        tel.kppMsrHashPrefix          = ksec.getKppMsrHashPrefix();
+        return micant::km::smap::copyToUser(arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+    }
+    if (ssn == 0xCD) { // NtSetProcessValidCallTargets (arg1=MicaCfgSetTargetsReq*)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaCfgSetTargetsReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t curPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 0u;
+        uint32_t targetPid = (req.processHandle == 0ULL || req.processHandle == ~0ULL)
+                             ? curPid
+                             : static_cast<uint32_t>(req.processHandle & 0xFFFFFFFFULL);
+        if (targetPid == 0u || req.regionBase == 0ULL || req.regionSize == 0ULL || req.entryCount == 0u) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        auto& cpuSec = micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get();
+        req.outProcessed = cpuSec.setProcessValidCallTargets(
+            targetPid, req.regionBase, req.regionSize, req.entries, req.entryCount
+        );
+        if (req.outProcessed == 0u) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        return micant::km::smap::copyToUser(arg1, &req, sizeof(req)) ? 0ULL : 0xC0000005ULL;
+    }
+    if (ssn == 0xCE) { // NtCheckCfgCallTargetMica (arg1=MicaCfgCheckTargetReq*)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaCfgCheckTargetReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t curPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 0u;
+        uint32_t cfgStatus = 0u;
+        bool allowed = micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().checkProcessCfgTarget(
+            curPid, req.targetVa, cfgStatus
+        );
+        req.outAllowed = allowed ? 1u : 0u;
+        req.outStatus  = cfgStatus;
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(cfgStatus);
     }
 
     // Scoped STAC/CLAC guard for legacy user-buffer syscalls; CLAC automatically executes on return!
@@ -10899,6 +11029,24 @@ extern "C" micant::NtStatus KiSystemStartup(
                 }
                 LogKernel("[BootSec] High-Half KASLR + Ed25519 + BCD + BootHive/Drivers + UEFI RT Verified!");
             }
+        } else if (mod.baseDllName == L"MicaBootScale52" && mod.dllBase != 0 && mod.sizeOfImage >= sizeof(micant::abi::MicaBootScaleExtension)) {
+            auto& ksec = micant::km::sec_baremetal::BareMetalKernelSec::get();
+            if (ksec.ingestBootScaleExtension(reinterpret_cast<const void*>(mod.dllBase), mod.sizeOfImage)) {
+                const auto& ext = ksec.getBootScaleExt();
+                UartSerial::print("[BootScale52] Multi-Entry BCD=");
+                UartSerial::printDec(ext.bcdEntryCount);
+                UartSerial::print(" (Sel=");
+                UartSerial::printDec(ext.bcdSelectedEntry);
+                UartSerial::print(" '");
+                UartSerial::print(ext.bcdEntries[ext.bcdSelectedEntry < 3u ? ext.bcdSelectedEntry : 0u].description);
+                UartSerial::print("') | PCRMask=0x");
+                UartSerial::printHex64(ext.pcrValidMask);
+                UartSerial::print(" Extends=");
+                UartSerial::printDec(ext.pcrExtendCount);
+                UartSerial::print(" | Ring0 PCR8Verify=");
+                UartSerial::printDec(ksec.isPcr8ChainVerified() ? 1u : 0u);
+                UartSerial::print("\r\n");
+            }
         } else if (mod.baseDllName == L"BootSystemHive" && mod.dllBase != 0 && mod.sizeOfImage >= 4096u) {
             const auto* hb = reinterpret_cast<const uint8_t*>(mod.dllBase);
             if (hb[0] == 'r' && hb[1] == 'e' && hb[2] == 'g' && hb[3] == 'f') {
@@ -11488,6 +11636,58 @@ extern "C" micant::NtStatus KiSystemStartup(
                     }
                 }
             );
+            // Milestone 52: Wire Per-Driver Ring-0 KASLR, VT-d IOMMU, PCIe MSI-X, KPP & Ring-0 CFG WDK sinks (74 exports total!)
+            sysLdr.setBootHalSecScaleSinks(
+                []() noexcept -> uint64_t {
+                    uint64_t ent = 0ULL;
+                    (void)micant::km::sec_baremetal::BareMetalKernelSec::get().generateRandomBytes(
+                        reinterpret_cast<uint8_t*>(&ent), sizeof(ent)
+                    );
+                    if (ent == 0ULL) ent = 0x52C0FFEE9E3779B9ULL;
+                    return ent;
+                },
+                [](micant::abi::MicaDdkIommuInfo* outInfo) noexcept -> int32_t {
+                    if (!outInfo) return static_cast<int32_t>(0xC000000Du);
+                    auto& acpi = micant::km::acpi_baremetal::BareMetalAcpiHal::get();
+                    outInfo->dmarFound     = acpi.hasDmar() ? 1u : 0u;
+                    outInfo->drhdCount     = acpi.getDmarDrhdCount();
+                    outInfo->mmioMapped    = acpi.isVtdMmioMapped() ? 1u : 0u;
+                    outInfo->hostAddrWidth = acpi.getDmarHostAddrWidth();
+                    outInfo->drhdPhysBase  = acpi.getDmarDrhdPhys(0);
+                    outInfo->versionReg    = acpi.getVtdVersionReg();
+                    outInfo->gstsReg       = acpi.getVtdGstsReg();
+                    outInfo->capReg        = acpi.getVtdCapReg();
+                    outInfo->ecapReg       = acpi.getVtdEcapReg();
+                    return 0;
+                },
+                [](micant::abi::MicaDdkMsixInfo* outInfo) noexcept -> int32_t {
+                    if (!outInfo) return static_cast<int32_t>(0xC000000Du);
+                    auto& pci = micant::km::hal_pci_dma::BareMetalHalPciEngine::get();
+                    outInfo->deviceCount     = pci.getMsixCapCount();
+                    outInfo->vendorDeviceId  = pci.getMsixFirstVendorDev();
+                    outInfo->tableSize       = pci.getMsixActiveTableSize();
+                    outInfo->tableBar        = pci.getMsixTableBar();
+                    outInfo->pbaBar          = pci.getMsixPbaBar();
+                    outInfo->maskRoundtripOk = pci.isMsixMaskRoundtripOk() ? 1u : 0u;
+                    outInfo->pbaQword0       = pci.getMsixPbaQword0();
+                    return 0;
+                },
+                [](uint32_t* outSweepCount) noexcept -> int32_t {
+                    auto& ksec = micant::km::sec_baremetal::BareMetalKernelSec::get();
+                    bool ok = ksec.verifyKppIntegrity(false);
+                    if (outSweepCount) *outSweepCount = ksec.getKppSweepCount();
+                    return ok ? 1 : 0;
+                },
+                [](uint64_t targetVa) noexcept -> int32_t {
+                    return micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().checkKernelCfgTarget(targetVa) ? 1 : 0;
+                },
+                [](uint64_t targetVa) noexcept {
+                    micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().registerKernelCfgTarget(targetVa);
+                },
+                [](uint64_t baseVa, uint64_t sizeBytes) noexcept {
+                    micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unregisterKernelCfgRange(baseVa, sizeBytes);
+                }
+            );
             const char* bootDrivers[][2] = {
                 {"\\Windows\\System32\\drivers\\null.sys",     "null.sys"},
                 {"\\Windows\\System32\\drivers\\beep.sys",     "beep.sys"},
@@ -12052,6 +12252,30 @@ extern "C" micant::NtStatus KiSystemStartup(
         bool idtOk   = ksec.lockIdtReadOnly(curCr3Phys, intEngine.getIdtTableAddress());
         bool gdtOk   = ksec.lockGdtReadOnly(curCr3Phys, reinterpret_cast<uint64_t>(&micant::cpu::CpuHardwareEngine::get().getGdt()));
         bool guardOk = ksec.verifyBootStackGuard(curCr3Phys);
+
+        // Milestone 52: Pre-arm BSP SYSCALL/EFER MSRs identically to LaunchRing3Userland before capturing KPP baselines!
+        {
+            uint64_t bspEfer = rdmsr(micant::cpu::MSR_EFER);
+            wrmsr(micant::cpu::MSR_EFER, bspEfer | micant::cpu::EFER_SCE | micant::cpu::EFER_NXE);
+            uint64_t bspStar = (static_cast<uint64_t>(micant::cpu::KGDT64_R3_CMCODE) << 48) |
+                               (static_cast<uint64_t>(micant::cpu::KGDT64_R0_CODE) << 32);
+            wrmsr(micant::cpu::MSR_STAR, bspStar);
+            wrmsr(micant::cpu::MSR_LSTAR, reinterpret_cast<uint64_t>(&KiSystemCall64Entry));
+            wrmsr(micant::cpu::MSR_SFMASK, micant::cpu::SFMASK_DEFAULT | 0x40000ULL);
+        }
+        bool kppInitOk  = ksec.initializeKppBaselines(sizeof(micant::cpu::GdtTable64));
+        bool kppSweepOk = kppInitOk && ksec.verifyKppIntegrity(false);
+        UartSerial::print("[KPP] PatchGuard Watchdog Armed: Init=");
+        UartSerial::printDec(kppInitOk ? 1u : 0u);
+        UartSerial::print(" Baselines=");
+        UartSerial::printDec(ksec.getKppBaselineCount());
+        UartSerial::print(" SweepOk=");
+        UartSerial::printDec(kppSweepOk ? 1u : 0u);
+        UartSerial::print(" TextSHA256=0x");
+        UartSerial::printHex64(ksec.getKppTextHashPrefix());
+        UartSerial::print(" IdtSHA256=0x");
+        UartSerial::printHex64(ksec.getKppIdtHashPrefix());
+        UartSerial::print("\r\n");
         uint64_t kusdNowMs = HalpQueryMonotonicMs();
         uint64_t kusdEpochBase = (rtc.getBootFileTime100ns() > kusdNowMs * 10000ULL)
                                  ? (rtc.getBootFileTime100ns() - kusdNowMs * 10000ULL)

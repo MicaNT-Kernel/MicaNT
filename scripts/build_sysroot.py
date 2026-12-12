@@ -372,6 +372,7 @@ def main():
         ("tools/win32_mm_hmb_full_test.cpp",  "win32_mm_hmb_full_test.exe"),
         ("tools/win32_ob_sync_full_test.cpp", "win32_ob_sync_full_test.exe"),
         ("tools/win32_mm_sched_scale_test.cpp","win32_mm_sched_scale_test.exe"),
+        ("tools/win32_boot_hal_sec_scale_test.cpp","win32_boot_hal_sec_scale_test.exe"),
         ("tools/csrss_app.cpp",               "csrss.exe"),
         ("tools/win32_smp_threads.cpp", "win32_smp_threads.exe"),
     ]
@@ -567,11 +568,27 @@ def main():
     bcd_ini_content = (
         "[MicaNT.BCD]\r\n"
         "Timeout=2\r\n"
+        "DefaultEntry=0\r\n"
         "Kernel=\\EFI\\MicaNT\\ntoskrnl.exe\r\n"
         "Manifest=\\EFI\\MicaNT\\ntoskrnl.sig\r\n"
         "SystemHive=\\EFI\\MicaNT\\SYSTEM\r\n"
         "BootDrivers=null.sys,beep.sys,micadiag.sys\r\n"
-        "LoadOptions=/NOEXECUTE=ALWAYSON /KASLR /HIGHHALF /SIGNEDBOOT\r\n"
+        "LoadOptions=/NOEXECUTE=ALWAYSON /KASLR /HIGHHALF /SIGNEDBOOT /KPP\r\n"
+        "\r\n"
+        "[Entry.0]\r\n"
+        "Description=MicaNT 10.0 Cutler Edition\r\n"
+        "Kernel=\\EFI\\MicaNT\\ntoskrnl.exe\r\n"
+        "LoadOptions=/NOEXECUTE=ALWAYSON /KASLR /HIGHHALF /SIGNEDBOOT /KPP\r\n"
+        "\r\n"
+        "[Entry.1]\r\n"
+        "Description=MicaNT Safe Mode (Minimal)\r\n"
+        "Kernel=\\EFI\\MicaNT\\ntoskrnl.exe\r\n"
+        "LoadOptions=/SAFEBOOT:MINIMAL /NOEXECUTE=ALWAYSON /KASLR\r\n"
+        "\r\n"
+        "[Entry.2]\r\n"
+        "Description=MicaNT Kernel Debugger (COM1)\r\n"
+        "Kernel=\\EFI\\MicaNT\\ntoskrnl.exe\r\n"
+        "LoadOptions=/DEBUG /DEBUGPORT=COM1 /NOEXECUTE=ALWAYSON /KASLR\r\n"
     )
     (micant_efi_dir / "BCD.ini").write_text(bcd_ini_content, encoding="ascii")
     print(f"      {GREEN}Generated Boot Configuration Data -> EFI/MicaNT/BCD.ini{RESET}")

@@ -3066,6 +3066,32 @@ __declspec(dllexport) uint64_t NtFlushModifiedPagesMica(
     return NtSyscall3(0xCB, reinterpret_cast<uint64_t>(req), 0, 0);
 }
 
+// ============================================================================
+// 20. Milestone 52: Boot + HAL + CPU Security Production-Scale APIs (0xCC..0xCE)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtQueryBootHalCpuScaleTelemetry(
+    micant::abi::MicaBootHalCpuScaleTelemetry* outTel,
+    uint32_t runKppSelfTest
+) noexcept {
+    if (!outTel) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xCC, reinterpret_cast<uint64_t>(outTel), static_cast<uint64_t>(runKppSelfTest), 0);
+}
+
+__declspec(dllexport) uint64_t NtSetProcessValidCallTargets(
+    micant::abi::MicaCfgSetTargetsReq* req
+) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xCD, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtCheckCfgCallTargetMica(
+    micant::abi::MicaCfgCheckTargetReq* req
+) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xCE, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).
 // Chains all queued FIFO user-mode APCs with O(1) stack depth via NtContinue(ctx, testAlert=1).
 __declspec(dllexport) void KiUserApcDispatcher(
