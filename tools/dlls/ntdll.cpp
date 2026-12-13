@@ -3092,6 +3092,33 @@ __declspec(dllexport) uint64_t NtCheckCfgCallTargetMica(
     return NtSyscall3(0xCE, reinterpret_cast<uint64_t>(req), 0, 0);
 }
 
+// ============================================================================
+// 21. Milestone 53: Layered WDM I/O, PnP DevNode Tree, Power (Po) & FltMgr (0xCF..0xD1)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtQueryIoPnpPoTelemetry(
+    micant::abi::MicaIoPnpPoScaleTelemetry* outTel,
+    micant::abi::MicaPnpTreeSnapshot* outTree
+) noexcept {
+    if (!outTel) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xCF, reinterpret_cast<uint64_t>(outTel), reinterpret_cast<uint64_t>(outTree), 0);
+}
+
+__declspec(dllexport) uint64_t NtSetThreadExecutionState(
+    uint32_t newFlags,
+    uint32_t* outPrevFlags
+) noexcept {
+    return NtSyscall3(0xD0, static_cast<uint64_t>(newFlags), reinterpret_cast<uint64_t>(outPrevFlags), 0);
+}
+
+__declspec(dllexport) uint64_t NtRequestDevicePowerStateMica(
+    uint32_t devNodeId,
+    uint32_t targetDState,
+    uint32_t* outActualDState
+) noexcept {
+    return NtSyscall3(0xD1, static_cast<uint64_t>(devNodeId), static_cast<uint64_t>(targetDState), reinterpret_cast<uint64_t>(outActualDState));
+}
+
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).
 // Chains all queued FIFO user-mode APCs with O(1) stack depth via NtContinue(ctx, testAlert=1).
 __declspec(dllexport) void KiUserApcDispatcher(

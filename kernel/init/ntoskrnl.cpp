@@ -57,6 +57,7 @@
 #include "micant/km/drivers/audio/ac97_baremetal.hpp"
 #include "micant/km/executive/ob_baremetal.hpp"
 #include "micant/km/executive/io_baremetal.hpp"
+#include "micant/km/executive/pnp_po_fltmgr_baremetal.hpp"
 #include "micant/km/executive/mm_baremetal.hpp"
 #include "micant/km/executive/section_baremetal.hpp"
 #include "micant/km/executive/dispatcher_baremetal.hpp"
@@ -1791,7 +1792,8 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
          ssn == 0xC0 || ssn == 0xC1 || ssn == 0xC2 || ssn == 0xC3 ||
          ssn == 0xC4 || ssn == 0xC5 || ssn == 0xC6 || ssn == 0xC7 ||
          ssn == 0xC8 || ssn == 0xC9 || ssn == 0xCA || ssn == 0xCB ||
-         ssn == 0xCC || ssn == 0xCD || ssn == 0xCE);
+         ssn == 0xCC || ssn == 0xCD || ssn == 0xCE ||
+         ssn == 0xCF || ssn == 0xD0 || ssn == 0xD1);
     {
         auto& mpAcc = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
         if (mpAcc.isActive()) mpAcc.noteCurrentProcessSyscall(mpAcc.getCurrentIndex());
@@ -4146,6 +4148,77 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
         return static_cast<uint64_t>(cfgStatus);
     }
+    if (ssn == 0xCF) { // NtQueryIoPnpPoTelemetry (arg1=MicaIoPnpPoScaleTelemetry*, arg2=MicaPnpTreeSnapshot* optional)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        auto& pnp    = micant::km::pnp_po_flt::BareMetalPnpManager::get();
+        auto& po     = micant::km::pnp_po_flt::BareMetalPowerManager::get();
+        auto& flt    = micant::km::pnp_po_flt::BareMetalFltMgr::get();
+        auto& sysLdr = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+        auto& mp     = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t curPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 0u;
+
+        micant::abi::MicaPnpTreeSnapshot snap{};
+        pnp.fillSnapshot(snap);
+
+        micant::abi::MicaIoPnpPoScaleTelemetry tel{};
+        tel.magic                      = micant::abi::MICA_IO_PNP_PO_53_MAGIC;
+        tel.pnpTotalDevNodes           = snap.totalDevNodes;
+        tel.pnpStartedDevNodes         = snap.startedDevNodes;
+        tel.pnpPciDevNodes             = snap.pciDevNodes;
+        tel.pnpAttachedFilters         = snap.attachedFilters;
+        tel.pnpIrpsDispatched          = snap.pnpIrpsDispatched;
+        tel.ioLayeredIrpsCalled        = sysLdr.getLayeredIrpsCalled();
+        tel.ioCompletionsUnwound       = sysLdr.getCompletionsUnwound();
+        tel.ioAllocatedIrpsActive      = sysLdr.getAllocatedIrpsActive();
+        tel.poSystemState              = po.getSystemState();
+        tel.poSupportedSStatesMask     = po.getSupportedSStatesMask();
+        tel.poCallerExecState          = po.getProcessExecutionState(curPid);
+        tel.poSystemRequiredRefs       = po.getSystemRequiredRefs();
+        tel.poDisplayRequiredRefs      = po.getDisplayRequiredRefs();
+        tel.poPowerIrpsDispatched      = po.getPowerIrpsDispatched();
+        tel.poDStateTransitions        = po.getDStateTransitions();
+        tel.poPciPmDevices             = snap.pmCapableDevices;
+        tel.fltRegisteredFilters       = flt.getRegisteredCount();
+        tel.fltActiveFilters           = flt.getActiveCount();
+        tel.fltPreOpsTotal             = flt.getPreOpsTotal();
+        tel.fltPostOpsTotal            = flt.getPostOpsTotal();
+        tel.fltBlockedOpsTotal         = flt.getBlockedOpsTotal();
+        tel.fltAltitudeOrderViolations = flt.getAltitudeOrderViolations();
+        tel.wdkExportsTotal            = 88u;
+        tel.ioTotalIrpsAllDrivers      = static_cast<uint64_t>(sysLdr.getTotalIrps());
+        tel.poLastTransitionDevId      = po.getLastTransitionDevId();
+        tel.poLastFromD                = po.getLastFromD();
+        tel.poLastToD                  = po.getLastToD();
+        tel.fltBytesObservedTotal      = flt.getBytesObservedTotal();
+
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        if (arg2 != 0ULL) {
+            if (!micant::km::smap::copyToUser(arg2, &snap, sizeof(snap))) return 0xC0000005ULL;
+        }
+        return 0ULL;
+    }
+    if (ssn == 0xD0) { // NtSetThreadExecutionState (arg1=newFlags, arg2=uint32_t* outPrevFlags)
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t curPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 0u;
+        if (curPid == 0u) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        uint32_t prev = micant::km::pnp_po_flt::BareMetalPowerManager::get().setThreadExecutionState(
+            curPid, static_cast<uint32_t>(arg1)
+        );
+        if (arg2 != 0ULL) {
+            if (!micant::km::smap::copyToUser(arg2, &prev, sizeof(prev))) return 0xC0000005ULL;
+        }
+        return 0ULL;
+    }
+    if (ssn == 0xD1) { // NtRequestDevicePowerStateMica (arg1=devNodeId, arg2=targetDState, arg3=uint32_t* outActualD)
+        uint32_t actualD = 0u;
+        bool ok = micant::km::pnp_po_flt::BareMetalPowerManager::get().requestDevicePowerState(
+            static_cast<uint32_t>(arg1), static_cast<uint32_t>(arg2), actualD
+        );
+        if (arg3 != 0ULL) {
+            if (!micant::km::smap::copyToUser(arg3, &actualD, sizeof(actualD))) return 0xC0000005ULL;
+        }
+        return ok ? 0ULL : 0xC0000022ULL;
+    }
 
     // Scoped STAC/CLAC guard for legacy user-buffer syscalls; CLAC automatically executes on return!
     micant::km::smap::SmapUserAccessGuard legacyUac;
@@ -4218,9 +4291,51 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
 
             char ext4Rel[64]{};
             bool isExt4Drive = extractExt4RelativePath(asciiPath, ext4Rel, sizeof(ext4Rel));
+
+            // Milestone 53 (FltMgr): Invoke altitude-sorted Ring-0 Pre-Op minifilters (High -> Low)
+            // across BOTH C:\ (NTFS 3.1) and E:\ (Ext4) with CR4.SMAP strictly locked!
+            micant::abi::MicaFltCallbackData fltCreateData{};
+            micant::km::pnp_po_flt::BareMetalFltMgr::PostOpFrame fltCreatePost[micant::km::pnp_po_flt::BareMetalFltMgr::MAX_FILTERS]{};
+            uint32_t fltCreatePostCount = 0u;
+            {
+                auto& fltMgr = micant::km::pnp_po_flt::BareMetalFltMgr::get();
+                if (fltMgr.getActiveCount() > 0u) {
+                    auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                    fltCreateData.majorFunction = micant::abi::MICA_IRP_MJ_CREATE;
+                    fltCreateData.volumeId      = isExt4Drive ? 1u : 0u;
+                    fltCreateData.callerPid     = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                    fltCreateData.filePath      = asciiPath;
+                    micant::km::smap::clacIfSmap();
+                    bool preAllowed = fltMgr.invokePreOperation(fltCreateData, fltCreatePost, fltCreatePostCount);
+                    micant::km::smap::stacIfSmap();
+                    if (!preAllowed) {
+                        uint32_t denySt = (fltCreateData.ioStatus != 0)
+                            ? static_cast<uint32_t>(fltCreateData.ioStatus)
+                            : 0xC0000022u;
+                        UartSerial::print("  -> [FltMgr] NtCreateFile BLOCKED by Ring-0 Minifilter for PID=");
+                        UartSerial::printDec(fltCreateData.callerPid);
+                        UartSerial::print(" Path='");
+                        UartSerial::print(asciiPath);
+                        UartSerial::print("' -> 0x");
+                        UartSerial::printHex32(denySt);
+                        UartSerial::print("\r\n");
+                        return 0xFFFFFFFF00000000ULL | static_cast<uint64_t>(denySt);
+                    }
+                }
+            }
+
             uint64_t handle = isExt4Drive
                 ? openExt4KernelHandle(ext4Rel, static_cast<uint32_t>(arg2), static_cast<uint32_t>(arg3 ? arg3 : 3))
                 : openNtfsKernelHandle(asciiPath, static_cast<uint32_t>(arg2), static_cast<uint32_t>(arg3 ? arg3 : 3));
+
+            if (fltCreatePostCount > 0u) {
+                fltCreateData.ioStatus = (handle != 0) ? 0 : static_cast<int32_t>(0xC0000034u);
+                micant::km::smap::clacIfSmap();
+                micant::km::pnp_po_flt::BareMetalFltMgr::get().invokePostOperation(
+                    fltCreateData, fltCreatePost, fltCreatePostCount
+                );
+                micant::km::smap::stacIfSmap();
+            }
             UartSerial::print(isExt4Drive ? "  -> NtCreateFile (Ext4 E:\\ via ext4fs.sys): Path='" : "  -> NtCreateFile (NTFS 3.1): Path='");
             UartSerial::print(asciiPath);
             if (handle != 0) {
@@ -5580,6 +5695,28 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 if (maxVad < toRead) toRead = maxVad;
                 if (toRead == 0) return 0;
 
+                // Milestone 53 (FltMgr): Invoke altitude-sorted Ring-0 Pre-Op minifilters on file READ
+                micant::abi::MicaFltCallbackData fltReadData{};
+                micant::km::pnp_po_flt::BareMetalFltMgr::PostOpFrame fltReadPost[micant::km::pnp_po_flt::BareMetalFltMgr::MAX_FILTERS]{};
+                uint32_t fltReadPostCount = 0u;
+                {
+                    auto& fltMgr = micant::km::pnp_po_flt::BareMetalFltMgr::get();
+                    if (fltMgr.getActiveCount() > 0u) {
+                        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                        fltReadData.majorFunction   = micant::abi::MICA_IRP_MJ_READ;
+                        fltReadData.volumeId        = he->isExt4 ? 1u : 0u;
+                        fltReadData.callerPid       = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                        fltReadData.requestedLength = static_cast<uint64_t>(toRead);
+                        fltReadData.filePath        = he->path;
+                        micant::km::smap::clacIfSmap();
+                        bool preAllowed = fltMgr.invokePreOperation(fltReadData, fltReadPost, fltReadPostCount);
+                        micant::km::smap::stacIfSmap();
+                        if (!preAllowed) {
+                            return static_cast<uint64_t>(-1);
+                        }
+                    }
+                }
+
                 if (he->isExt4) {
                     if (toRead > sizeof(s_ntfsSyscallReadBuf)) toRead = sizeof(s_ntfsSyscallReadBuf);
                     micant::abi::MicaExt4ReadRangeReq rr{};
@@ -5599,6 +5736,15 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                         std::memcpy(reinterpret_cast<void*>(arg2), s_ntfsSyscallReadBuf, rr.outBytesRead);
                     }
                     he->cursor += rr.outBytesRead;
+                    if (fltReadPostCount > 0u) {
+                        fltReadData.ioStatus         = 0;
+                        fltReadData.bytesTransferred = rr.outBytesRead;
+                        micant::km::smap::clacIfSmap();
+                        micant::km::pnp_po_flt::BareMetalFltMgr::get().invokePostOperation(
+                            fltReadData, fltReadPost, fltReadPostCount
+                        );
+                        micant::km::smap::stacIfSmap();
+                    }
                     UartSerial::print("  -> NtReadFile (Ext4 E:\\ via ext4fs.sys): Handle=0x");
                     UartSerial::printHex64(arg1);
                     UartSerial::print(" -> Copied ");
@@ -5619,6 +5765,15 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                     return static_cast<uint64_t>(-1);
                 }
                 he->cursor += actualRead;
+                if (fltReadPostCount > 0u) {
+                    fltReadData.ioStatus         = 0;
+                    fltReadData.bytesTransferred = static_cast<uint32_t>(actualRead);
+                    micant::km::smap::clacIfSmap();
+                    micant::km::pnp_po_flt::BareMetalFltMgr::get().invokePostOperation(
+                        fltReadData, fltReadPost, fltReadPostCount
+                    );
+                    micant::km::smap::stacIfSmap();
+                }
                 if (he->cursor <= actualRead || actualRead < 16384) {
                     UartSerial::print("  -> NtReadFile (NTFS 3.1 ");
                     UartSerial::print(ntfs.getTransportName());
@@ -5664,6 +5819,29 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 if (he->cursor + writeLen > sizeof(s_ntfsSyscallWriteBuf)) {
                     writeLen = sizeof(s_ntfsSyscallWriteBuf) - static_cast<size_t>(he->cursor);
                 }
+
+                // Milestone 53 (FltMgr): Invoke altitude-sorted Ring-0 Pre-Op minifilters on file WRITE
+                micant::abi::MicaFltCallbackData fltWriteData{};
+                micant::km::pnp_po_flt::BareMetalFltMgr::PostOpFrame fltWritePost[micant::km::pnp_po_flt::BareMetalFltMgr::MAX_FILTERS]{};
+                uint32_t fltWritePostCount = 0u;
+                {
+                    auto& fltMgr = micant::km::pnp_po_flt::BareMetalFltMgr::get();
+                    if (fltMgr.getActiveCount() > 0u) {
+                        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                        fltWriteData.majorFunction   = micant::abi::MICA_IRP_MJ_WRITE;
+                        fltWriteData.volumeId        = he->isExt4 ? 1u : 0u;
+                        fltWriteData.callerPid       = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                        fltWriteData.requestedLength = static_cast<uint64_t>(writeLen);
+                        fltWriteData.filePath        = he->path;
+                        micant::km::smap::clacIfSmap();
+                        bool preAllowed = fltMgr.invokePreOperation(fltWriteData, fltWritePost, fltWritePostCount);
+                        micant::km::smap::stacIfSmap();
+                        if (!preAllowed) {
+                            return static_cast<uint64_t>(-1);
+                        }
+                    }
+                }
+
                 if (he->isExt4) {
                     size_t existingLen = 0;
                     if (he->cursor > 0 && he->fileSize > 0) {
@@ -5696,6 +5874,15 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                     he->ext4Inode = wr.outInodeNum;
                     he->cursor   += writeLen;
                     he->fileSize  = newTotal;
+                    if (fltWritePostCount > 0u) {
+                        fltWriteData.ioStatus         = 0;
+                        fltWriteData.bytesTransferred = static_cast<uint32_t>(writeLen);
+                        micant::km::smap::clacIfSmap();
+                        micant::km::pnp_po_flt::BareMetalFltMgr::get().invokePostOperation(
+                            fltWriteData, fltWritePost, fltWritePostCount
+                        );
+                        micant::km::smap::stacIfSmap();
+                    }
                     UartSerial::print("  -> NtWriteFile (Ext4 E:\\ via ext4fs.sys): Handle=0x");
                     UartSerial::printHex64(arg3);
                     UartSerial::print(" -> Committed ");
@@ -5722,6 +5909,15 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 }
                 he->cursor += writeLen;
                 he->fileSize = newTotal;
+                if (fltWritePostCount > 0u) {
+                    fltWriteData.ioStatus         = 0;
+                    fltWriteData.bytesTransferred = static_cast<uint32_t>(writeLen);
+                    micant::km::smap::clacIfSmap();
+                    micant::km::pnp_po_flt::BareMetalFltMgr::get().invokePostOperation(
+                        fltWriteData, fltWritePost, fltWritePostCount
+                    );
+                    micant::km::smap::stacIfSmap();
+                }
                 UartSerial::print("  -> NtWriteFile (NTFS 3.1 ");
                 UartSerial::print(ntfs.getTransportName());
                 UartSerial::print("): Handle=0x");
@@ -11688,6 +11884,32 @@ extern "C" micant::NtStatus KiSystemStartup(
                     micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unregisterKernelCfgRange(baseVa, sizeBytes);
                 }
             );
+            // Milestone 53: Wire Ring-0 Layered WDM Io, PnP, Po & FltMgr WDK sinks (88 exports total!)
+            sysLdr.setIoPnpPoFltSinks(
+                [](bool attach) noexcept {
+                    if (attach) micant::km::pnp_po_flt::BareMetalPnpManager::get().noteFilterAttach();
+                    else        micant::km::pnp_po_flt::BareMetalPnpManager::get().noteFilterDetach();
+                },
+                []() noexcept {
+                    micant::km::pnp_po_flt::BareMetalPnpManager::get().notePnpIrp();
+                },
+                []() noexcept {
+                    micant::km::pnp_po_flt::BareMetalPowerManager::get().notePowerIrp();
+                },
+                [](uint64_t devId, uint32_t fromD, uint32_t toD) noexcept {
+                    micant::km::pnp_po_flt::BareMetalPowerManager::get().noteDevicePowerTransition(devId, fromD, toD);
+                },
+                [](const micant::abi::MicaFltRegistration* reg, void** outHandle) noexcept -> int32_t {
+                    if (!reg || !outHandle) return static_cast<int32_t>(0xC000000Du);
+                    return micant::km::pnp_po_flt::BareMetalFltMgr::get().registerFilter(*reg, outHandle);
+                },
+                [](void* h) noexcept {
+                    micant::km::pnp_po_flt::BareMetalFltMgr::get().unregisterFilter(h);
+                },
+                [](void* h) noexcept -> int32_t {
+                    return micant::km::pnp_po_flt::BareMetalFltMgr::get().startFiltering(h);
+                }
+            );
             const char* bootDrivers[][2] = {
                 {"\\Windows\\System32\\drivers\\null.sys",     "null.sys"},
                 {"\\Windows\\System32\\drivers\\beep.sys",     "beep.sys"},
@@ -12142,6 +12364,21 @@ extern "C" micant::NtStatus KiSystemStartup(
             acpiHal.getMcfgStartBus(), acpiHal.getMcfgEndBus()
         );
         (void)halClock.calibrateAndVerify();
+
+        // Milestone 53: Build canonical NT PnP DevNode Tree (Root -> ACPI -> Live PCIe ECAM Bus) & Power Manager (Po)!
+        auto& pnpMgr = micant::km::pnp_po_flt::BareMetalPnpManager::get();
+        auto& poMgr  = micant::km::pnp_po_flt::BareMetalPowerManager::get();
+        pnpMgr.initializeFromHardware();
+        poMgr.initializeFromAcpi();
+        UartSerial::print("[PnP/Po] DevNodes=");
+        UartSerial::printDec(pnpMgr.getNodeCount());
+        UartSerial::print(" (PCI=");
+        UartSerial::printDec(pnpMgr.getPciNodeCount());
+        UartSerial::print(", PMCap=");
+        UartSerial::printDec(pnpMgr.getPmCapableCount());
+        UartSerial::print(") | ACPI SStates=0x");
+        UartSerial::printHex32(poMgr.getSupportedSStatesMask());
+        UartSerial::print(" (S0 Active)\r\n");
 
         // Boot-time Zero-Leak HAL DMA Common Buffer + 4-Level CR3 Scatter-Gather Verification
         uint64_t dmaTestPhys = 0;

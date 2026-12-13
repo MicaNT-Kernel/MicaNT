@@ -124,4 +124,98 @@ struct MicaIoTelemetry {
 };
 static_assert(sizeof(MicaIoTelemetry) == 80);
 
+// ============================================================================
+// Milestone 53: I/O Manager Layered Stack, PnP DevNode Tree, Power Manager (Po)
+//               & Filesystem Filter Manager (FltMgr) ABI (SSNs 0xCF..0xD1)
+// ============================================================================
+
+inline constexpr uint32_t MICA_IO_PNP_PO_53_MAGIC   = 0x494F3533u; // 'IO53'
+inline constexpr uint32_t MICA_PNP_MAX_DEVNODES     = 16u;
+
+// Authentic Win32 SetThreadExecutionState flags (ES_*)
+inline constexpr uint32_t MICA_ES_SYSTEM_REQUIRED   = 0x00000001u;
+inline constexpr uint32_t MICA_ES_DISPLAY_REQUIRED  = 0x00000002u;
+inline constexpr uint32_t MICA_ES_AWAYMODE_REQUIRED = 0x00000040u;
+inline constexpr uint32_t MICA_ES_CONTINUOUS        = 0x80000000u;
+
+// PnP DevNode Lifecycle States
+inline constexpr uint8_t  MICA_PNP_STATE_INIT       = 0u;
+inline constexpr uint8_t  MICA_PNP_STATE_STARTED    = 1u;
+inline constexpr uint8_t  MICA_PNP_STATE_QUERY_REM  = 2u;
+inline constexpr uint8_t  MICA_PNP_STATE_REMOVED    = 3u;
+
+#pragma pack(push, 1)
+
+struct MicaPnpDevNodeInfo {
+    uint32_t devNodeId;
+    uint32_t parentId;
+    uint8_t  bus;
+    uint8_t  dev;
+    uint8_t  func;
+    uint8_t  classCode;
+    uint8_t  subClass;
+    uint8_t  progIf;
+    uint8_t  pnpState;
+    uint8_t  powerStateD;     // 1=D0, 2=D1, 3=D2, 4=D3
+    uint16_t vendorId;
+    uint16_t deviceId;
+    uint8_t  pmCapSupported;  // 1 if hardware PCIe Power Management Cap (CapID 0x01) present
+    uint8_t  pmCapOffset;     // PCI config space offset of PM capability
+    uint8_t  stackDepth;      // 1=PDO, 2=PDO+FDO, 3+=PDO+FDO+Filter(s)
+    uint8_t  isPci;
+    char     instanceId[48];
+    char     hardwareId[32];
+    char     driverName[24];
+};
+static_assert(sizeof(MicaPnpDevNodeInfo) == 128, "MicaPnpDevNodeInfo must be 128 bytes");
+
+struct MicaPnpTreeSnapshot {
+    uint32_t           totalDevNodes;
+    uint32_t           startedDevNodes;
+    uint32_t           pciDevNodes;
+    uint32_t           attachedFilters;
+    uint32_t           pnpIrpsDispatched;
+    uint32_t           pmCapableDevices;
+    uint32_t           reserved0;
+    uint32_t           reserved1;
+    MicaPnpDevNodeInfo nodes[MICA_PNP_MAX_DEVNODES];
+};
+static_assert(sizeof(MicaPnpTreeSnapshot) == 32 + 16 * 128, "MicaPnpTreeSnapshot ABI mismatch");
+
+struct MicaIoPnpPoScaleTelemetry {
+    uint32_t magic;                      // MICA_IO_PNP_PO_53_MAGIC ('IO53')
+    uint32_t pnpTotalDevNodes;
+    uint32_t pnpStartedDevNodes;
+    uint32_t pnpPciDevNodes;
+    uint32_t pnpAttachedFilters;
+    uint32_t pnpIrpsDispatched;
+    uint32_t ioLayeredIrpsCalled;
+    uint32_t ioCompletionsUnwound;
+    uint32_t ioAllocatedIrpsActive;
+    uint32_t poSystemState;              // 1 = PowerSystemWorking (S0)
+    uint32_t poSupportedSStatesMask;     // Bitmask: (1<<0)=S0, (1<<3)=S3, (1<<4)=S4, (1<<5)=S5
+    uint32_t poCallerExecState;          // Caller process ES_* flags
+    uint32_t poSystemRequiredRefs;       // Global active ES_SYSTEM_REQUIRED refcount
+    uint32_t poDisplayRequiredRefs;      // Global active ES_DISPLAY_REQUIRED refcount
+    uint32_t poPowerIrpsDispatched;
+    uint32_t poDStateTransitions;
+    uint32_t poPciPmDevices;
+    uint32_t fltRegisteredFilters;
+    uint32_t fltActiveFilters;
+    uint32_t fltPreOpsTotal;
+    uint32_t fltPostOpsTotal;
+    uint32_t fltBlockedOpsTotal;
+    uint32_t fltAltitudeOrderViolations;
+    uint32_t wdkExportsTotal;            // 88 authentic Ring-0 WDK exports
+    uint64_t ioTotalIrpsAllDrivers;
+    uint64_t poLastTransitionDevId;
+    uint32_t poLastFromD;
+    uint32_t poLastToD;
+    uint64_t fltBytesObservedTotal;
+    uint64_t reserved[4];
+};
+static_assert(sizeof(MicaIoPnpPoScaleTelemetry) == 160, "MicaIoPnpPoScaleTelemetry must be 160 bytes");
+
+#pragma pack(pop)
+
 } // namespace micant::abi

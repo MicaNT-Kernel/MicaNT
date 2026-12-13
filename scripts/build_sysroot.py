@@ -281,7 +281,7 @@ def main():
         ("tools/drivers/driver_template.cpp", "ahci.sys",     False),
         ("tools/drivers/driver_template.cpp", "i210.sys",     False),
         ("tools/drivers/driver_template.cpp", "tcpip.sys",    False),
-        ("tools/drivers/driver_template.cpp", "fltmgr.sys",   False),
+        ("tools/drivers/fltmgr_driver.cpp",   "fltmgr.sys",     True),
         ("tools/drivers/driver_template.cpp", "xhci.sys",     False),
         ("tools/drivers/driver_template.cpp", "usbhub.sys",   False),
         ("tools/drivers/driver_template.cpp", "extfs.sys",    False),
@@ -373,6 +373,7 @@ def main():
         ("tools/win32_ob_sync_full_test.cpp", "win32_ob_sync_full_test.exe"),
         ("tools/win32_mm_sched_scale_test.cpp","win32_mm_sched_scale_test.exe"),
         ("tools/win32_boot_hal_sec_scale_test.cpp","win32_boot_hal_sec_scale_test.exe"),
+        ("tools/win32_io_pnp_po_test.cpp",    "win32_io_pnp_po_test.exe"),
         ("tools/csrss_app.cpp",               "csrss.exe"),
         ("tools/win32_smp_threads.cpp", "win32_smp_threads.exe"),
     ]

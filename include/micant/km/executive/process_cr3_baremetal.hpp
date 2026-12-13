@@ -44,6 +44,7 @@
 #include "micant/shared/abi/kprcb.hpp"
 #include "micant/shared/abi/cpu_sec.hpp"
 #include "micant/km/hal/cpu_sec_baremetal.hpp"
+#include "micant/km/executive/pnp_po_fltmgr_baremetal.hpp"
 #include "micant/km/executive/srm_baremetal.hpp"
 #include "micant/km/executive/job_apc_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
@@ -1489,6 +1490,7 @@ public:
                 uint32_t oldPid = m_procs[freeSlot].pid;
                 micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessShadow(static_cast<size_t>(freeSlot));
                 micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessCfg(oldPid);
+                micant::km::pnp_po_flt::BareMetalPowerManager::get().releaseProcessExecutionState(oldPid);
                 unlockSchedIrqRestore(fRec);
                 if (oldCr3 != 0) {
                     m_totalPagesReclaimed += mm_baremetal::BareMetalPaging::destroyProcessPml4(oldCr3);
@@ -2821,6 +2823,7 @@ public:
         micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessShadow(
             static_cast<size_t>(&target - m_procs));
         micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessCfg(target.pid);
+        micant::km::pnp_po_flt::BareMetalPowerManager::get().releaseProcessExecutionState(target.pid);
 
         for (size_t i = 0; i < MAX_PROCS; ++i) {
             if (m_procs[i].inUse && m_procs[i].state == Cr3ProcState::Waiting &&
@@ -2881,6 +2884,7 @@ public:
         cur.cr3Phys = 0;
         micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessShadow(m_currentIdx);
         micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessCfg(cur.pid);
+        micant::km::pnp_po_flt::BareMetalPowerManager::get().releaseProcessExecutionState(cur.pid);
 
         // Wake any parent process blocked in NtWaitForSingleObject(cur.pid)
         for (size_t i = 0; i < MAX_PROCS; ++i) {

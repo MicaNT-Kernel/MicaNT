@@ -263,6 +263,9 @@ __declspec(dllimport) uint64_t NtFlushModifiedPagesMica(micant::abi::MicaFlushMo
 __declspec(dllimport) uint64_t NtQueryBootHalCpuScaleTelemetry(micant::abi::MicaBootHalCpuScaleTelemetry* outTel, uint32_t runKppSelfTest) noexcept;
 __declspec(dllimport) uint64_t NtSetProcessValidCallTargets(micant::abi::MicaCfgSetTargetsReq* req) noexcept;
 __declspec(dllimport) uint64_t NtCheckCfgCallTargetMica(micant::abi::MicaCfgCheckTargetReq* req) noexcept;
+__declspec(dllimport) uint64_t NtQueryIoPnpPoTelemetry(micant::abi::MicaIoPnpPoScaleTelemetry* outTel, micant::abi::MicaPnpTreeSnapshot* outTree) noexcept;
+__declspec(dllimport) uint64_t NtSetThreadExecutionState(uint32_t newFlags, uint32_t* outPrevFlags) noexcept;
+__declspec(dllimport) uint64_t NtRequestDevicePowerStateMica(uint32_t devNodeId, uint32_t targetDState, uint32_t* outActualDState) noexcept;
 __declspec(dllimport) void     RtlRaiseException(micant::abi::MicaExceptionRecord* excRec) noexcept;
 __declspec(dllimport) void     MicaNtCaptureContext(micant::abi::MicaContext64* ctx) noexcept;
 __declspec(dllimport) void     MicaNtRestoreContext(micant::abi::MicaContext64* ctx, micant::abi::MicaExceptionRecord* excRec) noexcept;
@@ -3513,6 +3516,52 @@ __declspec(dllexport) int32_t CheckCfgCallTargetMica(
     if (outStatus) *outStatus = req.outStatus;
     if (!NtSucceeded(st) || req.outAllowed == 0u) {
         K32SetLastErrorRaw(K32NtStatusToWin32(st ? st : micant::abi::MICA_STATUS_CONTROL_FLOW_VIOLATION));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// ============================================================================
+// Milestone 53: Layered WDM I/O, PnP DevNode Tree, Power (Po) & FltMgr APIs
+//               (0 direct syscalls — pure KERNEL32.dll -> NTDLL.dll IAT!)
+// ============================================================================
+
+__declspec(dllexport) uint32_t SetThreadExecutionState(uint32_t esFlags) noexcept {
+    uint32_t prevFlags = 0u;
+    uint64_t st = NtSetThreadExecutionState(esFlags, &prevFlags);
+    if (!NtSucceeded(st)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(st));
+        return 0u;
+    }
+    K32SetLastErrorRaw(0u);
+    return prevFlags;
+}
+
+__declspec(dllexport) int32_t QueryIoPnpPoTelemetryMica(
+    micant::abi::MicaIoPnpPoScaleTelemetry* outTel,
+    micant::abi::MicaPnpTreeSnapshot* outTree
+) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryIoPnpPoTelemetry(outTel, outTree);
+    if (!NtSucceeded(st)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(st));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t RequestDevicePowerStateMica(
+    uint32_t devNodeId,
+    uint32_t targetDState,
+    uint32_t* outActualDState
+) noexcept {
+    uint32_t actualD = 0u;
+    uint64_t st = NtRequestDevicePowerStateMica(devNodeId, targetDState, &actualD);
+    if (outActualDState) *outActualDState = actualD;
+    if (!NtSucceeded(st)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(st));
         return 0;
     }
     K32SetLastErrorRaw(0u);

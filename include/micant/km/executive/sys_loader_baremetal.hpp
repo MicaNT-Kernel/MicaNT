@@ -91,6 +91,13 @@ public:
     using CheckCfgSinkFn        = int32_t (*)(uint64_t targetVa) noexcept;
     using RegKernelCfgSinkFn    = void (*)(uint64_t targetVa) noexcept;
     using UnregKernelCfgSinkFn  = void (*)(uint64_t baseVa, uint64_t sizeBytes) noexcept;
+    using PnpFilterDeltaSinkFn  = void (*)(bool attached) noexcept;
+    using PnpIrpNoteSinkFn      = void (*)() noexcept;
+    using PoIrpNoteSinkFn       = void (*)() noexcept;
+    using PoStateNoteSinkFn     = void (*)(uint64_t devId, uint32_t fromD, uint32_t toD) noexcept;
+    using FltRegSinkFn          = int32_t (*)(const micant::abi::MicaFltRegistration* reg, void** outHandle) noexcept;
+    using FltUnregSinkFn        = void (*)(void* filterHandle) noexcept;
+    using FltStartSinkFn        = int32_t (*)(void* filterHandle) noexcept;
 
 private:
     struct ContigAllocEntry {
@@ -110,6 +117,9 @@ private:
     uint32_t                      m_totalIrps{0};
     uint32_t                      m_totalUnloads{0};
     uint32_t                      m_reclaimedDriverPages{0};
+    uint32_t                      m_layeredIrpsCalled{0};
+    uint32_t                      m_completionsUnwound{0};
+    uint32_t                      m_allocatedIrpsActive{0};
     DbgPrintSinkFn                m_dbgSink{nullptr};
     DiskReadSinkFn                m_diskReadSink{nullptr};
     DiskWriteSinkFn               m_diskWriteSink{nullptr};
@@ -148,6 +158,13 @@ private:
     CheckCfgSinkFn                m_checkCfgSink{nullptr};
     RegKernelCfgSinkFn            m_regKernelCfgSink{nullptr};
     UnregKernelCfgSinkFn          m_unregKernelCfgSink{nullptr};
+    PnpFilterDeltaSinkFn          m_pnpFilterDeltaSink{nullptr};
+    PnpIrpNoteSinkFn              m_pnpIrpNoteSink{nullptr};
+    PoIrpNoteSinkFn               m_poIrpNoteSink{nullptr};
+    PoStateNoteSinkFn             m_poStateNoteSink{nullptr};
+    FltRegSinkFn                  m_fltRegSink{nullptr};
+    FltUnregSinkFn                m_fltUnregSink{nullptr};
+    FltStartSinkFn                m_fltStartSink{nullptr};
 
     static inline char toLowerAscii(char c) noexcept {
         return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
@@ -218,6 +235,11 @@ private:
         dev.deviceType = devType;
         dev.driverObject = drv;
         dev.nextDevice = drv->deviceObject;
+        dev.attachedDevice = nullptr;
+        dev.lowerDevice = nullptr;
+        dev.stackSize = 1u;
+        dev.powerState = static_cast<uint8_t>(micant::abi::MICA_POWER_DEVICE_D0);
+        dev.pnpState = 0u;
         dev.deviceExtensionSize = extSize;
         if (extSize > 0) {
             dev.deviceExtension = kExAllocatePoolWithTag(0, extSize, 0x7665444Du); // 'MDev'
@@ -263,10 +285,54 @@ private:
         }
     }
 
+    static void syncCurrentStackFromFrame(micant::abi::MicaIrp* irp, const micant::abi::MicaIoStackFrame& f) noexcept {
+        irp->currentStack.majorFunction = f.majorFunction;
+        irp->currentStack.minorFunction = f.minorFunction;
+        irp->currentStack.flags         = f.flags;
+        irp->currentStack.control       = f.control;
+        irp->currentStack.ioControlCode = f.ioControlCode;
+        irp->currentStack.inputLength   = f.inputLength;
+        irp->currentStack.outputLength  = f.outputLength;
+        irp->currentStack.systemBuffer  = f.systemBuffer;
+    }
+
     static void kIoCompleteRequest(micant::abi::MicaIrp* irp, int8_t /*priorityBoost*/) noexcept {
-        if (irp) {
-            irp->completed = 1;
+        if (!irp) return;
+        auto& self = get();
+        // Unwind WDM IRP stack bottom-up invoking registered IoCompletionRoutines!
+        while (irp->currentLocation >= 1u &&
+               irp->currentLocation <= irp->stackCount &&
+               irp->currentLocation <= micant::abi::MICA_IRP_MAX_STACK_LOCATIONS) {
+            auto& frame = irp->stack[irp->currentLocation - 1u];
+            auto compFn = frame.completionRoutine;
+            void* compCtx = frame.completionContext;
+            uint8_t ctrl = frame.control;
+            frame.completionRoutine = nullptr;
+            irp->currentLocation++;
+
+            if (compFn) {
+                bool isSuccess = (irp->ioStatus.status >= 0);
+                bool shouldRun = (isSuccess && ((ctrl & micant::abi::MICA_SL_INVOKE_ON_SUCCESS) != 0u)) ||
+                                 (!isSuccess && ((ctrl & micant::abi::MICA_SL_INVOKE_ON_ERROR) != 0u)) ||
+                                 (irp->cancel != 0u && ((ctrl & micant::abi::MICA_SL_INVOKE_ON_CANCEL) != 0u));
+                if (shouldRun) {
+                    micant::abi::MicaDeviceObject* upperDev = nullptr;
+                    if (irp->currentLocation >= 1u &&
+                        irp->currentLocation <= irp->stackCount &&
+                        irp->currentLocation <= micant::abi::MICA_IRP_MAX_STACK_LOCATIONS) {
+                        const auto& upperFrame = irp->stack[irp->currentLocation - 1u];
+                        upperDev = upperFrame.deviceObject;
+                        syncCurrentStackFromFrame(irp, upperFrame);
+                    }
+                    __atomic_fetch_add(&self.m_completionsUnwound, 1u, __ATOMIC_RELAXED);
+                    int32_t cSt = compFn(upperDev, irp, compCtx);
+                    if (cSt == micant::abi::MICA_STATUS_MORE_PROCESSING_REQUIRED) {
+                        return; // Driver paused completion; will resume via IoCompleteRequest later!
+                    }
+                }
+            }
         }
+        irp->completed = 1u;
     }
 
     static void* kExAllocatePoolWithTag(uint32_t /*poolType*/, size_t bytes, uint32_t tag) noexcept {
@@ -1019,6 +1085,188 @@ private:
         return self.m_checkCfgSink(targetVa);
     }
 
+    // Milestone 53: 14 New Authentic WDM Layered IRP, PnP, Po & FltMgr Exports (74 -> 88!)
+    static micant::abi::MicaDeviceObject* kIoGetAttachedDevice(micant::abi::MicaDeviceObject* dev) noexcept {
+        if (!dev) return nullptr;
+        micant::abi::MicaDeviceObject* cur = dev;
+        for (uint32_t hop = 0; hop < micant::abi::MICA_IRP_MAX_STACK_LOCATIONS && cur->attachedDevice; ++hop) {
+            cur = cur->attachedDevice;
+        }
+        return cur;
+    }
+
+    static micant::abi::MicaDeviceObject* kIoAttachDeviceToDeviceStack(
+        micant::abi::MicaDeviceObject* sourceDevice,
+        micant::abi::MicaDeviceObject* targetDevice
+    ) noexcept {
+        if (!sourceDevice || !targetDevice || sourceDevice == targetDevice) return nullptr;
+        micant::abi::MicaDeviceObject* top = kIoGetAttachedDevice(targetDevice);
+        if (!top || top == sourceDevice) return nullptr;
+        if (top->stackSize >= micant::abi::MICA_IRP_MAX_STACK_LOCATIONS) return nullptr;
+        top->attachedDevice       = sourceDevice;
+        sourceDevice->lowerDevice = top;
+        sourceDevice->stackSize   = static_cast<uint8_t>(top->stackSize + 1u);
+        auto& self = get();
+        if (self.m_pnpFilterDeltaSink) self.m_pnpFilterDeltaSink(true);
+        return top;
+    }
+
+    static void kIoDetachDevice(micant::abi::MicaDeviceObject* targetDevice) noexcept {
+        if (!targetDevice || !targetDevice->attachedDevice) return;
+        micant::abi::MicaDeviceObject* upper = targetDevice->attachedDevice;
+        upper->lowerDevice           = nullptr;
+        targetDevice->attachedDevice = nullptr;
+        auto& self = get();
+        if (self.m_pnpFilterDeltaSink) self.m_pnpFilterDeltaSink(false);
+    }
+
+    static micant::abi::MicaIrp* kIoAllocateIrp(uint8_t stackSize) noexcept {
+        if (stackSize == 0u) stackSize = 1u;
+        if (stackSize > micant::abi::MICA_IRP_MAX_STACK_LOCATIONS) {
+            stackSize = micant::abi::MICA_IRP_MAX_STACK_LOCATIONS;
+        }
+        void* raw = kExAllocatePoolWithTag(0u, sizeof(micant::abi::MicaIrp), 0x7072494Du); // 'MrpI'
+        if (!raw) return nullptr;
+        std::memset(raw, 0, sizeof(micant::abi::MicaIrp));
+        auto* irp = static_cast<micant::abi::MicaIrp*>(raw);
+        irp->type            = 6u;
+        irp->size            = sizeof(micant::abi::MicaIrp);
+        irp->stackCount      = stackSize;
+        irp->currentLocation = static_cast<uint8_t>(stackSize + 1u); // WDM convention: Next = stack[stackSize-1]
+        auto& self = get();
+        __atomic_fetch_add(&self.m_allocatedIrpsActive, 1u, __ATOMIC_ACQ_REL);
+        return irp;
+    }
+
+    static void kIoFreeIrp(micant::abi::MicaIrp* irp) noexcept {
+        if (!irp) return;
+        kExFreePool(irp);
+        auto& self = get();
+        if (self.m_allocatedIrpsActive > 0u) {
+            __atomic_fetch_sub(&self.m_allocatedIrpsActive, 1u, __ATOMIC_ACQ_REL);
+        }
+    }
+
+    static void kIoCopyCurrentIrpStackLocationToNext(micant::abi::MicaIrp* irp) noexcept {
+        if (!irp) return;
+        auto* cur  = micant::abi::MicaIoGetCurrentIrpStackLocation(irp);
+        auto* next = micant::abi::MicaIoGetNextIrpStackLocation(irp);
+        if (!cur || !next) return;
+        next->majorFunction     = cur->majorFunction;
+        next->minorFunction     = cur->minorFunction;
+        next->flags             = cur->flags;
+        next->control           = 0u;
+        next->ioControlCode     = cur->ioControlCode;
+        next->inputLength       = cur->inputLength;
+        next->outputLength      = cur->outputLength;
+        next->systemBuffer      = cur->systemBuffer;
+        next->arg1              = cur->arg1;
+        next->arg2              = cur->arg2;
+        next->completionRoutine = nullptr;
+        next->completionContext = nullptr;
+    }
+
+    static void kIoSkipCurrentIrpStackLocation(micant::abi::MicaIrp* irp) noexcept {
+        if (!irp) return;
+        if (irp->currentLocation <= irp->stackCount) {
+            irp->currentLocation++;
+        }
+    }
+
+    static void kIoSetCompletionRoutine(
+        micant::abi::MicaIrp* irp,
+        micant::abi::MicaIoCompletionRoutineFn completionRoutine,
+        void* context,
+        uint8_t invokeOnSuccess,
+        uint8_t invokeOnError,
+        uint8_t invokeOnCancel
+    ) noexcept {
+        auto* next = micant::abi::MicaIoGetNextIrpStackLocation(irp);
+        if (!next) return;
+        next->completionRoutine = completionRoutine;
+        next->completionContext = context;
+        next->control = static_cast<uint8_t>(
+            (invokeOnSuccess ? micant::abi::MICA_SL_INVOKE_ON_SUCCESS : 0u) |
+            (invokeOnError   ? micant::abi::MICA_SL_INVOKE_ON_ERROR   : 0u) |
+            (invokeOnCancel  ? micant::abi::MICA_SL_INVOKE_ON_CANCEL  : 0u)
+        );
+    }
+
+    static int32_t kIoCallDriver(micant::abi::MicaDeviceObject* device, micant::abi::MicaIrp* irp) noexcept {
+        if (!device || !device->driverObject || !irp || irp->currentLocation < 2u) {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        irp->currentLocation--;
+        if (irp->currentLocation == 0u || irp->currentLocation > micant::abi::MICA_IRP_MAX_STACK_LOCATIONS) {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        auto& frame = irp->stack[irp->currentLocation - 1u];
+        frame.deviceObject = device;
+        syncCurrentStackFromFrame(irp, frame);
+
+        auto& self = get();
+        __atomic_fetch_add(&self.m_layeredIrpsCalled, 1u, __ATOMIC_RELAXED);
+        if (frame.majorFunction == micant::abi::MICA_IRP_MJ_PNP && self.m_pnpIrpNoteSink) {
+            self.m_pnpIrpNoteSink();
+        }
+        if (frame.majorFunction == micant::abi::MICA_IRP_MJ_POWER && self.m_poIrpNoteSink) {
+            self.m_poIrpNoteSink();
+        }
+
+        if (frame.majorFunction >= micant::abi::MICA_IRP_MJ_MAXIMUM) {
+            irp->ioStatus.status = static_cast<int32_t>(0xC0000010u);
+            kIoCompleteRequest(irp, 0);
+            return irp->ioStatus.status;
+        }
+        auto fn = device->driverObject->majorFunction[frame.majorFunction];
+        if (!fn) {
+            irp->ioStatus.status = static_cast<int32_t>(0xC0000010u);
+            kIoCompleteRequest(irp, 0);
+            return irp->ioStatus.status;
+        }
+        device->irpsProcessed++;
+        self.m_totalIrps++;
+        return fn(device, irp);
+    }
+
+    static int32_t kPoCallDriver(micant::abi::MicaDeviceObject* device, micant::abi::MicaIrp* irp) noexcept {
+        return kIoCallDriver(device, irp);
+    }
+
+    static uint32_t kPoSetPowerState(
+        micant::abi::MicaDeviceObject* device,
+        uint32_t /*stateType*/,
+        uint32_t newState
+    ) noexcept {
+        if (!device) return micant::abi::MICA_POWER_DEVICE_UNSPECIFIED;
+        uint32_t prev = device->powerState;
+        if (newState >= micant::abi::MICA_POWER_DEVICE_D0 && newState <= micant::abi::MICA_POWER_DEVICE_D3) {
+            device->powerState = static_cast<uint8_t>(newState);
+            auto& self = get();
+            if (self.m_poStateNoteSink) {
+                self.m_poStateNoteSink(reinterpret_cast<uint64_t>(device), prev, newState);
+            }
+        }
+        return prev;
+    }
+
+    static int32_t kFltRegisterFilter(const micant::abi::MicaFltRegistration* reg, void** outHandle) noexcept {
+        auto& self = get();
+        if (!reg || !outHandle || !self.m_fltRegSink) return static_cast<int32_t>(0xC000000Du);
+        return self.m_fltRegSink(reg, outHandle);
+    }
+
+    static void kFltUnregisterFilter(void* filterHandle) noexcept {
+        auto& self = get();
+        if (self.m_fltUnregSink) self.m_fltUnregSink(filterHandle);
+    }
+
+    static int32_t kFltStartFiltering(void* filterHandle) noexcept {
+        auto& self = get();
+        if (!filterHandle || !self.m_fltStartSink) return static_cast<int32_t>(0xC000000Du);
+        return self.m_fltStartSink(filterHandle);
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -1095,6 +1343,20 @@ private:
         if (equalExact(funcName, "HalQueryMsixInfo"))          return reinterpret_cast<uint64_t>(&kHalQueryMsixInfo);
         if (equalExact(funcName, "KeVerifyKernelIntegrity"))   return reinterpret_cast<uint64_t>(&kKeVerifyKernelIntegrity);
         if (equalExact(funcName, "KeCheckCfgTarget"))          return reinterpret_cast<uint64_t>(&kKeCheckCfgTarget);
+        if (equalExact(funcName, "IoAttachDeviceToDeviceStack")) return reinterpret_cast<uint64_t>(&kIoAttachDeviceToDeviceStack);
+        if (equalExact(funcName, "IoDetachDevice"))            return reinterpret_cast<uint64_t>(&kIoDetachDevice);
+        if (equalExact(funcName, "IoGetAttachedDevice"))       return reinterpret_cast<uint64_t>(&kIoGetAttachedDevice);
+        if (equalExact(funcName, "IoAllocateIrp"))             return reinterpret_cast<uint64_t>(&kIoAllocateIrp);
+        if (equalExact(funcName, "IoFreeIrp"))                 return reinterpret_cast<uint64_t>(&kIoFreeIrp);
+        if (equalExact(funcName, "IoCallDriver"))              return reinterpret_cast<uint64_t>(&kIoCallDriver);
+        if (equalExact(funcName, "IoSetCompletionRoutine"))    return reinterpret_cast<uint64_t>(&kIoSetCompletionRoutine);
+        if (equalExact(funcName, "IoCopyCurrentIrpStackLocationToNext")) return reinterpret_cast<uint64_t>(&kIoCopyCurrentIrpStackLocationToNext);
+        if (equalExact(funcName, "IoSkipCurrentIrpStackLocation")) return reinterpret_cast<uint64_t>(&kIoSkipCurrentIrpStackLocation);
+        if (equalExact(funcName, "PoCallDriver"))              return reinterpret_cast<uint64_t>(&kPoCallDriver);
+        if (equalExact(funcName, "PoSetPowerState"))           return reinterpret_cast<uint64_t>(&kPoSetPowerState);
+        if (equalExact(funcName, "FltRegisterFilter"))         return reinterpret_cast<uint64_t>(&kFltRegisterFilter);
+        if (equalExact(funcName, "FltUnregisterFilter"))       return reinterpret_cast<uint64_t>(&kFltUnregisterFilter);
+        if (equalExact(funcName, "FltStartFiltering"))         return reinterpret_cast<uint64_t>(&kFltStartFiltering);
         return 0;
     }
 
@@ -1255,6 +1517,24 @@ public:
         m_checkCfgSink           = checkCfg;
         m_regKernelCfgSink       = regKernelCfg;
         m_unregKernelCfgSink     = unregKernelCfg;
+    }
+
+    void setIoPnpPoFltSinks(
+        PnpFilterDeltaSinkFn pnpFilterDelta,
+        PnpIrpNoteSinkFn pnpIrpNote,
+        PoIrpNoteSinkFn poIrpNote,
+        PoStateNoteSinkFn poStateNote,
+        FltRegSinkFn fltReg,
+        FltUnregSinkFn fltUnreg,
+        FltStartSinkFn fltStart
+    ) noexcept {
+        m_pnpFilterDeltaSink = pnpFilterDelta;
+        m_pnpIrpNoteSink     = pnpIrpNote;
+        m_poIrpNoteSink      = poIrpNote;
+        m_poStateNoteSink    = poStateNote;
+        m_fltRegSink         = fltReg;
+        m_fltUnregSink       = fltUnreg;
+        m_fltStartSink       = fltStart;
     }
 
     const LoadedSysDriver* findDriverByName(const char* name) const noexcept {
@@ -1552,6 +1832,9 @@ public:
     [[nodiscard]] uint32_t getTotalIrps() const noexcept { return m_totalIrps; }
     [[nodiscard]] uint32_t getTotalUnloads() const noexcept { return m_totalUnloads; }
     [[nodiscard]] uint32_t getReclaimedDriverPages() const noexcept { return m_reclaimedDriverPages; }
+    [[nodiscard]] uint32_t getLayeredIrpsCalled() const noexcept { return __atomic_load_n(&m_layeredIrpsCalled, __ATOMIC_RELAXED); }
+    [[nodiscard]] uint32_t getCompletionsUnwound() const noexcept { return __atomic_load_n(&m_completionsUnwound, __ATOMIC_RELAXED); }
+    [[nodiscard]] uint32_t getAllocatedIrpsActive() const noexcept { return __atomic_load_n(&m_allocatedIrpsActive, __ATOMIC_RELAXED); }
     [[nodiscard]] const LoadedSysDriver* getDriver(size_t idx) const noexcept {
         return (idx < MAX_SYS_DRIVERS && m_drivers[idx].inUse) ? &m_drivers[idx] : nullptr;
     }
