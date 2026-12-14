@@ -27,6 +27,7 @@
 #include "micant/km/executive/mm_baremetal.hpp"
 #include "micant/km/executive/cc_baremetal.hpp"
 #include "micant/km/executive/srm_baremetal.hpp"
+#include "micant/km/drivers/net/ndis_afd_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 
@@ -1407,6 +1408,41 @@ private:
         return micant::km::srm_baremetal::BareMetalSecurityMonitor::get().wdkAuditingFileEvents(accessGranted, sd);
     }
 
+    // Milestone 57: 6 New Ring-0 WDK NDIS 6 Protocol/Adapter/NBL/OID Exports (106 -> 112!)
+    static int32_t kNdisRegisterProtocolDriver(
+        const micant::abi::MicaNdisProtocolChars* chars,
+        void** outProtocolHandle
+    ) noexcept {
+        return micant::km::net_stack::BareMetalNdisAfdEngine::get().wdkRegisterProtocolDriver(chars, outProtocolHandle);
+    }
+
+    static void kNdisDeregisterProtocolDriver(void* protocolHandle) noexcept {
+        micant::km::net_stack::BareMetalNdisAfdEngine::get().wdkDeregisterProtocolDriver(protocolHandle);
+    }
+
+    static int32_t kNdisOpenAdapterEx(
+        void* protocolHandle,
+        uint32_t ifIndex,
+        void* protocolBindingContext,
+        void** outBindingHandle
+    ) noexcept {
+        return micant::km::net_stack::BareMetalNdisAfdEngine::get().wdkOpenAdapterEx(
+            protocolHandle, ifIndex, protocolBindingContext, outBindingHandle
+        );
+    }
+
+    static int32_t kNdisCloseAdapterEx(void* bindingHandle) noexcept {
+        return micant::km::net_stack::BareMetalNdisAfdEngine::get().wdkCloseAdapterEx(bindingHandle);
+    }
+
+    static int32_t kNdisSendNetBufferLists(void* bindingHandle, const micant::abi::MicaNdisNetBuffer* nbl) noexcept {
+        return micant::km::net_stack::BareMetalNdisAfdEngine::get().wdkSendNetBufferLists(bindingHandle, nbl);
+    }
+
+    static int32_t kNdisOidRequest(void* bindingHandle, micant::abi::MicaNdisOidRequest* req) noexcept {
+        return micant::km::net_stack::BareMetalNdisAfdEngine::get().wdkOidRequest(bindingHandle, req);
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -1515,6 +1551,12 @@ private:
         if (equalExact(funcName, "SeQueryAuthenticationIdToken")) return reinterpret_cast<uint64_t>(&kSeQueryAuthenticationIdToken);
         if (equalExact(funcName, "SeTokenIsAdmin"))            return reinterpret_cast<uint64_t>(&kSeTokenIsAdmin);
         if (equalExact(funcName, "SeAuditingFileEvents"))      return reinterpret_cast<uint64_t>(&kSeAuditingFileEvents);
+        if (equalExact(funcName, "NdisRegisterProtocolDriver"))   return reinterpret_cast<uint64_t>(&kNdisRegisterProtocolDriver);
+        if (equalExact(funcName, "NdisDeregisterProtocolDriver")) return reinterpret_cast<uint64_t>(&kNdisDeregisterProtocolDriver);
+        if (equalExact(funcName, "NdisOpenAdapterEx"))         return reinterpret_cast<uint64_t>(&kNdisOpenAdapterEx);
+        if (equalExact(funcName, "NdisCloseAdapterEx"))        return reinterpret_cast<uint64_t>(&kNdisCloseAdapterEx);
+        if (equalExact(funcName, "NdisSendNetBufferLists"))    return reinterpret_cast<uint64_t>(&kNdisSendNetBufferLists);
+        if (equalExact(funcName, "NdisOidRequest"))            return reinterpret_cast<uint64_t>(&kNdisOidRequest);
         return 0;
     }
 

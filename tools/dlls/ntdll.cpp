@@ -40,6 +40,7 @@
 #include "micant/shared/abi/sched_smp.hpp"
 #include "micant/shared/abi/cm_ldr.hpp"
 #include "micant/shared/abi/lsa_audit.hpp"
+#include "micant/shared/abi/net_stack.hpp"
 
 extern "C" {
 
@@ -3405,6 +3406,37 @@ __declspec(dllexport) uint64_t NtQuerySecurityAuditLogMica(
 __declspec(dllexport) uint64_t NtLogonSessionOpMica(micant::abi::MicaLogonSessionOpReq* req) noexcept {
     if (!req) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0xE0, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+// ============================================================================
+// Milestone 57: NDIS 6, AFD \Device\Afd Sockets, IPv4 Tables & ICMP (0xE1..0xE4)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtAfdSocketOpMica(micant::abi::MicaAfdOpReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xE1, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtAfdPollMica(micant::abi::MicaAfdPollReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xE2, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtNetQueryStackTablesMica(
+    uint32_t selector,
+    void* outBuf,
+    uint32_t* inMaxOutCount
+) noexcept {
+    if (!outBuf) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xE3, static_cast<uint64_t>(selector), reinterpret_cast<uint64_t>(outBuf), reinterpret_cast<uint64_t>(inMaxOutCount));
+}
+
+__declspec(dllexport) uint64_t NtNetLoopbackIcmpMica(
+    uint32_t destIpNet,
+    micant::abi::MicaNetPingReply* outReply
+) noexcept {
+    if (!outReply) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xE4, static_cast<uint64_t>(destIpNet), reinterpret_cast<uint64_t>(outReply), 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

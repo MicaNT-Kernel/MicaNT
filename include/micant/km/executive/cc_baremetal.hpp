@@ -1257,7 +1257,7 @@ public:
         out.diskReadsIssued             = m_diskReadsIssued;
         out.diskWritesIssued            = m_diskWritesIssued;
         out.purgeCalls                  = m_purgeCalls;
-        out.wdkExportsTotal             = 106u;
+        out.wdkExportsTotal             = 112u;
         out.pinCalls                    = m_pinCalls;
         out.unpinCalls                  = m_unpinCalls;
         out.dirtyMarks                  = m_dirtyMarks;

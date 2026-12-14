@@ -286,7 +286,7 @@ def main():
     driver_list = [
         ("tools/drivers/driver_template.cpp", "ahci.sys",     False),
         ("tools/drivers/driver_template.cpp", "i210.sys",     False),
-        ("tools/drivers/driver_template.cpp", "tcpip.sys",    False),
+        ("tools/drivers/tcpip_driver.cpp",    "tcpip.sys",      True),
         ("tools/drivers/fltmgr_driver.cpp",   "fltmgr.sys",     True),
         ("tools/drivers/driver_template.cpp", "xhci.sys",     False),
         ("tools/drivers/driver_template.cpp", "usbhub.sys",   False),
@@ -517,6 +517,7 @@ def main():
             ("tools/curl_app.cpp",     "curl.exe"),
             ("tools/nslookup_app.cpp", "nslookup.exe"),
             ("tools/httpd_app.cpp",    "httpd.exe"),
+            ("tools/win32_net_stack_test.cpp", "win32_net_stack_test.exe"),
         ]:
             nsrc = repo_root / rel_src
             if nsrc.exists():
@@ -524,7 +525,7 @@ def main():
                 cmd_net = [
                     cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-ffreestanding",
                     "-fno-exceptions", "-fno-rtti", "-fno-stack-protector", "-mno-red-zone",
-                    "-mno-stack-arg-probe", "-O2",
+                    "-mno-stack-arg-probe", "-O2", f"-I{include_dir}",
                     "-Wl,--subsystem,console", "-Wl,-e,WinMainEntry", "-Wl,--dynamicbase",
                     "-nostdlib", str(nsrc), str(kernel32_implib), str(ws2_implib),
                     "-o", str(nout)

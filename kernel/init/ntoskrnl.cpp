@@ -1241,6 +1241,7 @@ static bool HalpTerminateNonCurrentProcessFull(uint32_t targetPid, uint32_t exit
     micant::km::ipc_baremetal::BareMetalPipeManager::get().cleanupProcessPipes(targetPid);
     micant::km::ipc_baremetal::BareMetalAlpcManager::get().cleanupProcessPorts(targetPid);
     micant::km::srm_baremetal::BareMetalSecurityMonitor::get().cleanupProcessTokens(targetPid);
+    micant::km::net_stack::BareMetalNdisAfdEngine::get().cleanupProcessSockets(targetPid);
     micant::km::io_baremetal::BareMetalIoCompletionManager::get().cleanupProcessIo(targetPid);
     PumpPendingAsyncPipeIrps();
     mp.wakeWaitersForIpc();
@@ -4312,7 +4313,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         tel.ldrTlsModulesDetected       = micant::km::pe_baremetal::BareMetalPeLoader::getTlsModulesDetected();
         tel.ldrDynamicLoadsTotal        = micant::km::pe_baremetal::BareMetalPeLoader::getDynamicLoadsTotal();
         tel.ldrDynamicUnloadsTotal      = micant::km::pe_baremetal::BareMetalPeLoader::getDynamicUnloadsTotal();
-        tel.wdkExportsTotal             = 106u;
+        tel.wdkExportsTotal             = 112u;
         return micant::km::smap::copyToUser(arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
     }
     if (ssn == 0xD3) { // NtCreateKeyExMica (arg1=MicaCmCreateKeyExReq*)
@@ -4484,7 +4485,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         auto& srm = micant::km::srm_baremetal::BareMetalSecurityMonitor::get();
         if (arg1 == 0ULL) {
             if (arg2 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
-            auto tel = srm.getSrmLsaTelemetry(106u);
+            auto tel = srm.getSrmLsaTelemetry(112u);
             return micant::km::smap::copyToUser(arg2, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         }
         if (arg1 == 1ULL) {
@@ -4534,6 +4535,151 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
         }
         return static_cast<uint64_t>(st);
+    }
+
+    // --- Milestone 57: NDIS 6, AFD \Device\Afd Sockets, IPv4 Tables & ICMP Syscalls (0xE1..0xE4, SMAP Locked!) ---
+    if (ssn == 0xE1) { // NtAfdSocketOpMica (arg1=MicaAfdOpReq*)
+        if (arg1 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaAfdOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        auto& afd = micant::km::net_stack::BareMetalNdisAfdEngine::get();
+
+        uint8_t ioBuf[2048]{};
+        void* kBuf = nullptr;
+        uint32_t kCap = 0u;
+        const bool isSendOp = (req.op == micant::abi::MICA_AFD_OP_SEND || req.op == micant::abi::MICA_AFD_OP_SENDTO);
+        const bool isRecvOp = (req.op == micant::abi::MICA_AFD_OP_RECV || req.op == micant::abi::MICA_AFD_OP_RECVFROM);
+
+        if (isSendOp) {
+            uint32_t cpLen = (req.bufLen <= sizeof(ioBuf)) ? req.bufLen : static_cast<uint32_t>(sizeof(ioBuf));
+            if (cpLen > 0u) {
+                if (req.bufVa == 0ULL || !micant::km::smap::copyFromUser(ioBuf, req.bufVa, cpLen)) {
+                    req.outWsaError = micant::abi::MICA_WSAEFAULT;
+                    (void)micant::km::smap::copyToUser(arg1, &req, sizeof(req));
+                    return 0xC0000005ULL;
+                }
+            }
+            kBuf = ioBuf;
+            kCap = cpLen;
+        } else if (isRecvOp) {
+            uint32_t cpLen = (req.bufLen <= sizeof(ioBuf)) ? req.bufLen : static_cast<uint32_t>(sizeof(ioBuf));
+            if (cpLen == 0u || req.bufVa == 0ULL) {
+                req.outWsaError = micant::abi::MICA_WSAEFAULT;
+                (void)micant::km::smap::copyToUser(arg1, &req, sizeof(req));
+                return 0xC0000005ULL;
+            }
+            kBuf = ioBuf;
+            kCap = cpLen;
+        }
+
+        uint32_t st = afd.socketOp(callerPid, req, kBuf, kCap);
+        if (isRecvOp && st == 0u && req.outBytes > 0) {
+            if (!micant::km::smap::copyToUser(req.bufVa, ioBuf, static_cast<size_t>(req.outBytes))) {
+                return 0xC0000005ULL;
+            }
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+    if (ssn == 0xE2) { // NtAfdPollMica (arg1=MicaAfdPollReq*)
+        if (arg1 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaAfdPollReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        if (req.fdCount == 0u || req.fdCount > 16u || req.fdsVa == 0ULL) {
+            req.outWsaError = micant::abi::MICA_WSAEINVAL;
+            (void)micant::km::smap::copyToUser(arg1, &req, sizeof(req));
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaWsaPollFd fds[16]{};
+        const size_t fdsBytes = static_cast<size_t>(req.fdCount) * sizeof(micant::abi::MicaWsaPollFd);
+        if (!micant::km::smap::copyFromUser(fds, req.fdsVa, fdsBytes)) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        req.outReadyCount = micant::km::net_stack::BareMetalNdisAfdEngine::get().pollSockets(callerPid, fds, req.fdCount);
+        req.outWsaError   = micant::abi::MICA_WSA_OK;
+        if (!micant::km::smap::copyToUser(req.fdsVa, fds, fdsBytes)) return 0xC0000005ULL;
+        return micant::km::smap::copyToUser(arg1, &req, sizeof(req)) ? 0ULL : 0xC0000005ULL;
+    }
+    if (ssn == 0xE3) { // NtNetQueryStackTablesMica (arg1=selector 0..4, arg2=outBufVa, arg3=uint32_t* inMaxOutCount)
+        auto& net = micant::km::net_stack::BareMetalNdisAfdEngine::get();
+        if (arg1 == micant::abi::MICA_NET_Q_TELEMETRY) {
+            if (arg2 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            auto tel = net.getTelemetry(112u);
+            return micant::km::smap::copyToUser(arg2, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        }
+        if (arg2 == 0ULL || arg3 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        uint32_t maxCnt = 0u;
+        if (!micant::km::smap::copyFromUser(&maxCnt, arg3, sizeof(maxCnt))) return 0xC0000005ULL;
+        if (arg1 == micant::abi::MICA_NET_Q_ADAPTERS) {
+            if (maxCnt > 4u) maxCnt = 4u;
+            micant::abi::MicaNdisAdapterInfo tmp[4]{};
+            uint32_t cnt = net.queryAdapters(tmp, maxCnt);
+            if (cnt > 0u && !micant::km::smap::copyToUser(arg2, tmp, cnt * sizeof(tmp[0]))) return 0xC0000005ULL;
+            return micant::km::smap::copyToUser(arg3, &cnt, sizeof(cnt)) ? 0ULL : 0xC0000005ULL;
+        }
+        if (arg1 == micant::abi::MICA_NET_Q_ROUTES) {
+            if (maxCnt > 8u) maxCnt = 8u;
+            micant::abi::MicaIpRouteEntry tmp[8]{};
+            uint32_t cnt = net.queryRoutes(tmp, maxCnt);
+            if (cnt > 0u && !micant::km::smap::copyToUser(arg2, tmp, cnt * sizeof(tmp[0]))) return 0xC0000005ULL;
+            return micant::km::smap::copyToUser(arg3, &cnt, sizeof(cnt)) ? 0ULL : 0xC0000005ULL;
+        }
+        if (arg1 == micant::abi::MICA_NET_Q_ARP) {
+            if (maxCnt > 8u) maxCnt = 8u;
+            micant::abi::MicaArpEntry tmp[8]{};
+            uint32_t cnt = net.queryArpCache(tmp, maxCnt);
+            if (cnt > 0u && !micant::km::smap::copyToUser(arg2, tmp, cnt * sizeof(tmp[0]))) return 0xC0000005ULL;
+            return micant::km::smap::copyToUser(arg3, &cnt, sizeof(cnt)) ? 0ULL : 0xC0000005ULL;
+        }
+        if (arg1 == micant::abi::MICA_NET_Q_SOCKETS) {
+            if (maxCnt > 32u) maxCnt = 32u;
+            micant::abi::MicaAfdSocketEntry tmp[32]{};
+            uint32_t cnt = net.queryActiveSockets(tmp, maxCnt);
+            if (cnt > 0u && !micant::km::smap::copyToUser(arg2, tmp, cnt * sizeof(tmp[0]))) return 0xC0000005ULL;
+            return micant::km::smap::copyToUser(arg3, &cnt, sizeof(cnt)) ? 0ULL : 0xC0000005ULL;
+        }
+        return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+    }
+    if (ssn == 0xE4) { // NtNetLoopbackIcmpMica (arg1=destIpNet, arg2=MicaNetPingReply*)
+        if (arg1 == 0ULL || arg2 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        const uint32_t dstIp = static_cast<uint32_t>(arg1);
+        micant::abi::MicaNetPingReply rep{};
+        rep.destIpNet = dstIp;
+        if ((dstIp & 0xFFu) == 127u) {
+            rep.replyIpNet = dstIp;
+            rep.rttUs      = 1u;
+            rep.ttl        = 128u;
+            rep.bytes      = 32u;
+            rep.isLoopback = 1u;
+            return micant::km::smap::copyToUser(arg2, &rep, sizeof(rep)) ? 0ULL : 0xC0000005ULL;
+        }
+        auto& e1k = micant::km::e1000_baremetal::BareMetalE1000Engine::get();
+        if (!e1k.isInitialized()) return 0xC0000001ULL;
+        micant::km::e1000_baremetal::NetIcmpReplyInfo eRep{};
+        bool reenableIrq = e1k.isMsiEnabled();
+        uint64_t savedRflags = 0ULL;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        if (reenableIrq) {
+            __asm__ __volatile__("pushfq; popq %0; sti" : "=r"(savedRflags) : : "memory");
+        }
+#endif
+        bool ok = e1k.sendPingAndWaitReply(dstIp, eRep);
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        if (reenableIrq && (savedRflags & 0x200ULL) == 0ULL) {
+            __asm__ __volatile__("cli" : : : "memory");
+        }
+#else
+        (void)savedRflags;
+#endif
+        if (!ok) return 0xC0000001ULL;
+        rep.replyIpNet = eRep.replyIp;
+        rep.rttUs      = eRep.rttUs;
+        rep.ttl        = eRep.ttl;
+        rep.bytes      = eRep.bytes;
+        rep.isLoopback = 0u;
+        return micant::km::smap::copyToUser(arg2, &rep, sizeof(rep)) ? 0ULL : 0xC0000005ULL;
     }
 
     // Scoped STAC/CLAC guard for legacy user-buffer syscalls; CLAC automatically executes on return!
@@ -5554,6 +5700,14 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             if (tag == micant::km::e1000_baremetal::NET_SOCKET_HANDLE_TAG) {
                 micant::km::e1000_baremetal::BareMetalE1000Engine::get().tcpClose(arg1);
                 return 0;
+            }
+            if (tag == micant::abi::MICA_AFD_HANDLE_TAG) {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                micant::abi::MicaAfdOpReq creq{};
+                creq.op = micant::abi::MICA_AFD_OP_CLOSE;
+                creq.socketHandle = arg1;
+                return micant::km::net_stack::BareMetalNdisAfdEngine::get().socketOp(callerPid, creq, nullptr, 0u);
             }
             if (tag == micant::km::cm_baremetal::REG_KEY_HANDLE_TAG) {
                 micant::km::cm_baremetal::BareMetalConfigManager::get().closeKey(arg1);
@@ -7135,6 +7289,7 @@ static uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFram
             micant::km::ipc_baremetal::BareMetalPipeManager::get().cleanupProcessPipes(dyingPid);
             micant::km::ipc_baremetal::BareMetalAlpcManager::get().cleanupProcessPorts(dyingPid);
             micant::km::srm_baremetal::BareMetalSecurityMonitor::get().cleanupProcessTokens(dyingPid);
+            micant::km::net_stack::BareMetalNdisAfdEngine::get().cleanupProcessSockets(dyingPid);
             micant::km::io_baremetal::BareMetalIoCompletionManager::get().cleanupProcessIo(dyingPid);
             PumpPendingAsyncPipeIrps();
             mp.wakeWaitersForIpc();
@@ -7212,6 +7367,7 @@ static uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFram
                 micant::km::ipc_baremetal::BareMetalPipeManager::get().cleanupProcessPipes(dyingPid);
                 micant::km::ipc_baremetal::BareMetalAlpcManager::get().cleanupProcessPorts(dyingPid);
                 micant::km::srm_baremetal::BareMetalSecurityMonitor::get().cleanupProcessTokens(dyingPid);
+                micant::km::net_stack::BareMetalNdisAfdEngine::get().cleanupProcessSockets(dyingPid);
                 micant::km::io_baremetal::BareMetalIoCompletionManager::get().cleanupProcessIo(dyingPid);
                 PumpPendingAsyncPipeIrps();
                 mp.wakeWaitersForIpc();
@@ -8158,6 +8314,7 @@ static uint64_t KiDispatchHardwareExceptionImpl(
                 micant::km::ipc_baremetal::BareMetalPipeManager::get().cleanupProcessPipes(dyingPid);
                 micant::km::ipc_baremetal::BareMetalAlpcManager::get().cleanupProcessPorts(dyingPid);
                 micant::km::srm_baremetal::BareMetalSecurityMonitor::get().cleanupProcessTokens(dyingPid);
+                micant::km::net_stack::BareMetalNdisAfdEngine::get().cleanupProcessSockets(dyingPid);
                 micant::km::io_baremetal::BareMetalIoCompletionManager::get().cleanupProcessIo(dyingPid);
                 PumpPendingAsyncPipeIrps();
                 mp.wakeWaitersForIpc();

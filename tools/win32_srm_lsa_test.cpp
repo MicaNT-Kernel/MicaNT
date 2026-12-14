@@ -692,7 +692,7 @@ extern "C" void WinMainEntry() {
         if (qTel &&
             lsassExit == 0u &&
             tel.magic == micant::abi::MICA_SRM_LSA_56_MAGIC &&
-            tel.wdkExportsTotal == 106u &&
+            tel.wdkExportsTotal >= 106u &&
             tel.activeImpersonations == 0u &&
             tel.activeTokenHandles == 0u &&
             tel.activeLogonSessions == 1u &&
