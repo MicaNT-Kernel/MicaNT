@@ -4312,7 +4312,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         tel.ldrTlsModulesDetected       = micant::km::pe_baremetal::BareMetalPeLoader::getTlsModulesDetected();
         tel.ldrDynamicLoadsTotal        = micant::km::pe_baremetal::BareMetalPeLoader::getDynamicLoadsTotal();
         tel.ldrDynamicUnloadsTotal      = micant::km::pe_baremetal::BareMetalPeLoader::getDynamicUnloadsTotal();
-        tel.wdkExportsTotal             = 100u;
+        tel.wdkExportsTotal             = 106u;
         return micant::km::smap::copyToUser(arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
     }
     if (ssn == 0xD3) { // NtCreateKeyExMica (arg1=MicaCmCreateKeyExReq*)
@@ -4453,6 +4453,87 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             return micant::km::smap::copyToUser(arg1, &req, sizeof(req)) ? 0ULL : 0xC0000005ULL;
         }
         return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+    }
+
+    // --- Milestone 56: Security Reference Monitor (Se), LSA, Impersonation & Audit Syscalls (0xDD..0xE0, SMAP Locked!) ---
+    if (ssn == 0xDD) { // NtCreateToken (arg1=MicaCreateTokenReq*)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaCreateTokenReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t st = micant::km::srm_baremetal::BareMetalSecurityMonitor::get().createToken(callerPid, req);
+        if (st == 0u) {
+            if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        }
+        return static_cast<uint64_t>(st);
+    }
+    if (ssn == 0xDE) { // NtImpersonateTokenMica (arg1=MicaImpersonateReq*)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaImpersonateReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t st = micant::km::srm_baremetal::BareMetalSecurityMonitor::get().impersonateOp(callerPid, req);
+        if (st == 0u) {
+            if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        }
+        return static_cast<uint64_t>(st);
+    }
+    if (ssn == 0xDF) { // NtQuerySecurityAuditLogMica (arg1=op 0:telemetry 1:entries, arg2=outBuf, arg3=uint32_t* inMaxOutCount)
+        auto& srm = micant::km::srm_baremetal::BareMetalSecurityMonitor::get();
+        if (arg1 == 0ULL) {
+            if (arg2 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            auto tel = srm.getSrmLsaTelemetry(106u);
+            return micant::km::smap::copyToUser(arg2, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        }
+        if (arg1 == 1ULL) {
+            if (arg2 == 0ULL || arg3 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            uint32_t maxCnt = 0u;
+            if (!micant::km::smap::copyFromUser(&maxCnt, arg3, sizeof(maxCnt))) return 0xC0000005ULL;
+            if (maxCnt > 32u) maxCnt = 32u;
+            micant::abi::MicaSecurityAuditEntry tmp[32]{};
+            uint32_t actual = 0u;
+            uint32_t st = srm.queryAuditEntries(tmp, maxCnt, actual);
+            if (st != 0u) return static_cast<uint64_t>(st);
+            if (actual > 0u) {
+                if (!micant::km::smap::copyToUser(arg2, tmp, actual * sizeof(micant::abi::MicaSecurityAuditEntry))) {
+                    return 0xC0000005ULL;
+                }
+            }
+            if (!micant::km::smap::copyToUser(arg3, &actual, sizeof(actual))) return 0xC0000005ULL;
+            return 0ULL;
+        }
+        return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+    }
+    if (ssn == 0xE0) { // NtLogonSessionOpMica (arg1=MicaLogonSessionOpReq*)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaLogonSessionOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.userName[sizeof(req.userName) - 1]       = '\0';
+        req.domainName[sizeof(req.domainName) - 1]   = '\0';
+        req.authPackage[sizeof(req.authPackage) - 1] = '\0';
+        req.detail[sizeof(req.detail) - 1]           = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        auto& srm = micant::km::srm_baremetal::BareMetalSecurityMonitor::get();
+        if (req.op == micant::abi::MICA_LSA_KOP_ENUM_SESSIONS) {
+            uint32_t cap = (req.maxCount > 16u) ? 16u : req.maxCount;
+            micant::abi::MicaLogonSessionInfo tmp[16]{};
+            uint32_t st = srm.logonSessionOp(callerPid, req, tmp, cap);
+            if (st != 0u) return static_cast<uint64_t>(st);
+            if (req.outCount > 0u && req.outBufVa != 0ULL) {
+                if (!micant::km::smap::copyToUser(req.outBufVa, tmp, req.outCount * sizeof(micant::abi::MicaLogonSessionInfo))) {
+                    return 0xC0000005ULL;
+                }
+            }
+            return micant::km::smap::copyToUser(arg1, &req, sizeof(req)) ? 0ULL : 0xC0000005ULL;
+        }
+        uint32_t st = srm.logonSessionOp(callerPid, req, nullptr, 0u);
+        if (st == 0u) {
+            if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        }
+        return static_cast<uint64_t>(st);
     }
 
     // Scoped STAC/CLAC guard for legacy user-buffer syscalls; CLAC automatically executes on return!
@@ -12091,6 +12172,10 @@ extern "C" micant::NtStatus KiSystemStartup(
                     return micant::km::srm_baremetal::BareMetalSecurityMonitor::get().seSinglePrivilegeCheck(callerPid, privId);
                 }
             );
+            sysLdr.setCurrentPidSink([]() noexcept -> uint32_t {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                return mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+            });
             // Milestone 45: Wire authentic NT HAL WDK exports (28 total) into .sys IAT resolver!
             sysLdr.setHalSinks(
                 [](uint32_t us) noexcept {

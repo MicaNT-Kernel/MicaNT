@@ -325,7 +325,6 @@ def main():
     # 6. Build Core System Services & Shell Tools
     print(f"{YELLOW}[5/6] Compiling System Services and Shell Tools...{RESET}")
     svc_list = [
-        ("tools/lsass_app.cpp", "lsass.exe"),
         ("tools/svchost_app.cpp", "svchost.exe"),
         ("tools/conhost_app.cpp", "conhost.exe"),
         ("tools/whoami_app.cpp", "whoami.exe"),
@@ -466,9 +465,11 @@ def main():
             ("tools/win32_srm_security_test.cpp", "win32_srm_security_test.exe", False),
             ("tools/win32_ob_scale_test.cpp",     "win32_ob_scale_test.exe",     False),
             ("tools/smss_app.cpp",                "smss.exe",                    False),
+            ("tools/lsass_app.cpp",               "lsass.exe",                   False),
             ("tools/services_app.cpp",            "services.exe",                False),
             ("tools/winlogon_app.cpp",            "winlogon.exe",                False),
             ("tools/win32_seh_session_test.cpp",  "win32_seh_session_test.exe",  True),
+            ("tools/win32_srm_lsa_test.cpp",      "win32_srm_lsa_test.exe",      False),
         ]:
             src_f = repo_root / rel_src
             if src_f.exists():

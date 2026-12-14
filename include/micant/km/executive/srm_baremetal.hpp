@@ -41,6 +41,8 @@
 #include <cstddef>
 #include <cstring>
 #include "micant/shared/abi/security.hpp"
+#include "micant/shared/abi/lsa_audit.hpp"
+#include "micant/shared/abi/ddk.hpp"
 
 namespace micant::km::srm_baremetal {
 
@@ -48,9 +50,11 @@ using namespace micant::abi;
 
 class BareMetalSecurityMonitor {
 public:
-    static constexpr size_t MAX_TOKENS        = 32;
-    static constexpr size_t MAX_PROC_BINDINGS = 24;
-    static constexpr size_t MAX_TOKEN_HANDLES = 64;
+    static constexpr size_t MAX_TOKENS         = 32;
+    static constexpr size_t MAX_PROC_BINDINGS  = 24;
+    static constexpr size_t MAX_TOKEN_HANDLES  = 64;
+    static constexpr size_t MAX_LOGON_SESSIONS = 16;
+    static constexpr size_t MAX_AUDIT_ENTRIES  = 64;
 
 private:
     struct IrqSpinLock {
@@ -93,13 +97,15 @@ private:
     struct TokenObject {
         bool                 inUse{false};
         uint32_t             tokenId{0};
-        uint32_t             refCount{0};       // Active process bindings + open token handles
+        uint32_t             refCount{0};       // Active process bindings + open token handles + WDK captures
         uint32_t             derivedFromPid{0}; // PID that created this filtered/duplicated token
         uint32_t             tokenType{MICA_TOKEN_PRIMARY};
+        uint32_t             impersonationLevel{MICA_SECURITY_IMPERSONATION};
         uint32_t             elevationType{MICA_TOKEN_ELEVATION_TYPE_FULL};
         uint32_t             isElevated{1u};
         uint32_t             isRestricted{0u};
         uint32_t             integrityRid{MICA_SECURITY_MANDATORY_SYSTEM_RID};
+        MicaLuid             authenticationId{MICA_SYSTEM_LUID_LOW, 0};
         uint64_t             privilegesPresent{0u};
         uint64_t             privilegesEnabled{0u};
         uint64_t             privilegesEnabledByDefault{0u};
@@ -113,8 +119,11 @@ private:
 
     struct ProcTokenBinding {
         bool     inUse{false};
+        bool     hasImpersonation{false};
         uint32_t pid{0};
         uint32_t tokenSlot{0};
+        uint32_t impTokenSlot{0};
+        uint32_t impLevel{MICA_SECURITY_ANONYMOUS};
     };
 
     struct TokenHandleSlot {
@@ -125,11 +134,19 @@ private:
         uint32_t generation{1};
     };
 
-    IrqSpinLock      m_lock{};
-    TokenObject      m_tokens[MAX_TOKENS]{};
-    ProcTokenBinding m_procBindings[MAX_PROC_BINDINGS]{};
-    TokenHandleSlot  m_handles[MAX_TOKEN_HANDLES]{};
-    uint32_t         m_nextTokenId{0x1001u};
+    IrqSpinLock            m_lock{};
+    TokenObject            m_tokens[MAX_TOKENS]{};
+    ProcTokenBinding       m_procBindings[MAX_PROC_BINDINGS]{};
+    TokenHandleSlot        m_handles[MAX_TOKEN_HANDLES]{};
+    MicaLogonSessionInfo   m_logonSessions[MAX_LOGON_SESSIONS]{};
+    MicaSecurityAuditEntry m_auditRing[MAX_AUDIT_ENTRIES]{};
+    uint32_t               m_nextTokenId{0x1001u};
+    uint32_t               m_nextLogonLuidLow{0x00010001u};
+    uint32_t               m_auditHead{0u};
+    uint32_t               m_auditCount{0u};
+    uint32_t               m_auditSeq{1u};
+    bool                   m_auditEnabled{true};
+    bool                   m_systemSessionInit{false};
 
     // Telemetry counters
     uint64_t m_totalTokensCreated{0};
@@ -140,6 +157,98 @@ private:
     uint64_t m_totalPrivilegeChecks{0};
     uint64_t m_totalPrivilegeDenials{0};
     uint64_t m_totalMandatoryLabelDenials{0};
+
+    // Milestone 56 LSA / Impersonation / Audit / WDK Se* counters
+    uint64_t m_totalTokensCreatedViaNtCreateToken{0};
+    uint64_t m_totalCreateTokenDenials{0};
+    uint64_t m_totalImpersonations{0};
+    uint64_t m_totalReverts{0};
+    uint64_t m_totalLogonSessionsCreated{0};
+    uint64_t m_totalLogonSessionsClosed{0};
+    uint64_t m_totalAuditEventsRecorded{0};
+    uint64_t m_totalAuditLogonSuccess{0};
+    uint64_t m_totalAuditLogonFailure{0};
+    uint64_t m_totalAuditAccessDenied{0};
+    uint64_t m_totalAuditPrivDenied{0};
+    uint64_t m_totalWdkSeCalls{0};
+
+    static inline uint64_t readTsc() noexcept {
+#if defined(__x86_64__)
+        uint32_t lo = 0, hi = 0;
+        __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+        return (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+#else
+        return 0ULL;
+#endif
+    }
+
+    static inline void copyAscii(char* dst, size_t cap, const char* src) noexcept {
+        if (!dst || cap == 0) return;
+        size_t i = 0;
+        if (src) {
+            while (src[i] && i + 1 < cap) { dst[i] = src[i]; ++i; }
+        }
+        dst[i] = '\0';
+    }
+
+    void ensureSystemLogonSessionLocked() noexcept {
+        if (m_systemSessionInit) return;
+        m_systemSessionInit = true;
+        auto& s = m_logonSessions[0];
+        s = MicaLogonSessionInfo{};
+        s.logonId.lowPart  = MICA_SYSTEM_LUID_LOW;
+        s.logonId.highPart = 0;
+        s.logonType        = 0u;
+        s.ownerPid         = 4u;
+        s.activeTokens     = 0u;
+        s.isActive         = 1u;
+        s.logonTimeTsc     = readTsc();
+        s.userSid          = makeLocalSystemSid();
+        copyAscii(s.userName, sizeof(s.userName), "SYSTEM");
+        copyAscii(s.domainName, sizeof(s.domainName), "NT AUTHORITY");
+        copyAscii(s.authPackage, sizeof(s.authPackage), "Kernel");
+    }
+
+    int findLogonSessionLocked(const MicaLuid& luid) const noexcept {
+        for (size_t i = 0; i < MAX_LOGON_SESSIONS; ++i) {
+            if (m_logonSessions[i].isActive &&
+                m_logonSessions[i].logonId.lowPart == luid.lowPart &&
+                m_logonSessions[i].logonId.highPart == luid.highPart) {
+                return static_cast<int>(i);
+            }
+        }
+        return -1;
+    }
+
+    void recordAuditLocked(
+        uint32_t eventId,
+        uint32_t pid,
+        uint32_t status,
+        const MicaLuid& luid,
+        const MicaSid& userSid,
+        const char* detail
+    ) noexcept {
+        if (!m_auditEnabled) return;
+        auto& e = m_auditRing[m_auditHead];
+        e = MicaSecurityAuditEntry{};
+        e.sequenceId   = m_auditSeq++;
+        e.eventId      = eventId;
+        e.pid          = pid;
+        e.status       = status;
+        e.timestampTsc = readTsc();
+        e.logonLuid    = luid;
+        e.userSid      = userSid;
+        copyAscii(e.detail, sizeof(e.detail), detail);
+        m_auditHead = (m_auditHead + 1u) % static_cast<uint32_t>(MAX_AUDIT_ENTRIES);
+        if (m_auditCount < static_cast<uint32_t>(MAX_AUDIT_ENTRIES)) {
+            ++m_auditCount;
+        }
+        ++m_totalAuditEventsRecorded;
+        if (eventId == MICA_AUDIT_EVENT_LOGON_SUCCESS) ++m_totalAuditLogonSuccess;
+        else if (eventId == MICA_AUDIT_EVENT_LOGON_FAILURE) ++m_totalAuditLogonFailure;
+        else if (eventId == MICA_AUDIT_EVENT_OBJECT_ACCESS && status != 0u) ++m_totalAuditAccessDenied;
+        else if (eventId == MICA_AUDIT_EVENT_PRIV_DENIED) ++m_totalAuditPrivDenied;
+    }
 
     static inline constexpr uint64_t privBit(uint32_t privId) noexcept {
         return (privId <= MICA_SE_MAX_PRIVILEGE_ID) ? (1ULL << privId) : 0ULL;
@@ -187,12 +296,16 @@ private:
     }
 
     void initSystemTokenLocked(TokenObject& tok, uint32_t ownerPid) noexcept {
+        ensureSystemLogonSessionLocked();
         tok.derivedFromPid             = ownerPid;
         tok.tokenType                  = MICA_TOKEN_PRIMARY;
+        tok.impersonationLevel         = MICA_SECURITY_IMPERSONATION;
         tok.elevationType              = MICA_TOKEN_ELEVATION_TYPE_FULL;
         tok.isElevated                 = 1u;
         tok.isRestricted               = 0u;
         tok.integrityRid               = MICA_SECURITY_MANDATORY_SYSTEM_RID;
+        tok.authenticationId.lowPart   = MICA_SYSTEM_LUID_LOW;
+        tok.authenticationId.highPart  = 0;
         tok.privilegesPresent          = systemDefaultPrivileges();
         tok.privilegesEnabledByDefault = systemDefaultPrivileges();
         tok.privilegesEnabled          = systemDefaultPrivileges();
@@ -209,6 +322,7 @@ private:
         tok.groups[2].attributes       = MICA_SE_GROUP_MANDATORY | MICA_SE_GROUP_ENABLED_BY_DEFAULT |
                                          MICA_SE_GROUP_ENABLED;
         tok.restrictedSidCount         = 0u;
+        ++m_logonSessions[0].activeTokens;
     }
 
     int cloneTokenLocked(uint32_t srcSlot, uint32_t derivedFromPid) noexcept {
@@ -221,6 +335,8 @@ private:
         m_tokens[dst].tokenId        = newId;
         m_tokens[dst].refCount       = 1u;
         m_tokens[dst].derivedFromPid = derivedFromPid;
+        int ls = findLogonSessionLocked(m_tokens[dst].authenticationId);
+        if (ls >= 0) ++m_logonSessions[ls].activeTokens;
         return dst;
     }
 
@@ -230,9 +346,38 @@ private:
             --m_tokens[tokenSlot].refCount;
         }
         if (m_tokens[tokenSlot].refCount == 0) {
+            int ls = findLogonSessionLocked(m_tokens[tokenSlot].authenticationId);
+            if (ls >= 0 && m_logonSessions[ls].activeTokens > 0u) {
+                --m_logonSessions[ls].activeTokens;
+            }
             m_tokens[tokenSlot].inUse = false;
             ++m_totalTokensDestroyed;
         }
+    }
+
+    int effectiveTokenSlotLocked(uint32_t pid) noexcept {
+        int primarySlot = ensureProcTokenSlotLocked(pid);
+        if (primarySlot < 0) return -1;
+        int b = findProcBindingLocked(pid);
+        if (b >= 0 && m_procBindings[b].hasImpersonation &&
+            m_procBindings[b].impLevel >= MICA_SECURITY_IMPERSONATION &&
+            m_procBindings[b].impTokenSlot < MAX_TOKENS &&
+            m_tokens[m_procBindings[b].impTokenSlot].inUse) {
+            return static_cast<int>(m_procBindings[b].impTokenSlot);
+        }
+        return primarySlot;
+    }
+
+    const TokenObject* validateWdkTokenPtrLocked(void* tokenPtr) const noexcept {
+        if (!tokenPtr) return nullptr;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(&m_tokens[0]);
+        const uintptr_t end  = reinterpret_cast<uintptr_t>(&m_tokens[MAX_TOKENS]);
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(tokenPtr);
+        if (addr < base || addr >= end) return nullptr;
+        if (((addr - base) % sizeof(TokenObject)) != 0u) return nullptr;
+        size_t idx = (addr - base) / sizeof(TokenObject);
+        if (idx >= MAX_TOKENS || !m_tokens[idx].inUse) return nullptr;
+        return &m_tokens[idx];
     }
 
     int findProcBindingLocked(uint32_t pid) const noexcept {
@@ -257,9 +402,12 @@ private:
         int tokSlot = allocTokenSlotLocked();
         if (tokSlot < 0) return -1;
         initSystemTokenLocked(m_tokens[tokSlot], pid);
-        m_procBindings[freeB].inUse     = true;
-        m_procBindings[freeB].pid       = pid;
-        m_procBindings[freeB].tokenSlot = static_cast<uint32_t>(tokSlot);
+        m_procBindings[freeB].inUse            = true;
+        m_procBindings[freeB].hasImpersonation = false;
+        m_procBindings[freeB].pid              = pid;
+        m_procBindings[freeB].tokenSlot        = static_cast<uint32_t>(tokSlot);
+        m_procBindings[freeB].impTokenSlot     = 0u;
+        m_procBindings[freeB].impLevel         = MICA_SECURITY_ANONYMOUS;
         return tokSlot;
     }
 
@@ -512,9 +660,12 @@ public:
         if (parentTok < 0) {
             initSystemTokenLocked(m_tokens[childTok], childPid);
         }
-        m_procBindings[freeB].inUse     = true;
-        m_procBindings[freeB].pid       = childPid;
-        m_procBindings[freeB].tokenSlot = static_cast<uint32_t>(childTok);
+        m_procBindings[freeB].inUse            = true;
+        m_procBindings[freeB].hasImpersonation = false;
+        m_procBindings[freeB].pid              = childPid;
+        m_procBindings[freeB].tokenSlot        = static_cast<uint32_t>(childTok);
+        m_procBindings[freeB].impTokenSlot     = 0u;
+        m_procBindings[freeB].impLevel         = MICA_SECURITY_ANONYMOUS;
         return true;
     }
 
@@ -603,6 +754,13 @@ public:
         }
         int b = findProcBindingLocked(dyingPid);
         if (b >= 0) {
+            if (m_procBindings[b].hasImpersonation) {
+                uint32_t impSlot = m_procBindings[b].impTokenSlot;
+                m_procBindings[b].hasImpersonation = false;
+                m_procBindings[b].impTokenSlot     = 0u;
+                m_procBindings[b].impLevel         = MICA_SECURITY_ANONYMOUS;
+                releaseTokenRefLocked(impSlot);
+            }
             uint32_t tokSlot = m_procBindings[b].tokenSlot;
             m_procBindings[b].inUse = false;
             releaseTokenRefLocked(tokSlot);
@@ -610,10 +768,11 @@ public:
     }
 
     // Kernel Privilege Check (enforced on NtLoadDriver / NtUnloadDriver / cross-process debug)
+    // Milestone 56: evaluates effective token (active impersonation token if >= Impersonation, else primary)
     bool seSinglePrivilegeCheck(uint32_t callerPid, uint32_t privilegeId) noexcept {
         ScopedLock g(m_lock);
         ++m_totalPrivilegeChecks;
-        int slot = ensureProcTokenSlotLocked(callerPid);
+        int slot = effectiveTokenSlotLocked(callerPid);
         if (slot < 0) {
             ++m_totalPrivilegeDenials;
             return false;
@@ -625,11 +784,15 @@ public:
                   ((tok.privilegesEnabled & bit) != 0ULL);
         if (!ok) {
             ++m_totalPrivilegeDenials;
+            recordAuditLocked(
+                MICA_AUDIT_EVENT_PRIV_DENIED, callerPid, MICA_STATUS_PRIVILEGE_NOT_HELD,
+                tok.authenticationId, tok.userSid, "SeSinglePrivilegeCheck");
         }
         return ok;
     }
 
     // Kernel Object Access Check for callerPid against a kernel Security Descriptor
+    // Milestone 56: evaluates effective token (active impersonation token if >= Impersonation, else primary)
     uint32_t seAccessCheckForProcess(
         uint32_t callerPid,
         const MicaSecurityDescriptor& sd,
@@ -637,10 +800,16 @@ public:
         uint32_t* outGranted = nullptr
     ) noexcept {
         ScopedLock g(m_lock);
-        int slot = ensureProcTokenSlotLocked(callerPid);
+        int slot = effectiveTokenSlotLocked(callerPid);
         if (slot < 0) return MICA_STATUS_ACCESS_DENIED;
         uint32_t granted = 0;
-        uint32_t st = seAccessCheckLocked(m_tokens[slot], sd, desiredAccess, granted);
+        const auto& tok = m_tokens[slot];
+        uint32_t st = seAccessCheckLocked(tok, sd, desiredAccess, granted);
+        if (st != 0u) {
+            recordAuditLocked(
+                MICA_AUDIT_EVENT_OBJECT_ACCESS, callerPid, st,
+                tok.authenticationId, tok.userSid, "SeAccessCheckDenied");
+        }
         if (outGranted) *outGranted = granted;
         return st;
     }
@@ -956,6 +1125,489 @@ public:
             if (m_handles[i].inUse) ++n;
         }
         return n;
+    }
+
+    // ========================================================================
+    // Milestone 56: NtCreateToken (0xDD), Impersonation (0xDE), Security Audit
+    //               Event Log (0xDF), Logon Sessions (0xE0) & WDK Se* APIs
+    // ========================================================================
+
+    // SSN 0xDD: NtCreateToken — strictly gated by SE_CREATE_TOKEN_PRIVILEGE!
+    uint32_t createToken(uint32_t callerPid, MicaCreateTokenReq& req) noexcept {
+        ScopedLock g(m_lock);
+        ensureSystemLogonSessionLocked();
+        req.outTokenHandle = 0ULL;
+
+        ++m_totalPrivilegeChecks;
+        int callerSlot = effectiveTokenSlotLocked(callerPid);
+        if (callerSlot < 0) {
+            ++m_totalPrivilegeDenials;
+            ++m_totalCreateTokenDenials;
+            return MICA_STATUS_PRIVILEGE_NOT_HELD;
+        }
+        const auto& cTok = m_tokens[callerSlot];
+        const uint64_t createBit = privBit(MICA_SE_CREATE_TOKEN_PRIVILEGE);
+        if ((cTok.privilegesPresent & createBit) == 0ULL ||
+            (cTok.privilegesEnabled & createBit) == 0ULL) {
+            ++m_totalPrivilegeDenials;
+            ++m_totalCreateTokenDenials;
+            recordAuditLocked(
+                MICA_AUDIT_EVENT_PRIV_DENIED, callerPid, MICA_STATUS_PRIVILEGE_NOT_HELD,
+                cTok.authenticationId, cTok.userSid, "NtCreateTokenDenied");
+            return MICA_STATUS_PRIVILEGE_NOT_HELD;
+        }
+
+        int dstSlot = allocTokenSlotLocked();
+        if (dstSlot < 0) return 0xC000009Au; // STATUS_INSUFFICIENT_RESOURCES
+
+        auto& tok = m_tokens[dstSlot];
+        tok.derivedFromPid = callerPid;
+        tok.tokenType      = (req.tokenType == MICA_TOKEN_IMPERSONATION)
+                           ? MICA_TOKEN_IMPERSONATION : MICA_TOKEN_PRIMARY;
+        tok.impersonationLevel = (req.impersonationLevel <= MICA_SECURITY_DELEGATION)
+                               ? req.impersonationLevel : MICA_SECURITY_IMPERSONATION;
+        tok.integrityRid   = (req.integrityRid <= MICA_SECURITY_MANDATORY_SYSTEM_RID)
+                           ? req.integrityRid : MICA_SECURITY_MANDATORY_MEDIUM_RID;
+        tok.isElevated     = req.isElevated ? 1u : 0u;
+        tok.elevationType  = (req.elevationType >= MICA_TOKEN_ELEVATION_TYPE_DEFAULT &&
+                              req.elevationType <= MICA_TOKEN_ELEVATION_TYPE_LIMITED)
+                           ? req.elevationType : MICA_TOKEN_ELEVATION_TYPE_DEFAULT;
+        tok.isRestricted   = 0u;
+        tok.authenticationId = (req.authenticationId.lowPart != 0u || req.authenticationId.highPart != 0)
+                             ? req.authenticationId
+                             : MicaLuid{MICA_SYSTEM_LUID_LOW, 0};
+        tok.privilegesPresent          = req.privilegesPresent;
+        tok.privilegesEnabled          = req.privilegesEnabled & req.privilegesPresent;
+        tok.privilegesEnabledByDefault = tok.privilegesEnabled;
+        tok.userSid        = (req.userSid.revision != 0u) ? req.userSid : makeStandardUserSid();
+        tok.primaryGroupSid = (req.primaryGroupSid.revision != 0u) ? req.primaryGroupSid : makeBuiltinUsersSid();
+        uint32_t gCnt = (req.groupCount <= MICA_TOKEN_MAX_GROUPS) ? req.groupCount : MICA_TOKEN_MAX_GROUPS;
+        tok.groupCount = gCnt;
+        for (uint32_t i = 0; i < gCnt; ++i) {
+            tok.groups[i] = req.groups[i];
+        }
+        tok.restrictedSidCount = 0u;
+
+        int ls = findLogonSessionLocked(tok.authenticationId);
+        if (ls >= 0) ++m_logonSessions[ls].activeTokens;
+
+        const uint32_t targetOwner = (req.targetOwnerPid != 0u) ? req.targetOwnerPid : callerPid;
+        const uint32_t grant = (req.desiredAccess != 0u)
+                             ? (req.desiredAccess & MICA_TOKEN_ALL_ACCESS)
+                             : MICA_TOKEN_ALL_ACCESS;
+        uint64_t newH = 0ULL;
+        if (allocHandleLocked(targetOwner, static_cast<uint32_t>(dstSlot), grant, newH) < 0) {
+            releaseTokenRefLocked(static_cast<uint32_t>(dstSlot));
+            return 0xC000009Au;
+        }
+        releaseTokenRefLocked(static_cast<uint32_t>(dstSlot)); // Handle now owns refCount = 1
+
+        ++m_totalTokensCreatedViaNtCreateToken;
+        recordAuditLocked(
+            MICA_AUDIT_EVENT_LOGON_SUCCESS, targetOwner, 0u,
+            tok.authenticationId, tok.userSid, "NtCreateTokenLogon");
+        if (tok.isElevated != 0u || tok.privilegesPresent != 0ULL) {
+            recordAuditLocked(
+                MICA_AUDIT_EVENT_SPECIAL_PRIVS, targetOwner, 0u,
+                tok.authenticationId, tok.userSid, "SpecialPrivileges");
+        }
+        req.outTokenHandle = newH;
+        return 0u;
+    }
+
+    // SSN 0xDE: NtImpersonateTokenMica (ImpersonateLoggedOnUser / ImpersonateSelf / RevertToSelf / OpenThreadToken)
+    uint32_t impersonateOp(uint32_t callerPid, MicaImpersonateReq& req) noexcept {
+        ScopedLock g(m_lock);
+        ensureSystemLogonSessionLocked();
+
+        int primarySlot = ensureProcTokenSlotLocked(callerPid);
+        if (primarySlot < 0) return MICA_STATUS_ACCESS_DENIED;
+        int b = findProcBindingLocked(callerPid);
+        if (b < 0) return MICA_STATUS_ACCESS_DENIED;
+
+        switch (req.op) {
+            case MICA_IMP_OP_SET_TOKEN: {
+                auto* hSlot = lookupHandleLocked(callerPid, req.tokenHandle);
+                if (!hSlot) return 0xC0000008u; // STATUS_INVALID_HANDLE
+                if ((hSlot->grantedAccess & (MICA_TOKEN_IMPERSONATE | MICA_TOKEN_DUPLICATE | MICA_TOKEN_QUERY)) == 0u) {
+                    return MICA_STATUS_ACCESS_DENIED;
+                }
+                const auto& pTok = m_tokens[primarySlot];
+                const auto& tTok = m_tokens[hSlot->tokenSlot];
+                const uint64_t impBit = privBit(MICA_SE_IMPERSONATE_PRIVILEGE);
+                bool hasImpPriv = ((pTok.privilegesPresent & impBit) != 0ULL) &&
+                                  ((pTok.privilegesEnabled & impBit) != 0ULL);
+                bool sameOrLower = (tTok.integrityRid <= pTok.integrityRid) &&
+                                   (tTok.userSid.equals(pTok.userSid) || tTok.isRestricted != 0u);
+                if (!hasImpPriv && !sameOrLower) {
+                    ++m_totalPrivilegeChecks;
+                    ++m_totalPrivilegeDenials;
+                    recordAuditLocked(
+                        MICA_AUDIT_EVENT_PRIV_DENIED, callerPid, MICA_STATUS_PRIVILEGE_NOT_HELD,
+                        pTok.authenticationId, pTok.userSid, "ImpersonateDenied");
+                    return MICA_STATUS_PRIVILEGE_NOT_HELD;
+                }
+                int impSlot = cloneTokenLocked(hSlot->tokenSlot, callerPid);
+                if (impSlot < 0) return 0xC000009Au;
+                uint32_t lvl = (req.impersonationLevel >= MICA_SECURITY_IMPERSONATION &&
+                                req.impersonationLevel <= MICA_SECURITY_DELEGATION)
+                             ? req.impersonationLevel : MICA_SECURITY_IMPERSONATION;
+                m_tokens[impSlot].tokenType          = MICA_TOKEN_IMPERSONATION;
+                m_tokens[impSlot].impersonationLevel = lvl;
+
+                if (m_procBindings[b].hasImpersonation) {
+                    uint32_t oldSlot = m_procBindings[b].impTokenSlot;
+                    m_procBindings[b].hasImpersonation = false;
+                    releaseTokenRefLocked(oldSlot);
+                }
+                m_procBindings[b].hasImpersonation = true;
+                m_procBindings[b].impTokenSlot     = static_cast<uint32_t>(impSlot);
+                m_procBindings[b].impLevel         = lvl;
+                req.outImpersonating               = 1u;
+                req.outEffectiveLevel              = lvl;
+                ++m_totalImpersonations;
+                return 0u;
+            }
+            case MICA_IMP_OP_SELF: {
+                if (req.impersonationLevel > MICA_SECURITY_DELEGATION) {
+                    return MICA_STATUS_BAD_IMPERSONATION_LVL;
+                }
+                int impSlot = cloneTokenLocked(static_cast<uint32_t>(primarySlot), callerPid);
+                if (impSlot < 0) return 0xC000009Au;
+                m_tokens[impSlot].tokenType          = MICA_TOKEN_IMPERSONATION;
+                m_tokens[impSlot].impersonationLevel = req.impersonationLevel;
+
+                if (m_procBindings[b].hasImpersonation) {
+                    uint32_t oldSlot = m_procBindings[b].impTokenSlot;
+                    m_procBindings[b].hasImpersonation = false;
+                    releaseTokenRefLocked(oldSlot);
+                }
+                m_procBindings[b].hasImpersonation = true;
+                m_procBindings[b].impTokenSlot     = static_cast<uint32_t>(impSlot);
+                m_procBindings[b].impLevel         = req.impersonationLevel;
+                req.outImpersonating               = 1u;
+                req.outEffectiveLevel              = req.impersonationLevel;
+                ++m_totalImpersonations;
+                return 0u;
+            }
+            case MICA_IMP_OP_REVERT: {
+                if (m_procBindings[b].hasImpersonation) {
+                    uint32_t oldSlot = m_procBindings[b].impTokenSlot;
+                    m_procBindings[b].hasImpersonation = false;
+                    m_procBindings[b].impTokenSlot     = 0u;
+                    m_procBindings[b].impLevel         = MICA_SECURITY_ANONYMOUS;
+                    releaseTokenRefLocked(oldSlot);
+                    ++m_totalReverts;
+                }
+                req.outImpersonating  = 0u;
+                req.outEffectiveLevel = 0u;
+                return 0u;
+            }
+            case MICA_IMP_OP_OPEN_THREAD_TOKEN: {
+                req.outTokenHandle = 0ULL;
+                if (!m_procBindings[b].hasImpersonation ||
+                    m_procBindings[b].impTokenSlot >= MAX_TOKENS ||
+                    !m_tokens[m_procBindings[b].impTokenSlot].inUse) {
+                    req.outImpersonating = 0u;
+                    return MICA_STATUS_NO_TOKEN;
+                }
+                uint32_t grant = (req.desiredAccess != 0u)
+                               ? (req.desiredAccess & MICA_TOKEN_ALL_ACCESS)
+                               : MICA_TOKEN_QUERY;
+                uint64_t outH = 0ULL;
+                if (allocHandleLocked(callerPid, m_procBindings[b].impTokenSlot, grant, outH) < 0) {
+                    return 0xC000009Au;
+                }
+                req.outTokenHandle    = outH;
+                req.outImpersonating  = 1u;
+                req.outEffectiveLevel = m_procBindings[b].impLevel;
+                return 0u;
+            }
+            default:
+                return 0xC000000Du; // STATUS_INVALID_PARAMETER
+        }
+    }
+
+    // SSN 0xDF: Query Ring-0 Security Audit Event Log entries (chronological oldest->newest)
+    uint32_t queryAuditEntries(MicaSecurityAuditEntry* outBuf, uint32_t maxEntries, uint32_t& outCount) noexcept {
+        ScopedLock g(m_lock);
+        outCount = 0u;
+        if (!outBuf || maxEntries == 0u) return 0u;
+        const uint32_t avail = m_auditCount;
+        const uint32_t toCopy = (avail < maxEntries) ? avail : maxEntries;
+        const uint32_t startOffset = avail - toCopy;
+        const uint32_t oldestIdx = (m_auditCount < static_cast<uint32_t>(MAX_AUDIT_ENTRIES))
+                                 ? 0u : m_auditHead;
+        for (uint32_t i = 0; i < toCopy; ++i) {
+            uint32_t idx = (oldestIdx + startOffset + i) % static_cast<uint32_t>(MAX_AUDIT_ENTRIES);
+            outBuf[i] = m_auditRing[idx];
+        }
+        outCount = toCopy;
+        return 0u;
+    }
+
+    // SSN 0xDF (op=0): Query Milestone 56 SRM / LSA / Audit Telemetry
+    MicaSrmLsaTelemetry getSrmLsaTelemetry(uint32_t wdkExportsTotal) noexcept {
+        ScopedLock g(m_lock);
+        ensureSystemLogonSessionLocked();
+        MicaSrmLsaTelemetry t{};
+        t.magic           = MICA_SRM_LSA_56_MAGIC;
+        t.wdkExportsTotal = wdkExportsTotal;
+        for (size_t i = 0; i < MAX_TOKENS; ++i) {
+            if (m_tokens[i].inUse) ++t.activeTokens;
+        }
+        for (size_t i = 0; i < MAX_TOKEN_HANDLES; ++i) {
+            if (m_handles[i].inUse) ++t.activeTokenHandles;
+        }
+        for (size_t i = 0; i < MAX_PROC_BINDINGS; ++i) {
+            if (m_procBindings[i].inUse && m_procBindings[i].hasImpersonation) {
+                ++t.activeImpersonations;
+            }
+        }
+        for (size_t i = 0; i < MAX_LOGON_SESSIONS; ++i) {
+            if (m_logonSessions[i].isActive) ++t.activeLogonSessions;
+        }
+        t.auditEntriesStored                = m_auditCount;
+        t.auditEnabled                      = m_auditEnabled ? 1u : 0u;
+        t.totalTokensCreatedViaNtCreateToken = m_totalTokensCreatedViaNtCreateToken;
+        t.totalCreateTokenDenials           = m_totalCreateTokenDenials;
+        t.totalImpersonations               = m_totalImpersonations;
+        t.totalReverts                      = m_totalReverts;
+        t.totalLogonSessionsCreated         = m_totalLogonSessionsCreated;
+        t.totalLogonSessionsClosed          = m_totalLogonSessionsClosed;
+        t.totalAuditEventsRecorded          = m_totalAuditEventsRecorded;
+        t.totalAuditLogonSuccess            = m_totalAuditLogonSuccess;
+        t.totalAuditLogonFailure            = m_totalAuditLogonFailure;
+        t.totalAuditAccessDenied            = m_totalAuditAccessDenied;
+        t.totalAuditPrivDenied              = m_totalAuditPrivDenied;
+        t.totalWdkSeCalls                   = m_totalWdkSeCalls;
+        return t;
+    }
+
+    // SSN 0xE0: Kernel Logon Session Table, LSA Audit Emission & Token LUID Query
+    uint32_t logonSessionOp(
+        uint32_t callerPid,
+        MicaLogonSessionOpReq& req,
+        MicaLogonSessionInfo* outEnumBuf,
+        uint32_t enumCap
+    ) noexcept {
+        ScopedLock g(m_lock);
+        ensureSystemLogonSessionLocked();
+
+        int callerSlot = effectiveTokenSlotLocked(callerPid);
+        if (callerSlot < 0) return MICA_STATUS_ACCESS_DENIED;
+        const auto& cTok = m_tokens[callerSlot];
+
+        auto hasTcbOrCreate = [&]() noexcept -> bool {
+            uint64_t mask = privBit(MICA_SE_TCB_PRIVILEGE) | privBit(MICA_SE_CREATE_TOKEN_PRIVILEGE);
+            return ((cTok.privilegesPresent & cTok.privilegesEnabled) & mask) != 0ULL;
+        };
+
+        switch (req.op) {
+            case MICA_LSA_KOP_REGISTER_SESSION: {
+                if (!hasTcbOrCreate()) {
+                    ++m_totalPrivilegeChecks;
+                    ++m_totalPrivilegeDenials;
+                    recordAuditLocked(
+                        MICA_AUDIT_EVENT_PRIV_DENIED, callerPid, MICA_STATUS_PRIVILEGE_NOT_HELD,
+                        cTok.authenticationId, cTok.userSid, "LsaRegisterSession");
+                    return MICA_STATUS_PRIVILEGE_NOT_HELD;
+                }
+                int freeIdx = -1;
+                for (size_t i = 1; i < MAX_LOGON_SESSIONS; ++i) {
+                    if (!m_logonSessions[i].isActive) { freeIdx = static_cast<int>(i); break; }
+                }
+                if (freeIdx < 0) return 0xC000009Au;
+                auto& s = m_logonSessions[freeIdx];
+                s = MicaLogonSessionInfo{};
+                s.logonId.lowPart  = m_nextLogonLuidLow++;
+                s.logonId.highPart = 0;
+                s.logonType        = req.logonType;
+                s.ownerPid         = (req.targetPid != 0u) ? req.targetPid : callerPid;
+                s.activeTokens     = 0u;
+                s.isActive         = 1u;
+                s.logonTimeTsc     = readTsc();
+                s.userSid          = req.userSid;
+                copyAscii(s.userName, sizeof(s.userName), req.userName);
+                copyAscii(s.domainName, sizeof(s.domainName), req.domainName);
+                copyAscii(s.authPackage, sizeof(s.authPackage),
+                          req.authPackage[0] ? req.authPackage : "MicaNTLM-SHA256");
+                req.logonId = s.logonId;
+                ++m_totalLogonSessionsCreated;
+                return 0u;
+            }
+            case MICA_LSA_KOP_TERMINATE_SESSION: {
+                if (req.logonId.lowPart == MICA_SYSTEM_LUID_LOW && req.logonId.highPart == 0) {
+                    return MICA_STATUS_ACCESS_DENIED;
+                }
+                int idx = findLogonSessionLocked(req.logonId);
+                if (idx <= 0) return 0xC0000034u; // STATUS_OBJECT_NAME_NOT_FOUND
+                if (!hasTcbOrCreate() && m_logonSessions[idx].ownerPid != callerPid) {
+                    return MICA_STATUS_PRIVILEGE_NOT_HELD;
+                }
+                const MicaLuid closedLuid = m_logonSessions[idx].logonId;
+                const MicaSid  closedSid  = m_logonSessions[idx].userSid;
+                const uint32_t ownerPid   = m_logonSessions[idx].ownerPid;
+                m_logonSessions[idx].isActive = 0u;
+                ++m_totalLogonSessionsClosed;
+                recordAuditLocked(
+                    MICA_AUDIT_EVENT_LOGOFF, ownerPid, 0u,
+                    closedLuid, closedSid, "LsaLogoffSession");
+                return 0u;
+            }
+            case MICA_LSA_KOP_ENUM_SESSIONS: {
+                req.outCount = 0u;
+                if (!outEnumBuf || enumCap == 0u) return 0u;
+                uint32_t written = 0u;
+                for (size_t i = 0; i < MAX_LOGON_SESSIONS && written < enumCap; ++i) {
+                    if (m_logonSessions[i].isActive) {
+                        outEnumBuf[written++] = m_logonSessions[i];
+                    }
+                }
+                req.outCount = written;
+                return 0u;
+            }
+            case MICA_LSA_KOP_RECORD_AUDIT: {
+                uint64_t secMask = privBit(MICA_SE_SECURITY_PRIVILEGE) | privBit(MICA_SE_TCB_PRIVILEGE);
+                if (((cTok.privilegesPresent & cTok.privilegesEnabled) & secMask) == 0ULL) {
+                    ++m_totalPrivilegeChecks;
+                    ++m_totalPrivilegeDenials;
+                    return MICA_STATUS_PRIVILEGE_NOT_HELD;
+                }
+                recordAuditLocked(
+                    req.auditEventId,
+                    (req.targetPid != 0u) ? req.targetPid : callerPid,
+                    req.auditStatus,
+                    req.logonId,
+                    req.userSid,
+                    req.detail[0] ? req.detail : "LsaAuditEvent");
+                return 0u;
+            }
+            case MICA_LSA_KOP_QUERY_TOKEN_LUID: {
+                auto* hSlot = lookupHandleLocked(callerPid, req.tokenHandle);
+                if (!hSlot) return 0xC0000008u;
+                if ((hSlot->grantedAccess & MICA_TOKEN_QUERY) == 0u) {
+                    return MICA_STATUS_ACCESS_DENIED;
+                }
+                const auto& tok = m_tokens[hSlot->tokenSlot];
+                req.logonId     = tok.authenticationId;
+                req.outImpLevel = tok.impersonationLevel;
+                req.userSid     = tok.userSid;
+                return 0u;
+            }
+            default:
+                return 0xC000000Du;
+        }
+    }
+
+    // ========================================================================
+    // Milestone 56: 6 New Authentic Ring-0 WDK Se* Exports (100 -> 106 WDK!)
+    // ========================================================================
+
+    void wdkCaptureSubjectContext(uint32_t callerPid, MicaSeSubjectContext* outCtx) noexcept {
+        if (!outCtx) return;
+        ScopedLock g(m_lock);
+        ensureSystemLogonSessionLocked();
+        ++m_totalWdkSeCalls;
+        *outCtx = MicaSeSubjectContext{};
+        int pSlot = ensureProcTokenSlotLocked(callerPid);
+        if (pSlot < 0) return;
+        ++m_tokens[pSlot].refCount;
+        outCtx->primaryToken = &m_tokens[pSlot];
+        outCtx->primarySlot  = static_cast<uint32_t>(pSlot);
+        outCtx->processId    = callerPid;
+
+        int b = findProcBindingLocked(callerPid);
+        if (b >= 0 && m_procBindings[b].hasImpersonation &&
+            m_procBindings[b].impTokenSlot < MAX_TOKENS &&
+            m_tokens[m_procBindings[b].impTokenSlot].inUse) {
+            uint32_t cSlot = m_procBindings[b].impTokenSlot;
+            ++m_tokens[cSlot].refCount;
+            outCtx->clientToken        = &m_tokens[cSlot];
+            outCtx->clientSlot         = cSlot;
+            outCtx->impersonationLevel = m_procBindings[b].impLevel;
+        }
+    }
+
+    void wdkReleaseSubjectContext(MicaSeSubjectContext* ctx) noexcept {
+        if (!ctx) return;
+        ScopedLock g(m_lock);
+        ++m_totalWdkSeCalls;
+        if (ctx->clientToken != nullptr && ctx->clientSlot < MAX_TOKENS &&
+            ctx->clientToken == &m_tokens[ctx->clientSlot]) {
+            releaseTokenRefLocked(ctx->clientSlot);
+            ctx->clientToken = nullptr;
+        }
+        if (ctx->primaryToken != nullptr && ctx->primarySlot < MAX_TOKENS &&
+            ctx->primaryToken == &m_tokens[ctx->primarySlot]) {
+            releaseTokenRefLocked(ctx->primarySlot);
+            ctx->primaryToken = nullptr;
+        }
+        ctx->impersonationLevel = 0u;
+    }
+
+    uint8_t wdkAccessCheck(
+        const MicaSecurityDescriptor* sd,
+        const MicaSeSubjectContext* subj,
+        uint32_t desiredAccess,
+        uint32_t* outGrantedAccess,
+        int32_t* outAccessStatus
+    ) noexcept {
+        ScopedLock g(m_lock);
+        ++m_totalWdkSeCalls;
+        if (!sd || !subj) {
+            if (outGrantedAccess) *outGrantedAccess = 0u;
+            if (outAccessStatus) *outAccessStatus = static_cast<int32_t>(0xC000000Du);
+            return 0u;
+        }
+        void* effPtr = (subj->clientToken != nullptr && subj->impersonationLevel >= MICA_SECURITY_IMPERSONATION)
+                     ? subj->clientToken : subj->primaryToken;
+        const TokenObject* tok = validateWdkTokenPtrLocked(effPtr);
+        if (!tok) {
+            if (outGrantedAccess) *outGrantedAccess = 0u;
+            if (outAccessStatus) *outAccessStatus = static_cast<int32_t>(MICA_STATUS_ACCESS_DENIED);
+            return 0u;
+        }
+        uint32_t granted = 0u;
+        uint32_t st = seAccessCheckLocked(*tok, *sd, desiredAccess, granted);
+        if (outGrantedAccess) *outGrantedAccess = granted;
+        if (outAccessStatus) *outAccessStatus = static_cast<int32_t>(st);
+        return (st == 0u) ? 1u : 0u;
+    }
+
+    int32_t wdkQueryAuthenticationIdToken(void* tokenPtr, MicaLuid* outLogonId) noexcept {
+        ScopedLock g(m_lock);
+        ++m_totalWdkSeCalls;
+        if (!outLogonId) return static_cast<int32_t>(0xC000000Du);
+        const TokenObject* tok = validateWdkTokenPtrLocked(tokenPtr);
+        if (!tok) return static_cast<int32_t>(0xC0000008u);
+        *outLogonId = tok->authenticationId;
+        return 0;
+    }
+
+    uint8_t wdkTokenIsAdmin(void* tokenPtr) noexcept {
+        ScopedLock g(m_lock);
+        ++m_totalWdkSeCalls;
+        const TokenObject* tok = validateWdkTokenPtrLocked(tokenPtr);
+        if (!tok) return 0u;
+        if (tok->userSid.equals(makeLocalSystemSid())) return 1u;
+        const MicaSid admins = makeAdministratorsSid();
+        uint32_t cnt = (tok->groupCount <= MICA_TOKEN_MAX_GROUPS) ? tok->groupCount : MICA_TOKEN_MAX_GROUPS;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const auto& grp = tok->groups[i];
+            if (grp.sid.equals(admins) &&
+                (grp.attributes & MICA_SE_GROUP_ENABLED) != 0u &&
+                (grp.attributes & MICA_SE_GROUP_USE_FOR_DENY_ONLY) == 0u) {
+                return 1u;
+            }
+        }
+        return 0u;
+    }
+
+    uint8_t wdkAuditingFileEvents(uint8_t /*accessGranted*/, const MicaSecurityDescriptor* /*sd*/) noexcept {
+        ScopedLock g(m_lock);
+        ++m_totalWdkSeCalls;
+        return m_auditEnabled ? 1u : 0u;
     }
 };
 

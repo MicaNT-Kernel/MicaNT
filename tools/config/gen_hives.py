@@ -2,6 +2,7 @@
 Authentic Windows NT Binary Registry Hive Generator (regf v1.3 / hbin / nk / lf / vk).
 Generates spec-compliant binary hives for MicaNT System32\\config\\ (SYSTEM, SOFTWARE, SAM, SECURITY, DEFAULT).
 """
+import hashlib
 import os
 import struct
 
@@ -257,13 +258,74 @@ SOFTWARE_TREE = {
     }
 }
 
+def _sam_sha256_hex(salt: str, password: str) -> str:
+    return hashlib.sha256(f"{salt}:{password}".encode('ascii')).hexdigest()
+
+
+SAM_TREE = {
+    '_subkeys': {
+        'Domains': {
+            '_values': [
+                ('AccountCount', REG_DWORD, 2),
+                ('DomainName', REG_SZ, 'MICANT-SMP'),
+            ],
+            '_subkeys': {
+                'Account': {
+                    '_values': [
+                        ('DomainSid', REG_SZ, 'S-1-5-21-3800-1000-1000'),
+                        ('UserCount', REG_DWORD, 2),
+                    ],
+                    '_subkeys': {
+                        'Users': {
+                            '_subkeys': {
+                                'Administrator': {
+                                    '_values': [
+                                        ('Rid', REG_DWORD, 500),
+                                        ('Enabled', REG_DWORD, 1),
+                                        ('IsAdmin', REG_DWORD, 1),
+                                        ('Salt', REG_SZ, 'MicaSalt-500-Admin'),
+                                        ('PasswordHash', REG_SZ, _sam_sha256_hex('MicaSalt-500-Admin', 'MicaAdmin!56')),
+                                    ]
+                                },
+                                'Daniel': {
+                                    '_values': [
+                                        ('Rid', REG_DWORD, 1001),
+                                        ('Enabled', REG_DWORD, 1),
+                                        ('IsAdmin', REG_DWORD, 0),
+                                        ('Salt', REG_SZ, 'MicaSalt-1001-User'),
+                                        ('PasswordHash', REG_SZ, _sam_sha256_hex('MicaSalt-1001-User', 'SovereignNT!56')),
+                                    ]
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+SECURITY_TREE = {
+    '_subkeys': {
+        'Policy': {
+            '_values': [
+                ('AuditEnabled', REG_DWORD, 1),
+                ('AuditLogonEvents', REG_DWORD, 1),
+                ('AuditObjectAccess', REG_DWORD, 1),
+                ('AuditPrivilegeUse', REG_DWORD, 1),
+                ('LsaAuthPackage', REG_SZ, 'MicaNTLM-SHA256'),
+            ]
+        }
+    }
+}
+
 if __name__ == '__main__':
     script_dir = os.path.dirname(os.path.abspath(__file__))
     specs = [
         ('SYSTEM', SYSTEM_TREE),
         ('SOFTWARE', SOFTWARE_TREE),
-        ('SAM', {'_subkeys': {'Domains': {'_values': [('AccountCount', REG_DWORD, 1)]}}}),
-        ('SECURITY', {'_subkeys': {'Policy': {'_values': [('AuditEnabled', REG_DWORD, 1)]}}}),
+        ('SAM', SAM_TREE),
+        ('SECURITY', SECURITY_TREE),
         ('DEFAULT', {'_subkeys': {'Environment': {'_values': [('OS', REG_SZ, 'MicaNT')]}}}),
     ]
     for name, tree in specs:

@@ -26,6 +26,7 @@
 #include "micant/shared/abi/ddk.hpp"
 #include "micant/km/executive/mm_baremetal.hpp"
 #include "micant/km/executive/cc_baremetal.hpp"
+#include "micant/km/executive/srm_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 
@@ -101,6 +102,7 @@ public:
     using FltStartSinkFn        = int32_t (*)(void* filterHandle) noexcept;
     using CmRegCbSinkFn         = int32_t (*)(micant::abi::MicaCmRegistryCallbackFn fn, uint32_t altitude, void* ctx, uint64_t* outCookie) noexcept;
     using CmUnregCbSinkFn       = int32_t (*)(uint64_t cookie) noexcept;
+    using CurrentPidSinkFn      = uint32_t (*)() noexcept;
 
 private:
     struct ContigAllocEntry {
@@ -170,6 +172,7 @@ private:
     FltStartSinkFn                m_fltStartSink{nullptr};
     CmRegCbSinkFn                 m_cmRegCbSink{nullptr};
     CmUnregCbSinkFn               m_cmUnregCbSink{nullptr};
+    CurrentPidSinkFn              m_curPidSink{nullptr};
 
     static inline char toLowerAscii(char c) noexcept {
         return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
@@ -1367,6 +1370,43 @@ private:
         );
     }
 
+    // Milestone 56: 6 New Ring-0 WDK Security Reference Monitor (Se*) Exports (100 -> 106!)
+    static void kSeCaptureSubjectContext(micant::abi::MicaSeSubjectContext* subjectContext) noexcept {
+        auto& self = get();
+        uint32_t pid = self.m_curPidSink ? self.m_curPidSink() : 4u;
+        micant::km::srm_baremetal::BareMetalSecurityMonitor::get().wdkCaptureSubjectContext(pid, subjectContext);
+    }
+
+    static void kSeReleaseSubjectContext(micant::abi::MicaSeSubjectContext* subjectContext) noexcept {
+        micant::km::srm_baremetal::BareMetalSecurityMonitor::get().wdkReleaseSubjectContext(subjectContext);
+    }
+
+    static uint8_t kSeAccessCheck(
+        const micant::abi::MicaSecurityDescriptor* sd,
+        const micant::abi::MicaSeSubjectContext* subj,
+        uint32_t desiredAccess,
+        uint32_t* outGrantedAccess,
+        int32_t* outAccessStatus
+    ) noexcept {
+        return micant::km::srm_baremetal::BareMetalSecurityMonitor::get().wdkAccessCheck(
+            sd, subj, desiredAccess, outGrantedAccess, outAccessStatus
+        );
+    }
+
+    static int32_t kSeQueryAuthenticationIdToken(void* token, micant::abi::MicaLuid* outLogonId) noexcept {
+        return micant::km::srm_baremetal::BareMetalSecurityMonitor::get().wdkQueryAuthenticationIdToken(
+            token, outLogonId
+        );
+    }
+
+    static uint8_t kSeTokenIsAdmin(void* token) noexcept {
+        return micant::km::srm_baremetal::BareMetalSecurityMonitor::get().wdkTokenIsAdmin(token);
+    }
+
+    static uint8_t kSeAuditingFileEvents(uint8_t accessGranted, const micant::abi::MicaSecurityDescriptor* sd) noexcept {
+        return micant::km::srm_baremetal::BareMetalSecurityMonitor::get().wdkAuditingFileEvents(accessGranted, sd);
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -1469,6 +1509,12 @@ private:
         if (equalExact(funcName, "CcFlushCache"))              return reinterpret_cast<uint64_t>(&kCcFlushCache);
         if (equalExact(funcName, "CcPurgeCacheSection"))       return reinterpret_cast<uint64_t>(&kCcPurgeCacheSection);
         if (equalExact(funcName, "CcSetReadAheadGranularity")) return reinterpret_cast<uint64_t>(&kCcSetReadAheadGranularity);
+        if (equalExact(funcName, "SeCaptureSubjectContext"))   return reinterpret_cast<uint64_t>(&kSeCaptureSubjectContext);
+        if (equalExact(funcName, "SeReleaseSubjectContext"))   return reinterpret_cast<uint64_t>(&kSeReleaseSubjectContext);
+        if (equalExact(funcName, "SeAccessCheck"))             return reinterpret_cast<uint64_t>(&kSeAccessCheck);
+        if (equalExact(funcName, "SeQueryAuthenticationIdToken")) return reinterpret_cast<uint64_t>(&kSeQueryAuthenticationIdToken);
+        if (equalExact(funcName, "SeTokenIsAdmin"))            return reinterpret_cast<uint64_t>(&kSeTokenIsAdmin);
+        if (equalExact(funcName, "SeAuditingFileEvents"))      return reinterpret_cast<uint64_t>(&kSeAuditingFileEvents);
         return 0;
     }
 
@@ -1652,6 +1698,10 @@ public:
     void setCmCallbackSinks(CmRegCbSinkFn cmReg, CmUnregCbSinkFn cmUnreg) noexcept {
         m_cmRegCbSink   = cmReg;
         m_cmUnregCbSink = cmUnreg;
+    }
+
+    void setCurrentPidSink(CurrentPidSinkFn curPid) noexcept {
+        m_curPidSink = curPid;
     }
 
     const LoadedSysDriver* findDriverByName(const char* name) const noexcept {

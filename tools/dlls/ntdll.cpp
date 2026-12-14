@@ -39,6 +39,7 @@
 #include "micant/shared/abi/cpu_sec.hpp"
 #include "micant/shared/abi/sched_smp.hpp"
 #include "micant/shared/abi/cm_ldr.hpp"
+#include "micant/shared/abi/lsa_audit.hpp"
 
 extern "C" {
 
@@ -3376,6 +3377,34 @@ __declspec(dllexport) uint64_t NtSetFilePointerMica(micant::abi::MicaSetFilePoin
 __declspec(dllexport) uint64_t NtControlCacheMica(micant::abi::MicaCcControlReq* req) noexcept {
     if (!req) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0xDC, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+// ============================================================================
+// Milestone 56: Security Reference Monitor (Se), LSA, Impersonation & Audit (0xDD..0xE0)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtCreateToken(micant::abi::MicaCreateTokenReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xDD, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtImpersonateTokenMica(micant::abi::MicaImpersonateReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xDE, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtQuerySecurityAuditLogMica(
+    uint32_t op,
+    void* outBuf,
+    uint32_t* inMaxOutCount
+) noexcept {
+    if (!outBuf) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xDF, static_cast<uint64_t>(op), reinterpret_cast<uint64_t>(outBuf), reinterpret_cast<uint64_t>(inMaxOutCount));
+}
+
+__declspec(dllexport) uint64_t NtLogonSessionOpMica(micant::abi::MicaLogonSessionOpReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xE0, reinterpret_cast<uint64_t>(req), 0, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

@@ -593,7 +593,7 @@ extern "C" void WinMainEntry() noexcept {
 
         if (qEnd &&
             telEnd.magic == micant::abi::MICA_CC_55_MAGIC &&
-            telEnd.wdkExportsTotal == 100u &&
+            telEnd.wdkExportsTotal >= 100u &&
             telEnd.activeCacheMaps == 0u &&
             telEnd.activeVacbPages == 0u &&
             telEnd.dirtyPagesActive == 0u &&

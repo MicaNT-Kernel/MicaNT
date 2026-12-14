@@ -14,6 +14,7 @@
 #include "micant/shared/abi/ipc.hpp"
 #include "micant/shared/abi/security.hpp"
 #include "micant/shared/abi/cm_ldr.hpp"
+#include "micant/shared/abi/lsa_audit.hpp"
 
 extern "C" {
 
@@ -94,6 +95,11 @@ __declspec(dllimport) uint64_t NtQueryKey(micant::abi::MicaCmQueryKeyReq* req) n
 __declspec(dllimport) uint64_t NtNotifyChangeKey(micant::abi::MicaCmNotifyKeyReq* req) noexcept;
 __declspec(dllimport) uint64_t NtSetKeySecurityMica(void* keyHandle, const micant::abi::MicaSecurityDescriptor* sd) noexcept;
 __declspec(dllimport) uint64_t NtQueryKeySecurityMica(void* keyHandle, micant::abi::MicaSecurityDescriptor* outSd) noexcept;
+__declspec(dllimport) uint64_t NtAlpcConnectPort(micant::abi::MicaAlpcConnectPortReq* req) noexcept;
+__declspec(dllimport) uint64_t NtCreateToken(micant::abi::MicaCreateTokenReq* req) noexcept;
+__declspec(dllimport) uint64_t NtImpersonateTokenMica(micant::abi::MicaImpersonateReq* req) noexcept;
+__declspec(dllimport) uint64_t NtQuerySecurityAuditLogMica(uint32_t op, void* outBuf, uint32_t* inMaxOutCount) noexcept;
+__declspec(dllimport) uint64_t NtLogonSessionOpMica(micant::abi::MicaLogonSessionOpReq* req) noexcept;
 
 static constexpr uint32_t WIN_ERROR_SUCCESS             = 0u;
 static constexpr uint32_t WIN_ERROR_FILE_NOT_FOUND      = 2u;
@@ -102,8 +108,10 @@ static constexpr uint32_t WIN_ERROR_INVALID_HANDLE      = 6u;
 static constexpr uint32_t WIN_ERROR_INVALID_PARAM       = 87u;
 static constexpr uint32_t WIN_ERROR_INSUFFICIENT_BUFFER = 122u;
 static constexpr uint32_t WIN_ERROR_NO_MORE_ITEMS       = 259u;
+static constexpr uint32_t WIN_ERROR_NO_TOKEN            = 1008u;
 static constexpr uint32_t WIN_ERROR_NOT_ALL_ASSIGNED    = 1300u;
 static constexpr uint32_t WIN_ERROR_PRIVILEGE_NOT_HELD  = 1314u;
+static constexpr uint32_t WIN_ERROR_LOGON_FAILURE       = 1326u;
 static constexpr uint32_t WIN_ERROR_INVALID_SD          = 1338u;
 static constexpr uint32_t WIN_ERROR_BAD_IMPERSONATION   = 1346u;
 
@@ -127,7 +135,9 @@ static inline uint32_t AdvNtStatusToWin32(uint64_t st) noexcept {
         case 0xC0000034u: return WIN_ERROR_FILE_NOT_FOUND;
         case 0x00000106u: return WIN_ERROR_NOT_ALL_ASSIGNED;
         case 0xC0000061u: return WIN_ERROR_PRIVILEGE_NOT_HELD;
+        case 0xC000006Du: return WIN_ERROR_LOGON_FAILURE;
         case 0xC0000079u: return WIN_ERROR_INVALID_SD;
+        case 0xC000007Cu: return WIN_ERROR_NO_TOKEN;
         case 0xC00000A5u: return WIN_ERROR_BAD_IMPERSONATION;
         default:          return WIN_ERROR_INVALID_PARAM;
     }
@@ -777,6 +787,210 @@ __declspec(dllexport) int32_t CreateProcessAsUserW(
 __declspec(dllexport) int32_t QuerySecurityTelemetryMica(micant::abi::MicaSrmTelemetry* outTel) noexcept {
     if (!outTel) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return 0; }
     uint64_t st = NtQuerySecurityTelemetry(outTel);
+    if (!NtOk(st)) { AdvSetLastError(AdvNtStatusToWin32(st)); return 0; }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+// ============================================================================
+// 2a. Milestone 56: Authentic NT LSA, Impersonation, NtCreateToken & Audit APIs
+//     (0 Direct Syscalls — 100% ntdll.dll IAT + \LsaAuthenticationPort ALPC!)
+// ============================================================================
+
+static void advCopyAscii(char* dst, size_t cap, const char* src) noexcept {
+    if (!dst || cap == 0) return;
+    size_t i = 0;
+    if (src) {
+        while (src[i] && i + 1 < cap) { dst[i] = src[i]; ++i; }
+    }
+    dst[i] = '\0';
+}
+
+__declspec(dllexport) int32_t CreateTokenMica(micant::abi::MicaCreateTokenReq* req) noexcept {
+    if (!req) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return 0; }
+    uint64_t st = NtCreateToken(req);
+    if (!NtOk(st)) { AdvSetLastError(AdvNtStatusToWin32(st)); return 0; }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t ImpersonateLoggedOnUser(void* hToken) noexcept {
+    if (!hToken) { AdvSetLastError(WIN_ERROR_INVALID_HANDLE); return 0; }
+    micant::abi::MicaImpersonateReq req{};
+    req.op                 = micant::abi::MICA_IMP_OP_SET_TOKEN;
+    req.impersonationLevel = micant::abi::MICA_SECURITY_IMPERSONATION;
+    req.tokenHandle        = reinterpret_cast<uint64_t>(hToken);
+    uint64_t st = NtImpersonateTokenMica(&req);
+    if (!NtOk(st)) { AdvSetLastError(AdvNtStatusToWin32(st)); return 0; }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t ImpersonateSelf(uint32_t ImpersonationLevel) noexcept {
+    micant::abi::MicaImpersonateReq req{};
+    req.op                 = micant::abi::MICA_IMP_OP_SELF;
+    req.impersonationLevel = ImpersonationLevel;
+    uint64_t st = NtImpersonateTokenMica(&req);
+    if (!NtOk(st)) { AdvSetLastError(AdvNtStatusToWin32(st)); return 0; }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t RevertToSelf() noexcept {
+    micant::abi::MicaImpersonateReq req{};
+    req.op = micant::abi::MICA_IMP_OP_REVERT;
+    uint64_t st = NtImpersonateTokenMica(&req);
+    if (!NtOk(st)) { AdvSetLastError(AdvNtStatusToWin32(st)); return 0; }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t OpenThreadToken(
+    void* /*ThreadHandle*/,
+    uint32_t DesiredAccess,
+    int32_t OpenAsSelf,
+    void** TokenHandle
+) noexcept {
+    if (!TokenHandle) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return 0; }
+    *TokenHandle = nullptr;
+    micant::abi::MicaImpersonateReq req{};
+    req.op            = micant::abi::MICA_IMP_OP_OPEN_THREAD_TOKEN;
+    req.desiredAccess = DesiredAccess ? DesiredAccess : micant::abi::MICA_TOKEN_QUERY;
+    req.openAsSelf    = OpenAsSelf ? 1u : 0u;
+    uint64_t st = NtImpersonateTokenMica(&req);
+    if (!NtOk(st) || req.outTokenHandle == 0ULL) {
+        AdvSetLastError(AdvNtStatusToWin32(st));
+        return 0;
+    }
+    *TokenHandle = reinterpret_cast<void*>(req.outTokenHandle);
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t LogonUserA(
+    const char* lpszUsername,
+    const char* lpszDomain,
+    const char* lpszPassword,
+    uint32_t dwLogonType,
+    uint32_t /*dwLogonProvider*/,
+    void** phToken
+) noexcept {
+    if (!lpszUsername || !lpszPassword || !phToken) {
+        AdvSetLastError(WIN_ERROR_INVALID_PARAM);
+        return 0;
+    }
+    *phToken = nullptr;
+
+    micant::abi::MicaLsaAuthMsg msg{};
+    msg.magic     = micant::abi::MICA_SRM_LSA_56_MAGIC;
+    msg.op        = micant::abi::MICA_LSA_RPC_LOGON_USER;
+    msg.logonType = dwLogonType ? dwLogonType : micant::abi::MICA_LOGON32_LOGON_INTERACTIVE;
+    msg.status    = micant::abi::MICA_STATUS_LOGON_FAILURE;
+    advCopyAscii(msg.userName, sizeof(msg.userName), lpszUsername);
+    advCopyAscii(msg.domainName, sizeof(msg.domainName), (lpszDomain && lpszDomain[0]) ? lpszDomain : "MICANT-SMP");
+    advCopyAscii(msg.password, sizeof(msg.password), lpszPassword);
+
+    micant::abi::MicaAlpcConnectPortReq creq{};
+    advCopyAscii(creq.portName, sizeof(creq.portName), micant::abi::MICA_LSA_AUTH_PORT_NAME);
+    creq.connectDataVa  = reinterpret_cast<uint64_t>(&msg);
+    creq.connectDataLen = static_cast<uint32_t>(sizeof(msg));
+
+    uint64_t st = NtAlpcConnectPort(&creq);
+    if (creq.outClientPortHandle != 0ULL) {
+        (void)NtClose(reinterpret_cast<void*>(creq.outClientPortHandle));
+    }
+    if (!NtOk(st)) {
+        AdvSetLastError(WIN_ERROR_LOGON_FAILURE);
+        return 0;
+    }
+    if (msg.status != 0u || msg.outTokenHandle == 0ULL) {
+        AdvSetLastError(AdvNtStatusToWin32(msg.status ? msg.status : micant::abi::MICA_STATUS_LOGON_FAILURE));
+        return 0;
+    }
+    *phToken = reinterpret_cast<void*>(msg.outTokenHandle);
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t LogonUserW(
+    const wchar_t* lpszUsername,
+    const wchar_t* lpszDomain,
+    const wchar_t* lpszPassword,
+    uint32_t dwLogonType,
+    uint32_t dwLogonProvider,
+    void** phToken
+) noexcept {
+    if (!lpszUsername || !lpszPassword || !phToken) {
+        AdvSetLastError(WIN_ERROR_INVALID_PARAM);
+        return 0;
+    }
+    char userA[32]{};
+    char domA[32]{};
+    char passA[64]{};
+    wideToAscii(lpszUsername, userA, sizeof(userA));
+    if (lpszDomain) wideToAscii(lpszDomain, domA, sizeof(domA));
+    wideToAscii(lpszPassword, passA, sizeof(passA));
+    return LogonUserA(userA, lpszDomain ? domA : nullptr, passA, dwLogonType, dwLogonProvider, phToken);
+}
+
+__declspec(dllexport) int32_t LsaLogoffSessionMica(micant::abi::MicaLuid logonId) noexcept {
+    micant::abi::MicaLsaAuthMsg msg{};
+    msg.magic     = micant::abi::MICA_SRM_LSA_56_MAGIC;
+    msg.op        = micant::abi::MICA_LSA_RPC_LOGOFF_SESSION;
+    msg.logonLuid = logonId;
+    msg.status    = 0xC0000001u;
+
+    micant::abi::MicaAlpcConnectPortReq creq{};
+    advCopyAscii(creq.portName, sizeof(creq.portName), micant::abi::MICA_LSA_AUTH_PORT_NAME);
+    creq.connectDataVa  = reinterpret_cast<uint64_t>(&msg);
+    creq.connectDataLen = static_cast<uint32_t>(sizeof(msg));
+
+    uint64_t st = NtAlpcConnectPort(&creq);
+    if (creq.outClientPortHandle != 0ULL) {
+        (void)NtClose(reinterpret_cast<void*>(creq.outClientPortHandle));
+    }
+    if (NtOk(st) && msg.status == 0u) {
+        AdvSetLastError(WIN_ERROR_SUCCESS);
+        return 1;
+    }
+    // Fallback direct kernel termination if lsass daemon already stopped
+    micant::abi::MicaLogonSessionOpReq kreq{};
+    kreq.op      = micant::abi::MICA_LSA_KOP_TERMINATE_SESSION;
+    kreq.logonId = logonId;
+    uint64_t kst = NtLogonSessionOpMica(&kreq);
+    if (!NtOk(kst)) { AdvSetLastError(AdvNtStatusToWin32(kst)); return 0; }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QuerySecurityAuditLogMica(
+    micant::abi::MicaSecurityAuditEntry* outEntries,
+    uint32_t maxCount,
+    uint32_t* outActualCount
+) noexcept {
+    if (!outEntries || maxCount == 0u || !outActualCount) {
+        AdvSetLastError(WIN_ERROR_INVALID_PARAM);
+        return 0;
+    }
+    uint32_t count = maxCount;
+    uint64_t st = NtQuerySecurityAuditLogMica(1u, outEntries, &count);
+    if (!NtOk(st)) { AdvSetLastError(AdvNtStatusToWin32(st)); return 0; }
+    *outActualCount = count;
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QuerySrmLsaTelemetryMica(micant::abi::MicaSrmLsaTelemetry* outTel) noexcept {
+    if (!outTel) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return 0; }
+    uint64_t st = NtQuerySecurityAuditLogMica(0u, outTel, nullptr);
+    if (!NtOk(st)) { AdvSetLastError(AdvNtStatusToWin32(st)); return 0; }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t LogonSessionOpMica(micant::abi::MicaLogonSessionOpReq* req) noexcept {
+    if (!req) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return 0; }
+    uint64_t st = NtLogonSessionOpMica(req);
     if (!NtOk(st)) { AdvSetLastError(AdvNtStatusToWin32(st)); return 0; }
     AdvSetLastError(WIN_ERROR_SUCCESS);
     return 1;
