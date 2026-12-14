@@ -380,6 +380,7 @@ def main():
         ("tools/win32_mm_sched_scale_test.cpp","win32_mm_sched_scale_test.exe"),
         ("tools/win32_boot_hal_sec_scale_test.cpp","win32_boot_hal_sec_scale_test.exe"),
         ("tools/win32_io_pnp_po_test.cpp",    "win32_io_pnp_po_test.exe"),
+        ("tools/win32_cc_mm_test.cpp",        "win32_cc_mm_test.exe"),
         ("tools/csrss_app.cpp",               "csrss.exe"),
         ("tools/win32_smp_threads.cpp", "win32_smp_threads.exe"),
     ]

@@ -26,6 +26,7 @@
 #include "micant/shared/abi/cpu_sec.hpp"
 #include "micant/shared/abi/sched_smp.hpp"
 #include "micant/shared/abi/cm_ldr.hpp"
+#include "micant/shared/abi/cc.hpp"
 
 extern "C" {
 
@@ -269,6 +270,10 @@ __declspec(dllimport) uint64_t NtSetThreadExecutionState(uint32_t newFlags, uint
 __declspec(dllimport) uint64_t NtRequestDevicePowerStateMica(uint32_t devNodeId, uint32_t targetDState, uint32_t* outActualDState) noexcept;
 __declspec(dllimport) uint64_t NtQueryCmLdrTelemetry(micant::abi::MicaCmLdrTelemetry* outTel) noexcept;
 __declspec(dllimport) uint64_t LdrUnloadDll(void* moduleHandle) noexcept;
+__declspec(dllimport) uint64_t NtFlushBuffersFile(void* fileHandle) noexcept;
+__declspec(dllimport) uint64_t NtQueryCcTelemetryMica(micant::abi::MicaCcTelemetry* outTel) noexcept;
+__declspec(dllimport) uint64_t NtSetFilePointerMica(micant::abi::MicaSetFilePointerReq* req) noexcept;
+__declspec(dllimport) uint64_t NtControlCacheMica(micant::abi::MicaCcControlReq* req) noexcept;
 __declspec(dllimport) void     RtlRaiseException(micant::abi::MicaExceptionRecord* excRec) noexcept;
 __declspec(dllimport) void     MicaNtCaptureContext(micant::abi::MicaContext64* ctx) noexcept;
 __declspec(dllimport) void     MicaNtRestoreContext(micant::abi::MicaContext64* ctx, micant::abi::MicaExceptionRecord* excRec) noexcept;
@@ -3641,6 +3646,93 @@ __declspec(dllexport) int32_t RequestDevicePowerStateMica(
 __declspec(dllexport) int32_t QueryCmLdrTelemetryMica(micant::abi::MicaCmLdrTelemetry* outTel) noexcept {
     if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
     uint64_t st = NtQueryCmLdrTelemetry(outTel);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// ============================================================================
+// Milestone 55: Unified Cache Manager (Cc) & Coherent File I/O APIs (0 Syscalls!)
+// ============================================================================
+
+__declspec(dllexport) int32_t FlushFileBuffers(void* hFile) noexcept {
+    if (!hFile || hFile == reinterpret_cast<void*>(-1)) {
+        K32SetLastErrorRaw(6u); // ERROR_INVALID_HANDLE
+        return 0;
+    }
+    uint64_t st = NtFlushBuffersFile(hFile);
+    if (!NtSucceeded(st)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(st));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) uint32_t SetFilePointer(
+    void* hFile,
+    int32_t lDistanceToMove,
+    int32_t* lpDistanceToMoveHigh,
+    uint32_t dwMoveMethod
+) noexcept {
+    if (!hFile || hFile == reinterpret_cast<void*>(-1)) {
+        K32SetLastErrorRaw(6u);
+        return 0xFFFFFFFFu;
+    }
+    int64_t dist = lpDistanceToMoveHigh
+        ? (static_cast<int64_t>(*lpDistanceToMoveHigh) << 32) | static_cast<uint32_t>(lDistanceToMove)
+        : static_cast<int64_t>(lDistanceToMove);
+    micant::abi::MicaSetFilePointerReq req{};
+    req.fileHandle     = reinterpret_cast<uint64_t>(hFile);
+    req.distanceToMove = dist;
+    req.moveMethod     = dwMoveMethod;
+    uint64_t st = NtSetFilePointerMica(&req);
+    if (!NtSucceeded(st)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(st));
+        return 0xFFFFFFFFu;
+    }
+    if (lpDistanceToMoveHigh) {
+        *lpDistanceToMoveHigh = static_cast<int32_t>(req.outNewPosition >> 32);
+    }
+    K32SetLastErrorRaw(0u);
+    return static_cast<uint32_t>(req.outNewPosition & 0xFFFFFFFFULL);
+}
+
+__declspec(dllexport) int32_t SetFilePointerEx(
+    void* hFile,
+    int64_t liDistanceToMove,
+    int64_t* lpNewFilePointer,
+    uint32_t dwMoveMethod
+) noexcept {
+    if (!hFile || hFile == reinterpret_cast<void*>(-1)) {
+        K32SetLastErrorRaw(6u);
+        return 0;
+    }
+    micant::abi::MicaSetFilePointerReq req{};
+    req.fileHandle     = reinterpret_cast<uint64_t>(hFile);
+    req.distanceToMove = liDistanceToMove;
+    req.moveMethod     = dwMoveMethod;
+    uint64_t st = NtSetFilePointerMica(&req);
+    if (!NtSucceeded(st)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(st));
+        return 0;
+    }
+    if (lpNewFilePointer) *lpNewFilePointer = static_cast<int64_t>(req.outNewPosition);
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryCcTelemetryMica(micant::abi::MicaCcTelemetry* outTel) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryCcTelemetryMica(outTel);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t ControlCacheMica(micant::abi::MicaCcControlReq* req) noexcept {
+    if (!req) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtControlCacheMica(req);
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;

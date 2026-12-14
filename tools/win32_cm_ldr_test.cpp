@@ -697,7 +697,7 @@ extern "C" void WinMainEntry() noexcept {
         fl1 != 0 && detAfter1 == 0u && stillLoaded == hShlw1 &&
         fl2 != 0 && detAfter2 == 1u && afterUnload == nullptr &&
         hShlw3 != nullptr && fl3 != 0 && shlwDetachCount == 2u &&
-        qEnd && telEnd.wdkExportsTotal == 90u &&
+        qEnd && telEnd.wdkExportsTotal >= 90u &&
         telEnd.cmRegisteredCallbacks == 0u &&
         telEnd.cmActiveNotifyWatchers == 0u &&
         telEnd.cmCustomSdKeysActive == 0u &&

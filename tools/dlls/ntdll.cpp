@@ -33,6 +33,7 @@
 #include "micant/shared/abi/seh.hpp"
 #include "micant/shared/abi/job_apc.hpp"
 #include "micant/shared/abi/kprcb.hpp"
+#include "micant/shared/abi/cc.hpp"
 #include "micant/shared/abi/boot_hal_sec.hpp"
 #include "micant/shared/abi/hal_full.hpp"
 #include "micant/shared/abi/cpu_sec.hpp"
@@ -368,7 +369,7 @@ __declspec(dllexport) uint64_t NtCreateFile(
     ObjectAttributes* objectAttributes,
     IoStatusBlock* ioStatusBlock,
     void* /*allocationSize*/,
-    uint32_t /*fileAttributes*/,
+    uint32_t fileAttributes,
     uint32_t /*shareAccess*/,
     uint32_t createDisposition,
     uint32_t createOptions,
@@ -384,11 +385,12 @@ __declspec(dllexport) uint64_t NtCreateFile(
     }
     const wchar_t* wpath = objectAttributes->objectName->buffer;
     uint32_t dispFlags = createDisposition | ((createOptions & 0x00000001u) ? 0x10000u : 0u);
+    uint64_t packedDispAndFlags = static_cast<uint64_t>(dispFlags) | (static_cast<uint64_t>(fileAttributes) << 32);
     uint64_t h = NtSyscall3(
         0x52,
         reinterpret_cast<uint64_t>(wpath),
         desiredAccess,
-        dispFlags
+        packedDispAndFlags
     );
     if ((h >> 32) == 0xFFFFFFFFu && h != ~0ULL) {
         uint32_t ntErr = static_cast<uint32_t>(h);
@@ -3350,6 +3352,30 @@ __declspec(dllexport) uint64_t NtQueryKeySecurityMica(
 ) noexcept {
     if (!keyHandle || !outSd) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0xD7, reinterpret_cast<uint64_t>(keyHandle), reinterpret_cast<uint64_t>(outSd), 1);
+}
+
+// ============================================================================
+// Milestone 55: Unified Cache Manager (Cc) & File Flush / Seek Syscalls (0xD9..0xDC)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtFlushBuffersFile(void* fileHandle) noexcept {
+    if (!fileHandle) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xD9, reinterpret_cast<uint64_t>(fileHandle), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryCcTelemetryMica(micant::abi::MicaCcTelemetry* outTel) noexcept {
+    if (!outTel) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xDA, reinterpret_cast<uint64_t>(outTel), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtSetFilePointerMica(micant::abi::MicaSetFilePointerReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xDB, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtControlCacheMica(micant::abi::MicaCcControlReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xDC, reinterpret_cast<uint64_t>(req), 0, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

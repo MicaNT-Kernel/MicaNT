@@ -25,6 +25,7 @@
 #include <cstring>
 #include "micant/shared/abi/ddk.hpp"
 #include "micant/km/executive/mm_baremetal.hpp"
+#include "micant/km/executive/cc_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 
@@ -1289,6 +1290,83 @@ private:
         return self.m_cmUnregCbSink(cookie);
     }
 
+    // Milestone 55: 10 New Ring-0 WDK Unified Cache Manager (Cc) Exports (90 -> 100!)
+    static void kCcInitializeCacheMap(
+        void* fileObject, const micant::abi::MicaCcFileSizes* fileSizes,
+        uint8_t pinAccess, void* callbacks, void* lazyWriteContext
+    ) noexcept {
+        micant::km::cc_baremetal::BareMetalCacheManager::get().wdkInitializeCacheMap(
+            fileObject, fileSizes, pinAccess, callbacks, lazyWriteContext
+        );
+    }
+
+    static uint8_t kCcUninitializeCacheMap(
+        void* fileObject, const int64_t* truncateSize, void* uninitEvent
+    ) noexcept {
+        return micant::km::cc_baremetal::BareMetalCacheManager::get().wdkUninitializeCacheMap(
+            fileObject, truncateSize, uninitEvent
+        );
+    }
+
+    static uint8_t kCcCopyRead(
+        void* fileObject, const int64_t* fileOffset, uint32_t length,
+        uint8_t wait, void* buffer, micant::abi::MicaCcIoStatusBlock* ioStatus
+    ) noexcept {
+        return micant::km::cc_baremetal::BareMetalCacheManager::get().wdkCopyRead(
+            fileObject, fileOffset, length, wait, buffer, ioStatus
+        );
+    }
+
+    static uint8_t kCcCopyWrite(
+        void* fileObject, const int64_t* fileOffset, uint32_t length,
+        uint8_t wait, const void* buffer
+    ) noexcept {
+        return micant::km::cc_baremetal::BareMetalCacheManager::get().wdkCopyWrite(
+            fileObject, fileOffset, length, wait, buffer
+        );
+    }
+
+    static uint8_t kCcPinData(
+        void* fileObject, const int64_t* fileOffset, uint32_t length,
+        uint32_t flags, void** outBcb, void** outBuffer
+    ) noexcept {
+        return micant::km::cc_baremetal::BareMetalCacheManager::get().wdkPinData(
+            fileObject, fileOffset, length, flags, outBcb, outBuffer
+        );
+    }
+
+    static void kCcSetDirtyPinnedData(void* bcb, const int64_t* lsn) noexcept {
+        micant::km::cc_baremetal::BareMetalCacheManager::get().wdkSetDirtyPinnedData(bcb, lsn);
+    }
+
+    static void kCcUnpinData(void* bcb) noexcept {
+        micant::km::cc_baremetal::BareMetalCacheManager::get().wdkUnpinData(bcb);
+    }
+
+    static void kCcFlushCache(
+        void* sectionObjectPointers, const int64_t* fileOffset,
+        uint32_t length, micant::abi::MicaCcIoStatusBlock* ioStatus
+    ) noexcept {
+        micant::km::cc_baremetal::BareMetalCacheManager::get().wdkFlushCache(
+            sectionObjectPointers, fileOffset, length, ioStatus
+        );
+    }
+
+    static uint8_t kCcPurgeCacheSection(
+        void* sectionObjectPointers, const int64_t* fileOffset,
+        uint32_t length, uint8_t uninitCacheMaps
+    ) noexcept {
+        return micant::km::cc_baremetal::BareMetalCacheManager::get().wdkPurgeCacheSection(
+            sectionObjectPointers, fileOffset, length, uninitCacheMaps
+        );
+    }
+
+    static void kCcSetReadAheadGranularity(void* fileObject, uint32_t granularity) noexcept {
+        micant::km::cc_baremetal::BareMetalCacheManager::get().wdkSetReadAheadGranularity(
+            fileObject, granularity
+        );
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -1381,6 +1459,16 @@ private:
         if (equalExact(funcName, "FltStartFiltering"))         return reinterpret_cast<uint64_t>(&kFltStartFiltering);
         if (equalExact(funcName, "CmRegisterCallbackEx"))      return reinterpret_cast<uint64_t>(&kCmRegisterCallbackEx);
         if (equalExact(funcName, "CmUnRegisterCallback"))      return reinterpret_cast<uint64_t>(&kCmUnRegisterCallback);
+        if (equalExact(funcName, "CcInitializeCacheMap"))      return reinterpret_cast<uint64_t>(&kCcInitializeCacheMap);
+        if (equalExact(funcName, "CcUninitializeCacheMap"))    return reinterpret_cast<uint64_t>(&kCcUninitializeCacheMap);
+        if (equalExact(funcName, "CcCopyRead"))                return reinterpret_cast<uint64_t>(&kCcCopyRead);
+        if (equalExact(funcName, "CcCopyWrite"))               return reinterpret_cast<uint64_t>(&kCcCopyWrite);
+        if (equalExact(funcName, "CcPinData"))                 return reinterpret_cast<uint64_t>(&kCcPinData);
+        if (equalExact(funcName, "CcSetDirtyPinnedData"))      return reinterpret_cast<uint64_t>(&kCcSetDirtyPinnedData);
+        if (equalExact(funcName, "CcUnpinData"))               return reinterpret_cast<uint64_t>(&kCcUnpinData);
+        if (equalExact(funcName, "CcFlushCache"))              return reinterpret_cast<uint64_t>(&kCcFlushCache);
+        if (equalExact(funcName, "CcPurgeCacheSection"))       return reinterpret_cast<uint64_t>(&kCcPurgeCacheSection);
+        if (equalExact(funcName, "CcSetReadAheadGranularity")) return reinterpret_cast<uint64_t>(&kCcSetReadAheadGranularity);
         return 0;
     }
 
