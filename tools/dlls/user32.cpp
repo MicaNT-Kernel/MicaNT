@@ -1,29 +1,43 @@
 /**
  * @file user32.cpp
- * @brief Sovereign User Windowing Subsystem DLL (user32.dll) for MicaNT System32.
+ * @brief Sovereign User Windowing Subsystem DLL (user32.dll) for MicaNT System32 (Milestone 58).
  *
  * Freestanding ISO C++23. Clean-Room design. Zero proprietary headers.
  * ZERO direct syscall instructions: dynamically chains to ntdll.dll and gdi32.dll
  * via genuine PE32+ Import Address Tables (IAT)!
  *
- * Implements authentic Win32 GUI lifecycle:
- *   RegisterClassExW, CreateWindowExW, ShowWindow, UpdateWindow, InvalidateRect,
- *   BeginPaint, EndPaint (auto-presents via gdi32!BitBlt -> ntdll!NtGdiPresentSurface 0x81),
- *   GetMessageW (via ntdll!NtUserGetMessage 0x82), TranslateMessage, DispatchMessageW,
- *   DefWindowProcW, PostQuitMessage, DestroyWindow, GetSystemMetrics (via NtGdiGetVideoInfo 0x80).
+ * Implements authentic Win32 GUI lifecycle & Desktop Window Manager APIs:
+ *   RegisterClassExW, CreateWindowExW, DestroyWindow, ShowWindow, UpdateWindow,
+ *   InvalidateRect, BeginPaint, EndPaint, FillRect, GetDC, ReleaseDC,
+ *   GetMessageW, PeekMessageW, TranslateMessage, DispatchMessageW, DefWindowProcW,
+ *   PostQuitMessage, PostMessageW, SendMessageW, FindWindowW, EnumWindows,
+ *   SetWindowPos, MoveWindow, SetForegroundWindow, GetForegroundWindow,
+ *   SetWindowTextW, GetWindowTextW, GetWindowRect, WindowFromPoint, IsWindow,
+ *   IsWindowVisible, GetWindowThreadProcessId, SetTimer, KillTimer,
+ *   OpenClipboard, CloseClipboard, EmptyClipboard, SetClipboardData, GetClipboardData,
+ *   IsClipboardFormatAvailable, GetClipboardSequenceNumber,
+ *   SendInput, GetCursorPos, SetCursorPos, GetAsyncKeyState, GetSystemMetrics,
+ *   DwmSetWindowAttributeMica, DwmGetWindowAttributeMica,
+ *   ReadDwmBackbufferPixelMica, QueryWin32kTelemetryMica.
  */
 
 #include <cstdint>
 #include <cstddef>
+#include "micant/shared/abi/win32k_dwm.hpp"
 
 extern "C" {
 
 __declspec(dllimport) uint64_t NtYieldExecution() noexcept;
+__declspec(dllimport) uint64_t NtDelayExecution(uint32_t alertable, uint64_t delayMs) noexcept;
 __declspec(dllimport) uint64_t NtGdiGetVideoInfo(void* videoInfo) noexcept;
 __declspec(dllimport) uint64_t NtUserGetMessage(void* msgOut, void* hwnd, uint32_t filterMin, uint32_t filterMax) noexcept;
 __declspec(dllimport) uint64_t NtUserCreateWindow(const void* createReq) noexcept;
 __declspec(dllimport) uint64_t NtUserDestroyWindow(void* hwnd) noexcept;
 __declspec(dllimport) uint64_t NtUserPeekMessage(void* msgOut, void* hwnd, uint32_t removeFlags) noexcept;
+__declspec(dllimport) uint64_t NtUserWindowOpMica(micant::abi::MicaWin32kOpReq* req) noexcept;
+__declspec(dllimport) uint64_t NtUserInputOpMica(micant::abi::MicaWin32kInputReq* req) noexcept;
+__declspec(dllimport) uint64_t NtUserClipboardOpMica(micant::abi::MicaWin32kClipboardReq* req) noexcept;
+__declspec(dllimport) uint64_t NtWin32kQueryTelemetryMica(micant::abi::MicaWin32kTelemetry* outTel) noexcept;
 
 __declspec(dllimport) void* GdiCreateSurfaceDC(int x, int y, int width, int height) noexcept;
 __declspec(dllimport) bool  DeleteDC(void* hdc) noexcept;
@@ -31,11 +45,18 @@ __declspec(dllimport) bool  BitBlt(void* hdcDest, int xDest, int yDest, int w, i
 __declspec(dllimport) bool  GdiPresentWindowSurface(void* hdcSrc, void* hwnd, int w, int h) noexcept;
 __declspec(dllimport) bool  GdiFillSolidRect(void* hdc, int x, int y, int w, int h, uint32_t color) noexcept;
 
+void* memset(void* dst, int c, size_t n) noexcept {
+    auto* p = static_cast<volatile uint8_t*>(dst);
+    for (size_t i = 0; i < n; ++i) p[i] = static_cast<uint8_t>(c);
+    return dst;
+}
+
 bool DllMain(void*, unsigned long, void*) noexcept {
     return true;
 }
 
-using WndProcFn = int64_t (*)(void* hWnd, uint32_t msg, uint64_t wParam, int64_t lParam);
+using WndProcFn  = int64_t (*)(void* hWnd, uint32_t msg, uint64_t wParam, int64_t lParam);
+using EnumWndFn  = int32_t (*)(void* hWnd, int64_t lParam);
 
 #pragma pack(push, 1)
 struct Point {
@@ -95,12 +116,6 @@ struct PaintStruct {
     uint8_t  rgbReserved[32];
 };
 
-struct WindowClassEntry {
-    bool      inUse;
-    wchar_t   name[48];
-    WndProcFn wndProc;
-};
-
 struct NtCreateWindowReq {
     int32_t  x;
     int32_t  y;
@@ -109,6 +124,12 @@ struct NtCreateWindowReq {
     uint32_t style;
     uint32_t reserved;
     char     title[64];
+};
+
+struct WindowClassEntry {
+    bool      inUse;
+    wchar_t   name[48];
+    WndProcFn wndProc;
 };
 
 struct WindowObjectEntry {
@@ -125,14 +146,24 @@ struct WindowObjectEntry {
     bool      needsPaint;
 };
 
-static constexpr size_t MAX_WND_CLASSES = 8;
-static constexpr size_t MAX_WINDOWS     = 8;
+struct Win32Input {
+    uint32_t type; // 0 = INPUT_MOUSE, 1 = INPUT_KEYBOARD
+    uint32_t flags;
+    int32_t  dx;
+    int32_t  dy;
+    uint32_t vkOrScan;
+    uint32_t ch;
+};
+
+static constexpr size_t MAX_WND_CLASSES = 16;
+static constexpr size_t MAX_WINDOWS     = 16;
 static WindowClassEntry  s_classes[MAX_WND_CLASSES];
 static WindowObjectEntry s_windows[MAX_WINDOWS];
 
 static bool     s_quitPosted = false;
 static int      s_quitExitCode = 0;
 static uint64_t s_windowHandleCounter = 0x1000;
+static char     s_clipReadBuf[1024];
 
 static bool wideEq(const wchar_t* a, const wchar_t* b) noexcept {
     if (!a || !b) return false;
@@ -142,6 +173,19 @@ static bool wideEq(const wchar_t* a, const wchar_t* b) noexcept {
         ++i;
     }
     return a[i] == b[i];
+}
+
+static size_t wideToAscii(const wchar_t* src, char* dst, size_t cap) noexcept {
+    if (!dst || cap == 0) return 0;
+    size_t n = 0;
+    if (src) {
+        while (src[n] && n + 1 < cap) {
+            dst[n] = (src[n] < 128) ? static_cast<char>(src[n]) : '?';
+            ++n;
+        }
+    }
+    dst[n] = '\0';
+    return n;
 }
 
 static WindowObjectEntry* lookupWindow(void* hWnd) noexcept {
@@ -159,20 +203,20 @@ static WindowObjectEntry* findFirstWindow() noexcept {
     return nullptr;
 }
 
+static WindowObjectEntry* findAnyNeedsPaint() noexcept {
+    for (size_t i = 0; i < MAX_WINDOWS; ++i) {
+        if (s_windows[i].inUse && s_windows[i].needsPaint) return &s_windows[i];
+    }
+    return nullptr;
+}
+
 __declspec(dllexport) int32_t GetSystemMetrics(int32_t nIndex) noexcept {
-    alignas(8) UserVideoInfo64 info;
-    info.width = 1920;
-    info.height = 1080;
-    info.pitch = 1920;
-    info.bpp = 32;
-    info.pixelFormat = 1;
-    info.reserved = 0;
-    info.physicalBase = 0;
+    alignas(8) UserVideoInfo64 info{1920u, 1080u, 1920u, 32u, 1u, 0u, 0ULL};
     NtGdiGetVideoInfo(&info);
     switch (nIndex) {
-        case 0:  return static_cast<int32_t>(info.width ? info.width : 1920);   // SM_CXSCREEN
-        case 1:  return static_cast<int32_t>(info.height ? info.height : 1080); // SM_CYSCREEN
-        case 4:  return 32; // SM_CYCAPTION
+        case 0:  return static_cast<int32_t>(info.width ? info.width : 1920u);
+        case 1:  return static_cast<int32_t>(info.height ? info.height : 1080u);
+        case 4:  return 30; // SM_CYCAPTION
         case 80: return 1;  // SM_CMONITORS
         default: return 0;
     }
@@ -180,6 +224,12 @@ __declspec(dllexport) int32_t GetSystemMetrics(int32_t nIndex) noexcept {
 
 __declspec(dllexport) uint16_t RegisterClassExW(const WndClassExW* lpWndClass) noexcept {
     if (!lpWndClass || !lpWndClass->lpszClassName || !lpWndClass->lpfnWndProc) return 0;
+    for (size_t i = 0; i < MAX_WND_CLASSES; ++i) {
+        if (s_classes[i].inUse && wideEq(s_classes[i].name, lpWndClass->lpszClassName)) {
+            s_classes[i].wndProc = lpWndClass->lpfnWndProc;
+            return static_cast<uint16_t>(0xC000u + i);
+        }
+    }
     for (size_t i = 0; i < MAX_WND_CLASSES; ++i) {
         if (!s_classes[i].inUse) {
             s_classes[i].inUse = true;
@@ -232,14 +282,7 @@ __declspec(dllexport) void* CreateWindowExW(
         req.height = effH;
         req.style = dwStyle;
         req.reserved = 0;
-        size_t ti = 0;
-        if (lpWindowName) {
-            while (lpWindowName[ti] && ti + 1 < sizeof(req.title)) {
-                req.title[ti] = (lpWindowName[ti] < 128) ? static_cast<char>(lpWindowName[ti]) : '?';
-                ++ti;
-            }
-        }
-        req.title[ti] = '\0';
+        wideToAscii(lpWindowName, req.title, sizeof(req.title));
         newHwnd = NtUserCreateWindow(&req);
     }
     if (newHwnd == 0) {
@@ -257,8 +300,8 @@ __declspec(dllexport) void* CreateWindowExW(
             s_windows[i].width = effW;
             s_windows[i].height = effH;
             s_windows[i].wndProc = proc;
-            s_windows[i].surfaceDc = nullptr; // Lazy-allocated on BeginPaint/GetDC
-            s_windows[i].visible = false;
+            s_windows[i].surfaceDc = nullptr;
+            s_windows[i].visible = useDwm;
             s_windows[i].needsPaint = true;
             if (proc) {
                 proc(reinterpret_cast<void*>(newHwnd), 0x0001u /*WM_CREATE*/, 0, 0);
@@ -271,8 +314,9 @@ __declspec(dllexport) void* CreateWindowExW(
 
 __declspec(dllexport) bool DestroyWindow(void* hWnd) noexcept {
     if (auto* w = lookupWindow(hWnd)) {
+        bool ok = true;
         if (w->isDwm) {
-            NtUserDestroyWindow(hWnd);
+            ok = (NtUserDestroyWindow(hWnd) == 0ULL);
         }
         if (w->surfaceDc) {
             DeleteDC(w->surfaceDc);
@@ -280,17 +324,31 @@ __declspec(dllexport) bool DestroyWindow(void* hWnd) noexcept {
         }
         w->inUse = false;
         w->isDwm = false;
-        return true;
+        return ok;
     }
-    return true;
+    // Cross-process attempt hits Ring-0 ownerPid isolation!
+    return NtUserDestroyWindow(hWnd) == 0ULL;
 }
 
 __declspec(dllexport) bool ShowWindow(void* hWnd, int nCmdShow) noexcept {
-    if (auto* w = lookupWindow(hWnd)) {
+    auto* w = lookupWindow(hWnd);
+    if (w) {
         w->visible = (nCmdShow != 0);
         if (w->visible) w->needsPaint = true;
+        if (w->isDwm) {
+            micant::abi::MicaWin32kOpReq req{};
+            req.op    = micant::abi::MICA_W32K_OP_SHOW_WINDOW;
+            req.hwnd  = reinterpret_cast<uint64_t>(hWnd);
+            req.flags = static_cast<uint32_t>(nCmdShow);
+            return NtUserWindowOpMica(&req) == 0ULL;
+        }
+        return true;
     }
-    return true;
+    micant::abi::MicaWin32kOpReq req{};
+    req.op    = micant::abi::MICA_W32K_OP_SHOW_WINDOW;
+    req.hwnd  = reinterpret_cast<uint64_t>(hWnd);
+    req.flags = static_cast<uint32_t>(nCmdShow);
+    return NtUserWindowOpMica(&req) == 0ULL;
 }
 
 __declspec(dllexport) bool UpdateWindow(void* hWnd) noexcept {
@@ -367,38 +425,40 @@ __declspec(dllexport) bool GetMessageW(
     if (!lpMsg) return false;
     if (s_quitPosted) {
         lpMsg->hwnd = hWnd;
-        lpMsg->message = 0x0012u; // WM_QUIT
+        lpMsg->message = 0x0012u;
         lpMsg->wParam = static_cast<uint64_t>(s_quitExitCode);
         lpMsg->lParam = 0;
+        lpMsg->lPrivate = 0;
         return false;
     }
 
-    // Deliver pending WM_PAINT before blocking on hardware input
     WindowObjectEntry* target = hWnd ? lookupWindow(hWnd) : findFirstWindow();
-    if (target && target->needsPaint) {
-        target->needsPaint = false;
-        lpMsg->hwnd = reinterpret_cast<void*>(target->hwnd);
-        lpMsg->message = 0x000Fu; // WM_PAINT
+    WindowObjectEntry* paintW = hWnd ? ((target && target->needsPaint) ? target : nullptr) : findAnyNeedsPaint();
+    if (paintW) {
+        paintW->needsPaint = false;
+        lpMsg->hwnd = reinterpret_cast<void*>(paintW->hwnd);
+        lpMsg->message = 0x000Fu;
         lpMsg->wParam = 0;
         lpMsg->lParam = 0;
+        lpMsg->lPrivate = 0;
         return true;
     }
 
-    void* effectiveHwnd = target ? reinterpret_cast<void*>(target->hwnd) : hWnd;
     if (target && target->isDwm) {
-        // Preemptive multi-process DWM loop: poll Ring-0 queue + yield CR3 so sibling GUI processes run concurrently!
         while (!s_quitPosted) {
-            if (target->needsPaint) {
-                target->needsPaint = false;
-                lpMsg->hwnd = effectiveHwnd;
+            WindowObjectEntry* pw = hWnd ? ((target->needsPaint) ? target : nullptr) : findAnyNeedsPaint();
+            if (pw) {
+                pw->needsPaint = false;
+                lpMsg->hwnd = reinterpret_cast<void*>(pw->hwnd);
                 lpMsg->message = 0x000Fu;
                 lpMsg->wParam = 0;
                 lpMsg->lParam = 0;
+                lpMsg->lPrivate = 0;
                 return true;
             }
-            if (NtUserPeekMessage(lpMsg, effectiveHwnd, 1u) != 0) {
+            if (NtUserPeekMessage(lpMsg, hWnd, 1u) != 0) {
                 if (lpMsg->message == 0x0012u) return false;
-                if (!lpMsg->hwnd) lpMsg->hwnd = effectiveHwnd;
+                if (!lpMsg->hwnd) lpMsg->hwnd = reinterpret_cast<void*>(target->hwnd);
                 return true;
             }
             NtYieldExecution();
@@ -406,7 +466,7 @@ __declspec(dllexport) bool GetMessageW(
         return false;
     }
 
-    // Legacy single-window blocking hardware wait (win32_gui_app.exe)
+    void* effectiveHwnd = target ? reinterpret_cast<void*>(target->hwnd) : hWnd;
     uint64_t got = NtUserGetMessage(lpMsg, effectiveHwnd, wMsgFilterMin, wMsgFilterMax);
     if (got == 0 || lpMsg->message == 0x0012u) {
         return false;
@@ -428,19 +488,22 @@ __declspec(dllexport) bool PeekMessageW(
         lpMsg->message = 0x0012u;
         lpMsg->wParam = static_cast<uint64_t>(s_quitExitCode);
         lpMsg->lParam = 0;
+        lpMsg->lPrivate = 0;
         return true;
     }
     WindowObjectEntry* target = hWnd ? lookupWindow(hWnd) : findFirstWindow();
-    if (target && target->needsPaint) {
-        if (wRemoveMsg & 1u) target->needsPaint = false;
-        lpMsg->hwnd = reinterpret_cast<void*>(target->hwnd);
+    WindowObjectEntry* paintW = hWnd ? ((target && target->needsPaint) ? target : nullptr) : findAnyNeedsPaint();
+    if (paintW) {
+        if (wRemoveMsg & 1u) paintW->needsPaint = false;
+        lpMsg->hwnd = reinterpret_cast<void*>(paintW->hwnd);
         lpMsg->message = 0x000Fu;
         lpMsg->wParam = 0;
         lpMsg->lParam = 0;
+        lpMsg->lPrivate = 0;
         return true;
     }
     if (target && target->isDwm) {
-        if (NtUserPeekMessage(lpMsg, reinterpret_cast<void*>(target->hwnd), wRemoveMsg) != 0) {
+        if (NtUserPeekMessage(lpMsg, hWnd, wRemoveMsg) != 0) {
             if (!lpMsg->hwnd) lpMsg->hwnd = reinterpret_cast<void*>(target->hwnd);
             return true;
         }
@@ -456,10 +519,20 @@ __declspec(dllexport) int64_t DispatchMessageW(const Msg* lpMsg) noexcept {
     if (!lpMsg) return 0;
     auto* w = lookupWindow(lpMsg->hwnd);
     if (!w) w = findFirstWindow();
+    int64_t res = 0;
     if (w && w->wndProc) {
-        return w->wndProc(reinterpret_cast<void*>(w->hwnd), lpMsg->message, lpMsg->wParam, lpMsg->lParam);
+        res = w->wndProc(reinterpret_cast<void*>(w->hwnd), lpMsg->message, lpMsg->wParam, lpMsg->lParam);
     }
-    return 0;
+    // Complete synchronous cross-CR3 SendMessageW rendezvous if flagged!
+    if ((lpMsg->lPrivate & 0x80000000u) != 0u) {
+        micant::abi::MicaWin32kOpReq rep{};
+        rep.op        = micant::abi::MICA_W32K_OP_SEND_MSG_REPLY;
+        rep.hwnd      = reinterpret_cast<uint64_t>(lpMsg->hwnd);
+        rep.syncToken = lpMsg->lPrivate;
+        rep.lParam    = res;
+        (void)NtUserWindowOpMica(&rep);
+    }
+    return res;
 }
 
 __declspec(dllexport) int64_t DefWindowProcW(
@@ -474,6 +547,338 @@ __declspec(dllexport) int64_t DefWindowProcW(
 __declspec(dllexport) void PostQuitMessage(int nExitCode) noexcept {
     s_quitPosted = true;
     s_quitExitCode = nExitCode;
+}
+
+// ============================================================================
+// Milestone 58: Full Multi-Window Messaging, Z-Order, Timers, Clipboard, Input & DWM!
+// ============================================================================
+
+__declspec(dllexport) bool PostMessageW(void* hWnd, uint32_t msg, uint64_t wParam, int64_t lParam) noexcept {
+    micant::abi::MicaWin32kOpReq req{};
+    req.op        = micant::abi::MICA_W32K_OP_POST_MSG;
+    req.hwnd      = reinterpret_cast<uint64_t>(hWnd);
+    req.msgOrAttr = msg;
+    req.wParam    = wParam;
+    req.lParam    = lParam;
+    return NtUserWindowOpMica(&req) == 0ULL;
+}
+
+__declspec(dllexport) int64_t SendMessageW(void* hWnd, uint32_t msg, uint64_t wParam, int64_t lParam) noexcept {
+    // Fast local same-process direct dispatch (exact Windows NT semantics)
+    if (auto* w = lookupWindow(hWnd)) {
+        if (w->wndProc) return w->wndProc(hWnd, msg, wParam, lParam);
+        return 0;
+    }
+    // Cross-CR3 synchronous rendezvous through Ring-0 Win32k!
+    micant::abi::MicaWin32kOpReq req{};
+    req.op        = micant::abi::MICA_W32K_OP_SEND_MSG_BEGIN;
+    req.hwnd      = reinterpret_cast<uint64_t>(hWnd);
+    req.msgOrAttr = msg;
+    req.wParam    = wParam;
+    req.lParam    = lParam;
+    if (NtUserWindowOpMica(&req) != 0ULL || req.syncToken == 0ULL) return 0;
+
+    uint64_t tok = req.syncToken;
+    for (uint32_t waited = 0; waited < 5000u; waited += 5u) {
+        micant::abi::MicaWin32kOpReq poll{};
+        poll.op        = micant::abi::MICA_W32K_OP_SEND_MSG_POLL;
+        poll.hwnd      = reinterpret_cast<uint64_t>(hWnd);
+        poll.syncToken = tok;
+        if (NtUserWindowOpMica(&poll) == 0ULL && poll.outDone != 0u) {
+            return poll.outResult;
+        }
+        NtDelayExecution(0u, 5u);
+    }
+    return 0;
+}
+
+__declspec(dllexport) void* FindWindowW(const wchar_t* /*lpClassName*/, const wchar_t* lpWindowName) noexcept {
+    if (!lpWindowName) return nullptr;
+    char titleA[128]{};
+    size_t len = wideToAscii(lpWindowName, titleA, sizeof(titleA));
+    micant::abi::MicaWin32kOpReq req{};
+    req.op     = micant::abi::MICA_W32K_OP_FIND_WINDOW;
+    req.bufVa  = reinterpret_cast<uint64_t>(titleA);
+    req.bufLen = static_cast<uint32_t>(len + 1u);
+    if (NtUserWindowOpMica(&req) != 0ULL) return nullptr;
+    return reinterpret_cast<void*>(req.outHwnd);
+}
+
+__declspec(dllexport) bool EnumWindows(EnumWndFn lpEnumFunc, int64_t lParam) noexcept {
+    if (!lpEnumFunc) return false;
+    micant::abi::MicaWin32kWindowInfo wins[16]{};
+    micant::abi::MicaWin32kOpReq req{};
+    req.op     = micant::abi::MICA_W32K_OP_ENUM_WINDOWS;
+    req.bufVa  = reinterpret_cast<uint64_t>(wins);
+    req.bufLen = sizeof(wins);
+    if (NtUserWindowOpMica(&req) != 0ULL) return false;
+    for (uint32_t i = 0; i < req.outLen && i < 16u; ++i) {
+        if (lpEnumFunc(reinterpret_cast<void*>(wins[i].hwnd), lParam) == 0) break;
+    }
+    return true;
+}
+
+__declspec(dllexport) bool SetWindowPos(void* hWnd, void* /*hInsertAfter*/, int X, int Y, int cx, int cy, uint32_t uFlags) noexcept {
+    micant::abi::MicaWin32kOpReq req{};
+    req.op    = micant::abi::MICA_W32K_OP_SET_WINDOW_POS;
+    req.hwnd  = reinterpret_cast<uint64_t>(hWnd);
+    req.x     = X;
+    req.y     = Y;
+    req.w     = cx;
+    req.h     = cy;
+    req.flags = uFlags;
+    if (NtUserWindowOpMica(&req) != 0ULL) return false;
+    if (auto* w = lookupWindow(hWnd)) {
+        if ((uFlags & micant::abi::MICA_SWP_NOMOVE) == 0u) { w->x = X; w->y = Y; }
+        if ((uFlags & micant::abi::MICA_SWP_NOSIZE) == 0u && cx > 100 && cy > 60) { w->width = cx; w->height = cy; }
+    }
+    return true;
+}
+
+__declspec(dllexport) bool MoveWindow(void* hWnd, int X, int Y, int nWidth, int nHeight, bool /*bRepaint*/) noexcept {
+    return SetWindowPos(hWnd, nullptr, X, Y, nWidth, nHeight, micant::abi::MICA_SWP_NOZORDER);
+}
+
+__declspec(dllexport) bool SetForegroundWindow(void* hWnd) noexcept {
+    micant::abi::MicaWin32kOpReq req{};
+    req.op   = micant::abi::MICA_W32K_OP_SET_FOREGROUND;
+    req.hwnd = reinterpret_cast<uint64_t>(hWnd);
+    return NtUserWindowOpMica(&req) == 0ULL;
+}
+
+__declspec(dllexport) void* GetForegroundWindow() noexcept {
+    micant::abi::MicaWin32kOpReq req{};
+    req.op = micant::abi::MICA_W32K_OP_GET_FOREGROUND;
+    if (NtUserWindowOpMica(&req) != 0ULL) return nullptr;
+    return reinterpret_cast<void*>(req.outHwnd);
+}
+
+__declspec(dllexport) bool GetWindowRect(void* hWnd, Rect* lpRect) noexcept {
+    if (!lpRect) return false;
+    micant::abi::MicaWin32kOpReq req{};
+    req.op   = micant::abi::MICA_W32K_OP_GET_WINDOW_RECT;
+    req.hwnd = reinterpret_cast<uint64_t>(hWnd);
+    if (NtUserWindowOpMica(&req) != 0ULL) return false;
+    lpRect->left   = req.x;
+    lpRect->top    = req.y;
+    lpRect->right  = req.x + req.w;
+    lpRect->bottom = req.y + req.h;
+    return true;
+}
+
+__declspec(dllexport) bool SetWindowTextW(void* hWnd, const wchar_t* lpString) noexcept {
+    if (!lpString) return false;
+    char titleA[128]{};
+    size_t len = wideToAscii(lpString, titleA, sizeof(titleA));
+    micant::abi::MicaWin32kOpReq req{};
+    req.op     = micant::abi::MICA_W32K_OP_SET_WINDOW_TEXT;
+    req.hwnd   = reinterpret_cast<uint64_t>(hWnd);
+    req.bufVa  = reinterpret_cast<uint64_t>(titleA);
+    req.bufLen = static_cast<uint32_t>(len + 1u);
+    return NtUserWindowOpMica(&req) == 0ULL;
+}
+
+__declspec(dllexport) int32_t GetWindowTextW(void* hWnd, wchar_t* lpString, int32_t nMaxCount) noexcept {
+    if (!lpString || nMaxCount <= 0) return 0;
+    char titleA[128]{};
+    micant::abi::MicaWin32kOpReq req{};
+    req.op     = micant::abi::MICA_W32K_OP_GET_WINDOW_TEXT;
+    req.hwnd   = reinterpret_cast<uint64_t>(hWnd);
+    req.bufVa  = reinterpret_cast<uint64_t>(titleA);
+    req.bufLen = sizeof(titleA);
+    if (NtUserWindowOpMica(&req) != 0ULL) return 0;
+    int32_t n = 0;
+    while (titleA[n] && n + 1 < nMaxCount) {
+        lpString[n] = static_cast<wchar_t>(static_cast<uint8_t>(titleA[n]));
+        ++n;
+    }
+    lpString[n] = L'\0';
+    return n;
+}
+
+__declspec(dllexport) void* WindowFromPoint(Point pt) noexcept {
+    micant::abi::MicaWin32kOpReq req{};
+    req.op = micant::abi::MICA_W32K_OP_WINDOW_FROM_POINT;
+    req.x  = pt.x;
+    req.y  = pt.y;
+    if (NtUserWindowOpMica(&req) != 0ULL) return nullptr;
+    return reinterpret_cast<void*>(req.outHwnd);
+}
+
+__declspec(dllexport) uint32_t GetWindowThreadProcessId(void* hWnd, uint32_t* lpdwProcessId) noexcept {
+    micant::abi::MicaWin32kOpReq req{};
+    req.op   = micant::abi::MICA_W32K_OP_GET_WINDOW_PID;
+    req.hwnd = reinterpret_cast<uint64_t>(hWnd);
+    if (NtUserWindowOpMica(&req) != 0ULL) return 0u;
+    if (lpdwProcessId) *lpdwProcessId = req.outValue;
+    return req.outValue;
+}
+
+__declspec(dllexport) bool IsWindow(void* hWnd) noexcept {
+    micant::abi::MicaWin32kOpReq req{};
+    req.op   = micant::abi::MICA_W32K_OP_IS_WINDOW;
+    req.hwnd = reinterpret_cast<uint64_t>(hWnd);
+    return NtUserWindowOpMica(&req) == 0ULL && (req.outValue & 1u) != 0u;
+}
+
+__declspec(dllexport) bool IsWindowVisible(void* hWnd) noexcept {
+    micant::abi::MicaWin32kOpReq req{};
+    req.op   = micant::abi::MICA_W32K_OP_IS_WINDOW;
+    req.hwnd = reinterpret_cast<uint64_t>(hWnd);
+    return NtUserWindowOpMica(&req) == 0ULL && (req.outValue & 2u) != 0u;
+}
+
+__declspec(dllexport) uint64_t SetTimer(void* hWnd, uint64_t nIDEvent, uint32_t uElapse, void* /*lpTimerFunc*/) noexcept {
+    micant::abi::MicaWin32kOpReq req{};
+    req.op        = micant::abi::MICA_W32K_OP_SET_TIMER;
+    req.hwnd      = reinterpret_cast<uint64_t>(hWnd);
+    req.msgOrAttr = static_cast<uint32_t>(nIDEvent);
+    req.flags     = uElapse;
+    if (NtUserWindowOpMica(&req) != 0ULL) return 0ULL;
+    return req.outValue;
+}
+
+__declspec(dllexport) bool KillTimer(void* hWnd, uint64_t uIDEvent) noexcept {
+    micant::abi::MicaWin32kOpReq req{};
+    req.op        = micant::abi::MICA_W32K_OP_KILL_TIMER;
+    req.hwnd      = reinterpret_cast<uint64_t>(hWnd);
+    req.msgOrAttr = static_cast<uint32_t>(uIDEvent);
+    return NtUserWindowOpMica(&req) == 0ULL && req.outValue != 0u;
+}
+
+__declspec(dllexport) bool OpenClipboard(void* hWndNewOwner) noexcept {
+    micant::abi::MicaWin32kClipboardReq req{};
+    req.op   = micant::abi::MICA_CLIP_OP_OPEN;
+    req.hwnd = reinterpret_cast<uint64_t>(hWndNewOwner);
+    return NtUserClipboardOpMica(&req) == 0ULL && req.outBool != 0u;
+}
+
+__declspec(dllexport) bool CloseClipboard() noexcept {
+    micant::abi::MicaWin32kClipboardReq req{};
+    req.op = micant::abi::MICA_CLIP_OP_CLOSE;
+    return NtUserClipboardOpMica(&req) == 0ULL && req.outBool != 0u;
+}
+
+__declspec(dllexport) bool EmptyClipboard() noexcept {
+    micant::abi::MicaWin32kClipboardReq req{};
+    req.op = micant::abi::MICA_CLIP_OP_EMPTY;
+    return NtUserClipboardOpMica(&req) == 0ULL && req.outBool != 0u;
+}
+
+__declspec(dllexport) void* SetClipboardData(uint32_t uFormat, void* hMem) noexcept {
+    if (!hMem) return nullptr;
+    const char* txt = static_cast<const char*>(hMem);
+    uint32_t len = 0u;
+    while (txt[len] && len < 1020u) ++len;
+    micant::abi::MicaWin32kClipboardReq req{};
+    req.op     = micant::abi::MICA_CLIP_OP_SET_DATA;
+    req.format = uFormat;
+    req.bufVa  = reinterpret_cast<uint64_t>(txt);
+    req.bufLen = len;
+    if (NtUserClipboardOpMica(&req) != 0ULL || req.outBool == 0u) return nullptr;
+    return hMem;
+}
+
+__declspec(dllexport) void* GetClipboardData(uint32_t uFormat) noexcept {
+    micant::abi::MicaWin32kClipboardReq req{};
+    req.op     = micant::abi::MICA_CLIP_OP_GET_DATA;
+    req.format = uFormat;
+    req.bufVa  = reinterpret_cast<uint64_t>(s_clipReadBuf);
+    req.bufLen = sizeof(s_clipReadBuf);
+    if (NtUserClipboardOpMica(&req) != 0ULL || req.outBool == 0u) return nullptr;
+    return s_clipReadBuf;
+}
+
+__declspec(dllexport) bool IsClipboardFormatAvailable(uint32_t format) noexcept {
+    micant::abi::MicaWin32kClipboardReq req{};
+    req.op     = micant::abi::MICA_CLIP_OP_IS_FMT_AVAIL;
+    req.format = format;
+    return NtUserClipboardOpMica(&req) == 0ULL && req.outBool != 0u;
+}
+
+__declspec(dllexport) uint32_t GetClipboardSequenceNumber() noexcept {
+    micant::abi::MicaWin32kClipboardReq req{};
+    req.op = micant::abi::MICA_CLIP_OP_GET_SEQ;
+    if (NtUserClipboardOpMica(&req) != 0ULL) return 0u;
+    return req.outSeq;
+}
+
+__declspec(dllexport) uint32_t SendInput(uint32_t cInputs, const Win32Input* pInputs, int32_t cbSize) noexcept {
+    if (!pInputs || cInputs == 0u || cbSize < static_cast<int32_t>(sizeof(Win32Input))) return 0u;
+    uint32_t sent = 0u;
+    for (uint32_t i = 0; i < cInputs; ++i) {
+        micant::abi::MicaWin32kInputReq req{};
+        req.op       = (pInputs[i].type == 0u) ? micant::abi::MICA_INPUT_OP_MOUSE : micant::abi::MICA_INPUT_OP_KEY;
+        req.flags    = pInputs[i].flags;
+        req.dx       = pInputs[i].dx;
+        req.dy       = pInputs[i].dy;
+        req.vkOrScan = pInputs[i].vkOrScan;
+        req.ch       = pInputs[i].ch;
+        if (NtUserInputOpMica(&req) == 0ULL) ++sent;
+    }
+    return sent;
+}
+
+__declspec(dllexport) bool GetCursorPos(Point* lpPoint) noexcept {
+    if (!lpPoint) return false;
+    micant::abi::MicaWin32kInputReq req{};
+    req.op = micant::abi::MICA_INPUT_OP_GET_CURSOR_POS;
+    if (NtUserInputOpMica(&req) != 0ULL) return false;
+    lpPoint->x = req.outX;
+    lpPoint->y = req.outY;
+    return true;
+}
+
+__declspec(dllexport) bool SetCursorPos(int X, int Y) noexcept {
+    micant::abi::MicaWin32kInputReq req{};
+    req.op = micant::abi::MICA_INPUT_OP_SET_CURSOR_POS;
+    req.dx = X;
+    req.dy = Y;
+    return NtUserInputOpMica(&req) == 0ULL;
+}
+
+__declspec(dllexport) int16_t GetAsyncKeyState(int vKey) noexcept {
+    micant::abi::MicaWin32kInputReq req{};
+    req.op       = micant::abi::MICA_INPUT_OP_GET_ASYNC_KEY;
+    req.vkOrScan = static_cast<uint32_t>(vKey & 0xFF);
+    if (NtUserInputOpMica(&req) != 0ULL) return 0;
+    return static_cast<int16_t>(req.outKeyState);
+}
+
+__declspec(dllexport) int32_t DwmSetWindowAttributeMica(void* hWnd, uint32_t dwAttribute, uint32_t value) noexcept {
+    micant::abi::MicaWin32kOpReq req{};
+    req.op        = micant::abi::MICA_W32K_OP_DWM_SET_ATTR;
+    req.hwnd      = reinterpret_cast<uint64_t>(hWnd);
+    req.msgOrAttr = dwAttribute;
+    req.flags     = value;
+    return (NtUserWindowOpMica(&req) == 0ULL) ? 0 : -1;
+}
+
+__declspec(dllexport) int32_t DwmGetWindowAttributeMica(void* hWnd, uint32_t dwAttribute, uint32_t* outValue) noexcept {
+    if (!outValue) return -1;
+    micant::abi::MicaWin32kOpReq req{};
+    req.op        = micant::abi::MICA_W32K_OP_DWM_GET_ATTR;
+    req.hwnd      = reinterpret_cast<uint64_t>(hWnd);
+    req.msgOrAttr = dwAttribute;
+    if (NtUserWindowOpMica(&req) != 0ULL) return -1;
+    *outValue = req.outValue;
+    return 0;
+}
+
+__declspec(dllexport) bool ReadDwmBackbufferPixelMica(int32_t x, int32_t y, uint32_t* outBgra) noexcept {
+    if (!outBgra) return false;
+    micant::abi::MicaWin32kOpReq req{};
+    req.op = micant::abi::MICA_W32K_OP_READ_BACKBUF_PIXEL;
+    req.x  = x;
+    req.y  = y;
+    if (NtUserWindowOpMica(&req) != 0ULL) return false;
+    *outBgra = req.outValue;
+    return true;
+}
+
+__declspec(dllexport) int32_t QueryWin32kTelemetryMica(micant::abi::MicaWin32kTelemetry* outTel) noexcept {
+    if (!outTel) return 0;
+    return (NtWin32kQueryTelemetryMica(outTel) == 0ULL) ? 1 : 0;
 }
 
 __declspec(dllexport) int MessageBoxW(void*, const wchar_t*, const wchar_t*, uint32_t) noexcept { return 1; }

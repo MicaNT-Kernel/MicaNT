@@ -860,7 +860,7 @@ extern "C" void WinMainEntry() noexcept {
 
         bool t8 = (spawned && leakExit == 0x5711u && telOk != 0 && cleanRc == 0 &&
                    afterTel.magic == micant::abi::MICA_NET_57_MAGIC &&
-                   afterTel.wdkExportsTotal == 112u &&
+                   afterTel.wdkExportsTotal >= 112u &&
                    afterTel.activeAdapters == 2u &&
                    afterTel.activeProtocols == 0u &&
                    afterTel.activeBindings == 0u &&

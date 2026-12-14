@@ -54,7 +54,7 @@ struct GdiDcEntry {
     uint32_t  bkColor;
 };
 
-static constexpr size_t MAX_GDI_DCS = 8;
+static constexpr size_t MAX_GDI_DCS = 16;
 static GdiDcEntry s_dcs[MAX_GDI_DCS];
 static uint64_t s_gdiHandleCounter = 0x3000;
 
@@ -284,6 +284,109 @@ __declspec(dllexport) uint32_t SetPixel(void* hdc, int x, int y, uint32_t color)
     uint32_t px = toBgra32(color);
     dc->pixels[uy * dc->width + ux] = px;
     return px;
+}
+
+__declspec(dllexport) uint32_t GetPixel(void* hdc, int x, int y) noexcept {
+    auto* dc = lookupDc(hdc);
+    if (!dc || !dc->pixels || x < 0 || y < 0) return 0xFFFFFFFFu;
+    uint32_t ux = static_cast<uint32_t>(x);
+    uint32_t uy = static_cast<uint32_t>(y);
+    if (ux >= dc->width || uy >= dc->height) return 0xFFFFFFFFu;
+    return dc->pixels[uy * dc->width + ux];
+}
+
+__declspec(dllexport) void* CreatePen(int /*iStyle*/, int /*cWidth*/, uint32_t color) noexcept {
+    return reinterpret_cast<void*>(0x50000000ULL | static_cast<uint64_t>(toBgra32(color)));
+}
+
+__declspec(dllexport) bool GdiAlphaFillRect(void* hdc, int x, int y, int w, int h, uint32_t bgraColor) noexcept {
+    auto* dc = lookupDc(hdc);
+    if (!dc || !dc->pixels || w <= 0 || h <= 0) return false;
+    int x0 = (x < 0) ? 0 : x;
+    int y0 = (y < 0) ? 0 : y;
+    int x1 = x + w;
+    int y1 = y + h;
+    if (x1 > static_cast<int>(dc->width)) x1 = static_cast<int>(dc->width);
+    if (y1 > static_cast<int>(dc->height)) y1 = static_cast<int>(dc->height);
+    if (x0 >= x1 || y0 >= y1) return false;
+
+    uint32_t sa = (bgraColor >> 24) & 0xFFu;
+    uint32_t sr = (bgraColor >> 16) & 0xFFu;
+    uint32_t sg = (bgraColor >> 8) & 0xFFu;
+    uint32_t sb = bgraColor & 0xFFu;
+    uint32_t invA = 255u - sa;
+    for (int cy = y0; cy < y1; ++cy) {
+        uint32_t* row = dc->pixels + static_cast<size_t>(cy) * dc->width;
+        for (int cx = x0; cx < x1; ++cx) {
+            uint32_t d = row[cx];
+            uint32_t dr = (d >> 16) & 0xFFu;
+            uint32_t dg = (d >> 8) & 0xFFu;
+            uint32_t db = d & 0xFFu;
+            uint32_t rr = (sr * sa + dr * invA) / 255u;
+            uint32_t rg = (sg * sa + dg * invA) / 255u;
+            uint32_t rb = (sb * sa + db * invA) / 255u;
+            row[cx] = 0xFF000000u | (rr << 16) | (rg << 8) | rb;
+        }
+    }
+    return true;
+}
+
+__declspec(dllexport) bool GdiFillSolidRect(void* hdc, int x, int y, int w, int h, uint32_t color) noexcept;
+__declspec(dllexport) bool GdiDrawRectBorder(void* hdc, int x, int y, int w, int h, uint32_t color) noexcept;
+
+__declspec(dllexport) bool Rectangle(void* hdc, int left, int top, int right, int bottom) noexcept {
+    auto* dc = lookupDc(hdc);
+    if (!dc || right <= left || bottom <= top) return false;
+    int w = right - left;
+    int h = bottom - top;
+    GdiFillSolidRect(hdc, left, top, w, h, dc->bkColor);
+    GdiDrawRectBorder(hdc, left, top, w, h, dc->penColor);
+    return true;
+}
+
+__declspec(dllexport) bool Ellipse(void* hdc, int left, int top, int right, int bottom) noexcept {
+    auto* dc = lookupDc(hdc);
+    if (!dc || !dc->pixels || right <= left || bottom <= top) return false;
+    int64_t rx = (right - left) / 2;
+    int64_t ry = (bottom - top) / 2;
+    if (rx <= 0 || ry <= 0) return false;
+    int64_t cx = left + rx;
+    int64_t cy = top + ry;
+    int64_t rx2 = rx * rx;
+    int64_t ry2 = ry * ry;
+    int64_t rhs = rx2 * ry2;
+    uint32_t fillPx = dc->bkColor;
+    uint32_t penPx  = dc->penColor;
+    for (int y = top; y < bottom; ++y) {
+        if (y < 0 || static_cast<uint32_t>(y) >= dc->height) continue;
+        int64_t dy = static_cast<int64_t>(y) - cy;
+        int64_t dyTerm = dy * dy * rx2;
+        uint32_t* row = dc->pixels + static_cast<size_t>(y) * dc->width;
+        for (int x = left; x < right; ++x) {
+            if (x < 0 || static_cast<uint32_t>(x) >= dc->width) continue;
+            int64_t dx = static_cast<int64_t>(x) - cx;
+            int64_t val = dx * dx * ry2 + dyTerm;
+            if (val <= rhs) {
+                row[x] = (val >= (rhs * 80) / 100) ? penPx : fillPx;
+            }
+        }
+    }
+    return true;
+}
+
+__declspec(dllexport) bool GdiFlush() noexcept {
+    return true;
+}
+
+__declspec(dllexport) int32_t GetDeviceCaps(void* /*hdc*/, int32_t index) noexcept {
+    struct VidInfo { uint32_t w, h, pitch, bpp, fmt, res; uint64_t base; };
+    VidInfo vi{1920u, 1080u, 1920u, 32u, 1u, 0u, 0ULL};
+    (void)NtGdiGetVideoInfo(&vi);
+    if (index == 8)  return static_cast<int32_t>(vi.w);   // HORZRES
+    if (index == 10) return static_cast<int32_t>(vi.h);   // VERTRES
+    if (index == 12) return static_cast<int32_t>(vi.bpp); // BITSPIXEL
+    if (index == 116) return 60;                          // VREFRESH
+    return 0;
 }
 
 __declspec(dllexport) bool GdiFillSolidRect(void* hdc, int x, int y, int w, int h, uint32_t color) noexcept {

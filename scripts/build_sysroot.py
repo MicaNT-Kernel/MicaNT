@@ -287,6 +287,7 @@ def main():
         ("tools/drivers/driver_template.cpp", "ahci.sys",     False),
         ("tools/drivers/driver_template.cpp", "i210.sys",     False),
         ("tools/drivers/tcpip_driver.cpp",    "tcpip.sys",      True),
+        ("tools/drivers/win32k_driver.cpp",   "win32k.sys",     True),
         ("tools/drivers/fltmgr_driver.cpp",   "fltmgr.sys",     True),
         ("tools/drivers/driver_template.cpp", "xhci.sys",     False),
         ("tools/drivers/driver_template.cpp", "usbhub.sys",   False),
@@ -427,20 +428,24 @@ def main():
                 iat_tag = "KERNEL32+USER32+GDI32+WS2_32" if extra_ws2 else "KERNEL32+USER32+GDI32"
                 print(f"      {GREEN}Compiled {exe_name} ({gui_out.stat().st_size:,} bytes, dynamic {iat_tag} IAT){RESET}")
 
-    # Build authentic dynamic Ring-3 PrismX 3D + Mica Showcase (imports KERNEL32.dll + USER32.dll + GDI32.dll -> NTDLL.dll)
-    prism3d_src = repo_root / "tools" / "prism3d_app.cpp"
-    if kernel32_implib.exists() and user32_implib.exists() and gdi32_implib.exists() and prism3d_src.exists():
-        prism3d_out = system32 / "prism3d.exe"
-        cmd_p3d = [
-            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-ffreestanding",
-            "-fno-exceptions", "-fno-rtti", "-fno-stack-protector", "-mno-red-zone",
-            "-mno-stack-arg-probe", "-O2", f"-I{include_dir}",
-            "-Wl,--subsystem,console", "-Wl,-e,WinMainEntry", "-Wl,--dynamicbase",
-            "-nostdlib", str(prism3d_src), str(kernel32_implib), str(user32_implib), str(gdi32_implib),
-            "-o", str(prism3d_out)
-        ]
-        run_command(cmd_p3d, "prism3d.exe")
-        print(f"      {GREEN}Compiled prism3d.exe ({prism3d_out.stat().st_size:,} bytes, dynamic KERNEL32+USER32+GDI32 IAT){RESET}")
+    # Build authentic dynamic Ring-3 PrismX 3D + Mica Showcase & M58 Win32k/DWM Suite (KERNEL32+USER32+GDI32 IAT)
+    for rel_src, exe_name in [
+        ("tools/prism3d_app.cpp",          "prism3d.exe"),
+        ("tools/win32_win32k_dwm_test.cpp","win32_win32k_dwm_test.exe"),
+    ]:
+        p3d_src = repo_root / rel_src
+        if kernel32_implib.exists() and user32_implib.exists() and gdi32_implib.exists() and p3d_src.exists():
+            p3d_out = system32 / exe_name
+            cmd_p3d = [
+                cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-ffreestanding",
+                "-fno-exceptions", "-fno-rtti", "-fno-stack-protector", "-mno-red-zone",
+                "-mno-stack-arg-probe", "-O2", f"-I{include_dir}",
+                "-Wl,--subsystem,console", "-Wl,-e,WinMainEntry", "-Wl,--dynamicbase",
+                "-nostdlib", str(p3d_src), str(kernel32_implib), str(user32_implib), str(gdi32_implib),
+                "-o", str(p3d_out)
+            ]
+            run_command(cmd_p3d, exe_name)
+            print(f"      {GREEN}Compiled {exe_name} ({p3d_out.stat().st_size:,} bytes, dynamic KERNEL32+USER32+GDI32 IAT){RESET}")
 
     # Build authentic dynamic Ring-3 reg.exe (imports KERNEL32.dll + ADVAPI32.dll -> NTDLL.dll)
     advapi32_implib = repo_root / "build" / "libadvapi32.a"

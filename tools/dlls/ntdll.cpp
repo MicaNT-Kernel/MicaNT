@@ -41,6 +41,7 @@
 #include "micant/shared/abi/cm_ldr.hpp"
 #include "micant/shared/abi/lsa_audit.hpp"
 #include "micant/shared/abi/net_stack.hpp"
+#include "micant/shared/abi/win32k_dwm.hpp"
 
 extern "C" {
 
@@ -3437,6 +3438,29 @@ __declspec(dllexport) uint64_t NtNetLoopbackIcmpMica(
 ) noexcept {
     if (!outReply) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0xE4, static_cast<uint64_t>(destIpNet), reinterpret_cast<uint64_t>(outReply), 0);
+}
+
+// ============================================================================
+// Milestone 58: Win32k / DWM / Hardware Input / Clipboard / WDDM Syscalls (0xE5..0xE8)
+// ============================================================================
+__declspec(dllexport) uint64_t NtUserWindowOpMica(micant::abi::MicaWin32kOpReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xE5, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtUserInputOpMica(micant::abi::MicaWin32kInputReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xE6, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtUserClipboardOpMica(micant::abi::MicaWin32kClipboardReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xE7, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtWin32kQueryTelemetryMica(micant::abi::MicaWin32kTelemetry* outTel) noexcept {
+    if (!outTel) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xE8, reinterpret_cast<uint64_t>(outTel), 0, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

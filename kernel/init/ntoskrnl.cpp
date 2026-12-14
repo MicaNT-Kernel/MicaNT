@@ -4313,7 +4313,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         tel.ldrTlsModulesDetected       = micant::km::pe_baremetal::BareMetalPeLoader::getTlsModulesDetected();
         tel.ldrDynamicLoadsTotal        = micant::km::pe_baremetal::BareMetalPeLoader::getDynamicLoadsTotal();
         tel.ldrDynamicUnloadsTotal      = micant::km::pe_baremetal::BareMetalPeLoader::getDynamicUnloadsTotal();
-        tel.wdkExportsTotal             = 112u;
+        tel.wdkExportsTotal             = 118u;
         return micant::km::smap::copyToUser(arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
     }
     if (ssn == 0xD3) { // NtCreateKeyExMica (arg1=MicaCmCreateKeyExReq*)
@@ -4485,7 +4485,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         auto& srm = micant::km::srm_baremetal::BareMetalSecurityMonitor::get();
         if (arg1 == 0ULL) {
             if (arg2 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
-            auto tel = srm.getSrmLsaTelemetry(112u);
+            auto tel = srm.getSrmLsaTelemetry(118u);
             return micant::km::smap::copyToUser(arg2, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         }
         if (arg1 == 1ULL) {
@@ -4606,7 +4606,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         auto& net = micant::km::net_stack::BareMetalNdisAfdEngine::get();
         if (arg1 == micant::abi::MICA_NET_Q_TELEMETRY) {
             if (arg2 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
-            auto tel = net.getTelemetry(112u);
+            auto tel = net.getTelemetry(118u);
             return micant::km::smap::copyToUser(arg2, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         }
         if (arg2 == 0ULL || arg3 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
@@ -4680,6 +4680,103 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         rep.bytes      = eRep.bytes;
         rep.isLoopback = 0u;
         return micant::km::smap::copyToUser(arg2, &rep, sizeof(rep)) ? 0ULL : 0xC0000005ULL;
+    }
+
+    // --- Milestone 58: Win32k / DWM / Hardware Input / Clipboard / WDDM Syscalls (0xE5..0xE8, SMAP Locked!) ---
+    if (ssn == 0xE5) { // NtUserWindowOpMica (arg1=MicaWin32kOpReq*)
+        if (arg1 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaWin32kOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        auto& dwm = micant::km::win32k_baremetal::BareMetalWin32kCompositor::get();
+        uint64_t nowMs = HalpQueryMonotonicMs();
+
+        using namespace micant::abi;
+        uint32_t st = 0u;
+        if (req.op == MICA_W32K_OP_FIND_WINDOW || req.op == MICA_W32K_OP_SET_WINDOW_TEXT) {
+            char strBuf[128]{};
+            uint32_t cpLen = (req.bufLen < sizeof(strBuf)) ? req.bufLen : static_cast<uint32_t>(sizeof(strBuf) - 1u);
+            if (cpLen > 0u && req.bufVa != 0ULL) {
+                if (!micant::km::smap::copyFromUser(strBuf, req.bufVa, cpLen)) return 0xC0000005ULL;
+            }
+            strBuf[cpLen] = '\0';
+            st = dwm.windowOp(callerPid, nowMs, req, strBuf, static_cast<uint32_t>(sizeof(strBuf)));
+        } else if (req.op == MICA_W32K_OP_GET_WINDOW_TEXT) {
+            char strBuf[128]{};
+            uint32_t cap = (req.bufLen <= sizeof(strBuf)) ? req.bufLen : static_cast<uint32_t>(sizeof(strBuf));
+            st = dwm.windowOp(callerPid, nowMs, req, strBuf, cap);
+            if (st == 0u && req.bufVa != 0ULL && cap > 0u) {
+                uint32_t cpOut = (req.outLen + 1u <= cap) ? (req.outLen + 1u) : cap;
+                if (!micant::km::smap::copyToUser(req.bufVa, strBuf, cpOut)) return 0xC0000005ULL;
+            }
+        } else if (req.op == MICA_W32K_OP_ENUM_WINDOWS) {
+            MicaWin32kWindowInfo tmp[16]{};
+            uint32_t capBytes = (req.bufLen <= sizeof(tmp)) ? req.bufLen : static_cast<uint32_t>(sizeof(tmp));
+            st = dwm.windowOp(callerPid, nowMs, req, tmp, capBytes);
+            if (st == 0u && req.outLen > 0u && req.bufVa != 0ULL) {
+                size_t copyBytes = static_cast<size_t>(req.outLen) * sizeof(MicaWin32kWindowInfo);
+                if (!micant::km::smap::copyToUser(req.bufVa, tmp, copyBytes)) return 0xC0000005ULL;
+            }
+        } else {
+            st = dwm.windowOp(callerPid, nowMs, req, nullptr, 0u);
+        }
+
+        if (st == 0u && (req.op == MICA_W32K_OP_SET_WINDOW_POS || req.op == MICA_W32K_OP_SHOW_WINDOW ||
+                         req.op == MICA_W32K_OP_SET_FOREGROUND || req.op == MICA_W32K_OP_SET_WINDOW_TEXT ||
+                         req.op == MICA_W32K_OP_DWM_SET_ATTR)) {
+            s_guiWindowDirtyOnGop = true;
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+    if (ssn == 0xE6) { // NtUserInputOpMica (arg1=MicaWin32kInputReq*)
+        if (arg1 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaWin32kInputReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& dwm = micant::km::win32k_baremetal::BareMetalWin32kCompositor::get();
+        uint32_t st = dwm.inputOp(HalpQueryMonotonicMs(), req);
+        if (st == 0u && (req.op == micant::abi::MICA_INPUT_OP_MOUSE || req.op == micant::abi::MICA_INPUT_OP_SET_CURSOR_POS)) {
+            s_guiWindowDirtyOnGop = true;
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+    if (ssn == 0xE7) { // NtUserClipboardOpMica (arg1=MicaWin32kClipboardReq*)
+        if (arg1 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaWin32kClipboardReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        auto& dwm = micant::km::win32k_baremetal::BareMetalWin32kCompositor::get();
+
+        uint8_t kBuf[1024]{};
+        void* pBuf = nullptr;
+        uint32_t pCap = 0u;
+        if (req.op == micant::abi::MICA_CLIP_OP_SET_DATA) {
+            uint32_t cpLen = (req.bufLen < sizeof(kBuf)) ? req.bufLen : static_cast<uint32_t>(sizeof(kBuf) - 1u);
+            if (cpLen > 0u) {
+                if (req.bufVa == 0ULL || !micant::km::smap::copyFromUser(kBuf, req.bufVa, cpLen)) return 0xC0000005ULL;
+            }
+            pBuf = kBuf;
+            pCap = cpLen;
+        } else if (req.op == micant::abi::MICA_CLIP_OP_GET_DATA) {
+            pCap = (req.bufLen <= sizeof(kBuf)) ? req.bufLen : static_cast<uint32_t>(sizeof(kBuf));
+            pBuf = kBuf;
+        }
+
+        uint32_t st = dwm.clipboardOp(callerPid, req, pBuf, pCap);
+        if (st == 0u && req.op == micant::abi::MICA_CLIP_OP_GET_DATA && req.outBool != 0u && req.bufVa != 0ULL && pCap > 0u) {
+            uint32_t cpOut = (req.outLen + 1u <= pCap) ? (req.outLen + 1u) : pCap;
+            if (!micant::km::smap::copyToUser(req.bufVa, kBuf, cpOut)) return 0xC0000005ULL;
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+    if (ssn == 0xE8) { // NtWin32kQueryTelemetryMica (arg1=MicaWin32kTelemetry*)
+        if (arg1 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        auto tel = micant::km::win32k_baremetal::BareMetalWin32kCompositor::get().getTelemetry(118u);
+        return micant::km::smap::copyToUser(arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
     }
 
     // Scoped STAC/CLAC guard for legacy user-buffer syscalls; CLAC automatically executes on return!
@@ -7052,7 +7149,7 @@ static uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFram
             }
             uint32_t pid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 0;
             micant::km::win32k_baremetal::DwmMsg msg{};
-            bool got = dwm.peekMessage(arg2, pid, msg, (arg3 & 1u) != 0);
+            bool got = dwm.peekMessage(arg2, pid, msg, (arg3 & 1u) != 0, HalpQueryMonotonicMs());
             if (got) {
                 if (!micant::km::smap::copyToUser(arg1, &msg, sizeof(msg))) {
                     got = false;
@@ -7694,7 +7791,7 @@ static uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFram
         if (ssn == 0x46) { // NtYieldExecution in Multi-Process CR3 Mode
             auto& dwm = micant::km::win32k_baremetal::BareMetalWin32kCompositor::get();
             if (dwm.isDesktopActive()) {
-                dwm.pumpHardwareInput();
+                dwm.pumpHardwareInput(HalpQueryMonotonicMs());
             }
             uint32_t oldPid = 0, newPid = 0;
             if (mp.onYieldSyscall(frame, oldPid, newPid, fxBuf)) {

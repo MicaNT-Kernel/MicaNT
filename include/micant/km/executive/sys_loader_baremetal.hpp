@@ -28,6 +28,7 @@
 #include "micant/km/executive/cc_baremetal.hpp"
 #include "micant/km/executive/srm_baremetal.hpp"
 #include "micant/km/drivers/net/ndis_afd_baremetal.hpp"
+#include "micant/km/executive/win32k_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 
@@ -1443,6 +1444,46 @@ private:
         return micant::km::net_stack::BareMetalNdisAfdEngine::get().wdkOidRequest(bindingHandle, req);
     }
 
+    // Milestone 58: 6 New Ring-0 WDK Graphics / WDDM (Dxgk*) Exports (112 -> 118!)
+    static int32_t kDxgkRegisterDisplayAdapter(
+        const micant::abi::MicaDxgAdapterDesc* desc,
+        void** outAdapterHandle
+    ) noexcept {
+        return micant::km::win32k_baremetal::BareMetalWin32kCompositor::get().wdkRegisterDisplayAdapter(
+            desc, outAdapterHandle
+        );
+    }
+
+    static int32_t kDxgkUnregisterDisplayAdapter(void* adapterHandle) noexcept {
+        return micant::km::win32k_baremetal::BareMetalWin32kCompositor::get().wdkUnregisterDisplayAdapter(
+            adapterHandle
+        );
+    }
+
+    static int32_t kDxgkCreateAllocation(
+        void* adapterHandle,
+        const micant::abi::MicaDxgSurfaceDesc* desc,
+        void** outAllocHandle
+    ) noexcept {
+        return micant::km::win32k_baremetal::BareMetalWin32kCompositor::get().wdkCreateAllocation(
+            adapterHandle, desc, outAllocHandle
+        );
+    }
+
+    static int32_t kDxgkDestroyAllocation(void* allocHandle) noexcept {
+        return micant::km::win32k_baremetal::BareMetalWin32kCompositor::get().wdkDestroyAllocation(allocHandle);
+    }
+
+    static int32_t kDxgkPresentSurface(void* adapterHandle, void* allocHandle, uint32_t syncInterval) noexcept {
+        return micant::km::win32k_baremetal::BareMetalWin32kCompositor::get().wdkPresentSurface(
+            adapterHandle, allocHandle, syncInterval
+        );
+    }
+
+    static int32_t kDxgkQueryDisplayMode(micant::abi::MicaDxgDisplayMode* outMode) noexcept {
+        return micant::km::win32k_baremetal::BareMetalWin32kCompositor::get().wdkQueryDisplayMode(outMode);
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -1557,6 +1598,12 @@ private:
         if (equalExact(funcName, "NdisCloseAdapterEx"))        return reinterpret_cast<uint64_t>(&kNdisCloseAdapterEx);
         if (equalExact(funcName, "NdisSendNetBufferLists"))    return reinterpret_cast<uint64_t>(&kNdisSendNetBufferLists);
         if (equalExact(funcName, "NdisOidRequest"))            return reinterpret_cast<uint64_t>(&kNdisOidRequest);
+        if (equalExact(funcName, "DxgkRegisterDisplayAdapter"))   return reinterpret_cast<uint64_t>(&kDxgkRegisterDisplayAdapter);
+        if (equalExact(funcName, "DxgkUnregisterDisplayAdapter")) return reinterpret_cast<uint64_t>(&kDxgkUnregisterDisplayAdapter);
+        if (equalExact(funcName, "DxgkCreateAllocation"))         return reinterpret_cast<uint64_t>(&kDxgkCreateAllocation);
+        if (equalExact(funcName, "DxgkDestroyAllocation"))        return reinterpret_cast<uint64_t>(&kDxgkDestroyAllocation);
+        if (equalExact(funcName, "DxgkPresentSurface"))           return reinterpret_cast<uint64_t>(&kDxgkPresentSurface);
+        if (equalExact(funcName, "DxgkQueryDisplayMode"))         return reinterpret_cast<uint64_t>(&kDxgkQueryDisplayMode);
         return 0;
     }
 

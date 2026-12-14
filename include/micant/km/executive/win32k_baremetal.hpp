@@ -1,26 +1,31 @@
 // ============================================================================
-// MicaNT: Sovereign Bare-Metal Win32k Window Manager, DWM Compositor &
-//         i8042 Hardware PS/2 Mouse Engine (win32k_baremetal.hpp)
+// MicaNT: Sovereign Bare-Metal Win32k Window Manager, DWM Compositor,
+//         i8042 Hardware PS/2 Input, Ring-0 Clipboard & WDDM/DXGKRNL Engine
+//         (win32k_baremetal.hpp — Milestone 58)
 //
 // Description:
-//   Pure -ffreestanding -nostdlib ISO C++23 bare-metal windowing subsystem
-//   compiled directly into ntoskrnl.exe (Ring 0).
-//
-//   Implements genuine multi-process Windows NT desktop composition:
-//     - Hardware i8042 PS/2 Auxiliary Mouse driver (ports 0x64/0x60, AUXB bit 5,
-//       3-byte signed packet decoder, live hardware cursor sprite, hit-testing,
-//       click-to-focus Z-order elevation, and live title-bar window dragging)
-//     - Up to 6 simultaneous independent Ring-3 GUI windows (HWND >= 0x10001)
-//       owned by separate isolated-CR3 processes, each backed by its own 4 MB
-//       physical pixel surface (0x18800000 + slot * 4MB)
-//     - Tear-free 1920x1080 32-bpp BGRA shadow backbuffer (0x18000000) with
-//       deep-space Mica wallpaper gradient, translucent taskbar with live
-//       window tabs & hardware telemetry tray, back-to-front Z-order alpha drop
-//       shadows, active/inactive window borders & title bars, and single linear
-//       scanout blit into physical UEFI GOP VRAM
-//     - Non-blocking per-window Win32 MSG ring buffers (WM_PAINT, WM_CHAR,
-//       WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_SETFOCUS,
-//       WM_CLOSE) enabling true preemptive concurrency across isolated CR3 apps
+//   Pure -ffreestanding -nostdlib ISO C++23 bare-metal windowing & graphics
+//   executive compiled directly into ntoskrnl.exe (Ring 0):
+//     - SMP IRQ-safe IrqSpinLock protecting all 16 multi-process windows,
+//       Z-order, focus, per-window queues, timers, clipboard, and WDDM state
+//     - Disjoint Physical Arena [0x18000000, 0x1F000000) (zero collision with
+//       Base PFN [0x08000000..0x18000000), AC'97 DMA [0x1A000000..0x1A400000),
+//       or Extended PFN >= 0x20000000):
+//         0x18000000..0x187FFFFF (8 MiB): 1920x1080x4 Tear-Free DWM Backbuffer
+//         0x1B000000..0x1EFFFFFF (64 MiB): 16 x 4 MiB Per-Window Client Surfaces
+//     - PrismX SSE2 Frosted Mica window chrome (DWMWA_SYSTEMBACKDROP_TYPE,
+//       DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE) + taskbar blur
+//     - Hardware i8042 PS/2 Mouse + Keyboard + SendInput injection routed
+//       through unified hit-testing, click-to-focus (WM_KILLFOCUS/WM_SETFOCUS),
+//       title-bar live drag-move, and GetAsyncKeyState tracking
+//     - Cross-CR3 PostMessage & Synchronous SendMessage rendezvous, FindWindow,
+//       EnumWindows, SetWindowPos/MoveWindow, ShowWindow, Ring-0 Timers
+//       (WM_TIMER), Ring-0 System Clipboard (4 KiB), & automatic per-PID
+//       zero-leak reclamation on exit/crash
+//     - 6 Authentic Ring-0 WDK Graphics / WDDM Exports (112 -> 118 WDK!):
+//         DxgkRegisterDisplayAdapter, DxgkUnregisterDisplayAdapter,
+//         DxgkCreateAllocation, DxgkDestroyAllocation,
+//         DxgkPresentSurface, DxgkQueryDisplayMode
 //
 // Clean-Room ISO C++23. Zero proprietary headers or third-party code.
 // ============================================================================
@@ -31,6 +36,8 @@
 #include <cstddef>
 #include <cstring>
 #include "micant/km/hal/bootvid.hpp"
+#include "micant/shared/abi/ddk.hpp"
+#include "micant/shared/abi/win32k_dwm.hpp"
 #include "micant/shared/prismx_rt.hpp"
 
 namespace micant::km::win32k_baremetal {
@@ -41,15 +48,24 @@ namespace micant::km::win32k_baremetal {
 
 inline constexpr uint32_t WM_CREATE      = 0x0001u;
 inline constexpr uint32_t WM_DESTROY     = 0x0002u;
+inline constexpr uint32_t WM_MOVE        = 0x0003u;
+inline constexpr uint32_t WM_SIZE        = 0x0005u;
+inline constexpr uint32_t WM_ACTIVATE    = 0x0006u;
 inline constexpr uint32_t WM_SETFOCUS    = 0x0007u;
+inline constexpr uint32_t WM_KILLFOCUS   = 0x0008u;
 inline constexpr uint32_t WM_PAINT       = 0x000Fu;
 inline constexpr uint32_t WM_CLOSE       = 0x0010u;
 inline constexpr uint32_t WM_QUIT        = 0x0012u;
+inline constexpr uint32_t WM_SHOWWINDOW  = 0x0018u;
 inline constexpr uint32_t WM_KEYDOWN     = 0x0100u;
+inline constexpr uint32_t WM_KEYUP       = 0x0101u;
 inline constexpr uint32_t WM_CHAR        = 0x0102u;
+inline constexpr uint32_t WM_TIMER       = 0x0113u;
 inline constexpr uint32_t WM_MOUSEMOVE   = 0x0200u;
 inline constexpr uint32_t WM_LBUTTONDOWN = 0x0201u;
 inline constexpr uint32_t WM_LBUTTONUP   = 0x0202u;
+inline constexpr uint32_t WM_RBUTTONDOWN = 0x0204u;
+inline constexpr uint32_t WM_RBUTTONUP   = 0x0205u;
 
 inline constexpr uint32_t VK_ESCAPE      = 0x1Bu;
 inline constexpr uint32_t VK_F2          = 0x71u;
@@ -84,16 +100,26 @@ struct NtCreateWindowReq {
 };
 #pragma pack(pop)
 
-// Dedicated Identity-Mapped Physical RAM Arena above 384 MB PFN Pool:
-//   0x18000000 .. 0x187FFFFF (8 MB): 1920x1080x4 Tear-Free DWM Shadow Backbuffer
-//   0x18800000 .. 0x19FFFFFF (24 MB): 6 x 4 MB Per-Window Client Backing Surfaces
+// Dedicated Identity-Mapped Physical RAM Arena cleanly disjoint from Base PFN
+// (0x08000000..0x17FFFFFF), AC'97 DMA (0x1A000000..0x1A3FFFFF), & Ext PFN (>= 0x20000000):
+//   0x18000000 .. 0x187FFFFF (8 MiB):  1920x1080x4 Tear-Free DWM Shadow Backbuffer
+//   0x1B000000 .. 0x1EFFFFFF (64 MiB): 16 x 4 MiB Per-Window Client Backing Surfaces
 inline constexpr uint64_t DWM_SHADOW_PHYS_BASE  = 0x18000000ULL;
-inline constexpr uint64_t DWM_SURFACE_PHYS_BASE = 0x18800000ULL;
-inline constexpr uint64_t DWM_SURFACE_STRIDE    = 0x00400000ULL; // 4 MB per window
-inline constexpr size_t   DWM_MAX_WINDOWS       = 6;
+inline constexpr uint64_t DWM_SHADOW_ARENA_SIZE = 0x00800000ULL; // 8 MiB
+inline constexpr uint64_t DWM_SURFACE_PHYS_BASE = 0x1B000000ULL;
+inline constexpr uint64_t DWM_SURFACE_STRIDE    = 0x00400000ULL; // 4 MiB per window
+inline constexpr size_t   DWM_MAX_WINDOWS       = 16;
 inline constexpr size_t   DWM_MSG_QUEUE_CAP     = 32;
+inline constexpr size_t   DWM_MAX_TIMERS        = 16;
+inline constexpr size_t   DWM_MAX_SYNC_SENDS    = 16;
+inline constexpr size_t   DXGK_MAX_ADAPTERS     = 8;
+inline constexpr size_t   DXGK_MAX_SURFACES     = 32;
+inline constexpr size_t   W32K_CLIPBOARD_CAP    = 4096;
 inline constexpr int32_t  DWM_TITLEBAR_H        = 30;
 inline constexpr int32_t  DWM_TASKBAR_H         = 44;
+
+// Static BSS Ring-0 System Clipboard storage (zero dynamic heap fragmentation!)
+alignas(64) static uint8_t s_win32kClipboardBuf[W32K_CLIPBOARD_CAP];
 
 struct DwmWindowSlot {
     bool      inUse;
@@ -102,11 +128,16 @@ struct DwmWindowSlot {
     bool      minimized;
     uint64_t  hwnd;
     uint32_t  ownerPid;
+    uint32_t  sessionId;
     int32_t   x;
     int32_t   y;
     int32_t   clientW;
     int32_t   clientH;
     uint32_t  zOrder;
+    uint32_t  backdropType;
+    uint32_t  borderColor;
+    uint32_t  cornerPref;
+    uint32_t  darkMode;
     char      title[64];
     uint32_t* pixels; // Points to DWM_SURFACE_PHYS_BASE + slot * 4MB
     uint32_t  surfaceW;
@@ -117,12 +148,90 @@ struct DwmWindowSlot {
     uint32_t  qCount;
 };
 
+struct Win32kTimerSlot {
+    bool     inUse;
+    uint64_t hwnd;
+    uint32_t ownerPid;
+    uint32_t timerId;
+    uint32_t intervalMs;
+    uint64_t nextFireMs;
+};
+
+struct Win32kSyncSendSlot {
+    bool     inUse;
+    bool     completed;
+    uint32_t token;
+    uint64_t targetHwnd;
+    uint32_t senderPid;
+    int64_t  result;
+};
+
+struct DxgkAdapterSlot {
+    bool     inUse;
+    uint32_t generation;
+    uint32_t vendorId;
+    uint32_t deviceId;
+    uint32_t wddmMajor;
+    uint32_t wddmMinor;
+    uint32_t vramMb;
+    uint32_t flags;
+    char     name[24];
+};
+
+struct DxgkSurfaceSlot {
+    bool     inUse;
+    uint32_t generation;
+    uint32_t adapterSlot;
+    uint32_t width;
+    uint32_t height;
+    uint32_t format;
+    uint64_t byteSize;
+};
+
 // ============================================================================
-// 2. Freestanding Bare-Metal Win32k Compositor & i8042 PS/2 Mouse Engine
+// 2. Freestanding Bare-Metal Win32k Compositor, Clipboard & WDDM/DXGKRNL Engine
 // ============================================================================
 
 class BareMetalWin32kCompositor {
 private:
+    struct IrqSpinLock {
+        volatile uint32_t flag;
+
+        uint64_t lockIrqSave() noexcept {
+            uint64_t rflags = 0;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+            __asm__ __volatile__("pushfq; popq %0; cli" : "=r"(rflags) : : "memory");
+#endif
+            while (__atomic_exchange_n(&flag, 1u, __ATOMIC_ACQUIRE) != 0u) {
+#if defined(__x86_64__)
+                __asm__ __volatile__("pause" : : : "memory");
+#endif
+            }
+            return rflags;
+        }
+
+        void unlockIrqRestore(uint64_t rflags) noexcept {
+            __atomic_store_n(&flag, 0u, __ATOMIC_RELEASE);
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+            if (rflags & (1ULL << 9)) {
+                __asm__ __volatile__("sti" : : : "memory");
+            }
+#else
+            (void)rflags;
+#endif
+        }
+    };
+
+    struct ScopedLock {
+        IrqSpinLock& lk;
+        uint64_t     savedFlags;
+        explicit ScopedLock(IrqSpinLock& l) noexcept : lk(l), savedFlags(l.lockIrqSave()) {}
+        ~ScopedLock() noexcept { lk.unlockIrqRestore(savedFlags); }
+        ScopedLock(const ScopedLock&) = delete;
+        ScopedLock& operator=(const ScopedLock&) = delete;
+    };
+
+    IrqSpinLock m_lock;
     bool      m_initialized;
     bool      m_desktopActive;
     bool      m_dirty;
@@ -138,13 +247,14 @@ private:
     uint32_t* m_gopFb;
     uint32_t* m_backBuf;
 
-    // Live hardware i8042 PS/2 Mouse state
+    // Live hardware i8042 PS/2 Mouse & Keyboard state
     uint8_t   m_mousePkt[3];
     uint8_t   m_mousePktIdx;
     int32_t   m_mouseX;
     int32_t   m_mouseY;
     bool      m_leftDown;
     bool      m_rightDown;
+    uint8_t   m_keyState[256];
     uint64_t  m_mousePacketCount;
     uint64_t  m_clickCount;
     uint64_t  m_dragMoveCount;
@@ -152,13 +262,35 @@ private:
     uint64_t  m_tickCounter;
 
     // Window Z-order, focus, and live title-bar drag state
-    DwmWindowSlot m_windows[DWM_MAX_WINDOWS];
+    DwmWindowSlot     m_windows[DWM_MAX_WINDOWS];
+    Win32kTimerSlot   m_timers[DWM_MAX_TIMERS];
+    Win32kSyncSendSlot m_syncSends[DWM_MAX_SYNC_SENDS];
+    DxgkAdapterSlot   m_dxgAdapters[DXGK_MAX_ADAPTERS];
+    DxgkSurfaceSlot   m_dxgSurfaces[DXGK_MAX_SURFACES];
+
     uint64_t  m_nextHwnd;
     uint32_t  m_nextZOrder;
+    uint32_t  m_nextSyncToken;
     uint64_t  m_focusedHwnd;
     uint64_t  m_draggingHwnd;
     int32_t   m_dragOffX;
     int32_t   m_dragOffY;
+
+    // Ring-0 System Clipboard state
+    uint32_t  m_clipOpenPid;
+    uint32_t  m_clipFormat;
+    uint32_t  m_clipLen;
+    uint32_t  m_clipSeq;
+
+    // Telemetry counters
+    uint64_t  m_totalWindowsCreated;
+    uint64_t  m_totalWindowsDestroyed;
+    uint64_t  m_totalAutoReclaimed;
+    uint64_t  m_totalMessagesPosted;
+    uint64_t  m_totalMessagesSent;
+    uint64_t  m_totalVsyncTicks;
+    uint64_t  m_totalDxgPresents;
+    uint64_t  m_totalWdkGfxCalls;
 
     // Live tray status string updated by kernel
     char      m_trayText[96];
@@ -169,15 +301,19 @@ private:
 
     static inline uint8_t inb(uint16_t port) noexcept {
         uint8_t ret = 0;
-#if defined(__x86_64__)
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
         __asm__ __volatile__("inb %1, %0" : "=a"(ret) : "Nd"(port));
+#else
+        (void)port;
 #endif
         return ret;
     }
 
     static inline void outb(uint16_t port, uint8_t val) noexcept {
-#if defined(__x86_64__)
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
         __asm__ __volatile__("outb %0, %1" : : "a"(val), "Nd"(port));
+#else
+        (void)port; (void)val;
 #endif
     }
 
@@ -205,6 +341,42 @@ private:
     static uint8_t mouseRead() noexcept {
         if (waitKbcOutputFull()) return inb(0x60);
         return 0;
+    }
+
+    static inline void* makeAdapterHandle(uint32_t slot, uint32_t gen) noexcept {
+        uint64_t v = 0x0000004447000000ULL | (static_cast<uint64_t>(gen & 0xFFFFu) << 8) | static_cast<uint64_t>(slot & 0xFFu);
+        return reinterpret_cast<void*>(v);
+    }
+
+    static inline bool decodeAdapterHandle(void* h, uint32_t& outSlot, uint32_t& outGen) noexcept {
+        uint64_t v = reinterpret_cast<uint64_t>(h);
+        if ((v & 0xFFFFFFFFFF000000ULL) != 0x0000004447000000ULL) return false;
+        outSlot = static_cast<uint32_t>(v & 0xFFu);
+        outGen  = static_cast<uint32_t>((v >> 8) & 0xFFFFu);
+        return outSlot < DXGK_MAX_ADAPTERS;
+    }
+
+    static inline void* makeSurfaceHandle(uint32_t slot, uint32_t gen) noexcept {
+        uint64_t v = 0x0000004453000000ULL | (static_cast<uint64_t>(gen & 0xFFFFu) << 8) | static_cast<uint64_t>(slot & 0xFFu);
+        return reinterpret_cast<void*>(v);
+    }
+
+    static inline bool decodeSurfaceHandle(void* h, uint32_t& outSlot, uint32_t& outGen) noexcept {
+        uint64_t v = reinterpret_cast<uint64_t>(h);
+        if ((v & 0xFFFFFFFFFF000000ULL) != 0x0000004453000000ULL) return false;
+        outSlot = static_cast<uint32_t>(v & 0xFFu);
+        outGen  = static_cast<uint32_t>((v >> 8) & 0xFFFFu);
+        return outSlot < DXGK_MAX_SURFACES;
+    }
+
+    static bool asciiEq(const char* a, const char* b) noexcept {
+        if (!a || !b) return false;
+        size_t i = 0;
+        while (a[i] && b[i]) {
+            if (a[i] != b[i]) return false;
+            ++i;
+        }
+        return a[i] == b[i];
     }
 
     inline uint32_t packColor(uint8_t r, uint8_t g, uint8_t b) const noexcept {
@@ -237,7 +409,6 @@ private:
         }
     }
 
-    // Fast 50% darken shadow blend on backbuffer (zero floats, pure bit-shift!)
     void darkenRectBack(int32_t x, int32_t y, int32_t w, int32_t h) noexcept {
         if (!m_backBuf || w <= 0 || h <= 0) return;
         int32_t x0 = (x < 0) ? 0 : x;
@@ -288,8 +459,6 @@ private:
     }
 
     void drawCursorBack(int32_t mx, int32_t my) noexcept {
-        // Authentic crisp 14x20 Windows-style arrow cursor sprite:
-        // 'B' = black outline, 'W' = pure white fill, '.' = transparent
         static const char* const kArrow[20] = {
             "B.............",
             "BB............",
@@ -328,16 +497,15 @@ private:
         }
     }
 
-    DwmWindowSlot* findWindow(uint64_t hwnd) noexcept {
+    DwmWindowSlot* findWindowLocked(uint64_t hwnd) noexcept {
         for (size_t i = 0; i < DWM_MAX_WINDOWS; ++i) {
             if (m_windows[i].inUse && m_windows[i].hwnd == hwnd) return &m_windows[i];
         }
         return nullptr;
     }
 
-    void pushMsg(DwmWindowSlot& w, uint32_t message, uint64_t wParam, int64_t lParam) noexcept {
+    void pushMsgLocked(DwmWindowSlot& w, uint32_t message, uint64_t wParam, int64_t lParam, uint32_t lPrivate = 0u) noexcept {
         if (w.qCount >= DWM_MSG_QUEUE_CAP) {
-            // Drop oldest mouse move if full; otherwise drop oldest
             w.qHead = (w.qHead + 1) % DWM_MSG_QUEUE_CAP;
             w.qCount--;
         }
@@ -349,22 +517,28 @@ private:
         m.time = static_cast<uint32_t>(++m_tickCounter);
         m.pt.x = m_mouseX;
         m.pt.y = m_mouseY;
-        m.lPrivate = 0;
+        m.lPrivate = lPrivate;
         w.qTail = (w.qTail + 1) % DWM_MSG_QUEUE_CAP;
         w.qCount++;
     }
 
-    void bringToFront(DwmWindowSlot& w) noexcept {
+    void bringToFrontLocked(DwmWindowSlot& w) noexcept {
         w.zOrder = ++m_nextZOrder;
         if (m_focusedHwnd != w.hwnd) {
+            uint64_t prevHwnd = m_focusedHwnd;
+            if (prevHwnd != 0ULL) {
+                if (auto* prev = findWindowLocked(prevHwnd)) {
+                    pushMsgLocked(*prev, WM_KILLFOCUS, w.hwnd, 0);
+                }
+            }
             m_focusedHwnd = w.hwnd;
-            pushMsg(w, WM_SETFOCUS, 0, 0);
-            pushMsg(w, WM_PAINT, 0, 0);
+            pushMsgLocked(w, WM_SETFOCUS, prevHwnd, 0);
+            pushMsgLocked(w, WM_PAINT, 0, 0);
         }
         m_dirty = true;
     }
 
-    DwmWindowSlot* hitTestWindow(int32_t px, int32_t py) noexcept {
+    DwmWindowSlot* hitTestWindowLocked(int32_t px, int32_t py) noexcept {
         DwmWindowSlot* best = nullptr;
         for (size_t i = 0; i < DWM_MAX_WINDOWS; ++i) {
             auto& w = m_windows[i];
@@ -378,70 +552,45 @@ private:
         return best;
     }
 
-    void handleMousePacket(uint8_t b0, uint8_t b1, uint8_t b2) noexcept {
-        m_mousePacketCount++;
-        bool left  = (b0 & 0x01u) != 0;
-        bool right = (b0 & 0x02u) != 0;
-        int32_t dx = static_cast<int32_t>(b1) - ((b0 & 0x10u) ? 256 : 0);
-        int32_t dy = static_cast<int32_t>(b2) - ((b0 & 0x20u) ? 256 : 0);
-
-        int32_t oldX = m_mouseX;
-        int32_t oldY = m_mouseY;
-        m_mouseX += dx;
-        m_mouseY -= dy; // PS/2 Y+ is upward; screen Y+ is downward
-        if (m_mouseX < 0) m_mouseX = 0;
-        if (m_mouseY < 0) m_mouseY = 0;
-        if (m_mouseX >= static_cast<int32_t>(m_screenW)) m_mouseX = static_cast<int32_t>(m_screenW) - 1;
-        if (m_mouseY >= static_cast<int32_t>(m_screenH)) m_mouseY = static_cast<int32_t>(m_screenH) - 1;
-
-        if (m_mouseX != oldX || m_mouseY != oldY) {
-            m_dirty = true;
-        }
-
+    void processMouseStateLocked(bool left, bool right) noexcept {
         // Left button press transition (0 -> 1)
         if (left && !m_leftDown) {
             m_clickCount++;
             int32_t tbY = static_cast<int32_t>(m_screenH) - DWM_TASKBAR_H;
             if (m_mouseY >= tbY) {
-                // Taskbar click -> focus matching window tab!
                 int32_t tabX = 148;
                 for (size_t i = 0; i < DWM_MAX_WINDOWS; ++i) {
                     if (!m_windows[i].inUse || !m_windows[i].visible) continue;
                     if (m_mouseX >= tabX && m_mouseX < tabX + 210) {
-                        bringToFront(m_windows[i]);
+                        m_windows[i].minimized = false;
+                        bringToFrontLocked(m_windows[i]);
                         break;
                     }
                     tabX += 218;
                 }
-            } else if (auto* hit = hitTestWindow(m_mouseX, m_mouseY)) {
+            } else if (auto* hit = hitTestWindowLocked(m_mouseX, m_mouseY)) {
                 int32_t totalW = hit->clientW + 2;
                 int32_t relX = m_mouseX - hit->x;
                 int32_t relY = m_mouseY - hit->y;
                 if (relY < DWM_TITLEBAR_H && relX >= totalW - 34) {
-                    // Close button [X]
-                    pushMsg(*hit, WM_CLOSE, 0, 0);
+                    pushMsgLocked(*hit, WM_CLOSE, 0, 0);
                 } else if (relY < DWM_TITLEBAR_H) {
-                    // Title bar -> elevate Z-order & start live drag!
-                    bringToFront(*hit);
+                    bringToFrontLocked(*hit);
                     m_draggingHwnd = hit->hwnd;
                     m_dragOffX = m_mouseX - hit->x;
                     m_dragOffY = m_mouseY - hit->y;
-                    if (m_logFn) {
-                        m_logFn("[Win32k] PS/2 Mouse Titlebar Click -> Elevated Z-Order & Started Drag!\r\n");
-                    }
                 } else {
-                    // Client area -> elevate Z-order & deliver WM_LBUTTONDOWN
-                    bringToFront(*hit);
+                    bringToFrontLocked(*hit);
                     int32_t cx = m_mouseX - (hit->x + 1);
                     int32_t cy = m_mouseY - (hit->y + DWM_TITLEBAR_H);
                     int64_t lp = (static_cast<int64_t>(cy & 0xFFFF) << 16) | (cx & 0xFFFF);
-                    pushMsg(*hit, WM_LBUTTONDOWN, 1, lp);
+                    pushMsgLocked(*hit, WM_LBUTTONDOWN, 1, lp);
                 }
             }
         }
         // Active title-bar drag while holding left button
         else if (left && m_draggingHwnd != 0) {
-            if (auto* dw = findWindow(m_draggingHwnd)) {
+            if (auto* dw = findWindowLocked(m_draggingHwnd)) {
                 int32_t nx = m_mouseX - m_dragOffX;
                 int32_t ny = m_mouseY - m_dragOffY;
                 if (nx < 0) nx = 0;
@@ -452,6 +601,8 @@ private:
                     dw->x = nx;
                     dw->y = ny;
                     m_dragMoveCount++;
+                    int64_t lp = (static_cast<int64_t>(ny & 0xFFFF) << 16) | (nx & 0xFFFF);
+                    pushMsgLocked(*dw, WM_MOVE, 0, lp);
                     m_dirty = true;
                 }
             }
@@ -459,16 +610,31 @@ private:
         // Left button release transition (1 -> 0)
         else if (!left && m_leftDown) {
             if (m_draggingHwnd != 0) {
-                if (m_logFn) {
-                    m_logFn("[Win32k] PS/2 Mouse Drag Complete -> Window Repositioned on Desktop!\r\n");
-                }
                 m_draggingHwnd = 0;
                 m_dirty = true;
-            } else if (auto* hit = hitTestWindow(m_mouseX, m_mouseY)) {
+            } else if (auto* hit = hitTestWindowLocked(m_mouseX, m_mouseY)) {
                 int32_t cx = m_mouseX - (hit->x + 1);
                 int32_t cy = m_mouseY - (hit->y + DWM_TITLEBAR_H);
                 int64_t lp = (static_cast<int64_t>(cy & 0xFFFF) << 16) | (cx & 0xFFFF);
-                pushMsg(*hit, WM_LBUTTONUP, 0, lp);
+                pushMsgLocked(*hit, WM_LBUTTONUP, 0, lp);
+            }
+        }
+
+        // Right button transitions
+        if (right && !m_rightDown) {
+            if (auto* hit = hitTestWindowLocked(m_mouseX, m_mouseY)) {
+                bringToFrontLocked(*hit);
+                int32_t cx = m_mouseX - (hit->x + 1);
+                int32_t cy = m_mouseY - (hit->y + DWM_TITLEBAR_H);
+                int64_t lp = (static_cast<int64_t>(cy & 0xFFFF) << 16) | (cx & 0xFFFF);
+                pushMsgLocked(*hit, WM_RBUTTONDOWN, 2, lp);
+            }
+        } else if (!right && m_rightDown) {
+            if (auto* hit = hitTestWindowLocked(m_mouseX, m_mouseY)) {
+                int32_t cx = m_mouseX - (hit->x + 1);
+                int32_t cy = m_mouseY - (hit->y + DWM_TITLEBAR_H);
+                int64_t lp = (static_cast<int64_t>(cy & 0xFFFF) << 16) | (cx & 0xFFFF);
+                pushMsgLocked(*hit, WM_RBUTTONUP, 0, lp);
             }
         }
 
@@ -476,23 +642,42 @@ private:
         m_rightDown = right;
     }
 
-    void handleKeyboardScancode(uint8_t sc) noexcept {
+    void handleMousePacketLocked(uint8_t b0, uint8_t b1, uint8_t b2) noexcept {
+        m_mousePacketCount++;
+        bool left  = (b0 & 0x01u) != 0;
+        bool right = (b0 & 0x02u) != 0;
+        int32_t dx = static_cast<int32_t>(b1) - ((b0 & 0x10u) ? 256 : 0);
+        int32_t dy = static_cast<int32_t>(b2) - ((b0 & 0x20u) ? 256 : 0);
+
+        int32_t oldX = m_mouseX;
+        int32_t oldY = m_mouseY;
+        m_mouseX += dx;
+        m_mouseY -= dy;
+        if (m_mouseX < 0) m_mouseX = 0;
+        if (m_mouseY < 0) m_mouseY = 0;
+        if (m_mouseX >= static_cast<int32_t>(m_screenW)) m_mouseX = static_cast<int32_t>(m_screenW) - 1;
+        if (m_mouseY >= static_cast<int32_t>(m_screenH)) m_mouseY = static_cast<int32_t>(m_screenH) - 1;
+        if (m_mouseX != oldX || m_mouseY != oldY) m_dirty = true;
+
+        processMouseStateLocked(left, right);
+    }
+
+    void handleKeyboardScancodeLocked(uint8_t sc) noexcept {
         if (sc == 0xE0u) { m_ps2Ext = true; return; }
         if (m_ps2Ext) { m_ps2Ext = false; return; }
 
-        if (sc == 0x2Au || sc == 0x36u) { m_shiftDown = true; return; }
+        if (sc == 0x2Au || sc == 0x36u) { m_shiftDown = true;  return; }
         if (sc == 0xAAu || sc == 0xB6u) { m_shiftDown = false; return; }
-        if (sc == 0x1Du) { m_ctrlDown = true; return; }
+        if (sc == 0x1Du) { m_ctrlDown = true;  return; }
         if (sc == 0x9Du) { m_ctrlDown = false; return; }
-        if (sc & 0x80u) return; // Key release
+        if (sc & 0x80u) return;
 
-        // F10 -> Close all desktop windows cleanly (return to shell)
         if (sc == 0x44u) {
-            broadcastCloseAll();
+            broadcastCloseAllLocked();
             return;
         }
 
-        auto* target = findWindow(m_focusedHwnd);
+        auto* target = findWindowLocked(m_focusedHwnd);
         if (!target) {
             for (size_t i = 0; i < DWM_MAX_WINDOWS; ++i) {
                 if (m_windows[i].inUse && m_windows[i].visible) { target = &m_windows[i]; break; }
@@ -500,16 +685,8 @@ private:
         }
         if (!target) return;
 
-        // F2 -> Save shortcut (WM_KEYDOWN VK_F2)
-        if (sc == 0x3Cu) {
-            pushMsg(*target, WM_KEYDOWN, VK_F2, 1);
-            return;
-        }
-        // ESC -> WM_KEYDOWN VK_ESCAPE
-        if (sc == 0x01u) {
-            pushMsg(*target, WM_KEYDOWN, VK_ESCAPE, 1);
-            return;
-        }
+        if (sc == 0x3Cu) { pushMsgLocked(*target, WM_KEYDOWN, VK_F2, 1); return; }
+        if (sc == 0x01u) { pushMsgLocked(*target, WM_KEYDOWN, VK_ESCAPE, 1); return; }
 
         static const char unshifted[128] = {
             0, 27, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', '\b',
@@ -528,13 +705,85 @@ private:
         if (sc < 128) {
             char ch = m_shiftDown ? shifted[sc] : unshifted[sc];
             if (m_ctrlDown && (ch == 's' || ch == 'S')) {
-                pushMsg(*target, WM_KEYDOWN, VK_F2, 1); // Ctrl+S == Save!
+                pushMsgLocked(*target, WM_KEYDOWN, VK_F2, 1);
                 return;
             }
             if (ch != 0) {
-                pushMsg(*target, WM_CHAR, static_cast<uint64_t>(static_cast<uint8_t>(ch)), 1);
+                pushMsgLocked(*target, WM_CHAR, static_cast<uint64_t>(static_cast<uint8_t>(ch)), 1);
             }
         }
+    }
+
+    void broadcastCloseAllLocked() noexcept {
+        for (size_t i = 0; i < DWM_MAX_WINDOWS; ++i) {
+            if (m_windows[i].inUse) {
+                pushMsgLocked(m_windows[i], WM_CLOSE, 0, 0);
+            }
+        }
+    }
+
+    void tickTimersLocked(uint64_t nowMs) noexcept {
+        if (nowMs == 0ULL) return;
+        for (size_t i = 0; i < DWM_MAX_TIMERS; ++i) {
+            auto& t = m_timers[i];
+            if (!t.inUse) continue;
+            if (nowMs >= t.nextFireMs) {
+                if (auto* w = findWindowLocked(t.hwnd)) {
+                    pushMsgLocked(*w, WM_TIMER, t.timerId, 0);
+                }
+                uint32_t step = (t.intervalMs > 0u) ? t.intervalMs : 10u;
+                t.nextFireMs = nowMs + step;
+            }
+        }
+    }
+
+    void cancelPendingSendsForHwndLocked(uint64_t hwnd) noexcept {
+        for (size_t i = 0; i < DWM_MAX_SYNC_SENDS; ++i) {
+            if (m_syncSends[i].inUse && m_syncSends[i].targetHwnd == hwnd) {
+                m_syncSends[i].completed = true;
+                m_syncSends[i].result    = 0;
+            }
+        }
+    }
+
+    void destroyTimersForHwndLocked(uint64_t hwnd) noexcept {
+        for (size_t i = 0; i < DWM_MAX_TIMERS; ++i) {
+            if (m_timers[i].inUse && m_timers[i].hwnd == hwnd) {
+                m_timers[i].inUse = false;
+            }
+        }
+    }
+
+    bool destroyWindowLocked(uint64_t hwnd, uint32_t callerPid, bool isAutoReclaim) noexcept {
+        auto* w = findWindowLocked(hwnd);
+        if (!w) return false;
+        if (callerPid != 0u && w->ownerPid != callerPid) return false;
+
+        destroyTimersForHwndLocked(hwnd);
+        cancelPendingSendsForHwndLocked(hwnd);
+
+        uint32_t* surfPtr = w->pixels;
+        std::memset(w, 0, sizeof(*w));
+        w->pixels = surfPtr;
+        ++m_totalWindowsDestroyed;
+        if (isAutoReclaim) ++m_totalAutoReclaimed;
+
+        DwmWindowSlot* top = nullptr;
+        for (size_t i = 0; i < DWM_MAX_WINDOWS; ++i) {
+            if (m_windows[i].inUse && m_windows[i].visible && !m_windows[i].minimized) {
+                if (!top || m_windows[i].zOrder > top->zOrder) top = &m_windows[i];
+            }
+        }
+        bool anyAlive = false;
+        for (size_t i = 0; i < DWM_MAX_WINDOWS; ++i) {
+            if (m_windows[i].inUse) { anyAlive = true; break; }
+        }
+        m_focusedHwnd = top ? top->hwnd : 0ULL;
+        if (m_draggingHwnd == hwnd) m_draggingHwnd = 0ULL;
+        m_desktopActive = anyAlive;
+        m_dirty = true;
+        if (m_desktopActive) compositeToGopLocked();
+        return true;
     }
 
     static void appendDec(char* dst, size_t& pos, size_t cap, uint64_t v) noexcept {
@@ -551,254 +800,9 @@ private:
         dst[pos] = '\0';
     }
 
-public:
-    static BareMetalWin32kCompositor& get() noexcept {
-        static BareMetalWin32kCompositor instance;
-        return instance;
-    }
-
-    void initialize(micant::bootvid::BootVideoDriver* video, LogFn logFn = nullptr) noexcept {
-        std::memset(this, 0, sizeof(*this));
-        m_logFn = logFn;
-        if (!video || !video->isInitialized()) return;
-
-        m_screenW = video->getWidth();
-        m_screenH = video->getHeight();
-        m_screenPitch = video->getPitch();
-        m_pixelFormat = video->getPixelFormat();
-        m_gopFb = video->getRawBuffer();
-        // Clamp compositor dimensions to the 8 MiB DWM_SHADOW_PHYS_BASE arena so >1080p modes never overflow into surfaces/AC'97 DMA!
-        constexpr uint64_t DWM_SHADOW_BYTES = DWM_SURFACE_PHYS_BASE - DWM_SHADOW_PHYS_BASE; // 8 MiB
-        if (m_screenW > 1920) m_screenW = 1920;
-        if (m_screenW > 0 && static_cast<uint64_t>(m_screenW) * static_cast<uint64_t>(m_screenH) * 4ULL > DWM_SHADOW_BYTES) {
-            m_screenH = static_cast<uint32_t>(DWM_SHADOW_BYTES / (static_cast<uint64_t>(m_screenW) * 4ULL));
-        }
-        m_backBuf = reinterpret_cast<uint32_t*>(DWM_SHADOW_PHYS_BASE);
-
-        m_mouseX = static_cast<int32_t>(m_screenW / 2);
-        m_mouseY = static_cast<int32_t>(m_screenH / 2);
-        m_nextHwnd = DWM_HWND_BASE;
-        m_nextZOrder = 1;
-
-        size_t tp = 0;
-        appendStr(m_trayText, tp, sizeof(m_trayText), "e1000 10.0.2.15 | 4C SMP | NTFS 3.1");
-
-        for (size_t i = 0; i < DWM_MAX_WINDOWS; ++i) {
-            m_windows[i].pixels = reinterpret_cast<uint32_t*>(DWM_SURFACE_PHYS_BASE + i * DWM_SURFACE_STRIDE);
-        }
-
-        initPs2Mouse();
-        m_initialized = true;
-    }
-
-    void initPs2Mouse() noexcept {
-        // Flush any stale bytes
-        for (int i = 0; i < 32 && (inb(0x64) & 0x01u); ++i) (void)inb(0x60);
-
-        // 1. Enable Auxiliary PS/2 Mouse device on i8042 controller
-        waitKbcInputClear();
-        outb(0x64, 0xA8);
-
-        // 2. Read Compaq status byte, enable Aux clock (clear bit 5), disable IRQ12 (keep polled cleanly!)
-        waitKbcInputClear();
-        outb(0x64, 0x20);
-        uint8_t status = waitKbcOutputFull() ? inb(0x60) : 0;
-        status = static_cast<uint8_t>((status | 0x00u) & ~0x22u); // Clear bit 5 (aux clock disable) & bit 1 (no spurious IRQ12)
-        waitKbcInputClear();
-        outb(0x64, 0x60);
-        waitKbcInputClear();
-        outb(0x60, status);
-
-        // 3. Set Defaults (0xF6) & Enable Packet Streaming (0xF4)
-        mouseWrite(0xF6);
-        (void)mouseRead(); // ACK 0xFA
-        mouseWrite(0xF4);
-        uint8_t ack = mouseRead();
-        m_mouseReady = (ack == 0xFAu);
-
-        // Flush post-init bytes
-        for (int i = 0; i < 16 && (inb(0x64) & 0x01u); ++i) (void)inb(0x60);
-    }
-
-    void setTrayStatus(const char* text) noexcept {
-        if (!text) return;
-        size_t p = 0;
-        appendStr(m_trayText, p, sizeof(m_trayText), text);
-        m_dirty = true;
-    }
-
-    [[nodiscard]] bool isInitialized() const noexcept { return m_initialized; }
-    [[nodiscard]] bool isMouseReady() const noexcept { return m_mouseReady; }
-    [[nodiscard]] bool isDesktopActive() const noexcept { return m_desktopActive; }
-    [[nodiscard]] int32_t getMouseX() const noexcept { return m_mouseX; }
-    [[nodiscard]] int32_t getMouseY() const noexcept { return m_mouseY; }
-    [[nodiscard]] uint64_t getFocusedHwnd() const noexcept { return m_focusedHwnd; }
-    [[nodiscard]] uint64_t getMousePacketCount() const noexcept { return m_mousePacketCount; }
-    [[nodiscard]] uint64_t getClickCount() const noexcept { return m_clickCount; }
-    [[nodiscard]] uint64_t getDragMoveCount() const noexcept { return m_dragMoveCount; }
-    [[nodiscard]] uint64_t getCompositeCount() const noexcept { return m_compositeCount; }
-
-    [[nodiscard]] uint32_t getActiveWindowCount() const noexcept {
-        uint32_t c = 0;
-        for (size_t i = 0; i < DWM_MAX_WINDOWS; ++i) {
-            if (m_windows[i].inUse && m_windows[i].visible) c++;
-        }
-        return c;
-    }
-
-    uint64_t createWindow(uint32_t ownerPid, const NtCreateWindowReq& req) noexcept {
-        if (!m_initialized) return 0;
-        for (size_t i = 0; i < DWM_MAX_WINDOWS; ++i) {
-            if (!m_windows[i].inUse) {
-                auto& w = m_windows[i];
-                uint32_t* surfPtr = w.pixels;
-                std::memset(&w, 0, sizeof(w));
-                w.pixels = surfPtr;
-                w.inUse = true;
-                w.visible = true;
-                w.hwnd = m_nextHwnd++;
-                w.ownerPid = ownerPid;
-                w.x = req.x;
-                w.y = req.y;
-                w.clientW = (req.width > 120 && req.width <= 1024) ? req.width : 640;
-                w.clientH = (req.height > 80 && req.height <= 900) ? req.height : 420;
-                w.zOrder = ++m_nextZOrder;
-                size_t tp = 0;
-                appendStr(w.title, tp, sizeof(w.title), req.title[0] ? req.title : "MicaNT Window");
-
-                m_focusedHwnd = w.hwnd;
-                m_desktopActive = true;
-                m_dirty = true;
-                pushMsg(w, WM_PAINT, 0, 0);
-                return w.hwnd;
-            }
-        }
-        return 0;
-    }
-
-    bool destroyWindow(uint64_t hwnd, uint32_t callerPid = 0) noexcept {
-        auto* w = findWindow(hwnd);
-        if (!w) return false;
-        if (callerPid != 0 && w->ownerPid != callerPid) return false; // Enforce cross-process HWND isolation!
-        uint32_t* surfPtr = w->pixels;
-        std::memset(w, 0, sizeof(*w));
-        w->pixels = surfPtr;
-
-        // Pick next highest Z-order window for focus
-        DwmWindowSlot* top = nullptr;
-        for (size_t i = 0; i < DWM_MAX_WINDOWS; ++i) {
-            if (m_windows[i].inUse && m_windows[i].visible) {
-                if (!top || m_windows[i].zOrder > top->zOrder) top = &m_windows[i];
-            }
-        }
-        m_focusedHwnd = top ? top->hwnd : 0;
-        if (m_draggingHwnd == hwnd) m_draggingHwnd = 0;
-        m_desktopActive = (top != nullptr);
-        m_dirty = true;
-        if (m_desktopActive) compositeToGop();
-        return true;
-    }
-
-    void destroyWindowsForPid(uint32_t pid) noexcept {
-        for (size_t i = 0; i < DWM_MAX_WINDOWS; ++i) {
-            if (m_windows[i].inUse && m_windows[i].ownerPid == pid) {
-                destroyWindow(m_windows[i].hwnd);
-            }
-        }
-    }
-
-    void broadcastCloseAll() noexcept {
-        for (size_t i = 0; i < DWM_MAX_WINDOWS; ++i) {
-            if (m_windows[i].inUse) {
-                pushMsg(m_windows[i], WM_CLOSE, 0, 0);
-            }
-        }
-        if (m_logFn) {
-            m_logFn("[Win32k] Desktop F10/CloseAll -> Enqueued WM_CLOSE to all Ring-3 GUI windows.\r\n");
-        }
-    }
-
-    // Called in caller's CR3 during NtGdiPresentSurface (0x81) when params->reserved == hwnd
-    bool updateWindowSurface(uint64_t hwnd, const uint32_t* userPixels, uint32_t w, uint32_t h, uint32_t srcPitch, uint32_t callerPid = 0) noexcept {
-        auto* win = findWindow(hwnd);
-        if (!win || !userPixels || !win->pixels || w == 0 || h == 0) return false;
-        if (callerPid != 0 && win->ownerPid != callerPid) return false; // Enforce cross-process HWND ownership!
-        uint32_t cw = (w <= 1024) ? w : 1024;
-        uint32_t ch = (h <= 900)  ? h : 900;
-        uint32_t sp = (srcPitch >= cw) ? srcPitch : cw;
-
-        for (uint32_t row = 0; row < ch; ++row) {
-            std::memcpy(win->pixels + static_cast<size_t>(row) * cw,
-                        userPixels + static_cast<size_t>(row) * sp,
-                        cw * sizeof(uint32_t));
-        }
-        win->surfaceW = cw;
-        win->surfaceH = ch;
-        win->clientW = static_cast<int32_t>(cw);
-        win->clientH = static_cast<int32_t>(ch);
-        win->hasSurface = true;
-        m_dirty = true;
-        compositeToGop();
-        return true;
-    }
-
-    // Drain ALL pending hardware PS/2 Mouse & Keyboard bytes (never stalls!)
-    void pumpHardwareInput() noexcept {
-        for (int iter = 0; iter < 64; ++iter) {
-            uint8_t st = inb(0x64);
-            if ((st & 0x01u) == 0) break;
-            uint8_t data = inb(0x60);
-            if ((st & 0x20u) != 0) {
-                // Auxiliary PS/2 Mouse packet byte
-                if (m_mousePktIdx == 0 && (data & 0x08u) == 0) {
-                    continue; // Wait for valid sync bit 3
-                }
-                m_mousePkt[m_mousePktIdx++] = data;
-                if (m_mousePktIdx >= 3) {
-                    m_mousePktIdx = 0;
-                    handleMousePacket(m_mousePkt[0], m_mousePkt[1], m_mousePkt[2]);
-                }
-            } else {
-                // Primary PS/2 Keyboard scancode
-                handleKeyboardScancode(data);
-            }
-        }
-        if (m_desktopActive && m_dirty) {
-            compositeToGop();
-        }
-    }
-
-    // Non-blocking message dequeue for NtUserPeekMessage (0x85)
-    bool peekMessage(uint64_t hwnd, uint32_t ownerPid, DwmMsg& outMsg, bool removeMsg) noexcept {
-        pumpHardwareInput();
-
-        DwmWindowSlot* win = (hwnd != 0) ? findWindow(hwnd) : nullptr;
-        if (win && ownerPid != 0 && win->ownerPid != ownerPid) {
-            return false; // Prevent cross-process keystroke/message sniffing!
-        }
-        if (!win) {
-            for (size_t i = 0; i < DWM_MAX_WINDOWS; ++i) {
-                if (m_windows[i].inUse && m_windows[i].ownerPid == ownerPid) {
-                    win = &m_windows[i];
-                    break;
-                }
-            }
-        }
-        if (!win || win->qCount == 0) return false;
-
-        outMsg = win->queue[win->qHead];
-        if (removeMsg) {
-            win->qHead = (win->qHead + 1) % DWM_MSG_QUEUE_CAP;
-            win->qCount--;
-        }
-        return true;
-    }
-
-    // Full tear-free 1920x1080 DWM composition pass into shadow buffer -> single scanout blit to UEFI GOP
-    void compositeToGop() noexcept {
+    void compositeToGopLocked() noexcept {
         if (!m_initialized || !m_backBuf || !m_gopFb || !m_desktopActive) return;
 
-        // 1. Deep-Space Mica Carbon-Glass Desktop Wallpaper Gradient (zero floats!)
         uint32_t deskH = (m_screenH > static_cast<uint32_t>(DWM_TASKBAR_H)) ? (m_screenH - DWM_TASKBAR_H) : m_screenH;
         for (uint32_t y = 0; y < deskH; ++y) {
             uint8_t r = static_cast<uint8_t>(10 + (y * 12) / deskH);
@@ -809,13 +813,12 @@ public:
             for (uint32_t x = 0; x < m_screenW; ++x) dstRow[x] = rowPx;
         }
 
-        // Subtle Mica Prism desktop watermark top-left
-        drawStrBack(22, 16, "MicaNT 10.0 Sovereign Bare-Metal Desktop  |  Preemptive Multi-CR3 DWM Compositor + i8042 PS/2 Mouse",
+        drawStrBack(22, 16, "MicaNT 10.0 Sovereign Bare-Metal Desktop  |  SMP Win32k/DWM Compositor + PrismX Mica + WDDM 3.2",
                     packColor(115, 168, 215));
-        drawStrBack(22, 30, "Click any window titlebar to focus/drag  |  F2/Ctrl+S saves Notepad to NTFS 3.1  |  F10 exits desktop",
+        drawStrBack(22, 30, "WinSta0\\Default  |  Multi-CR3 Z-Order + SendInput + Ring-0 Clipboard + i8042 PS/2  |  F10 exits",
                     packColor(78, 118, 160));
 
-        // 2. Sort visible windows back-to-front by Z-Order
+        // Sort visible non-minimized windows back-to-front by Z-Order
         size_t order[DWM_MAX_WINDOWS];
         size_t count = 0;
         for (size_t i = 0; i < DWM_MAX_WINDOWS; ++i) {
@@ -833,25 +836,43 @@ public:
             }
         }
 
-        // 3. Composite each window in strict back-to-front Z-Order!
+        static uint32_t s_dwmBlurScratch[1920];
+        prismx::rt::Surface32 dwmSurf{ m_backBuf, m_screenW, m_screenH, m_screenW };
+
         for (size_t k = 0; k < count; ++k) {
             const auto& w = m_windows[order[k]];
             bool isFocused = (w.hwnd == m_focusedHwnd);
             int32_t totalW = w.clientW + 2;
             int32_t totalH = DWM_TITLEBAR_H + w.clientH + 2;
 
-            // Translucent Drop Shadow (+8px X, +10px Y)
             darkenRectBack(w.x + 8, w.y + 10, totalW, totalH);
 
-            // Title Bar Chrome
-            uint32_t borderCol = isFocused ? packColor(0, 229, 255) : packColor(52, 74, 108);
+            uint32_t borderCol = (w.borderColor != 0u)
+                ? bgraToNative(w.borderColor)
+                : (isFocused ? packColor(0, 229, 255) : packColor(52, 74, 108));
             uint32_t titleBg   = isFocused ? packColor(20, 38, 66)  : packColor(18, 25, 40);
             uint32_t titleFg   = isFocused ? packColor(238, 248, 255) : packColor(145, 168, 198);
 
-            fillRectBack(w.x, w.y, totalW, DWM_TITLEBAR_H, titleBg);
+            // PrismX SSE2 Frosted Mica / Acrylic Titlebar Chrome when requested!
+            if (m_pixelFormat != 0 &&
+                (w.backdropType == micant::abi::MICA_DWMSBT_MAINWINDOW ||
+                 w.backdropType == micant::abi::MICA_DWMSBT_TRANSIENTWINDOW ||
+                 w.backdropType == micant::abi::MICA_DWMSBT_TABBEDWINDOW)) {
+                prismx::rt::MicaBackdropParams winMica{};
+                winMica.blurRadius = (w.backdropType == micant::abi::MICA_DWMSBT_TRANSIENTWINDOW) ? 4u : 2u;
+                winMica.blurPasses = 1u;
+                winMica.tintBGRA = isFocused ? 0xCC142642u : 0xCC121928u;
+                winMica.luminosityOpacity = 28u;
+                prismx::rt::applyMicaBackdropBlur(
+                    dwmSurf,
+                    prismx::rt::RectI{ w.x, w.y, totalW, DWM_TITLEBAR_H },
+                    winMica, s_dwmBlurScratch, 1920u
+                );
+            } else {
+                fillRectBack(w.x, w.y, totalW, DWM_TITLEBAR_H, titleBg);
+            }
             fillRectBack(w.x + 1, w.y + DWM_TITLEBAR_H - 1, totalW - 2, 1, borderCol);
 
-            // Small Accent Window Emblem + Title + Owner PID
             fillRectBack(w.x + 10, w.y + 9, 12, 12, isFocused ? packColor(0, 229, 255) : packColor(90, 120, 160));
             fillRectBack(w.x + 13, w.y + 12, 6, 6, titleBg);
 
@@ -863,7 +884,6 @@ public:
             appendStr(caption, cp, sizeof(caption), isFocused ? " | ACTIVE]" : "]");
             drawStrBack(w.x + 30, w.y + 11, caption, titleFg, (totalW - 120) / 8);
 
-            // Window Caption Buttons ([_] [O] [X])
             int32_t bx = w.x + totalW - 96;
             fillRectBack(bx,      w.y + 5, 26, 20, packColor(30, 46, 74));
             fillRectBack(bx + 30, w.y + 5, 26, 20, packColor(30, 46, 74));
@@ -872,7 +892,6 @@ public:
             drawStrBack(bx + 39, w.y + 11, "O", packColor(220, 235, 255));
             drawStrBack(bx + 71, w.y + 11, "X", packColor(255, 245, 245));
 
-            // Blit Ring-3 Process Private Client Surface into Window Rect
             int32_t cx0 = w.x + 1;
             int32_t cy0 = w.y + DWM_TITLEBAR_H;
             if (w.hasSurface && w.pixels && w.surfaceW > 0 && w.surfaceH > 0) {
@@ -900,18 +919,15 @@ public:
                 fillRectBack(cx0, cy0, w.clientW, w.clientH, packColor(15, 21, 34));
             }
 
-            // Crisp Outer Window Frame Border
             drawBorderBack(w.x, w.y, totalW, totalH, borderCol);
             if (isFocused) {
                 drawBorderBack(w.x - 1, w.y - 1, totalW + 2, totalH + 2, packColor(0, 128, 192));
             }
         }
 
-        // 4. MicaNT Fluent Taskbar at Bottom (44px) powered by PrismX freestanding prismx_rt.hpp!
+        // MicaNT Fluent Taskbar at Bottom (44px) via PrismX RT
         int32_t tbY = static_cast<int32_t>(m_screenH) - DWM_TASKBAR_H;
         if (m_pixelFormat != 0) {
-            static uint32_t s_dwmBlurScratch[1920];
-            prismx::rt::Surface32 dwmSurf{ m_backBuf, m_screenW, m_screenH, m_screenW };
             prismx::rt::MicaBackdropParams tbMica{};
             tbMica.blurRadius = 3u;
             tbMica.blurPasses = 1u;
@@ -923,7 +939,6 @@ public:
                 tbMica, s_dwmBlurScratch, 1920u
             );
             fillRectBack(0, tbY, static_cast<int32_t>(m_screenW), 1, packColor(0, 185, 235));
-            // Analytic SDF Anti-Aliased Rounded Start Pill via PrismX RT
             prismx::rt::drawRoundedRect(dwmSurf, 12, tbY + 7, 122, 30, 8.0f, 0xE6162A48u, 0xFF00E5FFu, 1.25f);
         } else {
             fillRectBack(0, tbY, static_cast<int32_t>(m_screenW), DWM_TASKBAR_H, packColor(14, 21, 34));
@@ -937,22 +952,19 @@ public:
         fillRectBack(31, tbY + 23, 7, 7, packColor(176, 96, 255));
         drawStrBack(46, tbY + 18, "MicaNT", packColor(238, 248, 255));
 
-        // Live Running Window Taskbar Tabs
         int32_t tabX = 148;
         for (size_t i = 0; i < DWM_MAX_WINDOWS; ++i) {
             const auto& w = m_windows[i];
             if (!w.inUse || !w.visible) continue;
+            if (tabX + 210 > static_cast<int32_t>(m_screenW) - 420) break;
             bool act = (w.hwnd == m_focusedHwnd);
             fillRectBack(tabX, tbY + 7, 210, 30, act ? packColor(26, 52, 88) : packColor(20, 30, 48));
             drawBorderBack(tabX, tbY + 7, 210, 30, act ? packColor(0, 229, 255) : packColor(45, 65, 98));
-            if (act) {
-                fillRectBack(tabX + 20, tbY + 34, 170, 3, packColor(0, 229, 255));
-            }
+            if (act) fillRectBack(tabX + 20, tbY + 34, 170, 3, packColor(0, 229, 255));
             drawStrBack(tabX + 10, tbY + 18, w.title, act ? packColor(245, 250, 255) : packColor(155, 178, 208), 23);
             tabX += 218;
         }
 
-        // Right System Tray Pill (Live Hardware Telemetry + Mouse Coords)
         char trayBuf[128];
         size_t tp = 0;
         appendStr(trayBuf, tp, sizeof(trayBuf), m_trayText);
@@ -967,10 +979,8 @@ public:
         drawBorderBack(trayX, tbY + 7, trayW, 30, packColor(46, 76, 118));
         drawStrBack(trayX + 12, tbY + 18, trayBuf, packColor(110, 240, 175));
 
-        // 5. Hardware PS/2 Arrow Mouse Cursor on Top of Everything!
         drawCursorBack(m_mouseX, m_mouseY);
 
-        // 6. Single Tear-Free Linear Scanout Blit -> Physical UEFI GOP VRAM
         if (m_screenPitch == m_screenW) {
             std::memcpy(m_gopFb, m_backBuf, static_cast<size_t>(m_screenW) * m_screenH * sizeof(uint32_t));
         } else {
@@ -983,6 +993,887 @@ public:
 
         m_dirty = false;
         m_compositeCount++;
+        m_totalVsyncTicks++;
+    }
+
+public:
+    static BareMetalWin32kCompositor& get() noexcept {
+        static BareMetalWin32kCompositor instance;
+        return instance;
+    }
+
+    void initialize(micant::bootvid::BootVideoDriver* video, LogFn logFn = nullptr) noexcept {
+        std::memset(this, 0, sizeof(*this));
+        m_logFn = logFn;
+        if (!video || !video->isInitialized()) return;
+
+        m_screenW = video->getWidth();
+        m_screenH = video->getHeight();
+        m_screenPitch = video->getPitch();
+        m_pixelFormat = video->getPixelFormat();
+        m_gopFb = video->getRawBuffer();
+        if (m_screenW > 1920) m_screenW = 1920;
+        if (m_screenW > 0 && static_cast<uint64_t>(m_screenW) * static_cast<uint64_t>(m_screenH) * 4ULL > DWM_SHADOW_ARENA_SIZE) {
+            m_screenH = static_cast<uint32_t>(DWM_SHADOW_ARENA_SIZE / (static_cast<uint64_t>(m_screenW) * 4ULL));
+        }
+        m_backBuf = reinterpret_cast<uint32_t*>(DWM_SHADOW_PHYS_BASE);
+
+        m_mouseX = static_cast<int32_t>(m_screenW / 2);
+        m_mouseY = static_cast<int32_t>(m_screenH / 2);
+        m_nextHwnd = DWM_HWND_BASE;
+        m_nextZOrder = 1u;
+        m_nextSyncToken = 1u;
+
+        size_t tp = 0;
+        appendStr(m_trayText, tp, sizeof(m_trayText), "e1000e 10.0.2.15 | 4C SMP | NTFS 3.1");
+
+        for (size_t i = 0; i < DWM_MAX_WINDOWS; ++i) {
+            m_windows[i].pixels = reinterpret_cast<uint32_t*>(DWM_SURFACE_PHYS_BASE + i * DWM_SURFACE_STRIDE);
+        }
+
+        initPs2Mouse();
+        m_initialized = true;
+    }
+
+    void initPs2Mouse() noexcept {
+        for (int i = 0; i < 32 && (inb(0x64) & 0x01u); ++i) (void)inb(0x60);
+        waitKbcInputClear();
+        outb(0x64, 0xA8);
+        waitKbcInputClear();
+        outb(0x64, 0x20);
+        uint8_t status = waitKbcOutputFull() ? inb(0x60) : 0;
+        status = static_cast<uint8_t>(status & ~0x22u);
+        waitKbcInputClear();
+        outb(0x64, 0x60);
+        waitKbcInputClear();
+        outb(0x60, status);
+        mouseWrite(0xF6);
+        (void)mouseRead();
+        mouseWrite(0xF4);
+        uint8_t ack = mouseRead();
+        m_mouseReady = (ack == 0xFAu);
+        for (int i = 0; i < 16 && (inb(0x64) & 0x01u); ++i) (void)inb(0x60);
+    }
+
+    void setTrayStatus(const char* text) noexcept {
+        if (!text) return;
+        ScopedLock g(m_lock);
+        size_t p = 0;
+        appendStr(m_trayText, p, sizeof(m_trayText), text);
+        m_dirty = true;
+    }
+
+    [[nodiscard]] bool isInitialized() const noexcept { return m_initialized; }
+    [[nodiscard]] bool isMouseReady() const noexcept { return m_mouseReady; }
+    [[nodiscard]] bool isDesktopActive() const noexcept { return m_desktopActive; }
+    [[nodiscard]] int32_t getMouseX() const noexcept { return m_mouseX; }
+    [[nodiscard]] int32_t getMouseY() const noexcept { return m_mouseY; }
+    [[nodiscard]] uint64_t getFocusedHwnd() const noexcept { return m_focusedHwnd; }
+    [[nodiscard]] uint64_t getMousePacketCount() const noexcept { return m_mousePacketCount; }
+    [[nodiscard]] uint64_t getClickCount() const noexcept { return m_clickCount; }
+    [[nodiscard]] uint64_t getDragMoveCount() const noexcept { return m_dragMoveCount; }
+    [[nodiscard]] uint64_t getCompositeCount() const noexcept { return m_compositeCount; }
+
+    [[nodiscard]] uint32_t getActiveWindowCount() noexcept {
+        ScopedLock g(m_lock);
+        uint32_t c = 0;
+        for (size_t i = 0; i < DWM_MAX_WINDOWS; ++i) {
+            if (m_windows[i].inUse && m_windows[i].visible) c++;
+        }
+        return c;
+    }
+
+    uint64_t createWindow(uint32_t ownerPid, const NtCreateWindowReq& req, uint32_t sessionId = 1u) noexcept {
+        ScopedLock g(m_lock);
+        if (!m_initialized) return 0ULL;
+        for (size_t i = 0; i < DWM_MAX_WINDOWS; ++i) {
+            if (!m_windows[i].inUse) {
+                auto& w = m_windows[i];
+                uint32_t* surfPtr = w.pixels;
+                std::memset(&w, 0, sizeof(w));
+                w.pixels       = surfPtr;
+                w.inUse        = true;
+                w.visible      = true;
+                w.hwnd         = m_nextHwnd++;
+                w.ownerPid     = ownerPid;
+                w.sessionId    = sessionId;
+                w.x            = req.x;
+                w.y            = req.y;
+                w.clientW      = (req.width > 100 && req.width <= 1024) ? req.width : 640;
+                w.clientH      = (req.height > 60 && req.height <= 900) ? req.height : 420;
+                w.zOrder       = ++m_nextZOrder;
+                w.backdropType = micant::abi::MICA_DWMSBT_AUTO;
+                w.darkMode     = 1u;
+                size_t tp = 0;
+                appendStr(w.title, tp, sizeof(w.title), req.title[0] ? req.title : "MicaNT Window");
+
+                uint64_t prevHwnd = m_focusedHwnd;
+                if (prevHwnd != 0ULL) {
+                    if (auto* prev = findWindowLocked(prevHwnd)) {
+                        pushMsgLocked(*prev, WM_KILLFOCUS, w.hwnd, 0);
+                    }
+                }
+                m_focusedHwnd = w.hwnd;
+                m_desktopActive = true;
+                m_dirty = true;
+                ++m_totalWindowsCreated;
+                pushMsgLocked(w, WM_PAINT, 0, 0);
+                return w.hwnd;
+            }
+        }
+        return 0ULL;
+    }
+
+    bool destroyWindow(uint64_t hwnd, uint32_t callerPid = 0) noexcept {
+        ScopedLock g(m_lock);
+        return destroyWindowLocked(hwnd, callerPid, false);
+    }
+
+    void destroyWindowsForPid(uint32_t pid) noexcept {
+        ScopedLock g(m_lock);
+        for (size_t i = 0; i < DWM_MAX_WINDOWS; ++i) {
+            if (m_windows[i].inUse && m_windows[i].ownerPid == pid) {
+                (void)destroyWindowLocked(m_windows[i].hwnd, 0u, true);
+            }
+        }
+        for (size_t i = 0; i < DWM_MAX_TIMERS; ++i) {
+            if (m_timers[i].inUse && m_timers[i].ownerPid == pid) {
+                m_timers[i].inUse = false;
+            }
+        }
+        if (m_clipOpenPid == pid) {
+            m_clipOpenPid = 0u;
+        }
+    }
+
+    void broadcastCloseAll() noexcept {
+        ScopedLock g(m_lock);
+        broadcastCloseAllLocked();
+    }
+
+    bool updateWindowSurface(uint64_t hwnd, const uint32_t* userPixels, uint32_t w, uint32_t h, uint32_t srcPitch, uint32_t callerPid = 0) noexcept {
+        ScopedLock g(m_lock);
+        auto* win = findWindowLocked(hwnd);
+        if (!win || !userPixels || !win->pixels || w == 0 || h == 0) return false;
+        if (callerPid != 0 && win->ownerPid != callerPid) return false;
+        uint32_t cw = (w <= 1024) ? w : 1024;
+        uint32_t ch = (h <= 900)  ? h : 900;
+        uint32_t sp = (srcPitch >= cw) ? srcPitch : cw;
+
+        for (uint32_t row = 0; row < ch; ++row) {
+            std::memcpy(win->pixels + static_cast<size_t>(row) * cw,
+                        userPixels + static_cast<size_t>(row) * sp,
+                        cw * sizeof(uint32_t));
+        }
+        win->surfaceW = cw;
+        win->surfaceH = ch;
+        win->clientW = static_cast<int32_t>(cw);
+        win->clientH = static_cast<int32_t>(ch);
+        win->hasSurface = true;
+        m_dirty = true;
+        compositeToGopLocked();
+        return true;
+    }
+
+    void pumpHardwareInput(uint64_t nowMs = 0ULL) noexcept {
+        ScopedLock g(m_lock);
+        for (int iter = 0; iter < 64; ++iter) {
+            uint8_t st = inb(0x64);
+            if ((st & 0x01u) == 0) break;
+            uint8_t data = inb(0x60);
+            if ((st & 0x20u) != 0) {
+                if (m_mousePktIdx == 0 && (data & 0x08u) == 0) continue;
+                m_mousePkt[m_mousePktIdx++] = data;
+                if (m_mousePktIdx >= 3) {
+                    m_mousePktIdx = 0;
+                    handleMousePacketLocked(m_mousePkt[0], m_mousePkt[1], m_mousePkt[2]);
+                }
+            } else {
+                handleKeyboardScancodeLocked(data);
+            }
+        }
+        tickTimersLocked(nowMs);
+        if (m_desktopActive && m_dirty) {
+            compositeToGopLocked();
+        }
+    }
+
+    bool peekMessage(uint64_t hwnd, uint32_t ownerPid, DwmMsg& outMsg, bool removeMsg, uint64_t nowMs = 0ULL) noexcept {
+        ScopedLock g(m_lock);
+        for (int iter = 0; iter < 32; ++iter) {
+            uint8_t st = inb(0x64);
+            if ((st & 0x01u) == 0) break;
+            uint8_t data = inb(0x60);
+            if ((st & 0x20u) != 0) {
+                if (m_mousePktIdx == 0 && (data & 0x08u) == 0) continue;
+                m_mousePkt[m_mousePktIdx++] = data;
+                if (m_mousePktIdx >= 3) {
+                    m_mousePktIdx = 0;
+                    handleMousePacketLocked(m_mousePkt[0], m_mousePkt[1], m_mousePkt[2]);
+                }
+            } else {
+                handleKeyboardScancodeLocked(data);
+            }
+        }
+        tickTimersLocked(nowMs);
+        if (m_desktopActive && m_dirty) {
+            compositeToGopLocked();
+        }
+
+        DwmWindowSlot* win = (hwnd != 0ULL) ? findWindowLocked(hwnd) : nullptr;
+        if (win && ownerPid != 0u && win->ownerPid != ownerPid) return false;
+        if (!win) {
+            for (size_t i = 0; i < DWM_MAX_WINDOWS; ++i) {
+                if (m_windows[i].inUse && m_windows[i].ownerPid == ownerPid && m_windows[i].qCount > 0u) {
+                    win = &m_windows[i];
+                    break;
+                }
+            }
+        }
+        if (!win || win->qCount == 0u) return false;
+
+        outMsg = win->queue[win->qHead];
+        if (removeMsg) {
+            win->qHead = (win->qHead + 1) % DWM_MSG_QUEUE_CAP;
+            win->qCount--;
+        }
+        return true;
+    }
+
+    void compositeToGop() noexcept {
+        ScopedLock g(m_lock);
+        compositeToGopLocked();
+    }
+
+    // ========================================================================
+    // SSN 0xE5: Unified Win32k Window Manager Operations
+    // ========================================================================
+    uint32_t windowOp(
+        uint32_t callerPid,
+        uint64_t nowMs,
+        micant::abi::MicaWin32kOpReq& req,
+        void* kernelBuf,
+        uint32_t kernelBufCap
+    ) noexcept {
+        ScopedLock g(m_lock);
+        using namespace micant::abi;
+
+        switch (req.op) {
+            case MICA_W32K_OP_POST_MSG: {
+                auto* w = findWindowLocked(req.hwnd);
+                if (!w) return 0xC0000008u;
+                pushMsgLocked(*w, req.msgOrAttr, req.wParam, req.lParam, 0u);
+                ++m_totalMessagesPosted;
+                return 0u;
+            }
+
+            case MICA_W32K_OP_SEND_MSG_BEGIN: {
+                auto* w = findWindowLocked(req.hwnd);
+                if (!w) return 0xC0000008u;
+                for (size_t i = 0; i < DWM_MAX_SYNC_SENDS; ++i) {
+                    if (!m_syncSends[i].inUse) {
+                        uint32_t tok = 0x80000000u | ((m_nextSyncToken++ & 0x7FFFFFFEu) + 1u);
+                        m_syncSends[i].inUse      = true;
+                        m_syncSends[i].completed  = false;
+                        m_syncSends[i].token      = tok;
+                        m_syncSends[i].targetHwnd = req.hwnd;
+                        m_syncSends[i].senderPid  = callerPid;
+                        m_syncSends[i].result     = 0;
+                        pushMsgLocked(*w, req.msgOrAttr, req.wParam, req.lParam, tok);
+                        ++m_totalMessagesSent;
+                        req.syncToken = tok;
+                        req.outDone   = 0u;
+                        return 0u;
+                    }
+                }
+                return 0xC000009Au;
+            }
+
+            case MICA_W32K_OP_SEND_MSG_POLL: {
+                uint32_t tok = static_cast<uint32_t>(req.syncToken);
+                for (size_t i = 0; i < DWM_MAX_SYNC_SENDS; ++i) {
+                    if (m_syncSends[i].inUse && m_syncSends[i].token == tok && m_syncSends[i].senderPid == callerPid) {
+                        if (m_syncSends[i].completed) {
+                            req.outDone   = 1u;
+                            req.outResult = m_syncSends[i].result;
+                            m_syncSends[i].inUse = false;
+                        } else {
+                            req.outDone = 0u;
+                        }
+                        return 0u;
+                    }
+                }
+                req.outDone   = 1u;
+                req.outResult = 0;
+                return 0u;
+            }
+
+            case MICA_W32K_OP_SEND_MSG_REPLY: {
+                uint32_t tok = static_cast<uint32_t>(req.syncToken);
+                for (size_t i = 0; i < DWM_MAX_SYNC_SENDS; ++i) {
+                    if (m_syncSends[i].inUse && m_syncSends[i].token == tok) {
+                        m_syncSends[i].completed = true;
+                        m_syncSends[i].result    = req.lParam;
+                        return 0u;
+                    }
+                }
+                return 0xC0000008u;
+            }
+
+            case MICA_W32K_OP_SET_WINDOW_POS: {
+                auto* w = findWindowLocked(req.hwnd);
+                if (!w) return 0xC0000008u;
+                if (callerPid != 0u && w->ownerPid != callerPid) return 0xC0000022u;
+                if ((req.flags & MICA_SWP_NOMOVE) == 0u) {
+                    w->x = req.x;
+                    w->y = req.y;
+                }
+                if ((req.flags & MICA_SWP_NOSIZE) == 0u && req.w > 100 && req.h > 60) {
+                    w->clientW = (req.w <= 1024) ? req.w : 1024;
+                    w->clientH = (req.h <= 900)  ? req.h : 900;
+                }
+                if ((req.flags & MICA_SWP_HIDEWINDOW) != 0u) w->visible = false;
+                if ((req.flags & MICA_SWP_SHOWWINDOW) != 0u) w->visible = true;
+                if ((req.flags & MICA_SWP_NOZORDER) == 0u && w->visible && !w->minimized) {
+                    bringToFrontLocked(*w);
+                }
+                m_dirty = true;
+                if (m_desktopActive) compositeToGopLocked();
+                return 0u;
+            }
+
+            case MICA_W32K_OP_SHOW_WINDOW: {
+                auto* w = findWindowLocked(req.hwnd);
+                if (!w) return 0xC0000008u;
+                if (callerPid != 0u && w->ownerPid != callerPid) return 0xC0000022u;
+                int32_t cmd = static_cast<int32_t>(req.flags);
+                if (cmd == MICA_SW_HIDE) {
+                    w->visible = false;
+                } else if (cmd == MICA_SW_MINIMIZE) {
+                    w->minimized = true;
+                } else {
+                    w->visible   = true;
+                    w->minimized = false;
+                    bringToFrontLocked(*w);
+                }
+                m_dirty = true;
+                if (m_desktopActive) compositeToGopLocked();
+                return 0u;
+            }
+
+            case MICA_W32K_OP_SET_FOREGROUND: {
+                auto* w = findWindowLocked(req.hwnd);
+                if (!w || !w->visible) return 0xC0000008u;
+                w->minimized = false;
+                bringToFrontLocked(*w);
+                if (m_desktopActive) compositeToGopLocked();
+                return 0u;
+            }
+
+            case MICA_W32K_OP_GET_FOREGROUND: {
+                req.outHwnd = m_focusedHwnd;
+                return 0u;
+            }
+
+            case MICA_W32K_OP_FIND_WINDOW: {
+                const char* needle = static_cast<const char*>(kernelBuf);
+                req.outHwnd = 0ULL;
+                if (needle && needle[0]) {
+                    for (size_t i = 0; i < DWM_MAX_WINDOWS; ++i) {
+                        if (m_windows[i].inUse && asciiEq(m_windows[i].title, needle)) {
+                            req.outHwnd = m_windows[i].hwnd;
+                            return 0u;
+                        }
+                    }
+                }
+                return 0xC0000034u; // STATUS_OBJECT_NAME_NOT_FOUND
+            }
+
+            case MICA_W32K_OP_GET_WINDOW_RECT: {
+                auto* w = findWindowLocked(req.hwnd);
+                if (!w) return 0xC0000008u;
+                req.x = w->x;
+                req.y = w->y;
+                req.w = w->clientW + 2;
+                req.h = DWM_TITLEBAR_H + w->clientH + 2;
+                return 0u;
+            }
+
+            case MICA_W32K_OP_SET_WINDOW_TEXT: {
+                auto* w = findWindowLocked(req.hwnd);
+                if (!w) return 0xC0000008u;
+                if (callerPid != 0u && w->ownerPid != callerPid) return 0xC0000022u;
+                const char* txt = static_cast<const char*>(kernelBuf);
+                if (txt) {
+                    size_t p = 0;
+                    appendStr(w->title, p, sizeof(w->title), txt);
+                    m_dirty = true;
+                    if (m_desktopActive) compositeToGopLocked();
+                }
+                return 0u;
+            }
+
+            case MICA_W32K_OP_GET_WINDOW_TEXT: {
+                auto* w = findWindowLocked(req.hwnd);
+                if (!w) return 0xC0000008u;
+                if (kernelBuf && kernelBufCap > 0u) {
+                    char* dst = static_cast<char*>(kernelBuf);
+                    size_t n = 0;
+                    while (w->title[n] && n + 1 < kernelBufCap) { dst[n] = w->title[n]; ++n; }
+                    dst[n] = '\0';
+                    req.outLen = static_cast<uint32_t>(n);
+                }
+                return 0u;
+            }
+
+            case MICA_W32K_OP_WINDOW_FROM_POINT: {
+                auto* hit = hitTestWindowLocked(req.x, req.y);
+                req.outHwnd = hit ? hit->hwnd : 0ULL;
+                return 0u;
+            }
+
+            case MICA_W32K_OP_GET_WINDOW_PID: {
+                auto* w = findWindowLocked(req.hwnd);
+                if (!w) return 0xC0000008u;
+                req.outValue = w->ownerPid;
+                return 0u;
+            }
+
+            case MICA_W32K_OP_IS_WINDOW: {
+                auto* w = findWindowLocked(req.hwnd);
+                req.outValue = w ? (1u | ((w->visible && !w->minimized) ? 2u : 0u)) : 0u;
+                return 0u;
+            }
+
+            case MICA_W32K_OP_DWM_SET_ATTR: {
+                auto* w = findWindowLocked(req.hwnd);
+                if (!w) return 0xC0000008u;
+                if (callerPid != 0u && w->ownerPid != callerPid) return 0xC0000022u;
+                if (req.msgOrAttr == MICA_DWMWA_SYSTEMBACKDROP_TYPE) w->backdropType = req.flags;
+                else if (req.msgOrAttr == MICA_DWMWA_BORDER_COLOR) w->borderColor = req.flags;
+                else if (req.msgOrAttr == MICA_DWMWA_WINDOW_CORNER_PREF) w->cornerPref = req.flags;
+                else if (req.msgOrAttr == MICA_DWMWA_USE_IMMERSIVE_DARK) w->darkMode = req.flags;
+                else return 0xC000000Du;
+                m_dirty = true;
+                if (m_desktopActive) compositeToGopLocked();
+                return 0u;
+            }
+
+            case MICA_W32K_OP_DWM_GET_ATTR: {
+                auto* w = findWindowLocked(req.hwnd);
+                if (!w) return 0xC0000008u;
+                if (req.msgOrAttr == MICA_DWMWA_SYSTEMBACKDROP_TYPE) req.outValue = w->backdropType;
+                else if (req.msgOrAttr == MICA_DWMWA_BORDER_COLOR) req.outValue = w->borderColor;
+                else if (req.msgOrAttr == MICA_DWMWA_WINDOW_CORNER_PREF) req.outValue = w->cornerPref;
+                else if (req.msgOrAttr == MICA_DWMWA_USE_IMMERSIVE_DARK) req.outValue = w->darkMode;
+                else return 0xC000000Du;
+                return 0u;
+            }
+
+            case MICA_W32K_OP_SET_TIMER: {
+                auto* w = findWindowLocked(req.hwnd);
+                if (!w) return 0xC0000008u;
+                if (callerPid != 0u && w->ownerPid != callerPid) return 0xC0000022u;
+                uint32_t id = req.msgOrAttr ? req.msgOrAttr : 1u;
+                uint32_t ms = req.flags ? req.flags : 25u;
+                for (size_t i = 0; i < DWM_MAX_TIMERS; ++i) {
+                    if (m_timers[i].inUse && m_timers[i].hwnd == req.hwnd && m_timers[i].timerId == id) {
+                        m_timers[i].intervalMs = ms;
+                        m_timers[i].nextFireMs = nowMs + ms;
+                        req.outValue = id;
+                        return 0u;
+                    }
+                }
+                for (size_t i = 0; i < DWM_MAX_TIMERS; ++i) {
+                    if (!m_timers[i].inUse) {
+                        m_timers[i].inUse      = true;
+                        m_timers[i].hwnd       = req.hwnd;
+                        m_timers[i].ownerPid   = callerPid;
+                        m_timers[i].timerId    = id;
+                        m_timers[i].intervalMs = ms;
+                        m_timers[i].nextFireMs = nowMs + ms;
+                        req.outValue = id;
+                        return 0u;
+                    }
+                }
+                return 0xC000009Au;
+            }
+
+            case MICA_W32K_OP_KILL_TIMER: {
+                for (size_t i = 0; i < DWM_MAX_TIMERS; ++i) {
+                    if (m_timers[i].inUse && m_timers[i].hwnd == req.hwnd && m_timers[i].timerId == req.msgOrAttr) {
+                        if (callerPid != 0u && m_timers[i].ownerPid != callerPid) return 0xC0000022u;
+                        m_timers[i].inUse = false;
+                        req.outValue = 1u;
+                        return 0u;
+                    }
+                }
+                req.outValue = 0u;
+                return 0xC0000008u;
+            }
+
+            case MICA_W32K_OP_ENUM_WINDOWS: {
+                if (!kernelBuf || kernelBufCap < sizeof(MicaWin32kWindowInfo)) return 0xC0000023u;
+                auto* out = static_cast<MicaWin32kWindowInfo*>(kernelBuf);
+                uint32_t maxCnt = kernelBufCap / static_cast<uint32_t>(sizeof(MicaWin32kWindowInfo));
+                uint32_t cnt = 0u;
+                for (size_t i = 0; i < DWM_MAX_WINDOWS && cnt < maxCnt; ++i) {
+                    const auto& w = m_windows[i];
+                    if (!w.inUse) continue;
+                    auto& dst = out[cnt++];
+                    dst = MicaWin32kWindowInfo{};
+                    dst.hwnd         = w.hwnd;
+                    dst.ownerPid     = w.ownerPid;
+                    dst.sessionId    = w.sessionId;
+                    dst.x            = w.x;
+                    dst.y            = w.y;
+                    dst.clientW      = w.clientW;
+                    dst.clientH      = w.clientH;
+                    dst.zOrder       = w.zOrder;
+                    dst.visible      = w.visible ? 1u : 0u;
+                    dst.minimized    = w.minimized ? 1u : 0u;
+                    dst.backdropType = w.backdropType;
+                    dst.borderColor  = w.borderColor;
+                    dst.cornerPref   = w.cornerPref;
+                    size_t p = 0;
+                    appendStr(dst.title, p, sizeof(dst.title), w.title);
+                }
+                req.outLen = cnt;
+                return 0u;
+            }
+
+            case MICA_W32K_OP_READ_BACKBUF_PIXEL: {
+                if (!m_initialized || !m_backBuf) return 0xC0000001u;
+                if (req.x < 0 || req.y < 0 ||
+                    static_cast<uint32_t>(req.x) >= m_screenW ||
+                    static_cast<uint32_t>(req.y) >= m_screenH) {
+                    return 0xC000000Du;
+                }
+                req.outValue = m_backBuf[static_cast<size_t>(req.y) * m_screenW + static_cast<size_t>(req.x)];
+                return 0u;
+            }
+
+            default:
+                return 0xC000000Du;
+        }
+    }
+
+    // ========================================================================
+    // SSN 0xE6: Hardware-Equivalent Win32k Input Engine (SendInput / Cursor / Keys)
+    // ========================================================================
+    uint32_t inputOp(uint64_t nowMs, micant::abi::MicaWin32kInputReq& req) noexcept {
+        ScopedLock g(m_lock);
+        using namespace micant::abi;
+
+        switch (req.op) {
+            case MICA_INPUT_OP_MOUSE: {
+                if ((req.flags & MICA_MOUSEEVENTF_MOVE) != 0u) {
+                    if ((req.flags & MICA_MOUSEEVENTF_ABSOLUTE) != 0u) {
+                        m_mouseX = req.dx;
+                        m_mouseY = req.dy;
+                    } else {
+                        m_mouseX += req.dx;
+                        m_mouseY += req.dy;
+                    }
+                    if (m_mouseX < 0) m_mouseX = 0;
+                    if (m_mouseY < 0) m_mouseY = 0;
+                    if (m_mouseX >= static_cast<int32_t>(m_screenW)) m_mouseX = static_cast<int32_t>(m_screenW) - 1;
+                    if (m_mouseY >= static_cast<int32_t>(m_screenH)) m_mouseY = static_cast<int32_t>(m_screenH) - 1;
+                    m_dirty = true;
+                }
+                bool newLeft  = m_leftDown;
+                bool newRight = m_rightDown;
+                if ((req.flags & MICA_MOUSEEVENTF_LEFTDOWN) != 0u)  newLeft  = true;
+                if ((req.flags & MICA_MOUSEEVENTF_LEFTUP) != 0u)    newLeft  = false;
+                if ((req.flags & MICA_MOUSEEVENTF_RIGHTDOWN) != 0u) newRight = true;
+                if ((req.flags & MICA_MOUSEEVENTF_RIGHTUP) != 0u)   newRight = false;
+                ++m_mousePacketCount;
+                processMouseStateLocked(newLeft, newRight);
+                if (m_desktopActive && m_dirty) compositeToGopLocked();
+                req.outX = m_mouseX;
+                req.outY = m_mouseY;
+                return 0u;
+            }
+
+            case MICA_INPUT_OP_KEY: {
+                uint8_t vk = static_cast<uint8_t>(req.vkOrScan & 0xFFu);
+                bool isUp = (req.flags & MICA_KEYEVENTF_KEYUP) != 0u;
+                m_keyState[vk] = isUp ? 0u : 0x81u;
+                auto* target = findWindowLocked(m_focusedHwnd);
+                if (target) {
+                    pushMsgLocked(*target, isUp ? WM_KEYUP : WM_KEYDOWN, vk, 1);
+                    if (!isUp && req.ch != 0u) {
+                        pushMsgLocked(*target, WM_CHAR, req.ch, 1);
+                    }
+                }
+                return 0u;
+            }
+
+            case MICA_INPUT_OP_GET_CURSOR_POS: {
+                req.outX = m_mouseX;
+                req.outY = m_mouseY;
+                return 0u;
+            }
+
+            case MICA_INPUT_OP_SET_CURSOR_POS: {
+                m_mouseX = req.dx;
+                m_mouseY = req.dy;
+                if (m_mouseX < 0) m_mouseX = 0;
+                if (m_mouseY < 0) m_mouseY = 0;
+                if (m_mouseX >= static_cast<int32_t>(m_screenW)) m_mouseX = static_cast<int32_t>(m_screenW) - 1;
+                if (m_mouseY >= static_cast<int32_t>(m_screenH)) m_mouseY = static_cast<int32_t>(m_screenH) - 1;
+                m_dirty = true;
+                if (m_desktopActive) compositeToGopLocked();
+                req.outX = m_mouseX;
+                req.outY = m_mouseY;
+                return 0u;
+            }
+
+            case MICA_INPUT_OP_GET_ASYNC_KEY: {
+                uint8_t vk = static_cast<uint8_t>(req.vkOrScan & 0xFFu);
+                req.outKeyState = (m_keyState[vk] & 0x80u) ? static_cast<int32_t>(0x8001) : 0;
+                return 0u;
+            }
+
+            case MICA_INPUT_OP_PUMP: {
+                tickTimersLocked(nowMs);
+                if (m_desktopActive && m_dirty) compositeToGopLocked();
+                return 0u;
+            }
+
+            default:
+                return 0xC000000Du;
+        }
+    }
+
+    // ========================================================================
+    // SSN 0xE7: Ring-0 System Clipboard Engine (Cross-CR3 Shared)
+    // ========================================================================
+    uint32_t clipboardOp(
+        uint32_t callerPid,
+        micant::abi::MicaWin32kClipboardReq& req,
+        void* kernelBuf,
+        uint32_t kernelBufCap
+    ) noexcept {
+        ScopedLock g(m_lock);
+        using namespace micant::abi;
+        req.outBool = 0u;
+        req.outSeq  = m_clipSeq;
+
+        switch (req.op) {
+            case MICA_CLIP_OP_OPEN:
+                if (m_clipOpenPid != 0u && m_clipOpenPid != callerPid) return 0xC0000022u;
+                m_clipOpenPid = callerPid;
+                req.outBool = 1u;
+                return 0u;
+
+            case MICA_CLIP_OP_CLOSE:
+                if (m_clipOpenPid == callerPid) m_clipOpenPid = 0u;
+                req.outBool = 1u;
+                return 0u;
+
+            case MICA_CLIP_OP_EMPTY:
+                if (m_clipOpenPid != callerPid) return 0xC0000022u;
+                m_clipFormat = 0u;
+                m_clipLen    = 0u;
+                ++m_clipSeq;
+                req.outBool = 1u;
+                req.outSeq  = m_clipSeq;
+                return 0u;
+
+            case MICA_CLIP_OP_SET_DATA: {
+                if (m_clipOpenPid != callerPid) return 0xC0000022u;
+                if (!kernelBuf || req.bufLen == 0u) return 0xC000000Du;
+                uint32_t n = (req.bufLen < W32K_CLIPBOARD_CAP) ? req.bufLen : static_cast<uint32_t>(W32K_CLIPBOARD_CAP - 1u);
+                if (n > kernelBufCap) n = kernelBufCap;
+                std::memcpy(s_win32kClipboardBuf, kernelBuf, n);
+                s_win32kClipboardBuf[n] = 0u;
+                m_clipFormat = req.format ? req.format : MICA_CF_TEXT;
+                m_clipLen    = n;
+                ++m_clipSeq;
+                req.outLen  = n;
+                req.outBool = 1u;
+                req.outSeq  = m_clipSeq;
+                return 0u;
+            }
+
+            case MICA_CLIP_OP_GET_DATA: {
+                if (m_clipLen == 0u || (req.format != 0u && req.format != m_clipFormat)) {
+                    req.outLen  = 0u;
+                    req.outBool = 0u;
+                    return 0u;
+                }
+                if (kernelBuf && kernelBufCap > 0u) {
+                    uint32_t n = (m_clipLen < kernelBufCap) ? m_clipLen : (kernelBufCap - 1u);
+                    std::memcpy(kernelBuf, s_win32kClipboardBuf, n);
+                    static_cast<uint8_t*>(kernelBuf)[n] = 0u;
+                    req.outLen  = n;
+                    req.outBool = 1u;
+                }
+                return 0u;
+            }
+
+            case MICA_CLIP_OP_IS_FMT_AVAIL:
+                req.outBool = (m_clipLen > 0u && m_clipFormat == req.format) ? 1u : 0u;
+                return 0u;
+
+            case MICA_CLIP_OP_GET_SEQ:
+                req.outSeq  = m_clipSeq;
+                req.outBool = 1u;
+                return 0u;
+
+            default:
+                return 0xC000000Du;
+        }
+    }
+
+    // ========================================================================
+    // SSN 0xE8: Milestone 58 Win32k / DWM / WDDM Telemetry
+    // ========================================================================
+    micant::abi::MicaWin32kTelemetry getTelemetry(uint32_t wdkExportsTotal) noexcept {
+        ScopedLock g(m_lock);
+        micant::abi::MicaWin32kTelemetry t{};
+        t.magic             = micant::abi::MICA_WIN32K_58_MAGIC;
+        t.wdkExportsTotal   = wdkExportsTotal;
+        for (size_t i = 0; i < DWM_MAX_WINDOWS; ++i) {
+            if (m_windows[i].inUse) {
+                ++t.activeWindows;
+                if (m_windows[i].visible && !m_windows[i].minimized) ++t.visibleWindows;
+            }
+        }
+        for (size_t i = 0; i < DWM_MAX_TIMERS; ++i)    if (m_timers[i].inUse)      ++t.activeTimers;
+        for (size_t i = 0; i < DXGK_MAX_ADAPTERS; ++i) if (m_dxgAdapters[i].inUse) ++t.registeredGfxAdapters;
+        for (size_t i = 0; i < DXGK_MAX_SURFACES; ++i) if (m_dxgSurfaces[i].inUse) ++t.activeDxgSurfaces;
+        t.clipboardSeq      = m_clipSeq;
+        t.clipboardOwnerPid = m_clipOpenPid;
+        t.screenWidth       = m_screenW;
+        t.screenHeight      = m_screenH;
+        t.desktopSessionId  = 1u;
+        t.focusedHwnd       = m_focusedHwnd;
+        t.mouseX            = m_mouseX;
+        t.mouseY            = m_mouseY;
+        t.totalWindowsCreated       = m_totalWindowsCreated;
+        t.totalWindowsDestroyed     = m_totalWindowsDestroyed;
+        t.totalAutoReclaimedWindows = m_totalAutoReclaimed;
+        t.totalMessagesPosted       = m_totalMessagesPosted;
+        t.totalMessagesSent         = m_totalMessagesSent;
+        t.totalCompositeFrames      = m_compositeCount;
+        t.totalVsyncTicks           = m_totalVsyncTicks;
+        t.totalWdkGfxCalls          = m_totalWdkGfxCalls;
+        return t;
+    }
+
+    // ========================================================================
+    // Milestone 58: 6 Authentic Ring-0 WDK Graphics / WDDM (Dxgk*) Exports!
+    // (112 -> 118 WDK Exports)
+    // ========================================================================
+
+    int32_t wdkRegisterDisplayAdapter(const micant::abi::MicaDxgAdapterDesc* desc, void** outAdapterHandle) noexcept {
+        if (!desc || !outAdapterHandle) return static_cast<int32_t>(0xC000000Du);
+        *outAdapterHandle = nullptr;
+        ScopedLock g(m_lock);
+        ++m_totalWdkGfxCalls;
+        for (size_t i = 0; i < DXGK_MAX_ADAPTERS; ++i) {
+            if (!m_dxgAdapters[i].inUse) {
+                uint32_t nextGen = (m_dxgAdapters[i].generation + 1u) & 0xFFFFu;
+                if (nextGen == 0u) nextGen = 1u;
+                m_dxgAdapters[i] = DxgkAdapterSlot{};
+                m_dxgAdapters[i].inUse      = true;
+                m_dxgAdapters[i].generation = nextGen;
+                m_dxgAdapters[i].vendorId   = desc->vendorId;
+                m_dxgAdapters[i].deviceId   = desc->deviceId;
+                m_dxgAdapters[i].wddmMajor  = desc->wddmMajor ? desc->wddmMajor : 3u;
+                m_dxgAdapters[i].wddmMinor  = desc->wddmMinor;
+                m_dxgAdapters[i].vramMb     = desc->vramMb;
+                m_dxgAdapters[i].flags      = desc->flags;
+                size_t p = 0;
+                appendStr(m_dxgAdapters[i].name, p, sizeof(m_dxgAdapters[i].name), desc->adapterName);
+                *outAdapterHandle = makeAdapterHandle(static_cast<uint32_t>(i), nextGen);
+                return 0;
+            }
+        }
+        return static_cast<int32_t>(0xC000009Au);
+    }
+
+    int32_t wdkUnregisterDisplayAdapter(void* adapterHandle) noexcept {
+        uint32_t slot = 0u, gen = 0u;
+        if (!decodeAdapterHandle(adapterHandle, slot, gen)) return static_cast<int32_t>(0xC0000008u);
+        ScopedLock g(m_lock);
+        ++m_totalWdkGfxCalls;
+        if (!m_dxgAdapters[slot].inUse || m_dxgAdapters[slot].generation != gen) return static_cast<int32_t>(0xC0000008u);
+        for (size_t i = 0; i < DXGK_MAX_SURFACES; ++i) {
+            if (m_dxgSurfaces[i].inUse && m_dxgSurfaces[i].adapterSlot == slot) {
+                m_dxgSurfaces[i].inUse = false;
+            }
+        }
+        m_dxgAdapters[slot].inUse = false;
+        return 0;
+    }
+
+    int32_t wdkCreateAllocation(void* adapterHandle, const micant::abi::MicaDxgSurfaceDesc* desc, void** outAllocHandle) noexcept {
+        if (!desc || !outAllocHandle || desc->width == 0u || desc->height == 0u) return static_cast<int32_t>(0xC000000Du);
+        *outAllocHandle = nullptr;
+        uint32_t aSlot = 0u, aGen = 0u;
+        if (!decodeAdapterHandle(adapterHandle, aSlot, aGen)) return static_cast<int32_t>(0xC0000008u);
+        ScopedLock g(m_lock);
+        ++m_totalWdkGfxCalls;
+        if (!m_dxgAdapters[aSlot].inUse || m_dxgAdapters[aSlot].generation != aGen) return static_cast<int32_t>(0xC0000008u);
+        for (size_t i = 0; i < DXGK_MAX_SURFACES; ++i) {
+            if (!m_dxgSurfaces[i].inUse) {
+                uint32_t nextGen = (m_dxgSurfaces[i].generation + 1u) & 0xFFFFu;
+                if (nextGen == 0u) nextGen = 1u;
+                m_dxgSurfaces[i].inUse       = true;
+                m_dxgSurfaces[i].generation  = nextGen;
+                m_dxgSurfaces[i].adapterSlot = aSlot;
+                m_dxgSurfaces[i].width       = desc->width;
+                m_dxgSurfaces[i].height      = desc->height;
+                m_dxgSurfaces[i].format      = desc->format;
+                m_dxgSurfaces[i].byteSize    = desc->byteSize ? desc->byteSize : (static_cast<uint64_t>(desc->width) * desc->height * 4ULL);
+                *outAllocHandle = makeSurfaceHandle(static_cast<uint32_t>(i), nextGen);
+                return 0;
+            }
+        }
+        return static_cast<int32_t>(0xC000009Au);
+    }
+
+    int32_t wdkDestroyAllocation(void* allocHandle) noexcept {
+        uint32_t sSlot = 0u, sGen = 0u;
+        if (!decodeSurfaceHandle(allocHandle, sSlot, sGen)) return static_cast<int32_t>(0xC0000008u);
+        ScopedLock g(m_lock);
+        ++m_totalWdkGfxCalls;
+        if (!m_dxgSurfaces[sSlot].inUse || m_dxgSurfaces[sSlot].generation != sGen) return static_cast<int32_t>(0xC0000008u);
+        m_dxgSurfaces[sSlot].inUse = false;
+        return 0;
+    }
+
+    int32_t wdkPresentSurface(void* adapterHandle, void* allocHandle, uint32_t syncInterval) noexcept {
+        uint32_t aSlot = 0u, aGen = 0u, sSlot = 0u, sGen = 0u;
+        if (!decodeAdapterHandle(adapterHandle, aSlot, aGen) || !decodeSurfaceHandle(allocHandle, sSlot, sGen)) {
+            return static_cast<int32_t>(0xC0000008u);
+        }
+        ScopedLock g(m_lock);
+        ++m_totalWdkGfxCalls;
+        if (!m_dxgAdapters[aSlot].inUse || m_dxgAdapters[aSlot].generation != aGen) return static_cast<int32_t>(0xC0000008u);
+        if (!m_dxgSurfaces[sSlot].inUse || m_dxgSurfaces[sSlot].generation != sGen || m_dxgSurfaces[sSlot].adapterSlot != aSlot) {
+            return static_cast<int32_t>(0xC0000008u);
+        }
+        ++m_totalDxgPresents;
+        m_totalVsyncTicks += (syncInterval > 0u) ? syncInterval : 1u;
+        return 0;
+    }
+
+    int32_t wdkQueryDisplayMode(micant::abi::MicaDxgDisplayMode* outMode) noexcept {
+        if (!outMode) return static_cast<int32_t>(0xC000000Du);
+        ScopedLock g(m_lock);
+        ++m_totalWdkGfxCalls;
+        outMode->width       = m_screenW ? m_screenW : 1920u;
+        outMode->height      = m_screenH ? m_screenH : 1080u;
+        outMode->pitchPixels = m_screenPitch ? m_screenPitch : outMode->width;
+        outMode->bpp         = 32u;
+        outMode->pixelFormat = m_pixelFormat;
+        outMode->refreshHz   = 60u;
+        outMode->vsyncCount  = m_totalVsyncTicks;
+        return 0;
     }
 };
 

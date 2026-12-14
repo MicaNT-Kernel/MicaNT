@@ -47,6 +47,7 @@ __declspec(dllimport) void*       CreateFileW(const wchar_t* name, uint32_t acce
 __declspec(dllimport) int32_t     CloseHandle(void* hObj) noexcept;
 __declspec(dllimport) uint32_t    GetCurrentProcessId() noexcept;
 __declspec(dllimport) const char* GetCommandLineA() noexcept;
+__declspec(dllimport) void        Sleep(uint32_t dwMilliseconds) noexcept;
 __declspec(dllimport) void        ExitProcess(uint32_t uExitCode) noexcept;
 __declspec(dllimport) int32_t     CreateProcessW(
     const wchar_t* appName, wchar_t* cmdLine, void* pa, void* ta,
@@ -137,25 +138,36 @@ static void PrintLine(void* hOut, const char* s) noexcept {
 }
 
 static void ShutdownCsrss() noexcept {
-    micant::abi::MicaCsrssIpcMsg msg{};
-    msg.op        = micant::abi::MICA_CSRSS_OP_SHUTDOWN;
-    msg.sessionId = 1u;
+    for (int attempt = 0; attempt < 15; ++attempt) {
+        micant::abi::MicaCsrssIpcMsg msg{};
+        msg.op        = micant::abi::MICA_CSRSS_OP_SHUTDOWN;
+        msg.sessionId = 1u;
 
-    micant::abi::MicaAlpcConnectPortReq creq{};
-    CopyStr(creq.portName, sizeof(creq.portName), "\\Windows\\ApiPort");
-    creq.connectDataVa  = reinterpret_cast<uint64_t>(&msg);
-    creq.connectDataLen = sizeof(msg);
-    if (AlpcConnectPortMica(&creq) && creq.outClientPortHandle != 0) {
-        CloseHandle(reinterpret_cast<void*>(creq.outClientPortHandle));
+        micant::abi::MicaAlpcConnectPortReq creq{};
+        CopyStr(creq.portName, sizeof(creq.portName), "\\Windows\\ApiPort");
+        creq.connectDataVa  = reinterpret_cast<uint64_t>(&msg);
+        creq.connectDataLen = sizeof(msg);
+        if (AlpcConnectPortMica(&creq) && creq.outClientPortHandle != 0) {
+            CloseHandle(reinterpret_cast<void*>(creq.outClientPortHandle));
+            return;
+        }
+        Sleep(15u);
     }
 }
 
 static void ShutdownServices() noexcept {
-    void* hPipe = CreateFileW(
-        L"\\\\.\\pipe\\ntsvcs",
-        GENERIC_READ | GENERIC_WRITE,
-        0, nullptr, OPEN_EXISTING, 0, nullptr
-    );
+    void* hPipe = reinterpret_cast<void*>(static_cast<intptr_t>(-1));
+    for (int attempt = 0; attempt < 30; ++attempt) {
+        hPipe = CreateFileW(
+            L"\\\\.\\pipe\\ntsvcs",
+            GENERIC_READ | GENERIC_WRITE,
+            0, nullptr, OPEN_EXISTING, 0, nullptr
+        );
+        if (hPipe && hPipe != reinterpret_cast<void*>(static_cast<intptr_t>(-1))) {
+            break;
+        }
+        Sleep(15u);
+    }
     if (hPipe && hPipe != reinterpret_cast<void*>(static_cast<intptr_t>(-1))) {
         micant::abi::MicaScmPipeReq req{};
         req.op = micant::abi::MICA_SCM_OP_SHUTDOWN;
