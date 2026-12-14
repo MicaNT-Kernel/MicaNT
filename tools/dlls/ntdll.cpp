@@ -37,6 +37,7 @@
 #include "micant/shared/abi/hal_full.hpp"
 #include "micant/shared/abi/cpu_sec.hpp"
 #include "micant/shared/abi/sched_smp.hpp"
+#include "micant/shared/abi/cm_ldr.hpp"
 
 extern "C" {
 
@@ -1124,11 +1125,83 @@ __declspec(dllexport) bool RtlFreeHeap(void* /*heapHandle*/, uint32_t /*flags*/,
     return true;
 }
 
+struct RtlOsVersionInfoW {
+    uint32_t dwOSVersionInfoSize;
+    uint32_t dwMajorVersion;
+    uint32_t dwMinorVersion;
+    uint32_t dwBuildNumber;
+    uint32_t dwPlatformId;
+    uint16_t szCSDVersion[128];
+};
+
+__declspec(dllexport) uint64_t RtlGetVersion(void* lpVersionInformation) noexcept {
+    if (!lpVersionInformation) return 0xC000000DULL; // STATUS_INVALID_PARAMETER
+    auto* vi = static_cast<RtlOsVersionInfoW*>(lpVersionInformation);
+    vi->dwMajorVersion  = 10u;
+    vi->dwMinorVersion  = 0u;
+    vi->dwBuildNumber   = 26100u;
+    vi->dwPlatformId    = 2u; // VER_PLATFORM_WIN32_NT
+    vi->szCSDVersion[0] = 0u;
+    return 0ULL; // STATUS_SUCCESS
+}
+
 // ============================================================================
-// 3. Native PE32+ Runtime Loader (LdrLoadDll / LdrGetDllHandle / LdrGetProcedureAddress)
+// 3. Native PE32+ Runtime Loader (LdrInitializeThunk / LdrLoadDll / LdrUnloadDll /
+//    LdrGetDllHandle / LdrGetProcedureAddress w/ Ordinal + Forwarded Export Support)
 // ============================================================================
 
-__declspec(dllexport) void LdrInitializeThunk() noexcept {}
+static inline micant::abi::MicaPebLdrTable* NtGetPebLdrTable() noexcept {
+#if defined(__x86_64__)
+    uint64_t peb = 0ULL;
+    __asm__ __volatile__("movq %%gs:0x60, %0" : "=r"(peb));
+    if (peb != 0ULL) {
+        auto* tbl = reinterpret_cast<micant::abi::MicaPebLdrTable*>(peb + micant::abi::MICA_PEB_LDR_TABLE_OFFSET);
+        if (tbl->magic == micant::abi::MICA_PEB_LDR_MAGIC) return tbl;
+    }
+#endif
+    return nullptr;
+}
+
+using LdrDllMainFn     = bool (*)(void*, uint32_t, void*) noexcept;
+using LdrTlsCallbackFn = void (*)(void*, uint32_t, void*) noexcept;
+
+__declspec(dllexport) void LdrInitializeThunk() noexcept {
+    auto* tbl = NtGetPebLdrTable();
+    if (!tbl || tbl->count == 0u) {
+        (void)NtSyscall3(0x01, ~0ULL, 0xC0000135ULL, 0);
+        return;
+    }
+    uint32_t cnt = tbl->count;
+    if (cnt > micant::abi::MICA_PEB_LDR_MAX_MODULES) cnt = micant::abi::MICA_PEB_LDR_MAX_MODULES;
+
+    // 1. Run DllMain(DLL_PROCESS_ATTACH) for all statically bound DLLs (in load order, skipping ntdll/exe)
+    for (uint32_t i = 1u; i < cnt; ++i) {
+        auto& e = tbl->entries[i];
+        if (e.imageBase != 0ULL && e.entryPointVa != 0ULL &&
+            (e.flags & micant::abi::MICA_LDR_FLAG_DLLMAIN_CALLED) == 0u) {
+            e.flags |= micant::abi::MICA_LDR_FLAG_DLLMAIN_CALLED;
+            auto dllMain = reinterpret_cast<LdrDllMainFn>(e.entryPointVa);
+            (void)dllMain(reinterpret_cast<void*>(e.imageBase), micant::abi::MICA_DLL_PROCESS_ATTACH, nullptr);
+        }
+    }
+
+    // 2. Execute authentic PE32+ Static TLS Callbacks (IMAGE_DIRECTORY_ENTRY_TLS) BEFORE EXE entry!
+    uint64_t exeBase = tbl->entries[0].imageBase;
+    uint64_t exeEntry = tbl->entries[0].entryPointVa;
+    if (tbl->reserved != 0ULL) {
+        const auto* cbs = reinterpret_cast<const LdrTlsCallbackFn*>(tbl->reserved);
+        for (uint32_t k = 0u; k < 16u && cbs[k] != nullptr; ++k) {
+            cbs[k](reinterpret_cast<void*>(exeBase), micant::abi::MICA_DLL_PROCESS_ATTACH, nullptr);
+        }
+    }
+
+    // 3. Transfer control to the real PE32+ EXE Entry Point!
+    if (exeEntry != 0ULL) {
+        auto mainFn = reinterpret_cast<void (*)()>(exeEntry);
+        mainFn();
+    }
+    (void)NtSyscall3(0x01, ~0ULL, 0ULL, 0);
+}
 
 __declspec(dllexport) uint64_t LdrLoadDll(
     const wchar_t* /*pathToFile*/,
@@ -1145,7 +1218,53 @@ __declspec(dllexport) uint64_t LdrLoadDll(
         return NT_STATUS_OBJECT_NAME_NOT_FOUND;
     }
     *outModuleHandle = reinterpret_cast<void*>(baseVa);
+
+    // Invoke authentic DllMain(DLL_PROCESS_ATTACH) once on first dynamic attach!
+    if (auto* tbl = NtGetPebLdrTable()) {
+        uint32_t cnt = tbl->count;
+        if (cnt > micant::abi::MICA_PEB_LDR_MAX_MODULES) cnt = micant::abi::MICA_PEB_LDR_MAX_MODULES;
+        for (uint32_t i = 1u; i < cnt; ++i) {
+            auto& e = tbl->entries[i];
+            if (e.imageBase == baseVa) {
+                if (e.entryPointVa != 0ULL && (e.flags & micant::abi::MICA_LDR_FLAG_DLLMAIN_CALLED) == 0u) {
+                    e.flags |= micant::abi::MICA_LDR_FLAG_DLLMAIN_CALLED;
+                    auto dllMain = reinterpret_cast<LdrDllMainFn>(e.entryPointVa);
+                    (void)dllMain(reinterpret_cast<void*>(baseVa), micant::abi::MICA_DLL_PROCESS_ATTACH, nullptr);
+                }
+                break;
+            }
+        }
+    }
     return NT_STATUS_SUCCESS;
+}
+
+__declspec(dllexport) uint64_t LdrUnloadDll(void* moduleHandle) noexcept {
+    if (!moduleHandle) return NT_STATUS_INVALID_PARAMETER;
+    uint64_t baseVa = reinterpret_cast<uint64_t>(moduleHandle);
+    auto* tbl = NtGetPebLdrTable();
+    if (!tbl) return NT_STATUS_UNSUCCESSFUL;
+
+    uint32_t cnt = tbl->count;
+    if (cnt > micant::abi::MICA_PEB_LDR_MAX_MODULES) cnt = micant::abi::MICA_PEB_LDR_MAX_MODULES;
+    for (uint32_t i = 1u; i < cnt; ++i) {
+        auto& e = tbl->entries[i];
+        if (e.imageBase != baseVa) continue;
+        uint32_t loadCnt = (e.flags >> micant::abi::MICA_LDR_LOADCOUNT_SHIFT) & 0xFFFFu;
+        if (loadCnt == micant::abi::MICA_LDR_LOADCOUNT_PINNED) {
+            return NT_STATUS_SUCCESS; // Static load-time DLL stays pinned
+        }
+        if (loadCnt > 1u) {
+            return NtSyscall3(0xD8, baseVa, 0, 0); // Decrement refcount only
+        }
+        // Final refcount reaching 0 -> invoke DllMain(DLL_PROCESS_DETACH) while still mapped!
+        if (e.entryPointVa != 0ULL && (e.flags & micant::abi::MICA_LDR_FLAG_DLLMAIN_CALLED) != 0u) {
+            e.flags &= ~micant::abi::MICA_LDR_FLAG_DLLMAIN_CALLED;
+            auto dllMain = reinterpret_cast<LdrDllMainFn>(e.entryPointVa);
+            (void)dllMain(moduleHandle, micant::abi::MICA_DLL_PROCESS_DETACH, nullptr);
+        }
+        return NtSyscall3(0xD8, baseVa, 1, 0);
+    }
+    return NT_STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
 __declspec(dllexport) uint64_t LdrGetDllHandle(
@@ -1166,17 +1285,25 @@ __declspec(dllexport) uint64_t LdrGetDllHandle(
     return NT_STATUS_SUCCESS;
 }
 
-// Pure Ring-3 PE32+ Export Directory Table (EAT) walker — zero syscall required!
-__declspec(dllexport) uint64_t LdrGetProcedureAddress(
+static uint64_t LdrGetProcedureAddressDepth(
     void* moduleBase,
     const char* procedureName,
-    uint32_t /*ordinal*/,
-    void** outProcedureAddress
+    uint32_t ordinal,
+    void** outProcedureAddress,
+    uint32_t hopDepth
 ) noexcept {
-    if (!moduleBase || !procedureName || !outProcedureAddress) {
+    if (!moduleBase || !outProcedureAddress || hopDepth >= 8u) {
         return NT_STATUS_INVALID_PARAMETER;
     }
     *outProcedureAddress = nullptr;
+
+    // Support Win32 MAKEINTRESOURCEA(ord) passed via procedureName!
+    uintptr_t rawPtr = reinterpret_cast<uintptr_t>(procedureName);
+    if (ordinal == 0u && rawPtr != 0u && rawPtr <= 0xFFFFu) {
+        ordinal       = static_cast<uint32_t>(rawPtr);
+        procedureName = nullptr;
+    }
+    if (ordinal == 0u && !procedureName) return NT_STATUS_INVALID_PARAMETER;
 
     const auto* base = static_cast<const uint8_t*>(moduleBase);
     uint16_t mz = *reinterpret_cast<const uint16_t*>(base);
@@ -1188,11 +1315,11 @@ __declspec(dllexport) uint64_t LdrGetProcedureAddress(
     uint32_t peSig = *reinterpret_cast<const uint32_t*>(base + lfanew);
     if (peSig != 0x00004550u) return NT_STATUS_UNSUCCESSFUL;
 
-    // OptionalHeader64 starts at lfanew + 24; DataDirectory[0] (Export Table) is at +112 (0x70)
     uint16_t optMagic = *reinterpret_cast<const uint16_t*>(base + lfanew + 24);
     if (optMagic != 0x020Bu) return NT_STATUS_UNSUCCESSFUL;
 
-    uint32_t exportRva = *reinterpret_cast<const uint32_t*>(base + lfanew + 24 + 112);
+    uint32_t exportRva  = *reinterpret_cast<const uint32_t*>(base + lfanew + 24 + 112);
+    uint32_t exportSize = *reinterpret_cast<const uint32_t*>(base + lfanew + 24 + 116);
     if (exportRva == 0) return NT_STATUS_OBJECT_NAME_NOT_FOUND;
 
     struct PeExportDir {
@@ -1210,29 +1337,86 @@ __declspec(dllexport) uint64_t LdrGetProcedureAddress(
     };
 
     const auto* exp = reinterpret_cast<const PeExportDir*>(base + exportRva);
-    if (exp->numberOfNames == 0 || exp->addressOfNames == 0 ||
-        exp->addressOfNameOrdinals == 0 || exp->addressOfFunctions == 0) {
+    if (exp->addressOfFunctions == 0 || exp->numberOfFunctions == 0) {
         return NT_STATUS_OBJECT_NAME_NOT_FOUND;
     }
 
-    const auto* names = reinterpret_cast<const uint32_t*>(base + exp->addressOfNames);
-    const auto* ords  = reinterpret_cast<const uint16_t*>(base + exp->addressOfNameOrdinals);
     const auto* funcs = reinterpret_cast<const uint32_t*>(base + exp->addressOfFunctions);
+    uint32_t fnRva = 0u;
 
-    for (uint32_t i = 0; i < exp->numberOfNames; ++i) {
-        const char* cand = reinterpret_cast<const char*>(base + names[i]);
-        size_t k = 0;
-        while (cand[k] && procedureName[k] && cand[k] == procedureName[k]) ++k;
-        if (cand[k] == '\0' && procedureName[k] == '\0') {
-            uint16_t ordIdx = ords[i];
-            if (ordIdx >= exp->numberOfFunctions) return NT_STATUS_OBJECT_NAME_NOT_FOUND;
-            uint32_t fnRva = funcs[ordIdx];
-            if (fnRva == 0) return NT_STATUS_OBJECT_NAME_NOT_FOUND;
-            *outProcedureAddress = const_cast<uint8_t*>(base + fnRva);
-            return NT_STATUS_SUCCESS;
+    if (ordinal != 0u) {
+        if (ordinal < exp->base) return NT_STATUS_OBJECT_NAME_NOT_FOUND;
+        uint32_t idx = ordinal - exp->base;
+        if (idx >= exp->numberOfFunctions) return NT_STATUS_OBJECT_NAME_NOT_FOUND;
+        fnRva = funcs[idx];
+    } else {
+        if (exp->numberOfNames == 0 || exp->addressOfNames == 0 || exp->addressOfNameOrdinals == 0) {
+            return NT_STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+        const auto* names = reinterpret_cast<const uint32_t*>(base + exp->addressOfNames);
+        const auto* ords  = reinterpret_cast<const uint16_t*>(base + exp->addressOfNameOrdinals);
+        for (uint32_t i = 0; i < exp->numberOfNames; ++i) {
+            const char* cand = reinterpret_cast<const char*>(base + names[i]);
+            size_t k = 0;
+            while (cand[k] && procedureName[k] && cand[k] == procedureName[k]) ++k;
+            if (cand[k] == '\0' && procedureName[k] == '\0') {
+                uint16_t ordIdx = ords[i];
+                if (ordIdx >= exp->numberOfFunctions) return NT_STATUS_OBJECT_NAME_NOT_FOUND;
+                fnRva = funcs[ordIdx];
+                break;
+            }
         }
     }
-    return NT_STATUS_OBJECT_NAME_NOT_FOUND;
+
+    if (fnRva == 0u) return NT_STATUS_OBJECT_NAME_NOT_FOUND;
+
+    // Authentic PE32+ Forwarded Export resolution ("TARGETDLL.FuncName" or "TARGETDLL.#Ordinal")!
+    if (exportSize != 0u && fnRva >= exportRva && fnRva < exportRva + exportSize) {
+        const char* fwd = reinterpret_cast<const char*>(base + fnRva);
+        const char* dot = nullptr;
+        for (const char* p = fwd; *p; ++p) {
+            if (*p == '.') { dot = p; break; }
+        }
+        if (!dot || dot == fwd || dot[1] == '\0') return NT_STATUS_OBJECT_NAME_NOT_FOUND;
+        wchar_t dllW[64]{};
+        size_t n = static_cast<size_t>(dot - fwd);
+        if (n + 5 >= 64) return NT_STATUS_OBJECT_NAME_NOT_FOUND;
+        for (size_t i = 0; i < n; ++i) dllW[i] = static_cast<wchar_t>(static_cast<unsigned char>(fwd[i]));
+        auto lowW = [](wchar_t c) noexcept -> wchar_t { return (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + 32) : c; };
+        bool hasDll = (n >= 4 && lowW(dllW[n - 4]) == L'.' && lowW(dllW[n - 3]) == L'd' &&
+                       lowW(dllW[n - 2]) == L'l' && lowW(dllW[n - 1]) == L'l');
+        if (!hasDll) {
+            dllW[n++] = L'.'; dllW[n++] = L'd'; dllW[n++] = L'l'; dllW[n++] = L'l';
+        }
+        dllW[n] = L'\0';
+        UnicodeString uDll{static_cast<uint16_t>(n * 2), static_cast<uint16_t>((n + 1) * 2), dllW};
+        void* targetMod = nullptr;
+        if (LdrLoadDll(nullptr, 0, &uDll, &targetMod) != NT_STATUS_SUCCESS || !targetMod) {
+            return NT_STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+        const char* sym = dot + 1;
+        if (sym[0] == '#') {
+            uint32_t fwdOrd = 0u;
+            for (const char* q = sym + 1; *q >= '0' && *q <= '9'; ++q) {
+                fwdOrd = fwdOrd * 10u + static_cast<uint32_t>(*q - '0');
+            }
+            return LdrGetProcedureAddressDepth(targetMod, nullptr, fwdOrd, outProcedureAddress, hopDepth + 1u);
+        }
+        return LdrGetProcedureAddressDepth(targetMod, sym, 0u, outProcedureAddress, hopDepth + 1u);
+    }
+
+    *outProcedureAddress = const_cast<uint8_t*>(base + fnRva);
+    return NT_STATUS_SUCCESS;
+}
+
+// Pure Ring-3 PE32+ Export Directory Table (EAT) walker (Name + Ordinal + Forwarded Exports)!
+__declspec(dllexport) uint64_t LdrGetProcedureAddress(
+    void* moduleBase,
+    const char* procedureName,
+    uint32_t ordinal,
+    void** outProcedureAddress
+) noexcept {
+    return LdrGetProcedureAddressDepth(moduleBase, procedureName, ordinal, outProcedureAddress, 0u);
 }
 
 // ============================================================================
@@ -3117,6 +3301,55 @@ __declspec(dllexport) uint64_t NtRequestDevicePowerStateMica(
     uint32_t* outActualDState
 ) noexcept {
     return NtSyscall3(0xD1, static_cast<uint64_t>(devNodeId), static_cast<uint64_t>(targetDState), reinterpret_cast<uint64_t>(outActualDState));
+}
+
+// ============================================================================
+// 22. Milestone 54: Configuration Manager (Cm) & PE32+ Loader (Ldr) APIs (0xD2..0xD8)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtQueryCmLdrTelemetry(
+    micant::abi::MicaCmLdrTelemetry* outTel
+) noexcept {
+    if (!outTel) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xD2, reinterpret_cast<uint64_t>(outTel), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtCreateKeyExMica(
+    micant::abi::MicaCmCreateKeyExReq* req
+) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xD3, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtDeleteKey(void* keyHandle) noexcept {
+    if (!keyHandle) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xD4, reinterpret_cast<uint64_t>(keyHandle), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryKey(micant::abi::MicaCmQueryKeyReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xD5, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtNotifyChangeKey(micant::abi::MicaCmNotifyKeyReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xD6, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtSetKeySecurityMica(
+    void* keyHandle,
+    const micant::abi::MicaSecurityDescriptor* sd
+) noexcept {
+    if (!keyHandle || !sd) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xD7, reinterpret_cast<uint64_t>(keyHandle), reinterpret_cast<uint64_t>(sd), 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryKeySecurityMica(
+    void* keyHandle,
+    micant::abi::MicaSecurityDescriptor* outSd
+) noexcept {
+    if (!keyHandle || !outSd) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xD7, reinterpret_cast<uint64_t>(keyHandle), reinterpret_cast<uint64_t>(outSd), 1);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

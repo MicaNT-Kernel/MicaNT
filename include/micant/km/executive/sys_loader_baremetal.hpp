@@ -98,6 +98,8 @@ public:
     using FltRegSinkFn          = int32_t (*)(const micant::abi::MicaFltRegistration* reg, void** outHandle) noexcept;
     using FltUnregSinkFn        = void (*)(void* filterHandle) noexcept;
     using FltStartSinkFn        = int32_t (*)(void* filterHandle) noexcept;
+    using CmRegCbSinkFn         = int32_t (*)(micant::abi::MicaCmRegistryCallbackFn fn, uint32_t altitude, void* ctx, uint64_t* outCookie) noexcept;
+    using CmUnregCbSinkFn       = int32_t (*)(uint64_t cookie) noexcept;
 
 private:
     struct ContigAllocEntry {
@@ -165,6 +167,8 @@ private:
     FltRegSinkFn                  m_fltRegSink{nullptr};
     FltUnregSinkFn                m_fltUnregSink{nullptr};
     FltStartSinkFn                m_fltStartSink{nullptr};
+    CmRegCbSinkFn                 m_cmRegCbSink{nullptr};
+    CmUnregCbSinkFn               m_cmUnregCbSink{nullptr};
 
     static inline char toLowerAscii(char c) noexcept {
         return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
@@ -1267,6 +1271,24 @@ private:
         return self.m_fltStartSink(filterHandle);
     }
 
+    // Milestone 54: 2 New Ring-0 WDK Configuration Manager Callback Exports (88 -> 90!)
+    static int32_t kCmRegisterCallbackEx(
+        micant::abi::MicaCmRegistryCallbackFn fn,
+        uint32_t altitude,
+        void* ctx,
+        uint64_t* outCookie
+    ) noexcept {
+        auto& self = get();
+        if (!fn || !outCookie || !self.m_cmRegCbSink) return static_cast<int32_t>(0xC000000Du);
+        return self.m_cmRegCbSink(fn, altitude, ctx, outCookie);
+    }
+
+    static int32_t kCmUnRegisterCallback(uint64_t cookie) noexcept {
+        auto& self = get();
+        if (!self.m_cmUnregCbSink) return static_cast<int32_t>(0xC000000Du);
+        return self.m_cmUnregCbSink(cookie);
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -1357,6 +1379,8 @@ private:
         if (equalExact(funcName, "FltRegisterFilter"))         return reinterpret_cast<uint64_t>(&kFltRegisterFilter);
         if (equalExact(funcName, "FltUnregisterFilter"))       return reinterpret_cast<uint64_t>(&kFltUnregisterFilter);
         if (equalExact(funcName, "FltStartFiltering"))         return reinterpret_cast<uint64_t>(&kFltStartFiltering);
+        if (equalExact(funcName, "CmRegisterCallbackEx"))      return reinterpret_cast<uint64_t>(&kCmRegisterCallbackEx);
+        if (equalExact(funcName, "CmUnRegisterCallback"))      return reinterpret_cast<uint64_t>(&kCmUnRegisterCallback);
         return 0;
     }
 
@@ -1535,6 +1559,11 @@ public:
         m_fltRegSink         = fltReg;
         m_fltUnregSink       = fltUnreg;
         m_fltStartSink       = fltStart;
+    }
+
+    void setCmCallbackSinks(CmRegCbSinkFn cmReg, CmUnregCbSinkFn cmUnreg) noexcept {
+        m_cmRegCbSink   = cmReg;
+        m_cmUnregCbSink = cmUnreg;
     }
 
     const LoadedSysDriver* findDriverByName(const char* name) const noexcept {

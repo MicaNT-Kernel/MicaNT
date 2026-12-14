@@ -45,6 +45,8 @@
 #include "micant/shared/abi/cpu_sec.hpp"
 #include "micant/km/hal/cpu_sec_baremetal.hpp"
 #include "micant/km/executive/pnp_po_fltmgr_baremetal.hpp"
+#include "micant/km/executive/cm_baremetal.hpp"
+#include "micant/shared/abi/cm_ldr.hpp"
 #include "micant/km/executive/srm_baremetal.hpp"
 #include "micant/km/executive/job_apc_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
@@ -173,6 +175,7 @@ struct Cr3ProcessSlot {
     uint32_t     exeSizeOfImage{0};
     uint32_t     exePdataRva{0};
     uint32_t     exePdataSize{0};
+    uint64_t     exeTlsCallbacksVa{0};
     uint32_t     dllCount{0};
     uint32_t     dllImportsBound{0};
 
@@ -341,13 +344,35 @@ private:
         uint32_t exeSizeOfImage,
         uint32_t exePdataRva,
         uint32_t exePdataSize,
-        uint64_t exeEntryVa
+        uint64_t exeEntryVa,
+        uint64_t exeTlsCallbacksVa = 0ULL
     ) noexcept {
         auto* tbl = reinterpret_cast<micant::abi::MicaPebLdrTable*>(
             PROC_VA_PEB + micant::abi::MICA_PEB_LDR_TABLE_OFFSET
         );
+        // Preserve already-set MICA_LDR_FLAG_DLLMAIN_CALLED flags across dynamic LoadLibraryW/FreeLibrary refreshes!
+        uint64_t prevCalledBases[micant::abi::MICA_PEB_LDR_MAX_MODULES]{};
+        uint32_t prevCalledCnt = 0u;
+        if (tbl->magic == micant::abi::MICA_PEB_LDR_MAGIC) {
+            uint32_t prevN = tbl->count;
+            if (prevN > micant::abi::MICA_PEB_LDR_MAX_MODULES) prevN = micant::abi::MICA_PEB_LDR_MAX_MODULES;
+            for (uint32_t i = 0; i < prevN; ++i) {
+                if ((tbl->entries[i].flags & micant::abi::MICA_LDR_FLAG_DLLMAIN_CALLED) != 0u &&
+                    tbl->entries[i].imageBase != 0ULL) {
+                    prevCalledBases[prevCalledCnt++] = tbl->entries[i].imageBase;
+                }
+            }
+        }
+        auto wasDllMainCalled = [&](uint64_t base) noexcept -> bool {
+            for (uint32_t i = 0; i < prevCalledCnt; ++i) {
+                if (prevCalledBases[i] == base) return true;
+            }
+            return false;
+        };
+
         std::memset(tbl, 0, sizeof(*tbl));
-        tbl->magic = micant::abi::MICA_PEB_LDR_MAGIC;
+        tbl->magic    = micant::abi::MICA_PEB_LDR_MAGIC;
+        tbl->reserved = exeTlsCallbacksVa;
         uint32_t count = 0;
 
         // Slot 0: Primary PE32+ Executable Image
@@ -357,14 +382,16 @@ private:
             e.sizeOfImage  = exeSizeOfImage;
             e.pdataRva     = exePdataRva;
             e.pdataSize    = exePdataSize;
-            e.flags        = 0x1u; // EXE
+            e.flags        = micant::abi::MICA_LDR_FLAG_EXE |
+                             (exeTlsCallbacksVa != 0ULL ? micant::abi::MICA_LDR_FLAG_HAS_TLS : 0u) |
+                             (micant::abi::MICA_LDR_LOADCOUNT_PINNED << micant::abi::MICA_LDR_LOADCOUNT_SHIFT);
             e.entryPointVa = exeEntryVa;
             copyShortName(e.name, exeName, sizeof(e.name));
         }
 
-        // Slots 1..N: All System32 DLLs loaded into this process's private CR3 arena
-        const size_t dllCnt = loader.getLoadedModuleCount();
-        for (size_t d = 0; d < dllCnt && count < micant::abi::MICA_PEB_LDR_MAX_MODULES; ++d) {
+        // Slots 1..N: All active System32 DLLs loaded into this process's private CR3 arena
+        const size_t slotCap = loader.getModuleSlotCap();
+        for (size_t d = 0; d < slotCap && count < micant::abi::MICA_PEB_LDR_MAX_MODULES; ++d) {
             const auto* mod = loader.getModule(d);
             if (!mod || !mod->inUse || mod->baseVa == 0) continue;
             auto& e = tbl->entries[count++];
@@ -372,7 +399,11 @@ private:
             e.sizeOfImage  = mod->sizeOfImage;
             e.pdataRva     = mod->exceptionDirRva;
             e.pdataSize    = mod->exceptionDirSize;
-            e.flags        = 0x2u; // DLL
+            uint32_t fl    = micant::abi::MICA_LDR_FLAG_DLL |
+                             (mod->tlsCallbacksVa != 0ULL ? micant::abi::MICA_LDR_FLAG_HAS_TLS : 0u) |
+                             (wasDllMainCalled(mod->baseVa) ? micant::abi::MICA_LDR_FLAG_DLLMAIN_CALLED : 0u) |
+                             (static_cast<uint32_t>(mod->loadCount) << micant::abi::MICA_LDR_LOADCOUNT_SHIFT);
+            e.flags        = fl;
             e.entryPointVa = mod->entryPointVa;
             copyShortName(e.name, mod->name, sizeof(e.name));
         }
@@ -1491,6 +1522,7 @@ public:
                 micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessShadow(static_cast<size_t>(freeSlot));
                 micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessCfg(oldPid);
                 micant::km::pnp_po_flt::BareMetalPowerManager::get().releaseProcessExecutionState(oldPid);
+                micant::km::cm_baremetal::BareMetalConfigManager::get().releaseProcessResources(oldPid);
                 unlockSchedIrqRestore(fRec);
                 if (oldCr3 != 0) {
                     m_totalPagesReclaimed += mm_baremetal::BareMetalPaging::destroyProcessPml4(oldCr3);
@@ -1529,6 +1561,7 @@ public:
         uint32_t tid = 0;
         uint64_t autoExceptionDispatcherVa = 0;
         uint64_t autoApcDispatcherVa = 0;
+        uint64_t autoLdrInitThunkVa = 0;
         pe_baremetal::LoadedPeModule exeMod{};
         {
             micant::km::smap::SmapUserAccessGuard uac;
@@ -1543,7 +1576,7 @@ public:
             importsOk = mapped && slot.peLoader.bindImportsFromNtfs(ntfs, exeMod);
 
             dllCount = static_cast<uint32_t>(slot.peLoader.getLoadedModuleCount());
-            for (size_t d = 0; d < slot.peLoader.getLoadedModuleCount(); ++d) {
+            for (size_t d = 0; d < slot.peLoader.getModuleSlotCap(); ++d) {
                 const auto* mod = slot.peLoader.getModule(d);
                 if (mod && mod->inUse) {
                     dllImports += mod->importsBound;
@@ -1566,19 +1599,21 @@ public:
                 *reinterpret_cast<uint64_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_STDOUT_OFFSET) = 0x14ULL;
                 *reinterpret_cast<uint64_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_STDERR_OFFSET) = 0x18ULL;
 
-                // Populate zero-syscall PEB Loaded-Module Table (+0x1800) for x64 .pdata SEH lookup!
+                // Populate zero-syscall PEB Loaded-Module Table (+0x1800) for x64 .pdata SEH & PE32+ Ldr/TLS!
                 writePebLdrTable(
                     slot.peLoader, ntfsExePath, exeMod.baseVa, exeMod.sizeOfImage,
-                    exeMod.exceptionDirRva, exeMod.exceptionDirSize, exeMod.entryPointVa
+                    exeMod.exceptionDirRva, exeMod.exceptionDirSize, exeMod.entryPointVa, exeMod.tlsCallbacksVa
                 );
 
-                // Authentic NT auto-arming: resolve ntdll.dll!KiUserExceptionDispatcher &
-                // ntdll.dll!KiUserApcDispatcher automatically so SEH and User-Mode APCs work out of the box!
+                // Authentic NT auto-arming: resolve ntdll.dll!KiUserExceptionDispatcher,
+                // ntdll.dll!KiUserApcDispatcher, & ntdll.dll!LdrInitializeThunk!
                 if (const auto* ntdllMod = slot.peLoader.findModule("ntdll.dll")) {
                     autoExceptionDispatcherVa =
                         pe_baremetal::BareMetalPeLoader::resolveExportByName(*ntdllMod, "KiUserExceptionDispatcher");
                     autoApcDispatcherVa =
                         pe_baremetal::BareMetalPeLoader::resolveExportByName(*ntdllMod, "KiUserApcDispatcher");
+                    autoLdrInitThunkVa =
+                        pe_baremetal::BareMetalPeLoader::resolveExportByName(*ntdllMod, "LdrInitializeThunk");
                 }
 
                 const char* effectiveCmd = (cmdLineAscii && cmdLineAscii[0]) ? cmdLineAscii : ntfsExePath;
@@ -1597,7 +1632,7 @@ public:
 
                 // 5b. Enforce Per-Section Hardware W^X PTEs on EXE, all loaded DLLs, Stack (NX), & TEB/PEB (NX)!
                 applyPeSectionWxProtection(procCr3, exeMod);
-                for (size_t d = 0; d < slot.peLoader.getLoadedModuleCount(); ++d) {
+                for (size_t d = 0; d < slot.peLoader.getModuleSlotCap(); ++d) {
                     const auto* mod = slot.peLoader.getModule(d);
                     if (mod && mod->inUse) {
                         applyPeSectionWxProtection(procCr3, *mod);
@@ -1648,6 +1683,7 @@ public:
         slot.exeSizeOfImage = exeMod.sizeOfImage;
         slot.exePdataRva = exeMod.exceptionDirRva;
         slot.exePdataSize = exeMod.exceptionDirSize;
+        slot.exeTlsCallbacksVa = exeMod.tlsCallbacksVa;
         slot.userExceptionDispatcher = autoExceptionDispatcherVa;
         slot.userApcDispatcher = autoApcDispatcherVa;
         slot.dllCount = dllCount;
@@ -1660,8 +1696,11 @@ public:
         slot.vadTable.registerRegion(PROC_VA_TEB_BASE,   PROC_TEB_SIZE,   mm_baremetal::MEM_COMMIT, mm_baremetal::PAGE_READWRITE);
         slot.vadTable.setNextDynamicVa(PROC_VA_HEAP_BASE);
 
-        // Hardware IRETQ frame: Ring 3 CS=0x33, SS=0x2B, RFLAGS=0x0202 (IF=1 for real LAPIC preemption!)
-        slot.trapFrame.rip    = exeMod.entryPointVa;
+        // Hardware IRETQ frame: route PE32+ images with static TLS directory through ntdll!LdrInitializeThunk
+        // so PIMAGE_TLS_CALLBACK(DLL_PROCESS_ATTACH) & static DllMain execute BEFORE WinMainEntry!
+        slot.trapFrame.rip    = (exeMod.tlsCallbacksVa != 0ULL && autoLdrInitThunkVa != 0ULL)
+                                ? autoLdrInitThunkVa
+                                : exeMod.entryPointVa;
         slot.trapFrame.cs     = micant::cpu::SELECTOR_UCODE64;
         slot.trapFrame.rflags = 0x00000202ULL; // IF=1!
         slot.trapFrame.rsp    = PROC_VA_STACK_TOP;
@@ -1709,16 +1748,35 @@ public:
             return cur->peLoader.findModule(dllName);
         }
         micant::km::smap::SmapUserAccessGuard uac;
-        const auto* mod = cur->peLoader.loadSystemDllFromNtfs(ntfs, dllName);
+        const auto* mod = cur->peLoader.loadSystemDllFromNtfs(ntfs, dllName, true);
         if (mod) {
-            applyPeSectionWxProtection(cur->cr3Phys, *mod);
+            for (size_t d = 0; d < cur->peLoader.getModuleSlotCap(); ++d) {
+                const auto* m = cur->peLoader.getModule(d);
+                if (m && m->inUse) applyPeSectionWxProtection(cur->cr3Phys, *m);
+            }
             cur->dllCount = static_cast<uint32_t>(cur->peLoader.getLoadedModuleCount());
             writePebLdrTable(
                 cur->peLoader, cur->imageName, PROC_VA_IMAGE_BASE, cur->exeSizeOfImage,
-                cur->exePdataRva, cur->exePdataSize, cur->entryPointVa
+                cur->exePdataRva, cur->exePdataSize, cur->entryPointVa, cur->exeTlsCallbacksVa
             );
         }
         return mod;
+    }
+
+    /**
+     * @brief Decrement reference count or unload a dynamically loaded System32 DLL from active process CR3.
+     */
+    bool unloadDllForCurrentProcess(uint64_t moduleBase, bool forceFinalUnload) noexcept {
+        auto* cur = getCurrentProcess();
+        if (!cur || moduleBase == 0ULL) return false;
+        micant::km::smap::SmapUserAccessGuard uac;
+        if (!cur->peLoader.unloadModuleByBase(moduleBase, forceFinalUnload)) return false;
+        cur->dllCount = static_cast<uint32_t>(cur->peLoader.getLoadedModuleCount());
+        writePebLdrTable(
+            cur->peLoader, cur->imageName, PROC_VA_IMAGE_BASE, cur->exeSizeOfImage,
+            cur->exePdataRva, cur->exePdataSize, cur->entryPointVa, cur->exeTlsCallbacksVa
+        );
+        return true;
     }
 
     /**
@@ -2824,6 +2882,7 @@ public:
             static_cast<size_t>(&target - m_procs));
         micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessCfg(target.pid);
         micant::km::pnp_po_flt::BareMetalPowerManager::get().releaseProcessExecutionState(target.pid);
+        micant::km::cm_baremetal::BareMetalConfigManager::get().releaseProcessResources(target.pid);
 
         for (size_t i = 0; i < MAX_PROCS; ++i) {
             if (m_procs[i].inUse && m_procs[i].state == Cr3ProcState::Waiting &&
@@ -2885,6 +2944,7 @@ public:
         micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessShadow(m_currentIdx);
         micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessCfg(cur.pid);
         micant::km::pnp_po_flt::BareMetalPowerManager::get().releaseProcessExecutionState(cur.pid);
+        micant::km::cm_baremetal::BareMetalConfigManager::get().releaseProcessResources(cur.pid);
 
         // Wake any parent process blocked in NtWaitForSingleObject(cur.pid)
         for (size_t i = 0; i < MAX_PROCS; ++i) {

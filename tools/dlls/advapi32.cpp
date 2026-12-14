@@ -13,6 +13,7 @@
 #include <cstddef>
 #include "micant/shared/abi/ipc.hpp"
 #include "micant/shared/abi/security.hpp"
+#include "micant/shared/abi/cm_ldr.hpp"
 
 extern "C" {
 
@@ -87,6 +88,12 @@ __declspec(dllimport) uint64_t NtAdjustPrivilegesToken(micant::abi::MicaAdjustPr
 __declspec(dllimport) uint64_t NtFilterToken(micant::abi::MicaFilterTokenReq* req) noexcept;
 __declspec(dllimport) uint64_t NtAccessCheck(micant::abi::MicaAccessCheckReq* req) noexcept;
 __declspec(dllimport) uint64_t NtQuerySecurityTelemetry(micant::abi::MicaSrmTelemetry* outTel) noexcept;
+__declspec(dllimport) uint64_t NtCreateKeyExMica(micant::abi::MicaCmCreateKeyExReq* req) noexcept;
+__declspec(dllimport) uint64_t NtDeleteKey(void* keyHandle) noexcept;
+__declspec(dllimport) uint64_t NtQueryKey(micant::abi::MicaCmQueryKeyReq* req) noexcept;
+__declspec(dllimport) uint64_t NtNotifyChangeKey(micant::abi::MicaCmNotifyKeyReq* req) noexcept;
+__declspec(dllimport) uint64_t NtSetKeySecurityMica(void* keyHandle, const micant::abi::MicaSecurityDescriptor* sd) noexcept;
+__declspec(dllimport) uint64_t NtQueryKeySecurityMica(void* keyHandle, micant::abi::MicaSecurityDescriptor* outSd) noexcept;
 
 static constexpr uint32_t WIN_ERROR_SUCCESS             = 0u;
 static constexpr uint32_t WIN_ERROR_FILE_NOT_FOUND      = 2u;
@@ -157,13 +164,29 @@ static uint64_t s_scmHandleCounter = 0x5000;
 __declspec(dllexport) int32_t RegOpenKeyExA(
     void* hKey,
     const char* lpSubKey,
-    uint32_t /*ulOptions*/,
-    uint32_t /*samDesired*/,
+    uint32_t ulOptions,
+    uint32_t samDesired,
     void** phkResult
 ) noexcept {
     if (!phkResult) return static_cast<int32_t>(WIN_ERROR_INVALID_PARAM);
+    if (ulOptions != 0u || samDesired != 0u) {
+        micant::abi::MicaCmCreateKeyExReq req{};
+        req.rootHandle      = reinterpret_cast<uint64_t>(hKey);
+        req.options         = ulOptions;
+        req.desiredAccess   = samDesired;
+        req.createIfMissing = 0u;
+        size_t i = 0;
+        if (lpSubKey) {
+            while (lpSubKey[i] && i + 1 < sizeof(req.subKey)) { req.subKey[i] = lpSubKey[i]; ++i; }
+        }
+        req.subKey[i] = '\0';
+        uint64_t st = NtCreateKeyExMica(&req);
+        if (!NtOk(st)) return static_cast<int32_t>(AdvNtStatusToWin32(st));
+        *phkResult = reinterpret_cast<void*>(req.outHandle);
+        return static_cast<int32_t>(WIN_ERROR_SUCCESS);
+    }
     uint64_t st = NtOpenKey(phkResult, hKey, lpSubKey ? lpSubKey : "");
-    return NtOk(st) ? static_cast<int32_t>(WIN_ERROR_SUCCESS) : static_cast<int32_t>(WIN_ERROR_FILE_NOT_FOUND);
+    return NtOk(st) ? static_cast<int32_t>(WIN_ERROR_SUCCESS) : static_cast<int32_t>(AdvNtStatusToWin32(st));
 }
 
 __declspec(dllexport) int32_t RegOpenKeyExW(
@@ -183,13 +206,30 @@ __declspec(dllexport) int32_t RegCreateKeyExA(
     const char* lpSubKey,
     uint32_t /*Reserved*/,
     char* /*lpClass*/,
-    uint32_t /*dwOptions*/,
-    uint32_t /*samDesired*/,
+    uint32_t dwOptions,
+    uint32_t samDesired,
     void* /*lpSecurityAttributes*/,
     void** phkResult,
     uint32_t* lpdwDisposition
 ) noexcept {
     if (!phkResult) return static_cast<int32_t>(WIN_ERROR_INVALID_PARAM);
+    if (dwOptions != 0u || samDesired != 0u) {
+        micant::abi::MicaCmCreateKeyExReq req{};
+        req.rootHandle      = reinterpret_cast<uint64_t>(hKey);
+        req.options         = dwOptions;
+        req.desiredAccess   = samDesired;
+        req.createIfMissing = 1u;
+        size_t i = 0;
+        if (lpSubKey) {
+            while (lpSubKey[i] && i + 1 < sizeof(req.subKey)) { req.subKey[i] = lpSubKey[i]; ++i; }
+        }
+        req.subKey[i] = '\0';
+        uint64_t st = NtCreateKeyExMica(&req);
+        if (!NtOk(st)) return static_cast<int32_t>(AdvNtStatusToWin32(st));
+        *phkResult = reinterpret_cast<void*>(req.outHandle);
+        if (lpdwDisposition) *lpdwDisposition = req.outDisposition;
+        return static_cast<int32_t>(WIN_ERROR_SUCCESS);
+    }
     uint32_t disp = 0;
     uint64_t st = NtCreateKey(phkResult, hKey, lpSubKey ? lpSubKey : "", &disp);
     if (!NtOk(st)) return static_cast<int32_t>(AdvNtStatusToWin32(st));
@@ -740,6 +780,91 @@ __declspec(dllexport) int32_t QuerySecurityTelemetryMica(micant::abi::MicaSrmTel
     if (!NtOk(st)) { AdvSetLastError(AdvNtStatusToWin32(st)); return 0; }
     AdvSetLastError(WIN_ERROR_SUCCESS);
     return 1;
+}
+
+// ============================================================================
+// 2b. Milestone 54: Advanced Configuration Manager Win32 APIs (0 Syscalls!)
+// ============================================================================
+
+__declspec(dllexport) int32_t RegCreateKeyLinkMica(
+    void* hKey,
+    const char* lpSubKey,
+    const char* lpTargetPath,
+    void** phkResult,
+    uint32_t* lpdwDisposition
+) noexcept {
+    if (!phkResult || !lpSubKey || !lpTargetPath) return static_cast<int32_t>(WIN_ERROR_INVALID_PARAM);
+    micant::abi::MicaCmCreateKeyExReq req{};
+    req.rootHandle      = reinterpret_cast<uint64_t>(hKey);
+    req.options         = micant::abi::MICA_REG_OPTION_CREATE_LINK | micant::abi::MICA_REG_OPTION_VOLATILE;
+    req.desiredAccess   = micant::abi::MICA_KEY_ALL_ACCESS;
+    req.createIfMissing = 1u;
+    for (size_t i = 0; lpSubKey[i] && i + 1 < sizeof(req.subKey); ++i) req.subKey[i] = lpSubKey[i];
+    for (size_t i = 0; lpTargetPath[i] && i + 1 < sizeof(req.symlinkTarget); ++i) req.symlinkTarget[i] = lpTargetPath[i];
+    uint64_t st = NtCreateKeyExMica(&req);
+    if (!NtOk(st)) return static_cast<int32_t>(AdvNtStatusToWin32(st));
+    *phkResult = reinterpret_cast<void*>(req.outHandle);
+    if (lpdwDisposition) *lpdwDisposition = req.outDisposition;
+    return static_cast<int32_t>(WIN_ERROR_SUCCESS);
+}
+
+__declspec(dllexport) int32_t RegDeleteKeyA(void* hKey, const char* lpSubKey) noexcept {
+    if (!lpSubKey) return static_cast<int32_t>(WIN_ERROR_INVALID_PARAM);
+    void* hTarget = nullptr;
+    int32_t openRc = RegOpenKeyExA(hKey, lpSubKey, micant::abi::MICA_REG_OPTION_OPEN_LINK, micant::abi::MICA_KEY_DELETE, &hTarget);
+    if (openRc != 0 || !hTarget) return openRc ? openRc : static_cast<int32_t>(WIN_ERROR_FILE_NOT_FOUND);
+    uint64_t st = NtDeleteKey(hTarget);
+    (void)NtClose(hTarget);
+    return NtOk(st) ? static_cast<int32_t>(WIN_ERROR_SUCCESS) : static_cast<int32_t>(AdvNtStatusToWin32(st));
+}
+
+__declspec(dllexport) int32_t RegDeleteKeyW(void* hKey, const wchar_t* lpSubKey) noexcept {
+    char subA[192];
+    wideToAscii(lpSubKey, subA, sizeof(subA));
+    return RegDeleteKeyA(hKey, subA);
+}
+
+__declspec(dllexport) int32_t RegQueryInfoKeyMica(void* hKey, micant::abi::MicaCmQueryKeyReq* outInfo) noexcept {
+    if (!hKey || !outInfo) return static_cast<int32_t>(WIN_ERROR_INVALID_PARAM);
+    outInfo->keyHandle = reinterpret_cast<uint64_t>(hKey);
+    uint64_t st = NtQueryKey(outInfo);
+    return NtOk(st) ? static_cast<int32_t>(WIN_ERROR_SUCCESS) : static_cast<int32_t>(AdvNtStatusToWin32(st));
+}
+
+__declspec(dllexport) int32_t RegNotifyChangeKeyValue(
+    void* hKey,
+    int32_t bWatchSubtree,
+    uint32_t dwNotifyFilter,
+    void* hEvent,
+    int32_t fAsynchronous
+) noexcept {
+    if (!hKey || !hEvent || dwNotifyFilter == 0u) return static_cast<int32_t>(WIN_ERROR_INVALID_PARAM);
+    micant::abi::MicaCmNotifyKeyReq req{};
+    req.keyHandle    = reinterpret_cast<uint64_t>(hKey);
+    req.eventHandle  = reinterpret_cast<uint64_t>(hEvent);
+    req.watchSubtree = bWatchSubtree ? 1u : 0u;
+    req.notifyFilter = dwNotifyFilter;
+    req.asynchronous = fAsynchronous ? 1u : 0u;
+    uint64_t st = NtNotifyChangeKey(&req);
+    return NtOk(st) ? static_cast<int32_t>(WIN_ERROR_SUCCESS) : static_cast<int32_t>(AdvNtStatusToWin32(st));
+}
+
+__declspec(dllexport) int32_t RegSetKeySecurityMica(
+    void* hKey,
+    const micant::abi::MicaSecurityDescriptor* pSd
+) noexcept {
+    if (!hKey || !pSd) return static_cast<int32_t>(WIN_ERROR_INVALID_PARAM);
+    uint64_t st = NtSetKeySecurityMica(hKey, pSd);
+    return NtOk(st) ? static_cast<int32_t>(WIN_ERROR_SUCCESS) : static_cast<int32_t>(AdvNtStatusToWin32(st));
+}
+
+__declspec(dllexport) int32_t RegGetKeySecurityMica(
+    void* hKey,
+    micant::abi::MicaSecurityDescriptor* pOutSd
+) noexcept {
+    if (!hKey || !pOutSd) return static_cast<int32_t>(WIN_ERROR_INVALID_PARAM);
+    uint64_t st = NtQueryKeySecurityMica(hKey, pOutSd);
+    return NtOk(st) ? static_cast<int32_t>(WIN_ERROR_SUCCESS) : static_cast<int32_t>(AdvNtStatusToWin32(st));
 }
 
 // ============================================================================

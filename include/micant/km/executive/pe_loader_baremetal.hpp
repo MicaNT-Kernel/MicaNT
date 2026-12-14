@@ -150,16 +150,28 @@ struct ImportByName {
     char     name[1];
 };
 
+struct ImageTlsDirectory64 {
+    uint64_t startAddressOfRawData;
+    uint64_t endAddressOfRawData;
+    uint64_t addressOfIndex;
+    uint64_t addressOfCallBacks;
+    uint32_t sizeOfZeroFill;
+    uint32_t characteristics;
+};
+
 #pragma pack(pop)
 
 inline constexpr uint32_t DIR_EXPORT    = 0;
 inline constexpr uint32_t DIR_IMPORT    = 1;
 inline constexpr uint32_t DIR_EXCEPTION = 3;
 inline constexpr uint32_t DIR_BASERELOC = 5;
+inline constexpr uint32_t DIR_TLS       = 9;
 
 inline constexpr uint16_t REL_ABSOLUTE = 0;
 inline constexpr uint16_t REL_HIGHLOW  = 3;
 inline constexpr uint16_t REL_DIR64    = 10;
+
+inline constexpr uint32_t MAX_FORWARDER_HOPS = 8;
 
 struct LoadedPeModule {
     bool     inUse{false};
@@ -172,6 +184,10 @@ struct LoadedPeModule {
     uint32_t exportDirSize{0};
     uint32_t exceptionDirRva{0};
     uint32_t exceptionDirSize{0};
+    uint32_t tlsDirRva{0};
+    uint64_t tlsCallbacksVa{0};
+    uint16_t loadCount{0};      // 0xFFFF = static pinned, 1..N = dynamic LoadLibraryW
+    uint16_t flags{0};
     uint32_t relocsApplied{0};
     uint32_t importsBound{0};
     uint32_t importsUnresolved{0};
@@ -189,6 +205,13 @@ private:
     uint8_t* m_dllArenaBase{nullptr};
     size_t   m_dllArenaSize{0};
     size_t   m_dllArenaOffset{0};
+
+    // Global Milestone 54 PE32+ Loader telemetry counters (across all processes)
+    static inline volatile uint32_t s_forwardedExportsResolved{0};
+    static inline volatile uint32_t s_ordinalImportsResolved{0};
+    static inline volatile uint32_t s_tlsModulesDetected{0};
+    static inline volatile uint32_t s_dynamicLoadsTotal{0};
+    static inline volatile uint32_t s_dynamicUnloadsTotal{0};
 
     static inline char toLowerAscii(char c) noexcept {
         return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
@@ -256,16 +279,59 @@ public:
 
     [[nodiscard]] size_t getLoadedModuleCount() const noexcept { return m_moduleCount; }
     [[nodiscard]] const LoadedPeModule* getModule(size_t idx) const noexcept {
-        return (idx < m_moduleCount) ? &m_modules[idx] : nullptr;
+        return (idx < MAX_MODULES && m_modules[idx].inUse) ? &m_modules[idx] : nullptr;
     }
+    [[nodiscard]] size_t getModuleSlotCap() const noexcept { return MAX_MODULES; }
 
-    const LoadedPeModule* findModule(const char* dllName) const noexcept {
-        for (size_t i = 0; i < m_moduleCount; ++i) {
+    [[nodiscard]] static uint32_t getForwardedExportsResolved() noexcept { return __atomic_load_n(&s_forwardedExportsResolved, __ATOMIC_RELAXED); }
+    [[nodiscard]] static uint32_t getOrdinalImportsResolved() noexcept { return __atomic_load_n(&s_ordinalImportsResolved, __ATOMIC_RELAXED); }
+    [[nodiscard]] static uint32_t getTlsModulesDetected() noexcept { return __atomic_load_n(&s_tlsModulesDetected, __ATOMIC_RELAXED); }
+    [[nodiscard]] static uint32_t getDynamicLoadsTotal() noexcept { return __atomic_load_n(&s_dynamicLoadsTotal, __ATOMIC_RELAXED); }
+    [[nodiscard]] static uint32_t getDynamicUnloadsTotal() noexcept { return __atomic_load_n(&s_dynamicUnloadsTotal, __ATOMIC_RELAXED); }
+
+    LoadedPeModule* findModuleMutable(const char* dllName) noexcept {
+        if (!dllName) return nullptr;
+        for (size_t i = 0; i < MAX_MODULES; ++i) {
             if (m_modules[i].inUse && equalIgnoreCase(m_modules[i].name, dllName)) {
                 return &m_modules[i];
             }
         }
         return nullptr;
+    }
+
+    const LoadedPeModule* findModule(const char* dllName) const noexcept {
+        if (!dllName) return nullptr;
+        for (size_t i = 0; i < MAX_MODULES; ++i) {
+            if (m_modules[i].inUse && equalIgnoreCase(m_modules[i].name, dllName)) {
+                return &m_modules[i];
+            }
+        }
+        return nullptr;
+    }
+
+    LoadedPeModule* findModuleByBaseMutable(uint64_t baseVa) noexcept {
+        if (baseVa == 0) return nullptr;
+        for (size_t i = 0; i < MAX_MODULES; ++i) {
+            if (m_modules[i].inUse && m_modules[i].baseVa == baseVa) {
+                return &m_modules[i];
+            }
+        }
+        return nullptr;
+    }
+
+    bool unloadModuleByBase(uint64_t baseVa, bool forceFinalUnload) noexcept {
+        auto* mod = findModuleByBaseMutable(baseVa);
+        if (!mod) return false;
+        if (mod->loadCount == 0xFFFFu) return true; // Pinned static load-time DLL
+        if (mod->loadCount > 1u && !forceFinalUnload) {
+            mod->loadCount--;
+            return true;
+        }
+        mod->inUse     = false;
+        mod->loadCount = 0u;
+        if (m_moduleCount > 0) m_moduleCount--;
+        __atomic_fetch_add(&s_dynamicUnloadsTotal, 1u, __ATOMIC_RELAXED);
+        return true;
     }
 
     /**
@@ -375,12 +441,146 @@ public:
             outMod.exceptionDirRva  = nt->optionalHeader.dataDirectory[DIR_EXCEPTION].virtualAddress;
             outMod.exceptionDirSize = nt->optionalHeader.dataDirectory[DIR_EXCEPTION].size;
         }
+        if (nt->optionalHeader.numberOfRvaAndSizes > DIR_TLS) {
+            const auto& tlsDir = nt->optionalHeader.dataDirectory[DIR_TLS];
+            if (tlsDir.virtualAddress != 0 &&
+                tlsDir.virtualAddress + sizeof(ImageTlsDirectory64) <= imgSize) {
+                outMod.tlsDirRva = tlsDir.virtualAddress;
+                const auto* tls = reinterpret_cast<const ImageTlsDirectory64*>(destBuf + tlsDir.virtualAddress);
+                if (tls->addressOfCallBacks >= actualBase &&
+                    tls->addressOfCallBacks + sizeof(uint64_t) <= actualBase + imgSize) {
+                    outMod.tlsCallbacksVa = tls->addressOfCallBacks;
+                    __atomic_fetch_add(&s_tlsModulesDetected, 1u, __ATOMIC_RELAXED);
+                }
+            }
+        }
         outMod.relocsApplied = relocsApplied;
         return true;
     }
 
     /**
-     * @brief Walk a mapped PE32+ DLL's authentic Export Directory Table (EAT) by function name.
+     * @brief Check if an export RVA falls inside the module's Export Directory (PE32+ Forwarder string).
+     */
+    static bool isForwardedRva(const LoadedPeModule& mod, uint32_t fnRva) noexcept {
+        return (mod.exportDirRva != 0 && mod.exportDirSize != 0 &&
+                fnRva >= mod.exportDirRva && fnRva < mod.exportDirRva + mod.exportDirSize);
+    }
+
+    /**
+     * @brief Resolve a PE32+ Forwarder string ("TARGETDLL.FuncName" or "TARGETDLL.#Ordinal")
+     *        loading TARGETDLL.dll dynamically off NTFS 3.1 with an 8-hop cycle guard!
+     */
+    uint64_t resolveForwarderString(
+        ntfs_baremetal::BareMetalNtfsVolume& ntfs,
+        const char* fwdStr,
+        uint32_t hopDepth
+    ) noexcept {
+        if (!fwdStr || hopDepth >= MAX_FORWARDER_HOPS) return 0;
+        const char* dot = nullptr;
+        for (const char* p = fwdStr; *p; ++p) {
+            if (*p == '.') { dot = p; break; }
+        }
+        if (!dot || dot == fwdStr || dot[1] == '\0') return 0;
+
+        char targetDll[64]{};
+        size_t dllLen = static_cast<size_t>(dot - fwdStr);
+        if (dllLen + 5 >= sizeof(targetDll)) return 0;
+        for (size_t i = 0; i < dllLen; ++i) targetDll[i] = fwdStr[i];
+        // Append ".dll" if not already present
+        bool hasDllExt = (dllLen >= 4 &&
+                          toLowerAscii(targetDll[dllLen - 4]) == '.' &&
+                          toLowerAscii(targetDll[dllLen - 3]) == 'd' &&
+                          toLowerAscii(targetDll[dllLen - 2]) == 'l' &&
+                          toLowerAscii(targetDll[dllLen - 1]) == 'l');
+        if (!hasDllExt) {
+            targetDll[dllLen++] = '.';
+            targetDll[dllLen++] = 'd';
+            targetDll[dllLen++] = 'l';
+            targetDll[dllLen++] = 'l';
+        }
+        targetDll[dllLen] = '\0';
+
+        const LoadedPeModule* targetMod = loadSystemDllFromNtfs(ntfs, targetDll, false);
+        if (!targetMod) return 0;
+
+        const char* targetSym = dot + 1;
+        uint64_t resolved = 0;
+        if (targetSym[0] == '#') {
+            uint32_t ord = 0;
+            for (const char* q = targetSym + 1; *q >= '0' && *q <= '9'; ++q) {
+                ord = ord * 10u + static_cast<uint32_t>(*q - '0');
+            }
+            resolved = resolveExportByOrdinalRecursive(ntfs, *targetMod, static_cast<uint16_t>(ord), hopDepth + 1u);
+        } else {
+            resolved = resolveExportByNameRecursive(ntfs, *targetMod, targetSym, hopDepth + 1u);
+        }
+        if (resolved != 0) {
+            __atomic_fetch_add(&s_forwardedExportsResolved, 1u, __ATOMIC_RELAXED);
+        }
+        return resolved;
+    }
+
+    uint64_t resolveExportByOrdinalRecursive(
+        ntfs_baremetal::BareMetalNtfsVolume& ntfs,
+        const LoadedPeModule& mod,
+        uint16_t ordinal,
+        uint32_t hopDepth
+    ) noexcept {
+        if (!mod.inUse || !mod.mappedBase || hopDepth >= MAX_FORWARDER_HOPS) return 0;
+        if (mod.exportDirRva == 0 || mod.exportDirRva + sizeof(ExportDirectory) > mod.sizeOfImage) return 0;
+        const auto* exp = reinterpret_cast<const ExportDirectory*>(mod.mappedBase + mod.exportDirRva);
+        if (exp->addressOfFunctions == 0 || exp->addressOfFunctions + exp->numberOfFunctions * 4 > mod.sizeOfImage) return 0;
+        if (ordinal < exp->base) return 0;
+        uint32_t idx = static_cast<uint32_t>(ordinal) - exp->base;
+        if (idx >= exp->numberOfFunctions) return 0;
+        const auto* funcs = reinterpret_cast<const uint32_t*>(mod.mappedBase + exp->addressOfFunctions);
+        uint32_t fnRva = funcs[idx];
+        if (fnRva == 0 || fnRva >= mod.sizeOfImage) return 0;
+        if (isForwardedRva(mod, fnRva)) {
+            return resolveForwarderString(ntfs, reinterpret_cast<const char*>(mod.mappedBase + fnRva), hopDepth + 1u);
+        }
+        return mod.baseVa + fnRva;
+    }
+
+    uint64_t resolveExportByNameRecursive(
+        ntfs_baremetal::BareMetalNtfsVolume& ntfs,
+        const LoadedPeModule& mod,
+        const char* funcName,
+        uint32_t hopDepth
+    ) noexcept {
+        if (!mod.inUse || !mod.mappedBase || !funcName || hopDepth >= MAX_FORWARDER_HOPS) return 0;
+        if (mod.exportDirRva == 0 || mod.exportDirRva + sizeof(ExportDirectory) > mod.sizeOfImage) return 0;
+        const auto* exp = reinterpret_cast<const ExportDirectory*>(mod.mappedBase + mod.exportDirRva);
+        if (exp->numberOfNames == 0 || exp->addressOfNames == 0 ||
+            exp->addressOfNameOrdinals == 0 || exp->addressOfFunctions == 0) return 0;
+        if (exp->addressOfNames + exp->numberOfNames * 4 > mod.sizeOfImage) return 0;
+        if (exp->addressOfNameOrdinals + exp->numberOfNames * 2 > mod.sizeOfImage) return 0;
+        if (exp->addressOfFunctions + exp->numberOfFunctions * 4 > mod.sizeOfImage) return 0;
+
+        const auto* names = reinterpret_cast<const uint32_t*>(mod.mappedBase + exp->addressOfNames);
+        const auto* ords  = reinterpret_cast<const uint16_t*>(mod.mappedBase + exp->addressOfNameOrdinals);
+        const auto* funcs = reinterpret_cast<const uint32_t*>(mod.mappedBase + exp->addressOfFunctions);
+
+        for (uint32_t i = 0; i < exp->numberOfNames; ++i) {
+            uint32_t nameRva = names[i];
+            if (nameRva >= mod.sizeOfImage) continue;
+            const char* candidate = reinterpret_cast<const char*>(mod.mappedBase + nameRva);
+            if (equalExact(candidate, funcName)) {
+                uint16_t ordIdx = ords[i];
+                if (ordIdx >= exp->numberOfFunctions) return 0;
+                uint32_t fnRva = funcs[ordIdx];
+                if (fnRva == 0 || fnRva >= mod.sizeOfImage) return 0;
+                if (isForwardedRva(mod, fnRva)) {
+                    return resolveForwarderString(ntfs, reinterpret_cast<const char*>(mod.mappedBase + fnRva), hopDepth + 1u);
+                }
+                return mod.baseVa + fnRva;
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * @brief Walk a mapped PE32+ DLL's authentic Export Directory Table (EAT) by function name (non-forwarding static helper).
      */
     static uint64_t resolveExportByName(const LoadedPeModule& mod, const char* funcName) noexcept {
         if (!mod.inUse || !mod.mappedBase || !funcName) return 0;
@@ -417,15 +617,28 @@ public:
     }
 
     /**
-     * @brief Dynamically load a System32 DLL directly off the live mounted NTFS 3.1 partition via AHCI DMA.
+     * @brief Dynamically load a System32 DLL directly off the live mounted NTFS 3.1 partition via AHCI/NVMe DMA.
      */
     const LoadedPeModule* loadSystemDllFromNtfs(
         ntfs_baremetal::BareMetalNtfsVolume& ntfs,
-        const char* dllName
+        const char* dllName,
+        bool isDynamicLoad = false
     ) noexcept {
         if (!dllName || !ntfs.isMounted()) return nullptr;
-        if (const auto* existing = findModule(dllName)) return existing;
-        if (m_moduleCount >= MAX_MODULES) return nullptr;
+        if (auto* existing = findModuleMutable(dllName)) {
+            if (isDynamicLoad && existing->loadCount != 0xFFFFu) {
+                existing->loadCount++;
+                __atomic_fetch_add(&s_dynamicLoadsTotal, 1u, __ATOMIC_RELAXED);
+            }
+            return existing;
+        }
+
+        // Find free module slot (supports slot reuse after FreeLibrary / NtUnloadDll!)
+        size_t slot = MAX_MODULES;
+        for (size_t i = 0; i < MAX_MODULES; ++i) {
+            if (!m_modules[i].inUse) { slot = i; break; }
+        }
+        if (slot >= MAX_MODULES) return nullptr;
 
         char fullPath[128]{};
         const char* prefix = "\\Windows\\System32\\";
@@ -451,10 +664,13 @@ public:
         uint8_t* destMem = allocDllRegion(imgSize);
         if (!destMem) return nullptr;
 
-        size_t slot = m_moduleCount++;
         if (!mapAndRelocateImage(s_dllRawReadBuf, bytesRead, destMem, imgSize, dllName, m_modules[slot])) {
-            m_moduleCount--;
             return nullptr;
+        }
+        m_modules[slot].loadCount = isDynamicLoad ? 1u : 0xFFFFu;
+        m_moduleCount++;
+        if (isDynamicLoad) {
+            __atomic_fetch_add(&s_dynamicLoadsTotal, 1u, __ATOMIC_RELAXED);
         }
 
         // Recursively bind any imports this DLL requires from other System32 DLLs
@@ -464,7 +680,7 @@ public:
 
     /**
      * @brief Walk a mapped module's real PE32+ Import Table and patch every IAT slot
-     *        against authentic PE32+ Export Directory Tables of live NTFS-loaded DLLs.
+     *        (supporting Import-By-Name, Import-By-Ordinal, AND Forwarded Exports!)
      */
     bool bindImportsFromNtfs(
         ntfs_baremetal::BareMetalNtfsVolume& ntfs,
@@ -484,7 +700,7 @@ public:
         while (desc->name != 0 && desc->firstThunk != 0 &&
                desc->name < mod.sizeOfImage && desc->firstThunk < mod.sizeOfImage) {
             const char* dllName = reinterpret_cast<const char*>(mod.mappedBase + desc->name);
-            const LoadedPeModule* depMod = loadSystemDllFromNtfs(ntfs, dllName);
+            const LoadedPeModule* depMod = loadSystemDllFromNtfs(ntfs, dllName, false);
 
             uint32_t thunkRva = desc->originalFirstThunk ? desc->originalFirstThunk : desc->firstThunk;
             if (thunkRva >= mod.sizeOfImage) { ++desc; continue; }
@@ -498,18 +714,27 @@ public:
                 uint64_t entry = intArr[idx];
                 if (entry == 0) break;
 
-                if ((entry & (1ULL << 63)) == 0) {
+                uint64_t resolvedVa = 0;
+                if ((entry & (1ULL << 63)) != 0) {
+                    // Authentic PE32+ Import-By-Ordinal (IMAGE_ORDINAL_FLAG64)!
+                    uint16_t ord = static_cast<uint16_t>(entry & 0xFFFFu);
+                    resolvedVa = depMod ? resolveExportByOrdinalRecursive(ntfs, *depMod, ord, 0u) : 0;
+                    if (resolvedVa != 0) {
+                        __atomic_fetch_add(&s_ordinalImportsResolved, 1u, __ATOMIC_RELAXED);
+                    }
+                } else {
                     uint32_t ibnRva = static_cast<uint32_t>(entry & 0xFFFFFFFFu);
                     if (ibnRva + 2 < mod.sizeOfImage) {
                         const auto* ibn = reinterpret_cast<const ImportByName*>(mod.mappedBase + ibnRva);
-                        uint64_t resolvedVa = depMod ? resolveExportByName(*depMod, ibn->name) : 0;
-                        if (resolvedVa != 0) {
-                            iatArr[idx] = resolvedVa;
-                            mod.importsBound++;
-                        } else {
-                            mod.importsUnresolved++;
-                        }
+                        resolvedVa = depMod ? resolveExportByNameRecursive(ntfs, *depMod, ibn->name, 0u) : 0;
                     }
+                }
+
+                if (resolvedVa != 0) {
+                    iatArr[idx] = resolvedVa;
+                    mod.importsBound++;
+                } else {
+                    mod.importsUnresolved++;
                 }
             }
             ++desc;

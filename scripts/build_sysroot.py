@@ -225,6 +225,12 @@ def main():
                     cmd.append(str(ntdll_implib))
                 implib = repo_root / "build" / "libkernel32.a"
                 cmd.append(f"-Wl,--out-implib,{implib}")
+            elif name == "kernelbase.dll":
+                kbase_def = repo_root / "tools" / "dlls" / "kernelbase.def"
+                if kbase_def.exists():
+                    cmd.append(str(kbase_def))
+                kbase_implib = repo_root / "build" / "libkernelbase.a"
+                cmd.append(f"-Wl,--out-implib,{kbase_implib}")
             elif name == "gdi32.dll":
                 ntdll_implib = repo_root / "build" / "libntdll.a"
                 if ntdll_implib.exists():
@@ -481,6 +487,24 @@ def main():
                 run_command(cmd_adv, exe_name)
                 seh_tag = " + PE32+ .pdata SEH" if use_seh else ""
                 print(f"      {GREEN}Compiled {exe_name} ({out_f.stat().st_size:,} bytes, dynamic KERNEL32+ADVAPI32 IAT{seh_tag}){RESET}")
+
+    # Build authentic Milestone 54 Cm + PE32+ Ldr Suite (KERNEL32 + ADVAPI32 + KERNELBASE ordinal/forwarder + .tls!)
+    kernelbase_implib = repo_root / "build" / "libkernelbase.a"
+    cm_ldr_src = repo_root / "tools" / "win32_cm_ldr_test.cpp"
+    if kernel32_implib.exists() and advapi32_implib.exists() and kernelbase_implib.exists() and cm_ldr_src.exists():
+        cm_ldr_out = system32 / "win32_cm_ldr_test.exe"
+        cmd_cm = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-ffreestanding",
+            "-fno-exceptions", "-fno-rtti", "-funwind-tables", "-fno-stack-protector", "-mno-red-zone",
+            "-mno-stack-arg-probe", "-O2", f"-I{include_dir}",
+            "-Wl,--subsystem,console", "-Wl,-e,WinMainEntry", "-Wl,--dynamicbase",
+            "-Wl,-u,_tls_used",
+            "-nostdlib", str(cm_ldr_src),
+            str(kernel32_implib), str(advapi32_implib), str(kernelbase_implib),
+            "-o", str(cm_ldr_out)
+        ]
+        run_command(cmd_cm, "win32_cm_ldr_test.exe")
+        print(f"      {GREEN}Compiled win32_cm_ldr_test.exe ({cm_ldr_out.stat().st_size:,} bytes, dynamic KERNEL32+ADVAPI32+KERNELBASE IAT + PE32+ .tls){RESET}")
 
     # Build authentic dynamic Ring-3 Network Utilities (import KERNEL32.dll + WS2_32.dll -> NTDLL.dll)
     ws2_implib = repo_root / "build" / "libws2_32.a"

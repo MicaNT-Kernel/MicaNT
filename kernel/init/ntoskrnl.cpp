@@ -69,6 +69,7 @@
 #include "micant/shared/abi/hal_full.hpp"
 #include "micant/shared/abi/cpu_sec.hpp"
 #include "micant/shared/abi/sched_smp.hpp"
+#include "micant/shared/abi/cm_ldr.hpp"
 #include "micant/km/hal/ioapic_rtc_baremetal.hpp"
 #include "micant/km/hal/hal_pci_dma_baremetal.hpp"
 #include "micant/km/hal/hal_clock_irq_baremetal.hpp"
@@ -1793,7 +1794,9 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
          ssn == 0xC4 || ssn == 0xC5 || ssn == 0xC6 || ssn == 0xC7 ||
          ssn == 0xC8 || ssn == 0xC9 || ssn == 0xCA || ssn == 0xCB ||
          ssn == 0xCC || ssn == 0xCD || ssn == 0xCE ||
-         ssn == 0xCF || ssn == 0xD0 || ssn == 0xD1);
+         ssn == 0xCF || ssn == 0xD0 || ssn == 0xD1 ||
+         ssn == 0xD2 || ssn == 0xD3 || ssn == 0xD4 ||
+         ssn == 0xD5 || ssn == 0xD6 || ssn == 0xD7 || ssn == 0xD8);
     {
         auto& mpAcc = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
         if (mpAcc.isActive()) mpAcc.noteCurrentProcessSyscall(mpAcc.getCurrentIndex());
@@ -4219,6 +4222,102 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         }
         return ok ? 0ULL : 0xC0000022ULL;
     }
+    if (ssn == 0xD2) { // NtQueryCmLdrTelemetry (arg1=MicaCmLdrTelemetry*)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaCmLdrTelemetry tel{};
+        tel.magic = micant::abi::MICA_CM_LDR_54_MAGIC;
+        micant::km::cm_baremetal::BareMetalConfigManager::get().fillTelemetry(tel);
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        if (const auto* cur = mp.getCurrentProcess()) {
+            tel.ldrProcessModuleCount = static_cast<uint32_t>(cur->peLoader.getLoadedModuleCount()) + 1u;
+            tel.ldrExeTlsCallbacksVa  = cur->exeTlsCallbacksVa;
+        }
+        tel.ldrForwardedExportsResolved = micant::km::pe_baremetal::BareMetalPeLoader::getForwardedExportsResolved();
+        tel.ldrOrdinalImportsResolved   = micant::km::pe_baremetal::BareMetalPeLoader::getOrdinalImportsResolved();
+        tel.ldrTlsModulesDetected       = micant::km::pe_baremetal::BareMetalPeLoader::getTlsModulesDetected();
+        tel.ldrDynamicLoadsTotal        = micant::km::pe_baremetal::BareMetalPeLoader::getDynamicLoadsTotal();
+        tel.ldrDynamicUnloadsTotal      = micant::km::pe_baremetal::BareMetalPeLoader::getDynamicUnloadsTotal();
+        tel.wdkExportsTotal             = 90u;
+        return micant::km::smap::copyToUser(arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+    }
+    if (ssn == 0xD3) { // NtCreateKeyExMica (arg1=MicaCmCreateKeyExReq*)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaCmCreateKeyExReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.subKey[sizeof(req.subKey) - 1] = '\0';
+        req.symlinkTarget[sizeof(req.symlinkTarget) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        if (req.createIfMissing != 0u) {
+            auto sysSd = micant::km::srm_baremetal::BareMetalSecurityMonitor::makeSystemProtectedSd();
+            uint32_t accSt = micant::km::srm_baremetal::BareMetalSecurityMonitor::get().seAccessCheckForProcess(
+                callerPid, sysSd, micant::abi::MICA_KEY_CREATE_SUB_KEY | micant::abi::MICA_ACCESS_GENERIC_WRITE);
+            if (accSt != 0u) return static_cast<uint64_t>(accSt);
+        }
+        uint64_t outH = 0ULL;
+        uint32_t outDisp = 0u;
+        int32_t cmSt = 0;
+        bool ok = micant::km::cm_baremetal::BareMetalConfigManager::get().openOrCreateKeyEx(
+            req.rootHandle, req.subKey, (req.createIfMissing != 0u), req.options,
+            req.desiredAccess, req.symlinkTarget[0] ? req.symlinkTarget : nullptr,
+            callerPid, outH, outDisp, cmSt
+        );
+        if (!ok) return static_cast<uint64_t>(static_cast<uint32_t>(cmSt ? cmSt : static_cast<int32_t>(0xC0000034u)));
+        req.outHandle      = outH;
+        req.outDisposition = outDisp;
+        return micant::km::smap::copyToUser(arg1, &req, sizeof(req)) ? 0ULL : 0xC0000005ULL;
+    }
+    if (ssn == 0xD4) { // NtDeleteKey (arg1=hKey)
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        auto sysSd = micant::km::srm_baremetal::BareMetalSecurityMonitor::makeSystemProtectedSd();
+        uint32_t accSt = micant::km::srm_baremetal::BareMetalSecurityMonitor::get().seAccessCheckForProcess(
+            callerPid, sysSd, micant::abi::MICA_KEY_DELETE | micant::abi::MICA_ACCESS_GENERIC_WRITE);
+        if (accSt != 0u) return static_cast<uint64_t>(accSt);
+        int32_t st = micant::km::cm_baremetal::BareMetalConfigManager::get().deleteKey(arg1, callerPid);
+        return static_cast<uint64_t>(static_cast<uint32_t>(st));
+    }
+    if (ssn == 0xD5) { // NtQueryKey (arg1=MicaCmQueryKeyReq*)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaCmQueryKeyReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        int32_t st = micant::km::cm_baremetal::BareMetalConfigManager::get().queryKey(req.keyHandle, req);
+        if (st < 0) return static_cast<uint64_t>(static_cast<uint32_t>(st));
+        return micant::km::smap::copyToUser(arg1, &req, sizeof(req)) ? 0ULL : 0xC0000005ULL;
+    }
+    if (ssn == 0xD6) { // NtNotifyChangeKey (arg1=MicaCmNotifyKeyReq*)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaCmNotifyKeyReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        int32_t st = micant::km::cm_baremetal::BareMetalConfigManager::get().registerNotifyWatcher(
+            req.keyHandle, req.eventHandle, (req.watchSubtree != 0u), req.notifyFilter, callerPid
+        );
+        return static_cast<uint64_t>(static_cast<uint32_t>(st));
+    }
+    if (ssn == 0xD7) { // NtSetKeySecurityMica (arg3=0) / NtQueryKeySecurityMica (arg3=1)
+        if (arg1 == 0 || arg2 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        auto& cm = micant::km::cm_baremetal::BareMetalConfigManager::get();
+        if (arg3 == 0ULL) {
+            micant::abi::MicaSecurityDescriptor sd{};
+            if (!micant::km::smap::copyFromUser(&sd, arg2, sizeof(sd))) return 0xC0000005ULL;
+            int32_t st = cm.setKeySecurity(arg1, sd, callerPid);
+            return static_cast<uint64_t>(static_cast<uint32_t>(st));
+        }
+        micant::abi::MicaSecurityDescriptor sd{};
+        int32_t st = cm.queryKeySecurity(arg1, sd);
+        if (st < 0) return static_cast<uint64_t>(static_cast<uint32_t>(st));
+        return micant::km::smap::copyToUser(arg2, &sd, sizeof(sd)) ? 0ULL : 0xC0000005ULL;
+    }
+    if (ssn == 0xD8) { // NtUnloadDllMica (arg1=moduleBase, arg2=forceFinalUnload)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        if (!mp.isActive()) return 0xC0000001ULL;
+        return mp.unloadDllForCurrentProcess(arg1, (arg2 != 0ULL)) ? 0ULL : 0xC0000034ULL;
+    }
 
     // Scoped STAC/CLAC guard for legacy user-buffer syscalls; CLAC automatically executes on return!
     micant::km::smap::SmapUserAccessGuard legacyUac;
@@ -4998,10 +5097,10 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 while (k + 1 < sizeof(subKey) && src[k]) { subKey[k] = src[k]; ++k; }
                 subKey[k] = '\0';
             }
+            auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+            uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
             // Milestone 38 (Se): Enforce Kernel SeAccessCheck on NtCreateKey (HKLM system hives require High IL / SYSTEM or Admins!)
             if (ssn == 0x71) {
-                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
-                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
                 auto sysSd = micant::km::srm_baremetal::BareMetalSecurityMonitor::makeSystemProtectedSd();
                 uint32_t accSt = micant::km::srm_baremetal::BareMetalSecurityMonitor::get().seAccessCheckForProcess(
                     callerPid, sysSd, micant::abi::MICA_KEY_CREATE_SUB_KEY | micant::abi::MICA_ACCESS_GENERIC_WRITE);
@@ -5015,8 +5114,13 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             auto& cm = micant::km::cm_baremetal::BareMetalConfigManager::get();
             uint64_t outH = 0;
             uint32_t outDisp = 0;
-            bool ok = cm.openOrCreateKey(req->rootHandle, subKey, (ssn == 0x71), outH, outDisp);
-            if (!ok) return 0xC0000034ULL; // STATUS_OBJECT_NAME_NOT_FOUND
+            int32_t cmSt = 0;
+            bool ok = cm.openOrCreateKeyEx(
+                req->rootHandle, subKey, (ssn == 0x71),
+                micant::abi::MICA_REG_OPTION_NON_VOLATILE, 0u, nullptr,
+                callerPid, outH, outDisp, cmSt
+            );
+            if (!ok) return static_cast<uint64_t>(static_cast<uint32_t>(cmSt ? cmSt : static_cast<int32_t>(0xC0000034u)));
             req->outHandle = outH;
             req->outDisposition = outDisp;
             UartSerial::print((ssn == 0x71) ? "  -> NtCreateKey (0x71): '" : "  -> NtOpenKey (0x70): '");
@@ -5088,10 +5192,10 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 if (!dvad || req->dataPtr + dlen > dvad->endVa) return 0xC0000005ULL;
                 std::memcpy(kdata, reinterpret_cast<const void*>(req->dataPtr), dlen);
             }
+            auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+            uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
             // Milestone 38 (Se): Enforce Kernel SeAccessCheck on NtSetValueKey (HKLM system hive write requires High IL / SYSTEM or Admins!)
             {
-                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
-                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
                 auto sysSd = micant::km::srm_baremetal::BareMetalSecurityMonitor::makeSystemProtectedSd();
                 uint32_t accSt = micant::km::srm_baremetal::BareMetalSecurityMonitor::get().seAccessCheckForProcess(
                     callerPid, sysSd, micant::abi::MICA_KEY_SET_VALUE | micant::abi::MICA_ACCESS_GENERIC_WRITE);
@@ -5105,8 +5209,9 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 }
             }
             auto& cm = micant::km::cm_baremetal::BareMetalConfigManager::get();
-            if (!cm.setValue(req->hKey, vname, req->type, kdata, dlen)) {
-                return 0xC0000001ULL;
+            int32_t cmSt = 0;
+            if (!cm.setValueEx(req->hKey, vname, req->type, kdata, dlen, callerPid, cmSt)) {
+                return static_cast<uint64_t>(static_cast<uint32_t>(cmSt ? cmSt : static_cast<int32_t>(0xC0000001u)));
             }
             UartSerial::print("  -> NtSetValueKey (0x73): Committed '");
             UartSerial::print(vname);
@@ -5140,16 +5245,16 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 while (k + 1 < sizeof(vname) && src[k]) { vname[k] = src[k]; ++k; }
                 vname[k] = '\0';
             }
+            auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+            uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
             // Milestone 38 (Se): Enforce Kernel SeAccessCheck on NtDeleteValueKey!
             {
-                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
-                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
                 auto sysSd = micant::km::srm_baremetal::BareMetalSecurityMonitor::makeSystemProtectedSd();
                 uint32_t accSt = micant::km::srm_baremetal::BareMetalSecurityMonitor::get().seAccessCheckForProcess(
                     callerPid, sysSd, micant::abi::MICA_KEY_SET_VALUE | micant::abi::MICA_ACCESS_GENERIC_WRITE);
                 if (accSt != 0) return accSt;
             }
-            return micant::km::cm_baremetal::BareMetalConfigManager::get().deleteValue(req->hKey, vname)
+            return micant::km::cm_baremetal::BareMetalConfigManager::get().deleteValue(req->hKey, vname, callerPid)
                 ? 0ULL : 0xC0000034ULL;
         }
         case 0x75: { // NtEnumerateValueKey
@@ -11488,8 +11593,38 @@ extern "C" micant::NtStatus KiSystemStartup(
                 LogKernel(peLog);
             }
 
-            // Mount Real Binary Windows NT `regf` Registry Hives (SYSTEM & SOFTWARE) directly off NTFS 3.1!
+            // Mount ALL 5 Canonical Binary Windows NT `regf` Registry Hives (SYSTEM, SOFTWARE, SAM, SECURITY, DEFAULT) off NTFS 3.1!
             auto& cm = micant::km::cm_baremetal::BareMetalConfigManager::get();
+            cm.setExecutiveSinks(
+                [](uint32_t callerPid, const micant::abi::MicaSecurityDescriptor& sd, uint32_t desiredAccess) noexcept -> uint32_t {
+                    return micant::km::srm_baremetal::BareMetalSecurityMonitor::get().seAccessCheckForProcess(
+                        callerPid, sd, desiredAccess
+                    );
+                },
+                [](uint32_t ownerPid, uint64_t eventHandle) noexcept {
+                    int32_t prev = 0;
+                    uint32_t objIdx = 0u;
+                    if (micant::km::ob_sync::BareMetalDispatcherManager::get().setEvent(ownerPid, eventHandle, prev, objIdx) == 0u) {
+                        (void)objIdx;
+                        micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().wakeWaitersForDispatcherObjects(HalpQueryMonotonicMs());
+                    }
+                },
+                [](bool lock, uint64_t savedTok) noexcept -> uint64_t {
+                    if (lock) {
+                        uint64_t rf = 0ULL;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+                        __asm__ __volatile__("pushfq; popq %0" : "=r"(rf));
+#endif
+                        if ((rf & (1ULL << 18)) != 0ULL) {
+                            micant::km::smap::clacIfSmap();
+                            return 1ULL;
+                        }
+                        return 0ULL;
+                    }
+                    if (savedTok == 1ULL) micant::km::smap::stacIfSmap();
+                    return 0ULL;
+                }
+            );
             if (cm.initializeFromNtfs()) {
                 for (size_t hi = 0; hi < micant::km::cm_baremetal::MAX_HIVES; ++hi) {
                     const auto* hv = cm.getHive(hi);
@@ -11908,6 +12043,15 @@ extern "C" micant::NtStatus KiSystemStartup(
                 },
                 [](void* h) noexcept -> int32_t {
                     return micant::km::pnp_po_flt::BareMetalFltMgr::get().startFiltering(h);
+                }
+            );
+            // Milestone 54: Wire Ring-0 CmRegisterCallbackEx / CmUnRegisterCallback WDK sinks (90 exports total!)
+            sysLdr.setCmCallbackSinks(
+                [](micant::abi::MicaCmRegistryCallbackFn fn, uint32_t altitude, void* ctx, uint64_t* outCookie) noexcept -> int32_t {
+                    return micant::km::cm_baremetal::BareMetalConfigManager::get().registerCallbackEx(fn, altitude, ctx, outCookie);
+                },
+                [](uint64_t cookie) noexcept -> int32_t {
+                    return micant::km::cm_baremetal::BareMetalConfigManager::get().unregisterCallback(cookie);
                 }
             );
             const char* bootDrivers[][2] = {

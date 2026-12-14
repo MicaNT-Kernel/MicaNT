@@ -1,0 +1,13 @@
+LIBRARY kernelbase.dll
+EXPORTS
+    QueryPerformanceCounter
+    QueryPerformanceFrequency
+    OpenProcess
+    TerminateProcess
+    VirtualAllocEx
+    VirtualFreeEx
+    KBaseGetDllMainStats @101
+    KBaseAddOrdinal @102 NONAME
+    KBaseGetTickCount64 = kernel32.GetTickCount64
+    KBaseGetCurrentProcessId = kernel32.GetCurrentProcessId
+    KBaseRtlGetVersion = ntdll.RtlGetVersion

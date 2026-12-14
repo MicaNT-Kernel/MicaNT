@@ -25,6 +25,7 @@
 #include "micant/shared/abi/hal_full.hpp"
 #include "micant/shared/abi/cpu_sec.hpp"
 #include "micant/shared/abi/sched_smp.hpp"
+#include "micant/shared/abi/cm_ldr.hpp"
 
 extern "C" {
 
@@ -266,6 +267,8 @@ __declspec(dllimport) uint64_t NtCheckCfgCallTargetMica(micant::abi::MicaCfgChec
 __declspec(dllimport) uint64_t NtQueryIoPnpPoTelemetry(micant::abi::MicaIoPnpPoScaleTelemetry* outTel, micant::abi::MicaPnpTreeSnapshot* outTree) noexcept;
 __declspec(dllimport) uint64_t NtSetThreadExecutionState(uint32_t newFlags, uint32_t* outPrevFlags) noexcept;
 __declspec(dllimport) uint64_t NtRequestDevicePowerStateMica(uint32_t devNodeId, uint32_t targetDState, uint32_t* outActualDState) noexcept;
+__declspec(dllimport) uint64_t NtQueryCmLdrTelemetry(micant::abi::MicaCmLdrTelemetry* outTel) noexcept;
+__declspec(dllimport) uint64_t LdrUnloadDll(void* moduleHandle) noexcept;
 __declspec(dllimport) void     RtlRaiseException(micant::abi::MicaExceptionRecord* excRec) noexcept;
 __declspec(dllimport) void     MicaNtCaptureContext(micant::abi::MicaContext64* ctx) noexcept;
 __declspec(dllimport) void     MicaNtRestoreContext(micant::abi::MicaContext64* ctx, micant::abi::MicaExceptionRecord* excRec) noexcept;
@@ -1334,6 +1337,18 @@ __declspec(dllexport) void* GetModuleHandleW(const wchar_t* lpModuleName) noexce
     return NtSucceeded(st) ? hMod : nullptr;
 }
 
+__declspec(dllexport) void* GetModuleHandleA(const char* lpModuleName) noexcept {
+    if (!lpModuleName) return GetModuleHandleW(nullptr);
+    wchar_t wideBuf[128];
+    size_t i = 0;
+    while (lpModuleName[i] && i + 1 < 128) {
+        wideBuf[i] = static_cast<wchar_t>(static_cast<unsigned char>(lpModuleName[i]));
+        ++i;
+    }
+    wideBuf[i] = L'\0';
+    return GetModuleHandleW(wideBuf);
+}
+
 __declspec(dllexport) void* LoadLibraryW(const wchar_t* lpLibFileName) noexcept {
     if (!lpLibFileName) return nullptr;
     UnicodeString uName{0, 0, nullptr};
@@ -1355,11 +1370,66 @@ __declspec(dllexport) void* LoadLibraryA(const char* lpLibFileName) noexcept {
     return LoadLibraryW(wideBuf);
 }
 
+__declspec(dllexport) int32_t FreeLibrary(void* hLibModule) noexcept {
+    if (!hLibModule) { K32SetLastErrorRaw(6u); return 0; }
+    uint64_t st = LdrUnloadDll(hLibModule);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
 __declspec(dllexport) void* GetProcAddress(void* hModule, const char* lpProcName) noexcept {
     if (!hModule || !lpProcName) return nullptr;
     void* procAddr = nullptr;
-    uint64_t st = LdrGetProcedureAddress(hModule, lpProcName, 0, &procAddr);
+    uintptr_t raw = reinterpret_cast<uintptr_t>(lpProcName);
+    uint64_t st = (raw <= 0xFFFFu)
+        ? LdrGetProcedureAddress(hModule, nullptr, static_cast<uint32_t>(raw), &procAddr)
+        : LdrGetProcedureAddress(hModule, lpProcName, 0, &procAddr);
     return NtSucceeded(st) ? procAddr : nullptr;
+}
+
+__declspec(dllexport) uint32_t GetModuleFileNameA(void* hModule, char* lpFilename, uint32_t nSize) noexcept {
+    if (!lpFilename || nSize == 0u) return 0u;
+    uint64_t targetBase = hModule ? reinterpret_cast<uint64_t>(hModule) : 0x0000008000000000ULL;
+#if defined(__x86_64__)
+    uint64_t peb = 0ULL;
+    __asm__ __volatile__("movq %%gs:0x60, %0" : "=r"(peb));
+    if (peb != 0ULL) {
+        const auto* tbl = reinterpret_cast<const micant::abi::MicaPebLdrTable*>(peb + micant::abi::MICA_PEB_LDR_TABLE_OFFSET);
+        if (tbl->magic == micant::abi::MICA_PEB_LDR_MAGIC) {
+            uint32_t cnt = tbl->count;
+            if (cnt > micant::abi::MICA_PEB_LDR_MAX_MODULES) cnt = micant::abi::MICA_PEB_LDR_MAX_MODULES;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                if (tbl->entries[i].imageBase == targetBase) {
+                    const char* pfx = "C:\\Windows\\System32\\";
+                    uint32_t pos = 0u;
+                    for (uint32_t k = 0u; pfx[k] && pos + 1u < nSize; ++k) lpFilename[pos++] = pfx[k];
+                    for (uint32_t k = 0u; k < 32u && tbl->entries[i].name[k] && pos + 1u < nSize; ++k) {
+                        lpFilename[pos++] = tbl->entries[i].name[k];
+                    }
+                    lpFilename[pos] = '\0';
+                    K32SetLastErrorRaw(0u);
+                    return pos;
+                }
+            }
+        }
+    }
+#endif
+    lpFilename[0] = '\0';
+    K32SetLastErrorRaw(126u);
+    return 0u;
+}
+
+__declspec(dllexport) uint32_t GetModuleFileNameW(void* hModule, wchar_t* lpFilename, uint32_t nSize) noexcept {
+    if (!lpFilename || nSize == 0u) return 0u;
+    char tmp[128]{};
+    uint32_t len = GetModuleFileNameA(hModule, tmp, sizeof(tmp));
+    uint32_t out = 0u;
+    for (uint32_t i = 0u; i < len && out + 1u < nSize; ++i) {
+        lpFilename[out++] = static_cast<wchar_t>(static_cast<unsigned char>(tmp[i]));
+    }
+    lpFilename[out] = L'\0';
+    return out;
 }
 
 // ============================================================================
@@ -3564,6 +3634,14 @@ __declspec(dllexport) int32_t RequestDevicePowerStateMica(
         K32SetLastErrorRaw(K32NtStatusToWin32(st));
         return 0;
     }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryCmLdrTelemetryMica(micant::abi::MicaCmLdrTelemetry* outTel) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryCmLdrTelemetry(outTel);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;
 }
