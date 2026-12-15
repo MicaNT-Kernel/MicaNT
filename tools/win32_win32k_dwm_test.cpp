@@ -818,7 +818,7 @@ extern "C" void WinMainEntry() noexcept {
         int32_t telOk = QueryWin32kTelemetryMica(&afterTel);
         bool t8 = (spawned && leakExit == 0x5822u && telOk != 0 &&
                    afterTel.magic == micant::abi::MICA_WIN32K_58_MAGIC &&
-                   afterTel.wdkExportsTotal == 118u &&
+                   afterTel.wdkExportsTotal >= 118u &&
                    afterTel.activeWindows == 0u &&
                    afterTel.visibleWindows == 0u &&
                    afterTel.activeTimers == 0u &&

@@ -27,6 +27,7 @@
 #include "micant/shared/abi/sched_smp.hpp"
 #include "micant/shared/abi/cm_ldr.hpp"
 #include "micant/shared/abi/cc.hpp"
+#include "micant/shared/abi/storage_stack.hpp"
 
 extern "C" {
 
@@ -274,6 +275,8 @@ __declspec(dllimport) uint64_t NtFlushBuffersFile(void* fileHandle) noexcept;
 __declspec(dllimport) uint64_t NtQueryCcTelemetryMica(micant::abi::MicaCcTelemetry* outTel) noexcept;
 __declspec(dllimport) uint64_t NtSetFilePointerMica(micant::abi::MicaSetFilePointerReq* req) noexcept;
 __declspec(dllimport) uint64_t NtControlCacheMica(micant::abi::MicaCcControlReq* req) noexcept;
+__declspec(dllimport) uint64_t NtStorageStackOpMica(micant::abi::MicaStorageOpReq* req) noexcept;
+__declspec(dllimport) uint64_t NtQueryStorageStackTelemetryMica(micant::abi::MicaStorageTelemetry* outTel) noexcept;
 __declspec(dllimport) void     RtlRaiseException(micant::abi::MicaExceptionRecord* excRec) noexcept;
 __declspec(dllimport) void     MicaNtCaptureContext(micant::abi::MicaContext64* ctx) noexcept;
 __declspec(dllimport) void     MicaNtRestoreContext(micant::abi::MicaContext64* ctx, micant::abi::MicaExceptionRecord* excRec) noexcept;
@@ -3735,6 +3738,285 @@ __declspec(dllexport) int32_t ControlCacheMica(micant::abi::MicaCcControlReq* re
     uint64_t st = NtControlCacheMica(req);
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// ============================================================================
+// Milestone 59: Win32 Storage Stack, MountMgr & Volume APIs (0 Direct Syscalls!)
+// ============================================================================
+
+__declspec(dllexport) int32_t StorageStackOpMica(micant::abi::MicaStorageOpReq* req) noexcept {
+    if (!req) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtStorageStackOpMica(req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryStorageStackTelemetryMica(micant::abi::MicaStorageTelemetry* outTel) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryStorageStackTelemetryMica(outTel);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) uint32_t GetLogicalDrives() noexcept {
+    micant::abi::MicaStorageOpReq req{};
+    req.op = micant::abi::MICA_STOR_OP_GET_LOGICAL_DRIVES;
+    uint64_t st = NtStorageStackOpMica(&req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0u; }
+    K32SetLastErrorRaw(0u);
+    return req.outCount;
+}
+
+__declspec(dllexport) int32_t DefineDosDeviceA(
+    uint32_t dwFlags,
+    const char* lpDeviceName,
+    const char* lpTargetPath
+) noexcept {
+    if (!lpDeviceName || lpDeviceName[0] == '\0') { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaStorageOpReq req{};
+    req.op    = micant::abi::MICA_STOR_OP_DEFINE_DOS_DEVICE;
+    req.flags = dwFlags;
+    size_t i = 0u;
+    while (lpDeviceName[i] && i + 1u < sizeof(req.nameA)) { req.nameA[i] = lpDeviceName[i]; ++i; }
+    req.nameA[i] = '\0';
+    if (lpTargetPath) {
+        size_t j = 0u;
+        while (lpTargetPath[j] && j + 1u < sizeof(req.nameB)) { req.nameB[j] = lpTargetPath[j]; ++j; }
+        req.nameB[j] = '\0';
+    }
+    uint64_t st = NtStorageStackOpMica(&req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t DefineDosDeviceW(
+    uint32_t dwFlags,
+    const wchar_t* lpDeviceName,
+    const wchar_t* lpTargetPath
+) noexcept {
+    if (!lpDeviceName || lpDeviceName[0] == 0) { K32SetLastErrorRaw(87u); return 0; }
+    char devA[40]{};
+    char tgtA[40]{};
+    K32CopyWideToAscii(devA, sizeof(devA), lpDeviceName);
+    if (lpTargetPath) K32CopyWideToAscii(tgtA, sizeof(tgtA), lpTargetPath);
+    return DefineDosDeviceA(dwFlags, devA, lpTargetPath ? tgtA : nullptr);
+}
+
+__declspec(dllexport) uint32_t QueryDosDeviceA(
+    const char* lpDeviceName,
+    char* lpTargetPath,
+    uint32_t ucchMax
+) noexcept {
+    if (!lpDeviceName || !lpTargetPath || ucchMax < 2u) { K32SetLastErrorRaw(87u); return 0u; }
+    micant::abi::MicaStorageOpReq req{};
+    req.op = micant::abi::MICA_STOR_OP_QUERY_DOS_DEVICE;
+    size_t i = 0u;
+    while (lpDeviceName[i] && i + 1u < sizeof(req.nameA)) { req.nameA[i] = lpDeviceName[i]; ++i; }
+    req.nameA[i] = '\0';
+    uint64_t st = NtStorageStackOpMica(&req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0u; }
+    size_t tLen = 0u;
+    while (req.nameB[tLen] && tLen + 2u < ucchMax) {
+        lpTargetPath[tLen] = req.nameB[tLen];
+        ++tLen;
+    }
+    lpTargetPath[tLen] = '\0';
+    if (tLen + 1u < ucchMax) lpTargetPath[tLen + 1u] = '\0';
+    K32SetLastErrorRaw(0u);
+    return static_cast<uint32_t>(tLen + 1u);
+}
+
+__declspec(dllexport) uint32_t QueryDosDeviceW(
+    const wchar_t* lpDeviceName,
+    wchar_t* lpTargetPath,
+    uint32_t ucchMax
+) noexcept {
+    if (!lpDeviceName || !lpTargetPath || ucchMax < 2u) { K32SetLastErrorRaw(87u); return 0u; }
+    char devA[40]{};
+    char tgtA[40]{};
+    K32CopyWideToAscii(devA, sizeof(devA), lpDeviceName);
+    uint32_t r = QueryDosDeviceA(devA, tgtA, sizeof(tgtA));
+    if (r == 0u) return 0u;
+    size_t i = 0u;
+    while (tgtA[i] && i + 2u < ucchMax) {
+        lpTargetPath[i] = static_cast<wchar_t>(static_cast<uint8_t>(tgtA[i]));
+        ++i;
+    }
+    lpTargetPath[i] = 0;
+    if (i + 1u < ucchMax) lpTargetPath[i + 1u] = 0;
+    return static_cast<uint32_t>(i + 1u);
+}
+
+__declspec(dllexport) int32_t GetVolumeInformationA(
+    const char* lpRootPathName,
+    char* lpVolumeNameBuffer,
+    uint32_t nVolumeNameSize,
+    uint32_t* lpVolumeSerialNumber,
+    uint32_t* lpMaximumComponentLength,
+    uint32_t* lpFileSystemFlags,
+    char* lpFileSystemNameBuffer,
+    uint32_t nFileSystemNameSize
+) noexcept {
+    micant::abi::MicaVolumeMountInfo vol{};
+    micant::abi::MicaStorageOpReq req{};
+    req.op         = micant::abi::MICA_STOR_OP_QUERY_VOLUME_BY_NAME;
+    req.userOutPtr = reinterpret_cast<uint64_t>(&vol);
+    req.userOutCap = static_cast<uint32_t>(sizeof(vol));
+    const char* root = (lpRootPathName && lpRootPathName[0]) ? lpRootPathName : "C:\\";
+    size_t i = 0u;
+    while (root[i] && i + 1u < sizeof(req.nameA)) { req.nameA[i] = root[i]; ++i; }
+    req.nameA[i] = '\0';
+    uint64_t st = NtStorageStackOpMica(&req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    if (lpVolumeNameBuffer && nVolumeNameSize > 0u) {
+        size_t k = 0u;
+        while (vol.label[k] && k + 1u < nVolumeNameSize) { lpVolumeNameBuffer[k] = vol.label[k]; ++k; }
+        lpVolumeNameBuffer[k] = '\0';
+    }
+    if (lpVolumeSerialNumber) *lpVolumeSerialNumber = vol.serialNumber;
+    if (lpMaximumComponentLength) *lpMaximumComponentLength = 255u;
+    if (lpFileSystemFlags) *lpFileSystemFlags = vol.flags;
+    if (lpFileSystemNameBuffer && nFileSystemNameSize > 0u) {
+        size_t k = 0u;
+        while (vol.fsName[k] && k + 1u < nFileSystemNameSize) { lpFileSystemNameBuffer[k] = vol.fsName[k]; ++k; }
+        lpFileSystemNameBuffer[k] = '\0';
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetVolumeInformationW(
+    const wchar_t* lpRootPathName,
+    wchar_t* lpVolumeNameBuffer,
+    uint32_t nVolumeNameSize,
+    uint32_t* lpVolumeSerialNumber,
+    uint32_t* lpMaximumComponentLength,
+    uint32_t* lpFileSystemFlags,
+    wchar_t* lpFileSystemNameBuffer,
+    uint32_t nFileSystemNameSize
+) noexcept {
+    char rootA[40]{};
+    if (lpRootPathName) K32CopyWideToAscii(rootA, sizeof(rootA), lpRootPathName);
+    char lblA[32]{};
+    char fsA[16]{};
+    int32_t ok = GetVolumeInformationA(
+        lpRootPathName ? rootA : "C:\\",
+        lblA, sizeof(lblA),
+        lpVolumeSerialNumber, lpMaximumComponentLength, lpFileSystemFlags,
+        fsA, sizeof(fsA));
+    if (!ok) return 0;
+    if (lpVolumeNameBuffer && nVolumeNameSize > 0u) {
+        size_t k = 0u;
+        while (lblA[k] && k + 1u < nVolumeNameSize) {
+            lpVolumeNameBuffer[k] = static_cast<wchar_t>(static_cast<uint8_t>(lblA[k]));
+            ++k;
+        }
+        lpVolumeNameBuffer[k] = 0;
+    }
+    if (lpFileSystemNameBuffer && nFileSystemNameSize > 0u) {
+        size_t k = 0u;
+        while (fsA[k] && k + 1u < nFileSystemNameSize) {
+            lpFileSystemNameBuffer[k] = static_cast<wchar_t>(static_cast<uint8_t>(fsA[k]));
+            ++k;
+        }
+        lpFileSystemNameBuffer[k] = 0;
+    }
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetDiskFreeSpaceExA(
+    const char* lpDirectoryName,
+    uint64_t* lpFreeBytesAvailableToCaller,
+    uint64_t* lpTotalNumberOfBytes,
+    uint64_t* lpTotalNumberOfFreeBytes
+) noexcept {
+    micant::abi::MicaVolumeMountInfo vol{};
+    micant::abi::MicaStorageOpReq req{};
+    req.op         = micant::abi::MICA_STOR_OP_QUERY_VOLUME_BY_NAME;
+    req.userOutPtr = reinterpret_cast<uint64_t>(&vol);
+    req.userOutCap = static_cast<uint32_t>(sizeof(vol));
+    const char* root = (lpDirectoryName && lpDirectoryName[0]) ? lpDirectoryName : "C:\\";
+    size_t i = 0u;
+    while (root[i] && i + 1u < sizeof(req.nameA)) { req.nameA[i] = root[i]; ++i; }
+    req.nameA[i] = '\0';
+    uint64_t st = NtStorageStackOpMica(&req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    uint64_t totBytes  = vol.totalClusters * static_cast<uint64_t>(vol.clusterSize);
+    uint64_t freeBytes = vol.freeClusters  * static_cast<uint64_t>(vol.clusterSize);
+    if (lpFreeBytesAvailableToCaller) *lpFreeBytesAvailableToCaller = freeBytes;
+    if (lpTotalNumberOfBytes)         *lpTotalNumberOfBytes         = totBytes;
+    if (lpTotalNumberOfFreeBytes)     *lpTotalNumberOfFreeBytes     = freeBytes;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetDiskFreeSpaceExW(
+    const wchar_t* lpDirectoryName,
+    uint64_t* lpFreeBytesAvailableToCaller,
+    uint64_t* lpTotalNumberOfBytes,
+    uint64_t* lpTotalNumberOfFreeBytes
+) noexcept {
+    char dirA[40]{};
+    if (lpDirectoryName) K32CopyWideToAscii(dirA, sizeof(dirA), lpDirectoryName);
+    return GetDiskFreeSpaceExA(
+        lpDirectoryName ? dirA : "C:\\",
+        lpFreeBytesAvailableToCaller, lpTotalNumberOfBytes, lpTotalNumberOfFreeBytes);
+}
+
+__declspec(dllexport) int32_t GetVolumeNameForVolumeMountPointA(
+    const char* lpszVolumeMountPoint,
+    char* lpszVolumeName,
+    uint32_t cchBufferLength
+) noexcept {
+    if (!lpszVolumeMountPoint || !lpszVolumeName || cchBufferLength < 50u) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    micant::abi::MicaVolumeMountInfo vol{};
+    micant::abi::MicaStorageOpReq req{};
+    req.op         = micant::abi::MICA_STOR_OP_QUERY_VOLUME_BY_NAME;
+    req.userOutPtr = reinterpret_cast<uint64_t>(&vol);
+    req.userOutCap = static_cast<uint32_t>(sizeof(vol));
+    size_t i = 0u;
+    while (lpszVolumeMountPoint[i] && i + 1u < sizeof(req.nameA)) { req.nameA[i] = lpszVolumeMountPoint[i]; ++i; }
+    req.nameA[i] = '\0';
+    uint64_t st = NtStorageStackOpMica(&req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    // Format canonical Win32 49-char GUID path "\\?\Volume{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}\"
+    const char* pfx = "\\\\?\\";
+    size_t pos = 0u;
+    while (pfx[pos] && pos + 1u < cchBufferLength) { lpszVolumeName[pos] = pfx[pos]; ++pos; }
+    size_t k = 0u;
+    while (vol.volumeGuid[k] && pos + 2u < cchBufferLength) { lpszVolumeName[pos++] = vol.volumeGuid[k++]; }
+    if (pos + 1u < cchBufferLength) lpszVolumeName[pos++] = '\\';
+    lpszVolumeName[pos] = '\0';
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetVolumeNameForVolumeMountPointW(
+    const wchar_t* lpszVolumeMountPoint,
+    wchar_t* lpszVolumeName,
+    uint32_t cchBufferLength
+) noexcept {
+    if (!lpszVolumeMountPoint || !lpszVolumeName || cchBufferLength < 50u) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    char mpA[40]{};
+    char outA[64]{};
+    K32CopyWideToAscii(mpA, sizeof(mpA), lpszVolumeMountPoint);
+    if (!GetVolumeNameForVolumeMountPointA(mpA, outA, sizeof(outA))) return 0;
+    size_t i = 0u;
+    while (outA[i] && i + 1u < cchBufferLength) {
+        lpszVolumeName[i] = static_cast<wchar_t>(static_cast<uint8_t>(outA[i]));
+        ++i;
+    }
+    lpszVolumeName[i] = 0;
     return 1;
 }
 

@@ -39,7 +39,9 @@
 #include "micant/km/drivers/usb/xhci_baremetal.hpp"
 #include "micant/km/drivers/storage/ahci_baremetal.hpp"
 #include "micant/km/drivers/storage/nvme_baremetal.hpp"
+#include "micant/km/drivers/storage/storage_stack_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
+#include "micant/shared/abi/storage_stack.hpp"
 #include "micant/shared/abi/proc.hpp"
 #include "micant/shared/abi/ddk.hpp"
 #include "micant/shared/abi/mm.hpp"
@@ -1242,6 +1244,7 @@ static bool HalpTerminateNonCurrentProcessFull(uint32_t targetPid, uint32_t exit
     micant::km::ipc_baremetal::BareMetalAlpcManager::get().cleanupProcessPorts(targetPid);
     micant::km::srm_baremetal::BareMetalSecurityMonitor::get().cleanupProcessTokens(targetPid);
     micant::km::net_stack::BareMetalNdisAfdEngine::get().cleanupProcessSockets(targetPid);
+    micant::km::storage_stack::BareMetalStorageStack::get().cleanupProcessAliases(targetPid);
     micant::km::io_baremetal::BareMetalIoCompletionManager::get().cleanupProcessIo(targetPid);
     PumpPendingAsyncPipeIrps();
     mp.wakeWaitersForIpc();
@@ -4313,7 +4316,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         tel.ldrTlsModulesDetected       = micant::km::pe_baremetal::BareMetalPeLoader::getTlsModulesDetected();
         tel.ldrDynamicLoadsTotal        = micant::km::pe_baremetal::BareMetalPeLoader::getDynamicLoadsTotal();
         tel.ldrDynamicUnloadsTotal      = micant::km::pe_baremetal::BareMetalPeLoader::getDynamicUnloadsTotal();
-        tel.wdkExportsTotal             = 118u;
+        tel.wdkExportsTotal             = 124u;
         return micant::km::smap::copyToUser(arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
     }
     if (ssn == 0xD3) { // NtCreateKeyExMica (arg1=MicaCmCreateKeyExReq*)
@@ -4485,7 +4488,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         auto& srm = micant::km::srm_baremetal::BareMetalSecurityMonitor::get();
         if (arg1 == 0ULL) {
             if (arg2 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
-            auto tel = srm.getSrmLsaTelemetry(118u);
+            auto tel = srm.getSrmLsaTelemetry(124u);
             return micant::km::smap::copyToUser(arg2, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         }
         if (arg1 == 1ULL) {
@@ -4606,7 +4609,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         auto& net = micant::km::net_stack::BareMetalNdisAfdEngine::get();
         if (arg1 == micant::abi::MICA_NET_Q_TELEMETRY) {
             if (arg2 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
-            auto tel = net.getTelemetry(118u);
+            auto tel = net.getTelemetry(124u);
             return micant::km::smap::copyToUser(arg2, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         }
         if (arg2 == 0ULL || arg3 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
@@ -4775,7 +4778,197 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
     }
     if (ssn == 0xE8) { // NtWin32kQueryTelemetryMica (arg1=MicaWin32kTelemetry*)
         if (arg1 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
-        auto tel = micant::km::win32k_baremetal::BareMetalWin32kCompositor::get().getTelemetry(118u);
+        auto tel = micant::km::win32k_baremetal::BareMetalWin32kCompositor::get().getTelemetry(124u);
+        return micant::km::smap::copyToUser(arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+    }
+
+    // --- Milestone 59: Layered NT Storage Stack, PartMgr, MountMgr & Volume Syscalls (0xE9..0xEA, SMAP Locked!) ---
+    if (ssn == 0xE9) { // NtStorageStackOpMica (arg1=MicaStorageOpReq*)
+        micant::abi::MicaStorageOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.nameA[sizeof(req.nameA) - 1u] = '\0';
+        req.nameB[sizeof(req.nameB) - 1u] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        auto& stStack = micant::km::storage_stack::BareMetalStorageStack::get();
+        int32_t opSt = 0;
+
+        switch (req.op) {
+            case micant::abi::MICA_STOR_OP_ENUM_DISKS: {
+                micant::abi::MicaStorDiskDescriptor disks[4]{};
+                uint32_t cnt = stStack.enumDisks(disks, 4u);
+                req.outCount = cnt;
+                if (req.userOutPtr != 0ULL && req.userOutCap >= sizeof(micant::abi::MicaStorDiskDescriptor) && cnt > 0u) {
+                    uint32_t maxFit = req.userOutCap / static_cast<uint32_t>(sizeof(micant::abi::MicaStorDiskDescriptor));
+                    uint32_t cp = (cnt < maxFit) ? cnt : maxFit;
+                    if (!micant::km::smap::copyToUser(req.userOutPtr, disks, cp * sizeof(micant::abi::MicaStorDiskDescriptor))) {
+                        return 0xC0000005ULL;
+                    }
+                }
+                break;
+            }
+            case micant::abi::MICA_STOR_OP_GET_DRIVE_LAYOUT: {
+                micant::abi::MicaPartitionEntryInfo parts[8]{};
+                uint32_t cnt = stStack.getDriveLayout(req.diskOrVolIndex, parts, 8u);
+                req.outCount = cnt;
+                if (req.userOutPtr != 0ULL && req.userOutCap >= sizeof(micant::abi::MicaPartitionEntryInfo) && cnt > 0u) {
+                    uint32_t maxFit = req.userOutCap / static_cast<uint32_t>(sizeof(micant::abi::MicaPartitionEntryInfo));
+                    uint32_t cp = (cnt < maxFit) ? cnt : maxFit;
+                    if (!micant::km::smap::copyToUser(req.userOutPtr, parts, cp * sizeof(micant::abi::MicaPartitionEntryInfo))) {
+                        return 0xC0000005ULL;
+                    }
+                }
+                break;
+            }
+            case micant::abi::MICA_STOR_OP_ENUM_VOLUMES: {
+                micant::abi::MicaVolumeMountInfo vols[8]{};
+                uint32_t cnt = stStack.enumVolumes(vols, 8u);
+                req.outCount = cnt;
+                if (req.userOutPtr != 0ULL && req.userOutCap >= sizeof(micant::abi::MicaVolumeMountInfo) && cnt > 0u) {
+                    uint32_t maxFit = req.userOutCap / static_cast<uint32_t>(sizeof(micant::abi::MicaVolumeMountInfo));
+                    uint32_t cp = (cnt < maxFit) ? cnt : maxFit;
+                    if (!micant::km::smap::copyToUser(req.userOutPtr, vols, cp * sizeof(micant::abi::MicaVolumeMountInfo))) {
+                        return 0xC0000005ULL;
+                    }
+                }
+                break;
+            }
+            case micant::abi::MICA_STOR_OP_QUERY_VOLUME_BY_NAME: {
+                micant::abi::MicaVolumeMountInfo v{};
+                opSt = stStack.queryVolumeByName(req.nameA[0] ? req.nameA : nullptr, req.diskOrVolIndex, &v);
+                if (opSt == 0) {
+                    req.outCount = 1u;
+                    if (req.userOutPtr != 0ULL && req.userOutCap >= sizeof(v)) {
+                        if (!micant::km::smap::copyToUser(req.userOutPtr, &v, sizeof(v))) return 0xC0000005ULL;
+                    }
+                }
+                break;
+            }
+            case micant::abi::MICA_STOR_OP_DEFINE_DOS_DEVICE: {
+                opSt = stStack.defineDosDevice(callerPid, req.flags, req.nameA, req.nameB);
+                req.outCount = (opSt == 0) ? 1u : 0u;
+                break;
+            }
+            case micant::abi::MICA_STOR_OP_QUERY_DOS_DEVICE: {
+                char target[40]{};
+                opSt = stStack.queryDosDevice(req.nameA, target, sizeof(target));
+                if (opSt == 0) {
+                    copyStr(req.nameB, target, sizeof(req.nameB));
+                    size_t tLen = 0u;
+                    while (target[tLen]) ++tLen;
+                    req.outCount = static_cast<uint32_t>(tLen);
+                    if (req.userOutPtr != 0ULL && req.userOutCap >= tLen + 1u) {
+                        if (!micant::km::smap::copyToUser(req.userOutPtr, target, tLen + 1u)) return 0xC0000005ULL;
+                    }
+                }
+                break;
+            }
+            case micant::abi::MICA_STOR_OP_STORAGE_IOCTL: {
+                if (req.ioctlCode == micant::abi::MICA_IOCTL_DISK_GET_DRIVE_GEOMETRY_EX ||
+                    req.ioctlCode == micant::abi::MICA_IOCTL_STORAGE_QUERY_PROPERTY) {
+                    micant::abi::MicaStorDiskDescriptor disks[4]{};
+                    uint32_t cnt = stStack.enumDisks(disks, 4u);
+                    bool found = false;
+                    for (uint32_t i = 0u; i < cnt; ++i) {
+                        if (disks[i].diskNumber == req.diskOrVolIndex) {
+                            found = true;
+                            req.outCount = static_cast<uint32_t>(sizeof(disks[i]));
+                            if (req.userOutPtr != 0ULL && req.userOutCap >= sizeof(disks[i])) {
+                                if (!micant::km::smap::copyToUser(req.userOutPtr, &disks[i], sizeof(disks[i]))) {
+                                    return 0xC0000005ULL;
+                                }
+                            } else {
+                                opSt = static_cast<int32_t>(0xC0000023u);
+                            }
+                            break;
+                        }
+                    }
+                    if (!found) opSt = static_cast<int32_t>(0xC000000Eu);
+                } else if (req.ioctlCode == micant::abi::MICA_IOCTL_DISK_GET_DRIVE_LAYOUT_EX) {
+                    micant::abi::MicaPartitionEntryInfo parts[8]{};
+                    uint32_t cnt = stStack.getDriveLayout(req.diskOrVolIndex, parts, 8u);
+                    req.outCount = cnt;
+                    if (cnt > 0u && req.userOutPtr != 0ULL && req.userOutCap >= sizeof(micant::abi::MicaPartitionEntryInfo)) {
+                        uint32_t maxFit = req.userOutCap / static_cast<uint32_t>(sizeof(micant::abi::MicaPartitionEntryInfo));
+                        uint32_t cp = (cnt < maxFit) ? cnt : maxFit;
+                        if (!micant::km::smap::copyToUser(req.userOutPtr, parts, cp * sizeof(micant::abi::MicaPartitionEntryInfo))) {
+                            return 0xC0000005ULL;
+                        }
+                    }
+                } else if (req.ioctlCode == micant::abi::MICA_IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS) {
+                    micant::abi::MicaStorageDiskExtent ext{};
+                    opSt = stStack.getVolumeDiskExtent(req.diskOrVolIndex, &ext);
+                    if (opSt == 0) {
+                        req.outCount = static_cast<uint32_t>(sizeof(ext));
+                        if (req.userOutPtr != 0ULL && req.userOutCap >= sizeof(ext)) {
+                            if (!micant::km::smap::copyToUser(req.userOutPtr, &ext, sizeof(ext))) return 0xC0000005ULL;
+                        } else {
+                            opSt = static_cast<int32_t>(0xC0000023u);
+                        }
+                    }
+                } else if (req.ioctlCode == micant::abi::MICA_FSCTL_GET_NTFS_VOLUME_DATA) {
+                    micant::abi::MicaNtfsVolumeData nd{};
+                    opSt = stStack.queryNtfsVolumeData(req.diskOrVolIndex, &nd);
+                    if (opSt == 0) {
+                        req.outCount = static_cast<uint32_t>(sizeof(nd));
+                        if (req.userOutPtr != 0ULL && req.userOutCap >= sizeof(nd)) {
+                            if (!micant::km::smap::copyToUser(req.userOutPtr, &nd, sizeof(nd))) return 0xC0000005ULL;
+                        } else {
+                            opSt = static_cast<int32_t>(0xC0000023u);
+                        }
+                    }
+                } else if (req.ioctlCode == micant::abi::MICA_FSCTL_IS_VOLUME_DIRTY) {
+                    uint32_t dirtyFlags = 0u;
+                    req.outCount = sizeof(dirtyFlags);
+                    if (req.userOutPtr != 0ULL && req.userOutCap >= sizeof(dirtyFlags)) {
+                        if (!micant::km::smap::copyToUser(req.userOutPtr, &dirtyFlags, sizeof(dirtyFlags))) return 0xC0000005ULL;
+                    } else {
+                        opSt = static_cast<int32_t>(0xC0000023u);
+                    }
+                } else {
+                    opSt = static_cast<int32_t>(0xC00000BBu);
+                }
+                break;
+            }
+            case micant::abi::MICA_STOR_OP_RAW_VOLUME_READ: {
+                alignas(16) uint8_t kSec[4096]{};
+                uint32_t secs = req.countOrLen;
+                if (secs == 0u || secs > 8u) {
+                    opSt = static_cast<int32_t>(0xC000000Du);
+                } else {
+                    opSt = stStack.readVolumeSectors(req.diskOrVolIndex, req.lbaOrOffset, secs, kSec, sizeof(kSec));
+                    if (opSt == 0) {
+                        uint32_t bytes = secs * 512u;
+                        req.outCount = bytes;
+                        if (req.userOutPtr == 0ULL || req.userOutCap < bytes) {
+                            opSt = static_cast<int32_t>(0xC0000023u);
+                        } else if (!micant::km::smap::copyToUser(req.userOutPtr, kSec, bytes)) {
+                            return 0xC0000005ULL;
+                        }
+                    }
+                }
+                break;
+            }
+            case micant::abi::MICA_STOR_OP_RESCAN_PARTITIONS: {
+                req.outCount = stStack.scanAllDisksAndMountVolumes();
+                break;
+            }
+            case micant::abi::MICA_STOR_OP_GET_LOGICAL_DRIVES: {
+                req.outCount = stStack.getLogicalDrivesMask();
+                break;
+            }
+            default:
+                opSt = static_cast<int32_t>(0xC000000Du);
+                break;
+        }
+        req.resultStatus = static_cast<uint32_t>(opSt);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(static_cast<uint32_t>(opSt));
+    }
+    if (ssn == 0xEA) { // NtQueryStorageStackTelemetryMica (arg1=MicaStorageTelemetry*)
+        if (arg1 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaStorageTelemetry tel{};
+        micant::km::storage_stack::BareMetalStorageStack::get().queryTelemetry(&tel);
         return micant::km::smap::copyToUser(arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
     }
 
@@ -4816,6 +5009,30 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 return 0;
             }
 
+            // Milestone 59: MountMgr path translation (supports \\?\Volume{...}\..., \Device\HarddiskVolume1/2\...,
+            // dynamic MountMgr drive letters X:\..., and multi-character Titan volume tags Nvme0:\...)
+            char resolvedMountBuf[128]{};
+            const char* effectivePath = asciiPath;
+            {
+                uint32_t mVolIdx = 0u;
+                char mRel[96]{};
+                if (micant::km::storage_stack::BareMetalStorageStack::get().resolveMountPath(
+                        asciiPath, mVolIdx, mRel, sizeof(mRel))) {
+                    if (mVolIdx == 1u) {
+                        copyStr(resolvedMountBuf, "C:", sizeof(resolvedMountBuf));
+                    } else if (mVolIdx == 2u) {
+                        copyStr(resolvedMountBuf, "E:", sizeof(resolvedMountBuf));
+                    }
+                    if (resolvedMountBuf[0] != '\0') {
+                        if (mRel[0] != '\\' && mRel[0] != '/') {
+                            concatStr(resolvedMountBuf, "\\", sizeof(resolvedMountBuf));
+                        }
+                        concatStr(resolvedMountBuf, mRel, sizeof(resolvedMountBuf));
+                        effectivePath = resolvedMountBuf;
+                    }
+                }
+            }
+
             // Milestone 38 (Se): Enforce Kernel SeAccessCheck on write/create opens to protected System32 / C:\MicaNT\ paths!
             {
                 auto ciContains = [](const char* hay, const char* needle) noexcept -> bool {
@@ -4831,7 +5048,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 uint32_t dispVal    = static_cast<uint32_t>(arg3 & 0xFFFFu);
                 bool wantsWrite = ((desiredAcc & micant::abi::MICA_ACCESS_WRITE_INTENT_MASK) != 0u) ||
                                   (dispVal == 1u || dispVal == 2u || dispVal == 5u);
-                if (wantsWrite && (ciContains(asciiPath, "windows\\system32") || ciContains(asciiPath, "\\micant\\"))) {
+                if (wantsWrite && (ciContains(effectivePath, "windows\\system32") || ciContains(effectivePath, "\\micant\\"))) {
                     auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
                     uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
                     auto sysSd = micant::km::srm_baremetal::BareMetalSecurityMonitor::makeSystemProtectedSd();
@@ -4841,7 +5058,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                         UartSerial::print("  -> [Se] NtCreateFile WRITE DENIED for PID=");
                         UartSerial::printDec(callerPid);
                         UartSerial::print(" on protected path '");
-                        UartSerial::print(asciiPath);
+                        UartSerial::print(effectivePath);
                         UartSerial::print("' -> STATUS_ACCESS_DENIED (0xC0000022)\r\n");
                         return 0xFFFFFFFF00000000ULL | static_cast<uint64_t>(accSt);
                     }
@@ -4849,7 +5066,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             }
 
             char ext4Rel[64]{};
-            bool isExt4Drive = extractExt4RelativePath(asciiPath, ext4Rel, sizeof(ext4Rel));
+            bool isExt4Drive = extractExt4RelativePath(effectivePath, ext4Rel, sizeof(ext4Rel));
 
             // Milestone 53 (FltMgr): Invoke altitude-sorted Ring-0 Pre-Op minifilters (High -> Low)
             // across BOTH C:\ (NTFS 3.1) and E:\ (Ext4) with CR4.SMAP strictly locked!
@@ -4863,7 +5080,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                     fltCreateData.majorFunction = micant::abi::MICA_IRP_MJ_CREATE;
                     fltCreateData.volumeId      = isExt4Drive ? 1u : 0u;
                     fltCreateData.callerPid     = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
-                    fltCreateData.filePath      = asciiPath;
+                    fltCreateData.filePath      = effectivePath;
                     micant::km::smap::clacIfSmap();
                     bool preAllowed = fltMgr.invokePreOperation(fltCreateData, fltCreatePost, fltCreatePostCount);
                     micant::km::smap::stacIfSmap();
@@ -4874,7 +5091,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                         UartSerial::print("  -> [FltMgr] NtCreateFile BLOCKED by Ring-0 Minifilter for PID=");
                         UartSerial::printDec(fltCreateData.callerPid);
                         UartSerial::print(" Path='");
-                        UartSerial::print(asciiPath);
+                        UartSerial::print(effectivePath);
                         UartSerial::print("' -> 0x");
                         UartSerial::printHex32(denySt);
                         UartSerial::print("\r\n");
@@ -4887,7 +5104,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             uint32_t openFlags = static_cast<uint32_t>(arg3 >> 32);
             uint64_t handle = isExt4Drive
                 ? openExt4KernelHandle(ext4Rel, static_cast<uint32_t>(arg2), openDisp ? openDisp : 3u, openFlags)
-                : openNtfsKernelHandle(asciiPath, static_cast<uint32_t>(arg2), openDisp ? openDisp : 3u, openFlags);
+                : openNtfsKernelHandle(effectivePath, static_cast<uint32_t>(arg2), openDisp ? openDisp : 3u, openFlags);
 
             if (fltCreatePostCount > 0u) {
                 fltCreateData.ioStatus = (handle != 0) ? 0 : static_cast<int32_t>(0xC0000034u);
@@ -7387,6 +7604,7 @@ static uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFram
             micant::km::ipc_baremetal::BareMetalAlpcManager::get().cleanupProcessPorts(dyingPid);
             micant::km::srm_baremetal::BareMetalSecurityMonitor::get().cleanupProcessTokens(dyingPid);
             micant::km::net_stack::BareMetalNdisAfdEngine::get().cleanupProcessSockets(dyingPid);
+            micant::km::storage_stack::BareMetalStorageStack::get().cleanupProcessAliases(dyingPid);
             micant::km::io_baremetal::BareMetalIoCompletionManager::get().cleanupProcessIo(dyingPid);
             PumpPendingAsyncPipeIrps();
             mp.wakeWaitersForIpc();
@@ -7465,6 +7683,7 @@ static uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFram
                 micant::km::ipc_baremetal::BareMetalAlpcManager::get().cleanupProcessPorts(dyingPid);
                 micant::km::srm_baremetal::BareMetalSecurityMonitor::get().cleanupProcessTokens(dyingPid);
                 micant::km::net_stack::BareMetalNdisAfdEngine::get().cleanupProcessSockets(dyingPid);
+                micant::km::storage_stack::BareMetalStorageStack::get().cleanupProcessAliases(dyingPid);
                 micant::km::io_baremetal::BareMetalIoCompletionManager::get().cleanupProcessIo(dyingPid);
                 PumpPendingAsyncPipeIrps();
                 mp.wakeWaitersForIpc();
@@ -8412,6 +8631,7 @@ static uint64_t KiDispatchHardwareExceptionImpl(
                 micant::km::ipc_baremetal::BareMetalAlpcManager::get().cleanupProcessPorts(dyingPid);
                 micant::km::srm_baremetal::BareMetalSecurityMonitor::get().cleanupProcessTokens(dyingPid);
                 micant::km::net_stack::BareMetalNdisAfdEngine::get().cleanupProcessSockets(dyingPid);
+                micant::km::storage_stack::BareMetalStorageStack::get().cleanupProcessAliases(dyingPid);
                 micant::km::io_baremetal::BareMetalIoCompletionManager::get().cleanupProcessIo(dyingPid);
                 PumpPendingAsyncPipeIrps();
                 mp.wakeWaitersForIpc();
@@ -12386,6 +12606,164 @@ extern "C" micant::NtStatus KiSystemStartup(
                     return false;
                 }
             );
+
+            // Milestone 59: Initialize Layered NT Storage Stack (StorPort + PartMgr GPT/MBR + MountMgr Volumes)!
+            {
+                auto& stor = micant::km::storage_stack::BareMetalStorageStack::get();
+                stor.setHardwareSinks(
+                    [](uint32_t diskId, uint64_t startLba, uint32_t sectorCount, void* dst) noexcept -> bool {
+                        if (!dst || sectorCount == 0u) return false;
+                        if (diskId == 0u) {
+                            auto& nv = micant::km::nvme_baremetal::BareMetalNvmeController::get();
+                            if (!nv.isOnline()) return false;
+                            auto* out = static_cast<uint8_t*>(dst);
+                            uint32_t rem = sectorCount;
+                            uint64_t lba = startLba;
+                            while (rem > 0u) {
+                                uint16_t chunk = (rem > 128u) ? 128u : static_cast<uint16_t>(rem);
+                                if (!nv.readSectors(lba, chunk, out)) return false;
+                                out += static_cast<size_t>(chunk) * nv.getSectorSize();
+                                lba += chunk;
+                                rem -= chunk;
+                            }
+                            return true;
+                        }
+                        if (diskId == 1u) {
+                            auto& ah = micant::km::ahci_baremetal::BareMetalAhciController::get();
+                            if (!ah.isPort1Online()) return false;
+                            auto* out = static_cast<uint8_t*>(dst);
+                            uint32_t rem = sectorCount;
+                            uint64_t lba = startLba;
+                            while (rem > 0u) {
+                                uint16_t chunk = (rem > 128u) ? 128u : static_cast<uint16_t>(rem);
+                                if (!ah.readSectors(lba, chunk, out)) return false;
+                                out += static_cast<size_t>(chunk) * 512u;
+                                lba += chunk;
+                                rem -= chunk;
+                            }
+                            return true;
+                        }
+                        return false;
+                    },
+                    [](uint32_t diskId, uint64_t startLba, uint32_t sectorCount, const void* src) noexcept -> bool {
+                        if (!src || sectorCount == 0u) return false;
+                        if (diskId == 0u) {
+                            auto& nv = micant::km::nvme_baremetal::BareMetalNvmeController::get();
+                            if (!nv.isOnline()) return false;
+                            const auto* in = static_cast<const uint8_t*>(src);
+                            uint32_t rem = sectorCount;
+                            uint64_t lba = startLba;
+                            while (rem > 0u) {
+                                uint16_t chunk = (rem > 128u) ? 128u : static_cast<uint16_t>(rem);
+                                if (!nv.writeSectors(lba, chunk, in)) return false;
+                                in += static_cast<size_t>(chunk) * nv.getSectorSize();
+                                lba += chunk;
+                                rem -= chunk;
+                            }
+                            return true;
+                        }
+                        if (diskId == 1u) {
+                            auto& ah = micant::km::ahci_baremetal::BareMetalAhciController::get();
+                            if (!ah.isPort1Online()) return false;
+                            const auto* in = static_cast<const uint8_t*>(src);
+                            uint32_t rem = sectorCount;
+                            uint64_t lba = startLba;
+                            while (rem > 0u) {
+                                uint16_t chunk = (rem > 128u) ? 128u : static_cast<uint16_t>(rem);
+                                if (!ah.writeSectors(lba, chunk, in)) return false;
+                                in += static_cast<size_t>(chunk) * 512u;
+                                lba += chunk;
+                                rem -= chunk;
+                            }
+                            return true;
+                        }
+                        return false;
+                    },
+                    [](uint32_t diskId, uint64_t* outSecs, uint32_t* outSecSz, uint32_t* outBus,
+                       char* outModel, size_t modelCap, char* outSerial, size_t serialCap) noexcept -> bool {
+                        if (diskId == 0u) {
+                            auto& nv = micant::km::nvme_baremetal::BareMetalNvmeController::get();
+                            if (!nv.isOnline()) return false;
+                            if (outSecs) *outSecs = nv.getTotalSectors();
+                            if (outSecSz) *outSecSz = nv.getSectorSize();
+                            if (outBus) *outBus = micant::abi::MICA_BUS_TYPE_NVME;
+                            copyStr(outModel, nv.getModel(), modelCap);
+                            copyStr(outSerial, nv.getSerial(), serialCap);
+                            return true;
+                        }
+                        if (diskId == 1u) {
+                            auto& ah = micant::km::ahci_baremetal::BareMetalAhciController::get();
+                            if (!ah.isPort1Online()) return false;
+                            if (outSecs) *outSecs = ah.getPort1TotalSectors();
+                            if (outSecSz) *outSecSz = 512u;
+                            if (outBus) *outBus = micant::abi::MICA_BUS_TYPE_SATA;
+                            copyStr(outModel, ah.getDiskModel(), modelCap);
+                            copyStr(outSerial, "AHCI-PORT1-EXT4", serialCap);
+                            return true;
+                        }
+                        return false;
+                    },
+                    [](micant::abi::MicaNtfsVolumeData* outData, char* outLabel, size_t labelCap) noexcept -> bool {
+                        auto& nt = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
+                        if (!nt.isMounted()) return false;
+                        if (outData) {
+                            outData->volumeSerialNumber           = nt.getVolumeSerial();
+                            outData->numberSectors                = nt.getTotalSectors();
+                            outData->totalClusters                = nt.getTotalClusters();
+                            outData->freeClusters                 = nt.countFreeClusters();
+                            outData->totalReserved                = 0ULL;
+                            outData->bytesPerSector               = nt.getBytesPerSector();
+                            outData->bytesPerCluster              = nt.getBytesPerCluster();
+                            outData->bytesPerFileRecordSegment    = nt.getMftRecordSize();
+                            outData->clustersPerFileRecordSegment = 0u;
+                            outData->mftValidDataLength           = nt.getMftRecordCount() * nt.getMftRecordSize();
+                            outData->mftStartLcn                  = nt.getMftClusterNumber();
+                            outData->mft2StartLcn                 = nt.getMftMirrClusterNumber();
+                            outData->mftZoneStart                 = nt.getMftClusterNumber();
+                            outData->mftZoneEnd                   = nt.getMftClusterNumber() + 32ULL;
+                            outData->majorVersion                 = nt.getMajorVersion();
+                            outData->minorVersion                 = nt.getMinorVersion();
+                            outData->volumeFlags                  = 0u;
+                            outData->isDirty                      = 0u;
+                        }
+                        if (outLabel && labelCap > 0u) {
+                            copyStr(outLabel, nt.getVolumeLabel(), labelCap);
+                        }
+                        return true;
+                    }
+                );
+                uint32_t storDisks = stor.scanAllDisksAndMountVolumes();
+                auto& bootOb = micant::km::ob_baremetal::BareMetalObjectManager::get();
+                bootOb.createDevice("\\Device\\HarddiskVolume1", micant::km::ob_baremetal::FILE_DEVICE_DISK);
+                bootOb.createDevice("\\Device\\HarddiskVolume2", micant::km::ob_baremetal::FILE_DEVICE_DISK);
+                bootOb.createDevice("\\Device\\MountPointManager", micant::km::ob_baremetal::FILE_DEVICE_DISK);
+                micant::abi::MicaStorageTelemetry sTel{};
+                stor.queryTelemetry(&sTel);
+                char sLog[192];
+                copyStr(sLog, "[Stor/MountMgr] Scanned ", sizeof(sLog));
+                appendDec(sLog, sizeof(sLog), storDisks);
+                concatStr(sLog, " Disks | Partitions=", sizeof(sLog));
+                appendDec(sLog, sizeof(sLog), sTel.totalPartitions);
+                concatStr(sLog, " | Volumes=", sizeof(sLog));
+                appendDec(sLog, sizeof(sLog), sTel.mountedVolumes);
+                concatStr(sLog, " (GPT Primary=", sizeof(sLog));
+                appendDec(sLog, sizeof(sLog), sTel.gptPrimaryValidCount);
+                concatStr(sLog, " Backup=", sizeof(sLog));
+                appendDec(sLog, sizeof(sLog), sTel.gptBackupValidCount);
+                concatStr(sLog, " | DrivesMask=0x", sizeof(sLog));
+                {
+                    char hx[10]{};
+                    static constexpr char kHex[] = "0123456789ABCDEF";
+                    for (int hi = 0; hi < 8; ++hi) {
+                        hx[hi] = kHex[(sTel.logicalDrivesMask >> ((7 - hi) * 4)) & 0xFu];
+                    }
+                    hx[8] = '\0';
+                    concatStr(sLog, hx, sizeof(sLog));
+                }
+                concatStr(sLog, ")", sizeof(sLog));
+                LogKernel(sLog);
+            }
+
             // Milestone 39 & 47: Per-CPU Hardware CR8 IRQL, KDPC & SRM Privilege Check into WDK .sys exports!
             sysLdr.setExecutiveSinks(
                 []() noexcept -> uint8_t {

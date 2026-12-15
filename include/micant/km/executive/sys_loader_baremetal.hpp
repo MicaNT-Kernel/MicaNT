@@ -28,6 +28,7 @@
 #include "micant/km/executive/cc_baremetal.hpp"
 #include "micant/km/executive/srm_baremetal.hpp"
 #include "micant/km/drivers/net/ndis_afd_baremetal.hpp"
+#include "micant/km/drivers/storage/storage_stack_baremetal.hpp"
 #include "micant/km/executive/win32k_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
@@ -1484,6 +1485,54 @@ private:
         return micant::km::win32k_baremetal::BareMetalWin32kCompositor::get().wdkQueryDisplayMode(outMode);
     }
 
+    // Milestone 59: 6 New Ring-0 WDK Storage Stack (StorPort / PartMgr / MountMgr) Exports (118 -> 124!)
+    static int32_t kStorPortRegisterMiniport(
+        const micant::abi::MicaStorMiniportDesc* desc,
+        void** outMiniportHandle
+    ) noexcept {
+        return micant::km::storage_stack::BareMetalStorageStack::get().wdkStorPortRegisterMiniport(
+            desc, outMiniportHandle
+        );
+    }
+
+    static int32_t kStorPortUnregisterMiniport(void* miniportHandle) noexcept {
+        return micant::km::storage_stack::BareMetalStorageStack::get().wdkStorPortUnregisterMiniport(
+            miniportHandle
+        );
+    }
+
+    static int32_t kStorPortExecuteSrb(micant::abi::MicaStorSrb* srb) noexcept {
+        return micant::km::storage_stack::BareMetalStorageStack::get().wdkStorPortExecuteSrb(srb);
+    }
+
+    static int32_t kIoReadPartitionTableEx(
+        uint32_t diskNumber,
+        micant::abi::MicaDdkPartitionSummary* outSum
+    ) noexcept {
+        return micant::km::storage_stack::BareMetalStorageStack::get().wdkIoReadPartitionTableEx(
+            diskNumber, outSum
+        );
+    }
+
+    static int32_t kIoRegisterVolumeMount(
+        const char* dosAlias,
+        const char* targetNtDevice,
+        uint32_t flags
+    ) noexcept {
+        return micant::km::storage_stack::BareMetalStorageStack::get().wdkIoRegisterVolumeMount(
+            dosAlias, targetNtDevice, flags
+        );
+    }
+
+    static int32_t kIoQueryVolumeInformation(
+        uint32_t volumeIndex,
+        micant::abi::MicaDdkVolumeQuery* outVol
+    ) noexcept {
+        return micant::km::storage_stack::BareMetalStorageStack::get().wdkIoQueryVolumeInformation(
+            volumeIndex, outVol
+        );
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -1604,6 +1653,12 @@ private:
         if (equalExact(funcName, "DxgkDestroyAllocation"))        return reinterpret_cast<uint64_t>(&kDxgkDestroyAllocation);
         if (equalExact(funcName, "DxgkPresentSurface"))           return reinterpret_cast<uint64_t>(&kDxgkPresentSurface);
         if (equalExact(funcName, "DxgkQueryDisplayMode"))         return reinterpret_cast<uint64_t>(&kDxgkQueryDisplayMode);
+        if (equalExact(funcName, "StorPortRegisterMiniport"))     return reinterpret_cast<uint64_t>(&kStorPortRegisterMiniport);
+        if (equalExact(funcName, "StorPortUnregisterMiniport"))   return reinterpret_cast<uint64_t>(&kStorPortUnregisterMiniport);
+        if (equalExact(funcName, "StorPortExecuteSrb"))           return reinterpret_cast<uint64_t>(&kStorPortExecuteSrb);
+        if (equalExact(funcName, "IoReadPartitionTableEx"))       return reinterpret_cast<uint64_t>(&kIoReadPartitionTableEx);
+        if (equalExact(funcName, "IoRegisterVolumeMount"))        return reinterpret_cast<uint64_t>(&kIoRegisterVolumeMount);
+        if (equalExact(funcName, "IoQueryVolumeInformation"))     return reinterpret_cast<uint64_t>(&kIoQueryVolumeInformation);
         return 0;
     }
 

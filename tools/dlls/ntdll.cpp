@@ -42,6 +42,7 @@
 #include "micant/shared/abi/lsa_audit.hpp"
 #include "micant/shared/abi/net_stack.hpp"
 #include "micant/shared/abi/win32k_dwm.hpp"
+#include "micant/shared/abi/storage_stack.hpp"
 
 extern "C" {
 
@@ -3461,6 +3462,19 @@ __declspec(dllexport) uint64_t NtUserClipboardOpMica(micant::abi::MicaWin32kClip
 __declspec(dllexport) uint64_t NtWin32kQueryTelemetryMica(micant::abi::MicaWin32kTelemetry* outTel) noexcept {
     if (!outTel) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0xE8, reinterpret_cast<uint64_t>(outTel), 0, 0);
+}
+
+// ============================================================================
+// Milestone 59: Layered NT Storage Stack, PartMgr, MountMgr & Volume Syscalls (0xE9..0xEA)
+// ============================================================================
+__declspec(dllexport) uint64_t NtStorageStackOpMica(micant::abi::MicaStorageOpReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xE9, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryStorageStackTelemetryMica(micant::abi::MicaStorageTelemetry* outTel) noexcept {
+    if (!outTel) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xEA, reinterpret_cast<uint64_t>(outTel), 0, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

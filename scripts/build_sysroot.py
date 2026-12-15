@@ -298,7 +298,10 @@ def main():
         ("tools/drivers/crypto_driver.cpp",   "micacrypto.sys", True),
         ("tools/drivers/prismx_driver.cpp",   "prismx.sys",     True),
         ("tools/drivers/ext4fs_driver.cpp",   "ext4fs.sys",     True),
-        ("tools/drivers/ntfs_driver.cpp",     "ntfs.sys",     False),
+        ("tools/drivers/storport_driver.cpp", "storport.sys",   True),
+        ("tools/drivers/partmgr_driver.cpp",  "partmgr.sys",    True),
+        ("tools/drivers/mountmgr_driver.cpp", "mountmgr.sys",   True),
+        ("tools/drivers/ntfs_driver.cpp",     "ntfs.sys",       True),
         ("tools/drivers/exfat_driver.cpp",    "exfat.sys",    False),
         ("tools/drivers/cdfs_driver.cpp",     "cdfs.sys",     False),
         ("tools/drivers/udfs_driver.cpp",     "udfs.sys",     False),
@@ -332,7 +335,6 @@ def main():
         ("tools/systeminfo_app.cpp", "systeminfo.exe"),
         ("tools/netstat_app.cpp", "netstat.exe"),
         ("tools/chkdsk_app.cpp", "chkdsk.exe"),
-        ("tools/diskpart_app.cpp", "diskpart.exe"),
         ("tools/shutdown_app.cpp", "shutdown.exe"),
     ]
     for rel_src, name in svc_list:
@@ -381,6 +383,8 @@ def main():
         ("tools/win32_boot_hal_sec_scale_test.cpp","win32_boot_hal_sec_scale_test.exe"),
         ("tools/win32_io_pnp_po_test.cpp",    "win32_io_pnp_po_test.exe"),
         ("tools/win32_cc_mm_test.cpp",        "win32_cc_mm_test.exe"),
+        ("tools/win32_storage_stack_test.cpp","win32_storage_stack_test.exe"),
+        ("tools/diskpart_app.cpp",            "diskpart.exe"),
         ("tools/csrss_app.cpp",               "csrss.exe"),
         ("tools/win32_smp_threads.cpp", "win32_smp_threads.exe"),
     ]
