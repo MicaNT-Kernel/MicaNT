@@ -286,6 +286,17 @@ __declspec(dllimport) const micant::abi::MicaRuntimeFunction* MicaNtLookupFuncti
 __declspec(dllimport) void*    MicaNtVirtualUnwind(uint32_t handlerType, uint64_t imageBase, uint64_t controlPc, const micant::abi::MicaRuntimeFunction* fn, micant::abi::MicaContext64* ctx, void** handlerData, uint64_t* establisherFrame, void* ctxPtrs) noexcept;
 __declspec(dllimport) void     MicaNtUnwindEx(void* targetFrame, void* targetIp, micant::abi::MicaExceptionRecord* excRec, void* returnValue, micant::abi::MicaContext64* ctx, void* historyTable) noexcept;
 __declspec(dllimport) uint32_t MicaNtCSpecificHandler(micant::abi::MicaExceptionRecord* excRec, void* establisherFrame, micant::abi::MicaContext64* ctx, micant::abi::MicaDispatcherContext* dispCtx) noexcept;
+__declspec(dllimport) void*    RtlGetProcessHeapMica() noexcept;
+__declspec(dllimport) void*    RtlCreateHeap(uint32_t flags, void* heapBase, size_t reserveSize, size_t commitSize, void* lock, void* params) noexcept;
+__declspec(dllimport) void*    RtlDestroyHeap(void* heapHandle) noexcept;
+__declspec(dllimport) void*    RtlAllocateHeap(void* heapHandle, uint32_t flags, size_t size) noexcept;
+__declspec(dllimport) void*    RtlReAllocateHeap(void* heapHandle, uint32_t flags, void* baseAddress, size_t size) noexcept;
+__declspec(dllimport) bool     RtlFreeHeap(void* heapHandle, uint32_t flags, void* baseAddress) noexcept;
+__declspec(dllimport) size_t   RtlSizeHeap(void* heapHandle, uint32_t flags, const void* baseAddress) noexcept;
+__declspec(dllimport) uint32_t RtlValidateHeap(void* heapHandle, uint32_t flags, const void* baseAddress) noexcept;
+__declspec(dllimport) uint32_t RtlQueryHeapStatsMica(void* heapHandle, uint32_t* outAlloc, uint32_t* outFree, uint32_t* outCoalesce, uint32_t* outSegs) noexcept;
+__declspec(dllimport) void*    RtlSetUnhandledExceptionFilter(void* newFilter) noexcept;
+__declspec(dllimport) int32_t  RtlCallUnhandledExceptionFilter(micant::abi::MicaExceptionPointers* ep) noexcept;
 
 struct Win32StartupInfoW {
     uint32_t cb;
@@ -4018,6 +4029,575 @@ __declspec(dllexport) int32_t GetVolumeNameForVolumeMountPointW(
     }
     lpszVolumeName[i] = 0;
     return 1;
+}
+
+// ============================================================================
+// Milestone 60: Win32 Process/Private Heap, Local/Global Memory,
+//               UnhandledExceptionFilter, x64 Fibers & Fiber Local Storage (FLS)
+//               (ZERO direct syscall instructions — 100% ntdll.dll IAT!)
+// ============================================================================
+
+__declspec(dllexport) void* GetProcessHeap() noexcept {
+    return RtlGetProcessHeapMica();
+}
+
+__declspec(dllexport) void* HeapCreate(
+    uint32_t flOptions,
+    size_t dwInitialSize,
+    size_t dwMaximumSize
+) noexcept {
+    void* h = RtlCreateHeap(flOptions, nullptr, dwMaximumSize, dwInitialSize, nullptr, nullptr);
+    if (!h) {
+        K32SetLastErrorRaw(8u); // ERROR_NOT_ENOUGH_MEMORY
+        return nullptr;
+    }
+    K32SetLastErrorRaw(0u);
+    return h;
+}
+
+__declspec(dllexport) int32_t HeapDestroy(void* hHeap) noexcept {
+    if (!hHeap) { K32SetLastErrorRaw(6u); return 0; }
+    void* res = RtlDestroyHeap(hHeap);
+    if (res != nullptr) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) void* HeapAlloc(void* hHeap, uint32_t dwFlags, size_t dwBytes) noexcept {
+    void* p = RtlAllocateHeap(hHeap, dwFlags, dwBytes);
+    if (!p) K32SetLastErrorRaw(8u);
+    return p;
+}
+
+__declspec(dllexport) void* HeapReAlloc(void* hHeap, uint32_t dwFlags, void* lpMem, size_t dwBytes) noexcept {
+    void* p = RtlReAllocateHeap(hHeap, dwFlags, lpMem, dwBytes);
+    if (!p) K32SetLastErrorRaw(8u);
+    return p;
+}
+
+__declspec(dllexport) int32_t HeapFree(void* hHeap, uint32_t dwFlags, void* lpMem) noexcept {
+    bool ok = RtlFreeHeap(hHeap, dwFlags, lpMem);
+    if (!ok) { K32SetLastErrorRaw(87u); return 0; }
+    return 1;
+}
+
+__declspec(dllexport) size_t HeapSize(void* hHeap, uint32_t dwFlags, const void* lpMem) noexcept {
+    size_t sz = RtlSizeHeap(hHeap, dwFlags, lpMem);
+    if (sz == ~size_t{0u}) K32SetLastErrorRaw(87u);
+    return sz;
+}
+
+__declspec(dllexport) int32_t HeapValidate(void* hHeap, uint32_t dwFlags, const void* lpMem) noexcept {
+    return RtlValidateHeap(hHeap, dwFlags, lpMem) ? 1 : 0;
+}
+
+__declspec(dllexport) int32_t QueryHeapStatsMica(
+    void* hHeap,
+    uint32_t* outAllocCount,
+    uint32_t* outFreeCount,
+    uint32_t* outCoalesceCount,
+    uint32_t* outSegmentCount
+) noexcept {
+    return RtlQueryHeapStatsMica(hHeap, outAllocCount, outFreeCount, outCoalesceCount, outSegmentCount) ? 1 : 0;
+}
+
+__declspec(dllexport) void* LocalAlloc(uint32_t uFlags, size_t uBytes) noexcept {
+    uint32_t heapFlags = ((uFlags & 0x0040u /*LMEM_ZEROINIT*/) != 0u) ? 0x00000008u : 0u;
+    return HeapAlloc(GetProcessHeap(), heapFlags, uBytes);
+}
+
+__declspec(dllexport) void* LocalReAlloc(void* hMem, size_t uBytes, uint32_t uFlags) noexcept {
+    if (!hMem) return LocalAlloc(uFlags, uBytes);
+    uint32_t heapFlags = ((uFlags & 0x0040u) != 0u) ? 0x00000008u : 0u;
+    return HeapReAlloc(GetProcessHeap(), heapFlags, hMem, uBytes);
+}
+
+__declspec(dllexport) void* LocalFree(void* hMem) noexcept {
+    if (!hMem) return nullptr;
+    return HeapFree(GetProcessHeap(), 0u, hMem) ? nullptr : hMem;
+}
+
+__declspec(dllexport) void* GlobalAlloc(uint32_t uFlags, size_t dwBytes) noexcept {
+    uint32_t heapFlags = ((uFlags & 0x0040u /*GMEM_ZEROINIT*/) != 0u) ? 0x00000008u : 0u;
+    return HeapAlloc(GetProcessHeap(), heapFlags, dwBytes);
+}
+
+__declspec(dllexport) void* GlobalReAlloc(void* hMem, size_t dwBytes, uint32_t uFlags) noexcept {
+    if (!hMem) return GlobalAlloc(uFlags, dwBytes);
+    uint32_t heapFlags = ((uFlags & 0x0040u) != 0u) ? 0x00000008u : 0u;
+    return HeapReAlloc(GetProcessHeap(), heapFlags, hMem, dwBytes);
+}
+
+__declspec(dllexport) void* GlobalFree(void* hMem) noexcept {
+    if (!hMem) return nullptr;
+    return HeapFree(GetProcessHeap(), 0u, hMem) ? nullptr : hMem;
+}
+
+__declspec(dllexport) void* SetUnhandledExceptionFilter(void* lpTopLevelExceptionFilter) noexcept {
+    return RtlSetUnhandledExceptionFilter(lpTopLevelExceptionFilter);
+}
+
+__declspec(dllexport) int32_t UnhandledExceptionFilter(micant::abi::MicaExceptionPointers* lpExceptionPointers) noexcept {
+    return RtlCallUnhandledExceptionFilter(lpExceptionPointers);
+}
+
+// ----------------------------------------------------------------------------
+// Authentic Win32 x64 Fibers + Fiber Local Storage (FLS)
+// ----------------------------------------------------------------------------
+
+using K32FiberStartFn   = void (*)(void* lpFiberParameter);
+using K32FlsCallbackFn  = void (*)(void* lpFlsData);
+
+static constexpr uint64_t K32_FIBER_MAGIC    = 0x4D49434146494252ULL; // "MICAFIBR"
+static constexpr uint32_t K32_MAX_FIBERS     = 32u;
+static constexpr uint32_t K32_FLS_MAX_SLOTS  = 64u;
+static constexpr uint32_t K32_FLS_OUT_OF_IDX = 0xFFFFFFFFu;
+static constexpr size_t   K32_FIBER_MIN_STK  = 65536u;
+
+struct alignas(16) K32FiberContext {
+    uint64_t rbx;        // +0x00
+    uint64_t rbp;        // +0x08
+    uint64_t rdi;        // +0x10
+    uint64_t rsi;        // +0x18
+    uint64_t r12;        // +0x20
+    uint64_t r13;        // +0x28
+    uint64_t r14;        // +0x30
+    uint64_t r15;        // +0x38
+    uint64_t rsp;        // +0x40
+    uint64_t rip;        // +0x48
+    uint64_t stackBase;  // +0x50
+    uint64_t stackLimit; // +0x58
+    alignas(16) uint8_t xmm[10u * 16u]; // +0x60..+0xFF: XMM6..XMM15
+};
+static_assert(offsetof(K32FiberContext, rip) == 0x48);
+static_assert(offsetof(K32FiberContext, xmm) == 0x60);
+
+struct alignas(16) K32Fiber {
+    void*           fiberData;     // +0x00: Canonical Win32 ABI (*(void**)GetCurrentFiber())!
+    uint64_t        magic;
+    uint32_t        inUse;
+    uint32_t        isThreadFiber; // 1 = converted thread primary fiber, 0 = CreateFiber VM stack
+    K32FiberStartFn startRoutine;
+    void*           stackAlloc;
+    size_t          stackBytes;
+    K32FiberContext ctx;
+    void*           flsSlots[K32_FLS_MAX_SLOTS];
+};
+
+struct K32ThreadFlsFallback {
+    uint32_t inUse;
+    uint32_t tid;
+    void*    flsSlots[K32_FLS_MAX_SLOTS];
+};
+
+static K32Fiber             s_k32Fibers[K32_MAX_FIBERS]{};
+static K32ThreadFlsFallback s_k32ThreadFls[16]{};
+static volatile uint32_t    s_k32FiberLock = 0u;
+static volatile uint64_t    s_k32FlsBitmap = 0ULL;
+static K32FlsCallbackFn     s_k32FlsCallbacks[K32_FLS_MAX_SLOTS]{};
+
+static inline void K32SpinAcquire(volatile uint32_t* lk) noexcept {
+    while (__atomic_exchange_n(lk, 1u, __ATOMIC_ACQUIRE) != 0u) {
+#if defined(__x86_64__)
+        __asm__ __volatile__("pause");
+#endif
+    }
+}
+
+static inline void K32SpinRelease(volatile uint32_t* lk) noexcept {
+    __atomic_store_n(lk, 0u, __ATOMIC_RELEASE);
+}
+
+static inline K32Fiber* K32GetCurrentFiberInternal() noexcept {
+    uint64_t teb = K32ReadSelfTeb();
+    if (!teb) return nullptr;
+    auto* f = *reinterpret_cast<K32Fiber* const*>(teb + 0x20);
+    if (f && f->magic == K32_FIBER_MAGIC && f->inUse != 0u) return f;
+    return nullptr;
+}
+
+static inline void K32SetTebFiberState(K32Fiber* f, bool isFiberThread) noexcept {
+    uint64_t teb = K32ReadSelfTeb();
+    if (!teb) return;
+    *reinterpret_cast<K32Fiber**>(teb + 0x20) = f;
+    *reinterpret_cast<uint32_t*>(teb + 0x7C)  = isFiberThread ? 1u : 0u;
+    if (f) {
+        *reinterpret_cast<uint64_t*>(teb + 0x08) = f->ctx.stackBase;
+        *reinterpret_cast<uint64_t*>(teb + 0x10) = f->ctx.stackLimit;
+    }
+}
+
+static K32ThreadFlsFallback* K32FindOrCreateThreadFls(uint32_t tid, bool create) noexcept {
+    K32SpinAcquire(&s_k32FiberLock);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        if (s_k32ThreadFls[i].inUse && s_k32ThreadFls[i].tid == tid) {
+            K32SpinRelease(&s_k32FiberLock);
+            return &s_k32ThreadFls[i];
+        }
+    }
+    if (create) {
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            if (!s_k32ThreadFls[i].inUse) {
+                s_k32ThreadFls[i].inUse = 1u;
+                s_k32ThreadFls[i].tid   = tid;
+                for (uint32_t s = 0u; s < K32_FLS_MAX_SLOTS; ++s) s_k32ThreadFls[i].flsSlots[s] = nullptr;
+                K32SpinRelease(&s_k32FiberLock);
+                return &s_k32ThreadFls[i];
+            }
+        }
+    }
+    K32SpinRelease(&s_k32FiberLock);
+    return nullptr;
+}
+
+static void K32RunFlsDestructorsForFiber(K32Fiber* fiber) noexcept {
+    if (!fiber) return;
+    uint64_t mask = __atomic_load_n(&s_k32FlsBitmap, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0u; i < K32_FLS_MAX_SLOTS; ++i) {
+        if (((mask >> i) & 1ULL) != 0ULL && fiber->flsSlots[i] != nullptr) {
+            void* val = fiber->flsSlots[i];
+            fiber->flsSlots[i] = nullptr;
+            K32FlsCallbackFn cb = s_k32FlsCallbacks[i];
+            if (cb) cb(val);
+        }
+    }
+}
+
+__attribute__((used)) void K32FiberEntryCpp(K32Fiber* fiber) noexcept {
+    if (fiber && fiber->startRoutine) {
+        fiber->startRoutine(fiber->fiberData);
+    }
+    ExitThread(0u);
+}
+
+void K32FiberSwitchAsm(K32FiberContext* fromCtx, K32FiberContext* toCtx) noexcept;
+void K32FiberTrampolineAsm() noexcept;
+
+#if defined(__x86_64__)
+__asm__(
+    ".text\n"
+    ".globl K32FiberSwitchAsm\n"
+    "K32FiberSwitchAsm:\n"
+    "  movq %rbx, 0x00(%rcx)\n"
+    "  movq %rbp, 0x08(%rcx)\n"
+    "  movq %rdi, 0x10(%rcx)\n"
+    "  movq %rsi, 0x18(%rcx)\n"
+    "  movq %r12, 0x20(%rcx)\n"
+    "  movq %r13, 0x28(%rcx)\n"
+    "  movq %r14, 0x30(%rcx)\n"
+    "  movq %r15, 0x38(%rcx)\n"
+    "  movq (%rsp), %rax\n"
+    "  movq %rax, 0x48(%rcx)\n"
+    "  leaq 8(%rsp), %rax\n"
+    "  movq %rax, 0x40(%rcx)\n"
+    "  movdqu %xmm6,  0x60(%rcx)\n"
+    "  movdqu %xmm7,  0x70(%rcx)\n"
+    "  movdqu %xmm8,  0x80(%rcx)\n"
+    "  movdqu %xmm9,  0x90(%rcx)\n"
+    "  movdqu %xmm10, 0xA0(%rcx)\n"
+    "  movdqu %xmm11, 0xB0(%rcx)\n"
+    "  movdqu %xmm12, 0xC0(%rcx)\n"
+    "  movdqu %xmm13, 0xD0(%rcx)\n"
+    "  movdqu %xmm14, 0xE0(%rcx)\n"
+    "  movdqu %xmm15, 0xF0(%rcx)\n"
+    "  movq 0x00(%rdx), %rbx\n"
+    "  movq 0x08(%rdx), %rbp\n"
+    "  movq 0x10(%rdx), %rdi\n"
+    "  movq 0x18(%rdx), %rsi\n"
+    "  movq 0x20(%rdx), %r12\n"
+    "  movq 0x28(%rdx), %r13\n"
+    "  movq 0x30(%rdx), %r14\n"
+    "  movq 0x38(%rdx), %r15\n"
+    "  movdqu 0x60(%rdx), %xmm6\n"
+    "  movdqu 0x70(%rdx), %xmm7\n"
+    "  movdqu 0x80(%rdx), %xmm8\n"
+    "  movdqu 0x90(%rdx), %xmm9\n"
+    "  movdqu 0xA0(%rdx), %xmm10\n"
+    "  movdqu 0xB0(%rdx), %xmm11\n"
+    "  movdqu 0xC0(%rdx), %xmm12\n"
+    "  movdqu 0xD0(%rdx), %xmm13\n"
+    "  movdqu 0xE0(%rdx), %xmm14\n"
+    "  movdqu 0xF0(%rdx), %xmm15\n"
+    "  movq 0x40(%rdx), %rsp\n"
+    "  jmpq *0x48(%rdx)\n"
+    "\n"
+    ".globl K32FiberTrampolineAsm\n"
+    "K32FiberTrampolineAsm:\n"
+    "  movq %r12, %rcx\n"
+    "  call K32FiberEntryCpp\n"
+    "  ud2\n"
+);
+#endif
+
+__declspec(dllexport) void* ConvertThreadToFiberEx(void* lpParameter, uint32_t /*dwFlags*/) noexcept {
+    if (K32Fiber* existing = K32GetCurrentFiberInternal()) {
+        K32SetLastErrorRaw(1280u); // ERROR_ALREADY_FIBER
+        return existing;
+    }
+    K32SpinAcquire(&s_k32FiberLock);
+    K32Fiber* fiber = nullptr;
+    for (uint32_t i = 0u; i < K32_MAX_FIBERS; ++i) {
+        if (s_k32Fibers[i].inUse == 0u) {
+            fiber = &s_k32Fibers[i];
+            fiber->inUse         = 1u;
+            fiber->magic         = K32_FIBER_MAGIC;
+            fiber->fiberData     = lpParameter;
+            fiber->isThreadFiber = 1u;
+            fiber->startRoutine  = nullptr;
+            fiber->stackAlloc    = nullptr;
+            fiber->stackBytes    = 0u;
+            for (uint32_t s = 0u; s < K32_FLS_MAX_SLOTS; ++s) fiber->flsSlots[s] = nullptr;
+            break;
+        }
+    }
+    K32SpinRelease(&s_k32FiberLock);
+    if (!fiber) {
+        K32SetLastErrorRaw(8u);
+        return nullptr;
+    }
+
+    uint64_t teb = K32ReadSelfTeb();
+    if (teb) {
+        uint64_t sb = *reinterpret_cast<const uint64_t*>(teb + 0x08);
+        uint64_t sl = *reinterpret_cast<const uint64_t*>(teb + 0x10);
+        fiber->ctx.stackBase  = sb ? sb : 0x00000080'00210000ULL;
+        fiber->ctx.stackLimit = sl ? sl : 0x00000080'00200000ULL;
+    }
+
+    // Migrate any pre-existing thread FLS slot values onto the primary fiber
+    if (auto* fb = K32FindOrCreateThreadFls(GetCurrentThreadId(), false)) {
+        for (uint32_t s = 0u; s < K32_FLS_MAX_SLOTS; ++s) {
+            fiber->flsSlots[s] = fb->flsSlots[s];
+            fb->flsSlots[s]    = nullptr;
+        }
+        fb->inUse = 0u;
+    }
+
+    K32SetTebFiberState(fiber, true);
+    K32SetLastErrorRaw(0u);
+    return fiber;
+}
+
+__declspec(dllexport) void* ConvertThreadToFiber(void* lpParameter) noexcept {
+    return ConvertThreadToFiberEx(lpParameter, 0u);
+}
+
+__declspec(dllexport) int32_t ConvertFiberToThread() noexcept {
+    K32Fiber* cur = K32GetCurrentFiberInternal();
+    if (!cur) {
+        K32SetLastErrorRaw(1281u); // ERROR_ALREADY_THREAD
+        return 0;
+    }
+    K32RunFlsDestructorsForFiber(cur);
+    K32SetTebFiberState(nullptr, false);
+    if (!cur->isThreadFiber && cur->stackAlloc) {
+        (void)VirtualFree(cur->stackAlloc, 0u, 0x8000u);
+        cur->stackAlloc = nullptr;
+    }
+    K32SpinAcquire(&s_k32FiberLock);
+    cur->magic = 0ULL;
+    cur->inUse = 0u;
+    K32SpinRelease(&s_k32FiberLock);
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) void* CreateFiberEx(
+    size_t dwStackCommitSize,
+    size_t dwStackReserveSize,
+    uint32_t /*dwFlags*/,
+    K32FiberStartFn lpStartAddress,
+    void* lpParameter
+) noexcept {
+    if (!lpStartAddress) { K32SetLastErrorRaw(87u); return nullptr; }
+    size_t stkSize = dwStackReserveSize > dwStackCommitSize ? dwStackReserveSize : dwStackCommitSize;
+    if (stkSize < K32_FIBER_MIN_STK) stkSize = K32_FIBER_MIN_STK;
+    stkSize = (stkSize + 4095u) & ~size_t{4095u};
+
+    void* stkMem = VirtualAlloc(nullptr, stkSize, 0x3000u /*MEM_COMMIT|MEM_RESERVE*/, 0x04u /*PAGE_READWRITE*/);
+    if (!stkMem) { K32SetLastErrorRaw(8u); return nullptr; }
+
+    K32SpinAcquire(&s_k32FiberLock);
+    K32Fiber* fiber = nullptr;
+    for (uint32_t i = 0u; i < K32_MAX_FIBERS; ++i) {
+        if (s_k32Fibers[i].inUse == 0u) {
+            fiber = &s_k32Fibers[i];
+            fiber->inUse         = 1u;
+            fiber->magic         = K32_FIBER_MAGIC;
+            fiber->fiberData     = lpParameter;
+            fiber->isThreadFiber = 0u;
+            fiber->startRoutine  = lpStartAddress;
+            fiber->stackAlloc    = stkMem;
+            fiber->stackBytes    = stkSize;
+            for (uint32_t s = 0u; s < K32_FLS_MAX_SLOTS; ++s) fiber->flsSlots[s] = nullptr;
+            break;
+        }
+    }
+    K32SpinRelease(&s_k32FiberLock);
+    if (!fiber) {
+        (void)VirtualFree(stkMem, 0u, 0x8000u);
+        K32SetLastErrorRaw(8u);
+        return nullptr;
+    }
+
+    uintptr_t stackLo  = reinterpret_cast<uintptr_t>(stkMem);
+    uintptr_t stackTop = stackLo + stkSize;
+    auto* ctxBytes = reinterpret_cast<uint8_t*>(&fiber->ctx);
+    for (size_t b = 0u; b < sizeof(K32FiberContext); ++b) ctxBytes[b] = 0u;
+
+    fiber->ctx.stackBase  = static_cast<uint64_t>(stackTop);
+    fiber->ctx.stackLimit = static_cast<uint64_t>(stackLo);
+    // Win64 ABI: RSP % 16 == 0 right before `call K32FiberEntryCpp`, plus 32-byte home space above RSP
+    fiber->ctx.rsp        = static_cast<uint64_t>(stackTop - 32u);
+    fiber->ctx.rip        = reinterpret_cast<uint64_t>(&K32FiberTrampolineAsm);
+    fiber->ctx.r12        = reinterpret_cast<uint64_t>(fiber);
+
+    K32SetLastErrorRaw(0u);
+    return fiber;
+}
+
+__declspec(dllexport) void* CreateFiber(
+    size_t dwStackSize,
+    K32FiberStartFn lpStartAddress,
+    void* lpParameter
+) noexcept {
+    return CreateFiberEx(dwStackSize, dwStackSize, 0u, lpStartAddress, lpParameter);
+}
+
+__declspec(dllexport) void SwitchToFiber(void* lpFiber) noexcept {
+    auto* dst = static_cast<K32Fiber*>(lpFiber);
+    K32Fiber* src = K32GetCurrentFiberInternal();
+    if (!src || !dst || dst->magic != K32_FIBER_MAGIC || dst->inUse == 0u || src == dst) return;
+
+    uint64_t teb = K32ReadSelfTeb();
+    if (teb) {
+        src->ctx.stackBase  = *reinterpret_cast<const uint64_t*>(teb + 0x08);
+        src->ctx.stackLimit = *reinterpret_cast<const uint64_t*>(teb + 0x10);
+        *reinterpret_cast<K32Fiber**>(teb + 0x20) = dst;
+        *reinterpret_cast<uint64_t*>(teb + 0x08)  = dst->ctx.stackBase;
+        *reinterpret_cast<uint64_t*>(teb + 0x10)  = dst->ctx.stackLimit;
+    }
+    K32FiberSwitchAsm(&src->ctx, &dst->ctx);
+}
+
+__declspec(dllexport) void DeleteFiber(void* lpFiber) noexcept {
+    auto* f = static_cast<K32Fiber*>(lpFiber);
+    if (!f || f->magic != K32_FIBER_MAGIC || f->inUse == 0u) return;
+    K32Fiber* cur = K32GetCurrentFiberInternal();
+    if (cur == f) {
+        // Authentic Windows semantics: deleting the currently executing fiber terminates the thread
+        K32RunFlsDestructorsForFiber(f);
+        K32SetTebFiberState(nullptr, false);
+        ExitThread(0u);
+    }
+    K32RunFlsDestructorsForFiber(f);
+    if (!f->isThreadFiber && f->stackAlloc) {
+        (void)VirtualFree(f->stackAlloc, 0u, 0x8000u);
+        f->stackAlloc = nullptr;
+    }
+    K32SpinAcquire(&s_k32FiberLock);
+    f->magic = 0ULL;
+    f->inUse = 0u;
+    K32SpinRelease(&s_k32FiberLock);
+}
+
+__declspec(dllexport) void* GetCurrentFiber() noexcept {
+    return K32GetCurrentFiberInternal();
+}
+
+__declspec(dllexport) void* GetFiberData() noexcept {
+    K32Fiber* f = K32GetCurrentFiberInternal();
+    return f ? f->fiberData : nullptr;
+}
+
+__declspec(dllexport) int32_t IsThreadAFiber() noexcept {
+    uint64_t teb = K32ReadSelfTeb();
+    if (!teb) return 0;
+    return (*reinterpret_cast<const uint32_t*>(teb + 0x7C) != 0u) ? 1 : 0;
+}
+
+__declspec(dllexport) uint32_t FlsAlloc(K32FlsCallbackFn lpCallback) noexcept {
+    while (true) {
+        uint64_t cur = __atomic_load_n(&s_k32FlsBitmap, __ATOMIC_ACQUIRE);
+        if (cur == ~0ULL) {
+            K32SetLastErrorRaw(8u);
+            return K32_FLS_OUT_OF_IDX;
+        }
+        uint32_t idx = 0u;
+        while (idx < K32_FLS_MAX_SLOTS && ((cur >> idx) & 1ULL) != 0ULL) ++idx;
+        if (idx >= K32_FLS_MAX_SLOTS) return K32_FLS_OUT_OF_IDX;
+        uint64_t next = cur | (1ULL << idx);
+        if (__atomic_compare_exchange_n(&s_k32FlsBitmap, &cur, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            s_k32FlsCallbacks[idx] = lpCallback;
+            for (uint32_t f = 0u; f < K32_MAX_FIBERS; ++f) s_k32Fibers[f].flsSlots[idx] = nullptr;
+            for (uint32_t t = 0u; t < 16u; ++t) s_k32ThreadFls[t].flsSlots[idx] = nullptr;
+            K32SetLastErrorRaw(0u);
+            return idx;
+        }
+    }
+}
+
+__declspec(dllexport) int32_t FlsFree(uint32_t dwFlsIndex) noexcept {
+    if (dwFlsIndex >= K32_FLS_MAX_SLOTS) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t mask = __atomic_load_n(&s_k32FlsBitmap, __ATOMIC_ACQUIRE);
+    if (((mask >> dwFlsIndex) & 1ULL) == 0ULL) { K32SetLastErrorRaw(87u); return 0; }
+
+    K32FlsCallbackFn cb = s_k32FlsCallbacks[dwFlsIndex];
+    for (uint32_t f = 0u; f < K32_MAX_FIBERS; ++f) {
+        if (s_k32Fibers[f].inUse && s_k32Fibers[f].flsSlots[dwFlsIndex] != nullptr) {
+            void* val = s_k32Fibers[f].flsSlots[dwFlsIndex];
+            s_k32Fibers[f].flsSlots[dwFlsIndex] = nullptr;
+            if (cb) cb(val);
+        }
+    }
+    for (uint32_t t = 0u; t < 16u; ++t) {
+        if (s_k32ThreadFls[t].inUse && s_k32ThreadFls[t].flsSlots[dwFlsIndex] != nullptr) {
+            void* val = s_k32ThreadFls[t].flsSlots[dwFlsIndex];
+            s_k32ThreadFls[t].flsSlots[dwFlsIndex] = nullptr;
+            if (cb) cb(val);
+        }
+    }
+    s_k32FlsCallbacks[dwFlsIndex] = nullptr;
+    __atomic_fetch_and(&s_k32FlsBitmap, ~(1ULL << dwFlsIndex), __ATOMIC_ACQ_REL);
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t FlsSetValue(uint32_t dwFlsIndex, void* lpFlsData) noexcept {
+    if (dwFlsIndex >= K32_FLS_MAX_SLOTS) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t mask = __atomic_load_n(&s_k32FlsBitmap, __ATOMIC_ACQUIRE);
+    if (((mask >> dwFlsIndex) & 1ULL) == 0ULL) { K32SetLastErrorRaw(87u); return 0; }
+    if (K32Fiber* cur = K32GetCurrentFiberInternal()) {
+        cur->flsSlots[dwFlsIndex] = lpFlsData;
+        K32SetLastErrorRaw(0u);
+        return 1;
+    }
+    if (auto* fb = K32FindOrCreateThreadFls(GetCurrentThreadId(), true)) {
+        fb->flsSlots[dwFlsIndex] = lpFlsData;
+        K32SetLastErrorRaw(0u);
+        return 1;
+    }
+    K32SetLastErrorRaw(8u);
+    return 0;
+}
+
+__declspec(dllexport) void* FlsGetValue(uint32_t dwFlsIndex) noexcept {
+    if (dwFlsIndex >= K32_FLS_MAX_SLOTS) { K32SetLastErrorRaw(87u); return nullptr; }
+    uint64_t mask = __atomic_load_n(&s_k32FlsBitmap, __ATOMIC_ACQUIRE);
+    if (((mask >> dwFlsIndex) & 1ULL) == 0ULL) { K32SetLastErrorRaw(87u); return nullptr; }
+    if (K32Fiber* cur = K32GetCurrentFiberInternal()) {
+        K32SetLastErrorRaw(0u);
+        return cur->flsSlots[dwFlsIndex];
+    }
+    if (auto* fb = K32FindOrCreateThreadFls(GetCurrentThreadId(), false)) {
+        K32SetLastErrorRaw(0u);
+        return fb->flsSlots[dwFlsIndex];
+    }
+    K32SetLastErrorRaw(0u);
+    return nullptr;
 }
 
 } // extern "C"

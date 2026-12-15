@@ -1113,22 +1113,577 @@ __declspec(dllexport) bool RtlEqualUnicodeString(const UnicodeString* s1, const 
     return true;
 }
 
-// Sovereign Static Heap Pool (64 KB)
-static uint8_t s_heapStorage[65536];
-static size_t s_heapOffset = 0;
+// ============================================================================
+// 2b. Milestone 60: Authentic VM-Backed Coalescing NT Process & Private Heap
+//     (RtlCreateHeap / RtlDestroyHeap / RtlAllocateHeap / RtlReAllocateHeap /
+//      RtlFreeHeap / RtlSizeHeap / RtlValidateHeap / RtlGetProcessHeapMica)
+// ============================================================================
 
-__declspec(dllexport) void* RtlAllocateHeap(void* /*heapHandle*/, uint32_t /*flags*/, size_t size) noexcept {
-    size_t aligned = (size + 15) & ~15ULL;
-    if (s_heapOffset + aligned <= sizeof(s_heapStorage)) {
-        void* ptr = &s_heapStorage[s_heapOffset];
-        s_heapOffset += aligned;
-        return ptr;
+static constexpr uint64_t RTL_HEAP_MAGIC           = 0x4D49434148454150ULL; // "MICAHEAP"
+static constexpr uint64_t RTL_HEAP_SEG_MAGIC       = 0x4D49434153454731ULL; // "MICASEG1"
+static constexpr uint64_t RTL_HEAP_BLK_MAGIC       = 0x4D494341424C4B31ULL; // "MICABLK1"
+static constexpr uint32_t RTL_HEAP_NO_SERIALIZE    = 0x00000001u;
+static constexpr uint32_t RTL_HEAP_ZERO_MEMORY     = 0x00000008u;
+static constexpr uint32_t RTL_HEAP_REALLOC_INPLACE = 0x00000010u;
+static constexpr uint32_t RTL_BLK_FLAG_IN_USE      = 0x00000001u;
+static constexpr uint32_t RTL_BLK_FLAG_LARGE_VM    = 0x00000002u;
+static constexpr size_t   RTL_HEAP_MAX_HEAPS       = 16u;
+static constexpr size_t   RTL_HEAP_DEFAULT_SEG_SZ  = 65536u;
+static constexpr size_t   RTL_HEAP_LARGE_THRESHOLD = 32768u;
+
+struct alignas(16) RtlHeapBlock {
+    uint64_t      magic;
+    uint32_t      heapSlot;
+    uint32_t      flags;
+    size_t        blockSize;      // Usable payload capacity (16-byte multiple)
+    size_t        requestedSize;  // Exact caller requested size
+    RtlHeapBlock* prevPhysical;   // Adjacent lower block in segment (or prev large block)
+    RtlHeapBlock* nextPhysical;   // Adjacent higher block in segment (or next large block)
+};
+static_assert((sizeof(RtlHeapBlock) & 15u) == 0u);
+
+struct alignas(16) RtlHeapSegment {
+    uint64_t        magic;
+    size_t          regionSize;
+    RtlHeapSegment* nextSegment;
+    RtlHeapBlock*   firstBlock;
+};
+static_assert((sizeof(RtlHeapSegment) & 15u) == 0u);
+
+struct RtlHeapDescriptor {
+    uint64_t          magic;
+    uint32_t          inUse;
+    uint32_t          options;
+    volatile uint32_t lock;
+    uint32_t          slotIndex;
+    size_t            initialSize;
+    size_t            maxSize;
+    RtlHeapSegment*   firstSegment;
+    RtlHeapBlock*     firstLarge;
+    uint32_t          allocCount;
+    uint32_t          freeCount;
+    uint32_t          segmentCount;
+    uint32_t          coalesceCount;
+    size_t            bytesCommitted;
+    size_t            bytesActive;
+};
+
+static RtlHeapDescriptor s_rtlHeaps[RTL_HEAP_MAX_HEAPS]{};
+static volatile uint32_t s_rtlHeapTableLock = 0u;
+
+static inline void RtlHeapSpinAcquire(volatile uint32_t* lk) noexcept {
+    while (__atomic_exchange_n(lk, 1u, __ATOMIC_ACQUIRE) != 0u) {
+#if defined(__x86_64__)
+        __asm__ __volatile__("pause");
+#endif
     }
-    return nullptr;
 }
 
-__declspec(dllexport) bool RtlFreeHeap(void* /*heapHandle*/, uint32_t /*flags*/, void* /*baseAddress*/) noexcept {
+static inline void RtlHeapSpinRelease(volatile uint32_t* lk) noexcept {
+    __atomic_store_n(lk, 0u, __ATOMIC_RELEASE);
+}
+
+static inline size_t RtlHeapAlign16(size_t n) noexcept {
+    if (n < 16u) n = 16u;
+    return (n + 15u) & ~size_t{15u};
+}
+
+static inline size_t RtlHeapAlign4K(size_t n) noexcept {
+    return (n + 4095u) & ~size_t{4095u};
+}
+
+static inline void RtlHeapZeroBytes(void* dst, size_t n) noexcept {
+    auto* p = static_cast<uint8_t*>(dst);
+    for (size_t i = 0; i < n; ++i) p[i] = 0u;
+}
+
+static inline void RtlHeapCopyBytes(void* dst, const void* src, size_t n) noexcept {
+    auto* d = static_cast<uint8_t*>(dst);
+    const auto* s = static_cast<const uint8_t*>(src);
+    for (size_t i = 0; i < n; ++i) d[i] = s[i];
+}
+
+static RtlHeapDescriptor* RtlHeapEnsureProcessHeap() noexcept {
+    auto* h = &s_rtlHeaps[0];
+    if (__atomic_load_n(&h->inUse, __ATOMIC_ACQUIRE) == 0u) {
+        RtlHeapSpinAcquire(&s_rtlHeapTableLock);
+        if (h->inUse == 0u) {
+            h->magic          = RTL_HEAP_MAGIC;
+            h->options        = 0u;
+            h->lock           = 0u;
+            h->slotIndex      = 0u;
+            h->initialSize    = RTL_HEAP_DEFAULT_SEG_SZ;
+            h->maxSize        = 0u; // Growable
+            h->firstSegment   = nullptr;
+            h->firstLarge     = nullptr;
+            h->allocCount     = 0u;
+            h->freeCount      = 0u;
+            h->segmentCount   = 0u;
+            h->coalesceCount  = 0u;
+            h->bytesCommitted = 0u;
+            h->bytesActive    = 0u;
+            __atomic_store_n(&h->inUse, 1u, __ATOMIC_RELEASE);
+        }
+        RtlHeapSpinRelease(&s_rtlHeapTableLock);
+    }
+    return h;
+}
+
+static RtlHeapDescriptor* RtlHeapResolve(void* heapHandle) noexcept {
+    if (!heapHandle) return RtlHeapEnsureProcessHeap();
+    auto* h = static_cast<RtlHeapDescriptor*>(heapHandle);
+    uintptr_t addr = reinterpret_cast<uintptr_t>(h);
+    uintptr_t lo   = reinterpret_cast<uintptr_t>(&s_rtlHeaps[0]);
+    uintptr_t hi   = reinterpret_cast<uintptr_t>(&s_rtlHeaps[RTL_HEAP_MAX_HEAPS]);
+    if (addr < lo || addr >= hi) return nullptr;
+    if (((addr - lo) % sizeof(RtlHeapDescriptor)) != 0u) return nullptr;
+    if (h->inUse == 0u || h->magic != RTL_HEAP_MAGIC) return nullptr;
+    return h;
+}
+
+static RtlHeapSegment* RtlHeapMapNewSegmentUnlocked(RtlHeapDescriptor* heap, size_t minPayloadBytes) noexcept {
+    size_t want = sizeof(RtlHeapSegment) + sizeof(RtlHeapBlock) + minPayloadBytes;
+    if (want < RTL_HEAP_DEFAULT_SEG_SZ) want = RTL_HEAP_DEFAULT_SEG_SZ;
+    if (heap->segmentCount == 0u && heap->initialSize > want) want = heap->initialSize;
+    size_t regionSz = RtlHeapAlign4K(want);
+    if (heap->maxSize != 0u && (heap->bytesCommitted + regionSz) > heap->maxSize) {
+        return nullptr;
+    }
+
+    void* base = nullptr;
+    size_t allocSz = regionSz;
+    uint64_t st = NtAllocateVirtualMemory(
+        reinterpret_cast<void*>(-1), &base, 0ULL, &allocSz, 0x3000u /*MEM_COMMIT|MEM_RESERVE*/, 0x04u /*PAGE_READWRITE*/
+    );
+    if (st != 0ULL || !base || allocSz < sizeof(RtlHeapSegment) + sizeof(RtlHeapBlock) + 16u) {
+        return nullptr;
+    }
+
+    auto* seg = static_cast<RtlHeapSegment*>(base);
+    auto* blk = reinterpret_cast<RtlHeapBlock*>(static_cast<uint8_t*>(base) + sizeof(RtlHeapSegment));
+    seg->magic       = RTL_HEAP_SEG_MAGIC;
+    seg->regionSize  = allocSz;
+    seg->nextSegment = heap->firstSegment;
+    seg->firstBlock  = blk;
+    heap->firstSegment = seg;
+    heap->segmentCount++;
+    heap->bytesCommitted += allocSz;
+
+    blk->magic         = RTL_HEAP_BLK_MAGIC;
+    blk->heapSlot      = heap->slotIndex;
+    blk->flags         = 0u;
+    blk->blockSize     = (allocSz - sizeof(RtlHeapSegment) - sizeof(RtlHeapBlock)) & ~size_t{15u};
+    blk->requestedSize = 0u;
+    blk->prevPhysical  = nullptr;
+    blk->nextPhysical  = nullptr;
+    return seg;
+}
+
+static void* RtlHeapAllocUnlocked(RtlHeapDescriptor* heap, uint32_t flags, size_t size) noexcept {
+    if (size > (SIZE_MAX - sizeof(RtlHeapBlock) - 4096u)) return nullptr;
+    size_t effSize = (size == 0u) ? 1u : size;
+    size_t aligned = RtlHeapAlign16(effSize);
+
+    // Direct VM mapping for large allocations (> 32 KiB) so PFNs return immediately on HeapFree!
+    if (aligned > RTL_HEAP_LARGE_THRESHOLD) {
+        size_t regionSz = RtlHeapAlign4K(sizeof(RtlHeapBlock) + aligned);
+        if (heap->maxSize != 0u && (heap->bytesCommitted + regionSz) > heap->maxSize) {
+            return nullptr;
+        }
+        void* base = nullptr;
+        size_t allocSz = regionSz;
+        uint64_t st = NtAllocateVirtualMemory(
+            reinterpret_cast<void*>(-1), &base, 0ULL, &allocSz, 0x3000u, 0x04u
+        );
+        if (st != 0ULL || !base) return nullptr;
+
+        auto* blk = static_cast<RtlHeapBlock*>(base);
+        blk->magic         = RTL_HEAP_BLK_MAGIC;
+        blk->heapSlot      = heap->slotIndex;
+        blk->flags         = RTL_BLK_FLAG_IN_USE | RTL_BLK_FLAG_LARGE_VM;
+        blk->blockSize     = allocSz - sizeof(RtlHeapBlock);
+        blk->requestedSize = size;
+        blk->prevPhysical  = nullptr;
+        blk->nextPhysical  = heap->firstLarge;
+        if (heap->firstLarge) heap->firstLarge->prevPhysical = blk;
+        heap->firstLarge = blk;
+
+        heap->allocCount++;
+        heap->bytesCommitted += allocSz;
+        heap->bytesActive    += blk->blockSize;
+        void* payload = blk + 1;
+        if ((flags & RTL_HEAP_ZERO_MEMORY) != 0u) RtlHeapZeroBytes(payload, size);
+        return payload;
+    }
+
+    // First-fit scan across all mapped segments
+    RtlHeapBlock* chosen = nullptr;
+    for (RtlHeapSegment* seg = heap->firstSegment; seg != nullptr && !chosen; seg = seg->nextSegment) {
+        for (RtlHeapBlock* blk = seg->firstBlock; blk != nullptr; blk = blk->nextPhysical) {
+            if (blk->magic == RTL_HEAP_BLK_MAGIC && (blk->flags & RTL_BLK_FLAG_IN_USE) == 0u && blk->blockSize >= aligned) {
+                chosen = blk;
+                break;
+            }
+        }
+    }
+
+    if (!chosen) {
+        RtlHeapSegment* seg = RtlHeapMapNewSegmentUnlocked(heap, aligned);
+        if (!seg) return nullptr;
+        chosen = seg->firstBlock;
+    }
+
+    // Split excess tail into a fresh free boundary-tagged block
+    if (chosen->blockSize >= aligned + sizeof(RtlHeapBlock) + 16u) {
+        auto* tail = reinterpret_cast<RtlHeapBlock*>(
+            reinterpret_cast<uint8_t*>(chosen + 1) + aligned
+        );
+        tail->magic         = RTL_HEAP_BLK_MAGIC;
+        tail->heapSlot      = heap->slotIndex;
+        tail->flags         = 0u;
+        tail->blockSize     = chosen->blockSize - aligned - sizeof(RtlHeapBlock);
+        tail->requestedSize = 0u;
+        tail->prevPhysical  = chosen;
+        tail->nextPhysical  = chosen->nextPhysical;
+        if (tail->nextPhysical) tail->nextPhysical->prevPhysical = tail;
+        chosen->nextPhysical = tail;
+        chosen->blockSize    = aligned;
+    }
+
+    chosen->flags         = RTL_BLK_FLAG_IN_USE;
+    chosen->requestedSize = size;
+    heap->allocCount++;
+    heap->bytesActive += chosen->blockSize;
+
+    void* payload = chosen + 1;
+    if ((flags & RTL_HEAP_ZERO_MEMORY) != 0u) {
+        RtlHeapZeroBytes(payload, size);
+    }
+    return payload;
+}
+
+static bool RtlHeapFreeUnlocked(RtlHeapDescriptor* heap, void* baseAddress) noexcept {
+    if (!baseAddress) return true;
+    auto* blk = static_cast<RtlHeapBlock*>(baseAddress) - 1;
+    if (blk->magic != RTL_HEAP_BLK_MAGIC || blk->heapSlot != heap->slotIndex ||
+        (blk->flags & RTL_BLK_FLAG_IN_USE) == 0u) {
+        return false;
+    }
+
+    if (heap->bytesActive >= blk->blockSize) heap->bytesActive -= blk->blockSize;
+    else heap->bytesActive = 0u;
+    heap->freeCount++;
+
+    if ((blk->flags & RTL_BLK_FLAG_LARGE_VM) != 0u) {
+        if (blk->prevPhysical) blk->prevPhysical->nextPhysical = blk->nextPhysical;
+        else heap->firstLarge = blk->nextPhysical;
+        if (blk->nextPhysical) blk->nextPhysical->prevPhysical = blk->prevPhysical;
+
+        size_t regionSz = blk->blockSize + sizeof(RtlHeapBlock);
+        if (heap->bytesCommitted >= regionSz) heap->bytesCommitted -= regionSz;
+        else heap->bytesCommitted = 0u;
+        blk->magic = 0ULL;
+        blk->flags = 0u;
+
+        void* base = blk;
+        size_t freeSz = 0u;
+        (void)NtFreeVirtualMemory(reinterpret_cast<void*>(-1), &base, &freeSz, 0x8000u /*MEM_RELEASE*/);
+        return true;
+    }
+
+    blk->flags &= ~RTL_BLK_FLAG_IN_USE;
+    blk->requestedSize = 0u;
+
+    // Forward boundary-tag coalescing with next physical block
+    RtlHeapBlock* next = blk->nextPhysical;
+    if (next && next->magic == RTL_HEAP_BLK_MAGIC && (next->flags & RTL_BLK_FLAG_IN_USE) == 0u) {
+        blk->blockSize += sizeof(RtlHeapBlock) + next->blockSize;
+        blk->nextPhysical = next->nextPhysical;
+        if (blk->nextPhysical) blk->nextPhysical->prevPhysical = blk;
+        next->magic = 0ULL;
+        heap->coalesceCount++;
+    }
+
+    // Backward boundary-tag coalescing with previous physical block
+    RtlHeapBlock* prev = blk->prevPhysical;
+    if (prev && prev->magic == RTL_HEAP_BLK_MAGIC && (prev->flags & RTL_BLK_FLAG_IN_USE) == 0u) {
+        prev->blockSize += sizeof(RtlHeapBlock) + blk->blockSize;
+        prev->nextPhysical = blk->nextPhysical;
+        if (prev->nextPhysical) prev->nextPhysical->prevPhysical = prev;
+        blk->magic = 0ULL;
+        heap->coalesceCount++;
+    }
     return true;
+}
+
+static void* RtlHeapReAllocUnlocked(RtlHeapDescriptor* heap, uint32_t flags, void* baseAddress, size_t size) noexcept {
+    if (!baseAddress) return nullptr;
+    auto* blk = static_cast<RtlHeapBlock*>(baseAddress) - 1;
+    if (blk->magic != RTL_HEAP_BLK_MAGIC || blk->heapSlot != heap->slotIndex ||
+        (blk->flags & RTL_BLK_FLAG_IN_USE) == 0u) {
+        return nullptr;
+    }
+
+    size_t oldReq  = blk->requestedSize;
+    size_t effSize = (size == 0u) ? 1u : size;
+    size_t aligned = RtlHeapAlign16(effSize);
+
+    // Case 1: Fits in existing block capacity -> update in-place
+    if (aligned <= blk->blockSize) {
+        if ((flags & RTL_HEAP_ZERO_MEMORY) != 0u && size > oldReq) {
+            RtlHeapZeroBytes(static_cast<uint8_t*>(baseAddress) + oldReq, size - oldReq);
+        }
+        blk->requestedSize = size;
+        return baseAddress;
+    }
+
+    // Case 2: Try absorbing adjacent free nextPhysical block in-place
+    if ((blk->flags & RTL_BLK_FLAG_LARGE_VM) == 0u) {
+        RtlHeapBlock* next = blk->nextPhysical;
+        if (next && next->magic == RTL_HEAP_BLK_MAGIC && (next->flags & RTL_BLK_FLAG_IN_USE) == 0u) {
+            size_t combined = blk->blockSize + sizeof(RtlHeapBlock) + next->blockSize;
+            if (combined >= aligned) {
+                size_t oldCap = blk->blockSize;
+                blk->blockSize    = combined;
+                blk->nextPhysical = next->nextPhysical;
+                if (blk->nextPhysical) blk->nextPhysical->prevPhysical = blk;
+                next->magic = 0ULL;
+                heap->coalesceCount++;
+
+                // Split leftover tail if roomy enough
+                if (blk->blockSize >= aligned + sizeof(RtlHeapBlock) + 16u) {
+                    auto* tail = reinterpret_cast<RtlHeapBlock*>(
+                        reinterpret_cast<uint8_t*>(blk + 1) + aligned
+                    );
+                    tail->magic         = RTL_HEAP_BLK_MAGIC;
+                    tail->heapSlot      = heap->slotIndex;
+                    tail->flags         = 0u;
+                    tail->blockSize     = blk->blockSize - aligned - sizeof(RtlHeapBlock);
+                    tail->requestedSize = 0u;
+                    tail->prevPhysical  = blk;
+                    tail->nextPhysical  = blk->nextPhysical;
+                    if (tail->nextPhysical) tail->nextPhysical->prevPhysical = tail;
+                    blk->nextPhysical = tail;
+                    blk->blockSize    = aligned;
+                }
+                heap->bytesActive += (blk->blockSize - oldCap);
+                if ((flags & RTL_HEAP_ZERO_MEMORY) != 0u && size > oldReq) {
+                    RtlHeapZeroBytes(static_cast<uint8_t*>(baseAddress) + oldReq, size - oldReq);
+                }
+                blk->requestedSize = size;
+                return baseAddress;
+            }
+        }
+    }
+
+    // Case 3: Caller forbade moving
+    if ((flags & RTL_HEAP_REALLOC_INPLACE) != 0u) {
+        return nullptr;
+    }
+
+    // Case 4: Allocate fresh block, copy old contents, release old block
+    void* fresh = RtlHeapAllocUnlocked(heap, flags & ~RTL_HEAP_ZERO_MEMORY, size);
+    if (!fresh) return nullptr;
+    size_t copyLen = (oldReq < size) ? oldReq : size;
+    RtlHeapCopyBytes(fresh, baseAddress, copyLen);
+    if ((flags & RTL_HEAP_ZERO_MEMORY) != 0u && size > copyLen) {
+        RtlHeapZeroBytes(static_cast<uint8_t*>(fresh) + copyLen, size - copyLen);
+    }
+    (void)RtlHeapFreeUnlocked(heap, baseAddress);
+    return fresh;
+}
+
+static bool RtlHeapValidateUnlocked(const RtlHeapDescriptor* heap, const void* memPtr) noexcept {
+    if (!heap || heap->magic != RTL_HEAP_MAGIC || heap->inUse == 0u) return false;
+    bool foundMem = (memPtr == nullptr);
+    for (const RtlHeapSegment* seg = heap->firstSegment; seg != nullptr; seg = seg->nextSegment) {
+        if (seg->magic != RTL_HEAP_SEG_MAGIC || seg->regionSize < sizeof(RtlHeapSegment) + sizeof(RtlHeapBlock)) {
+            return false;
+        }
+        const RtlHeapBlock* prev = nullptr;
+        uint32_t guard = 0u;
+        for (const RtlHeapBlock* blk = seg->firstBlock; blk != nullptr; blk = blk->nextPhysical) {
+            if (++guard > 16384u) return false;
+            if (blk->magic != RTL_HEAP_BLK_MAGIC || blk->heapSlot != heap->slotIndex) return false;
+            if (blk->prevPhysical != prev) return false;
+            if (memPtr != nullptr && static_cast<const void*>(blk + 1) == memPtr) {
+                if ((blk->flags & RTL_BLK_FLAG_IN_USE) == 0u) return false;
+                foundMem = true;
+            }
+            prev = blk;
+        }
+    }
+    const RtlHeapBlock* prevL = nullptr;
+    uint32_t lguard = 0u;
+    for (const RtlHeapBlock* blk = heap->firstLarge; blk != nullptr; blk = blk->nextPhysical) {
+        if (++lguard > 4096u) return false;
+        if (blk->magic != RTL_HEAP_BLK_MAGIC || blk->heapSlot != heap->slotIndex) return false;
+        if ((blk->flags & (RTL_BLK_FLAG_IN_USE | RTL_BLK_FLAG_LARGE_VM)) != (RTL_BLK_FLAG_IN_USE | RTL_BLK_FLAG_LARGE_VM)) {
+            return false;
+        }
+        if (blk->prevPhysical != prevL) return false;
+        if (memPtr != nullptr && static_cast<const void*>(blk + 1) == memPtr) foundMem = true;
+        prevL = blk;
+    }
+    return foundMem;
+}
+
+__declspec(dllexport) void* RtlGetProcessHeapMica() noexcept {
+    return RtlHeapEnsureProcessHeap();
+}
+
+__declspec(dllexport) void* RtlCreateHeap(
+    uint32_t flags,
+    void* /*heapBase*/,
+    size_t reserveSize,
+    size_t commitSize,
+    void* /*lock*/,
+    void* /*parameters*/
+) noexcept {
+    RtlHeapEnsureProcessHeap();
+    RtlHeapSpinAcquire(&s_rtlHeapTableLock);
+    RtlHeapDescriptor* h = nullptr;
+    for (uint32_t i = 1u; i < RTL_HEAP_MAX_HEAPS; ++i) {
+        if (s_rtlHeaps[i].inUse == 0u) {
+            h = &s_rtlHeaps[i];
+            h->magic          = RTL_HEAP_MAGIC;
+            h->options        = flags;
+            h->lock           = 0u;
+            h->slotIndex      = i;
+            h->initialSize    = (commitSize > 0u) ? RtlHeapAlign4K(commitSize) : RTL_HEAP_DEFAULT_SEG_SZ;
+            h->maxSize        = (reserveSize > 0u) ? RtlHeapAlign4K(reserveSize) : 0u;
+            if (h->maxSize != 0u && h->maxSize < h->initialSize) h->maxSize = h->initialSize;
+            h->firstSegment   = nullptr;
+            h->firstLarge     = nullptr;
+            h->allocCount     = 0u;
+            h->freeCount      = 0u;
+            h->segmentCount   = 0u;
+            h->coalesceCount  = 0u;
+            h->bytesCommitted = 0u;
+            h->bytesActive    = 0u;
+            __atomic_store_n(&h->inUse, 1u, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+    RtlHeapSpinRelease(&s_rtlHeapTableLock);
+    if (!h) return nullptr;
+    if (commitSize > 0u) {
+        if (!RtlHeapMapNewSegmentUnlocked(h, commitSize)) {
+            h->inUse = 0u;
+            h->magic = 0ULL;
+            return nullptr;
+        }
+    }
+    return h;
+}
+
+__declspec(dllexport) void* RtlDestroyHeap(void* heapHandle) noexcept {
+    auto* h = RtlHeapResolve(heapHandle);
+    if (!h || h->slotIndex == 0u) return heapHandle; // Cannot destroy default Process Heap!
+
+    RtlHeapSpinAcquire(&h->lock);
+    // Release every direct large VM allocation back to Mm
+    RtlHeapBlock* lb = h->firstLarge;
+    h->firstLarge = nullptr;
+    while (lb) {
+        RtlHeapBlock* nxt = lb->nextPhysical;
+        lb->magic = 0ULL;
+        void* base = lb;
+        size_t sz = 0u;
+        (void)NtFreeVirtualMemory(reinterpret_cast<void*>(-1), &base, &sz, 0x8000u);
+        lb = nxt;
+    }
+    // Release every mapped segment back to Mm
+    RtlHeapSegment* seg = h->firstSegment;
+    h->firstSegment = nullptr;
+    while (seg) {
+        RtlHeapSegment* nxt = seg->nextSegment;
+        seg->magic = 0ULL;
+        void* base = seg;
+        size_t sz = 0u;
+        (void)NtFreeVirtualMemory(reinterpret_cast<void*>(-1), &base, &sz, 0x8000u);
+        seg = nxt;
+    }
+    h->bytesCommitted = 0u;
+    h->bytesActive    = 0u;
+    h->segmentCount   = 0u;
+    h->magic          = 0ULL;
+    __atomic_store_n(&h->inUse, 0u, __ATOMIC_RELEASE);
+    RtlHeapSpinRelease(&h->lock);
+    return nullptr; // NT spec: RtlDestroyHeap returns NULL on success!
+}
+
+__declspec(dllexport) void* RtlAllocateHeap(void* heapHandle, uint32_t flags, size_t size) noexcept {
+    auto* h = RtlHeapResolve(heapHandle);
+    if (!h) return nullptr;
+    bool serialize = ((flags | h->options) & RTL_HEAP_NO_SERIALIZE) == 0u;
+    if (serialize) RtlHeapSpinAcquire(&h->lock);
+    void* ptr = RtlHeapAllocUnlocked(h, flags | h->options, size);
+    if (serialize) RtlHeapSpinRelease(&h->lock);
+    return ptr;
+}
+
+__declspec(dllexport) void* RtlReAllocateHeap(void* heapHandle, uint32_t flags, void* baseAddress, size_t size) noexcept {
+    auto* h = RtlHeapResolve(heapHandle);
+    if (!h) return nullptr;
+    bool serialize = ((flags | h->options) & RTL_HEAP_NO_SERIALIZE) == 0u;
+    if (serialize) RtlHeapSpinAcquire(&h->lock);
+    void* ptr = RtlHeapReAllocUnlocked(h, flags | h->options, baseAddress, size);
+    if (serialize) RtlHeapSpinRelease(&h->lock);
+    return ptr;
+}
+
+__declspec(dllexport) bool RtlFreeHeap(void* heapHandle, uint32_t flags, void* baseAddress) noexcept {
+    auto* h = RtlHeapResolve(heapHandle);
+    if (!h) return false;
+    bool serialize = ((flags | h->options) & RTL_HEAP_NO_SERIALIZE) == 0u;
+    if (serialize) RtlHeapSpinAcquire(&h->lock);
+    bool ok = RtlHeapFreeUnlocked(h, baseAddress);
+    if (serialize) RtlHeapSpinRelease(&h->lock);
+    return ok;
+}
+
+__declspec(dllexport) size_t RtlSizeHeap(void* heapHandle, uint32_t flags, const void* baseAddress) noexcept {
+    auto* h = RtlHeapResolve(heapHandle);
+    if (!h || !baseAddress) return ~size_t{0u};
+    bool serialize = ((flags | h->options) & RTL_HEAP_NO_SERIALIZE) == 0u;
+    if (serialize) RtlHeapSpinAcquire(&h->lock);
+    auto* blk = static_cast<const RtlHeapBlock*>(baseAddress) - 1;
+    size_t res = ~size_t{0u};
+    if (blk->magic == RTL_HEAP_BLK_MAGIC && blk->heapSlot == h->slotIndex &&
+        (blk->flags & RTL_BLK_FLAG_IN_USE) != 0u) {
+        res = blk->requestedSize;
+    }
+    if (serialize) RtlHeapSpinRelease(&h->lock);
+    return res;
+}
+
+__declspec(dllexport) uint32_t RtlValidateHeap(void* heapHandle, uint32_t flags, const void* baseAddress) noexcept {
+    auto* h = RtlHeapResolve(heapHandle);
+    if (!h) return 0u;
+    bool serialize = ((flags | h->options) & RTL_HEAP_NO_SERIALIZE) == 0u;
+    if (serialize) RtlHeapSpinAcquire(&h->lock);
+    bool ok = RtlHeapValidateUnlocked(h, baseAddress);
+    if (serialize) RtlHeapSpinRelease(&h->lock);
+    return ok ? 1u : 0u;
+}
+
+__declspec(dllexport) uint32_t RtlQueryHeapStatsMica(
+    void* heapHandle,
+    uint32_t* outAllocCount,
+    uint32_t* outFreeCount,
+    uint32_t* outCoalesceCount,
+    uint32_t* outSegmentCount
+) noexcept {
+    auto* h = RtlHeapResolve(heapHandle);
+    if (!h) return 0u;
+    RtlHeapSpinAcquire(&h->lock);
+    if (outAllocCount)    *outAllocCount    = h->allocCount;
+    if (outFreeCount)     *outFreeCount     = h->freeCount;
+    if (outCoalesceCount) *outCoalesceCount = h->coalesceCount;
+    if (outSegmentCount)  *outSegmentCount  = h->segmentCount;
+    RtlHeapSpinRelease(&h->lock);
+    return 1u;
 }
 
 struct RtlOsVersionInfoW {
@@ -2251,6 +2806,36 @@ __declspec(dllexport) uint32_t RtlDispatchException(
     return 0u;
 }
 
+static VectoredHandlerFn s_unhandledExceptionFilter = nullptr;
+static volatile uint32_t s_inUnhandledFilter = 0u;
+
+__declspec(dllexport) void KiUserExceptionDispatcher(
+    micant::abi::MicaExceptionRecord* excRec,
+    micant::abi::MicaContext64* ctx
+) noexcept;
+
+__declspec(dllexport) void* RtlSetUnhandledExceptionFilter(void* newFilter) noexcept {
+    auto fn = reinterpret_cast<VectoredHandlerFn>(newFilter);
+    VectoredHandlerFn prev = __atomic_exchange_n(&s_unhandledExceptionFilter, fn, __ATOMIC_ACQ_REL);
+    if (fn != nullptr) {
+        // Ensure ntdll!KiUserExceptionDispatcher is armed in Ring 0 for hardware traps (#PF/#DE/#UD)
+        NtSyscall3(0x44, reinterpret_cast<uint64_t>(&KiUserExceptionDispatcher), 0, 0);
+    }
+    return reinterpret_cast<void*>(prev);
+}
+
+__declspec(dllexport) int32_t RtlCallUnhandledExceptionFilter(micant::abi::MicaExceptionPointers* ep) noexcept {
+    if (!ep) return 0; // EXCEPTION_CONTINUE_SEARCH
+    VectoredHandlerFn fn = __atomic_load_n(&s_unhandledExceptionFilter, __ATOMIC_ACQUIRE);
+    if (!fn) return 0;
+    if (__atomic_exchange_n(&s_inUnhandledFilter, 1u, __ATOMIC_ACQ_REL) != 0u) {
+        return 0; // Prevent recursive UEF loop
+    }
+    int32_t res = fn(ep);
+    __atomic_store_n(&s_inUnhandledFilter, 0u, __ATOMIC_RELEASE);
+    return res;
+}
+
 __declspec(dllexport) void RtlRaiseException(micant::abi::MicaExceptionRecord* excRec) noexcept {
     if (!excRec) return;
     micant::abi::MicaContext64 ctx{};
@@ -2269,6 +2854,15 @@ __declspec(dllexport) void RtlRaiseException(micant::abi::MicaExceptionRecord* e
     }
     if (RtlDispatchException(excRec, &ctx) != 0u) {
         RtlRestoreContext(&ctx, excRec);
+    }
+    // Milestone 60: Invoke process UnhandledExceptionFilter ONLY after VEH + .pdata SEH declined!
+    micant::abi::MicaExceptionPointers ep{excRec, &ctx};
+    int32_t uefAction = RtlCallUnhandledExceptionFilter(&ep);
+    if (uefAction == micant::abi::MICA_EXCEPTION_CONTINUE_EXECUTION) {
+        RtlRestoreContext(&ctx, excRec);
+    }
+    if (uefAction == 1 /*EXCEPTION_EXECUTE_HANDLER*/) {
+        NtTerminateProcess(nullptr, excRec->exceptionCode);
     }
     NtRaiseException(excRec, &ctx, 0u);
     NtTerminateProcess(nullptr, excRec->exceptionCode);
@@ -2291,6 +2885,15 @@ __declspec(dllexport) void KiUserExceptionDispatcher(
     if (excRec && ctx) {
         if (RtlDispatchException(excRec, ctx) != 0u) {
             NtContinue(ctx, 0);
+        }
+        // Milestone 60: Invoke process UnhandledExceptionFilter ONLY after VEH + .pdata SEH declined!
+        micant::abi::MicaExceptionPointers ep{excRec, ctx};
+        int32_t uefAction = RtlCallUnhandledExceptionFilter(&ep);
+        if (uefAction == micant::abi::MICA_EXCEPTION_CONTINUE_EXECUTION) {
+            NtContinue(ctx, 0);
+        }
+        if (uefAction == 1 /*EXCEPTION_EXECUTE_HANDLER*/) {
+            NtTerminateProcess(nullptr, excRec->exceptionCode);
         }
     }
     // Unhandled exception (second-chance): report to Ring-0 for clean crash isolation & g_userCrashesIsolated++!

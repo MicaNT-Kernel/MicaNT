@@ -141,6 +141,7 @@ struct WindowObjectEntry {
     int32_t   width;
     int32_t   height;
     WndProcFn wndProc;
+    int64_t   userData;
     void*     surfaceDc;
     bool      visible;
     bool      needsPaint;
@@ -300,6 +301,7 @@ __declspec(dllexport) void* CreateWindowExW(
             s_windows[i].width = effW;
             s_windows[i].height = effH;
             s_windows[i].wndProc = proc;
+            s_windows[i].userData = 0;
             s_windows[i].surfaceDc = nullptr;
             s_windows[i].visible = useDwm;
             s_windows[i].needsPaint = true;
@@ -542,6 +544,41 @@ __declspec(dllexport) int64_t DefWindowProcW(
     int64_t /*lParam*/
 ) noexcept {
     return 0;
+}
+
+__declspec(dllexport) int64_t GetWindowLongPtrW(void* hWnd, int32_t nIndex) noexcept {
+    auto* w = lookupWindow(hWnd);
+    if (!w) return 0;
+    if (nIndex == -4 /*GWLP_WNDPROC*/)  return reinterpret_cast<int64_t>(w->wndProc);
+    if (nIndex == -21 /*GWLP_USERDATA*/) return w->userData;
+    return 0;
+}
+
+__declspec(dllexport) int64_t SetWindowLongPtrW(void* hWnd, int32_t nIndex, int64_t dwNewLong) noexcept {
+    auto* w = lookupWindow(hWnd);
+    if (!w) return 0;
+    if (nIndex == -4 /*GWLP_WNDPROC*/) {
+        int64_t prev = reinterpret_cast<int64_t>(w->wndProc);
+        w->wndProc = reinterpret_cast<WndProcFn>(dwNewLong);
+        return prev;
+    }
+    if (nIndex == -21 /*GWLP_USERDATA*/) {
+        int64_t prev = w->userData;
+        w->userData = dwNewLong;
+        return prev;
+    }
+    return 0;
+}
+
+__declspec(dllexport) int64_t CallWindowProcW(
+    WndProcFn lpPrevWndFunc,
+    void* hWnd,
+    uint32_t msg,
+    uint64_t wParam,
+    int64_t lParam
+) noexcept {
+    if (!lpPrevWndFunc) return 0;
+    return lpPrevWndFunc(hWnd, msg, wParam, lParam);
 }
 
 __declspec(dllexport) void PostQuitMessage(int nExitCode) noexcept {

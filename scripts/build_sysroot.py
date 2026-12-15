@@ -198,12 +198,12 @@ def main():
         ("tools/dlls/advapi32.cpp", "advapi32.dll"),
         ("tools/dlls/ws2_32.cpp", "ws2_32.dll"),
         ("tools/dlls/winmm.cpp", "winmm.dll"),
+        ("tools/dlls/ucrtbase.cpp", "ucrtbase.dll"),
+        ("tools/dlls/ole32.cpp", "ole32.dll"),
+        ("tools/dlls/shell32.cpp", "shell32.dll"),
         ("tools/dlls/comctl32.cpp", "comctl32.dll"),
         ("tools/dlls/comdlg32.cpp", "comdlg32.dll"),
-        ("tools/dlls/shell32.cpp", "shell32.dll"),
         ("tools/dlls/shlwapi.cpp", "shlwapi.dll"),
-        ("tools/dlls/ole32.cpp", "ole32.dll"),
-        ("tools/dlls/ucrtbase.cpp", "ucrtbase.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -265,11 +265,35 @@ def main():
                 winmm_implib = repo_root / "build" / "libwinmm.a"
                 cmd.append(f"-Wl,--out-implib,{winmm_implib}")
             elif name == "ucrtbase.dll":
-                ntdll_implib = repo_root / "build" / "libntdll.a"
-                if ntdll_implib.exists():
-                    cmd.append(str(ntdll_implib))
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
                 ucrt_implib = repo_root / "build" / "libucrtbase.a"
                 cmd.append(f"-Wl,--out-implib,{ucrt_implib}")
+            elif name == "ole32.dll":
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                ole32_implib = repo_root / "build" / "libole32.a"
+                cmd.append(f"-Wl,--out-implib,{ole32_implib}")
+            elif name == "shell32.dll":
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                ole32_implib = repo_root / "build" / "libole32.a"
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                if ole32_implib.exists():
+                    cmd.append(str(ole32_implib))
+                shell32_implib = repo_root / "build" / "libshell32.a"
+                cmd.append(f"-Wl,--out-implib,{shell32_implib}")
+            elif name == "comctl32.dll":
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                u32_implib = repo_root / "build" / "libuser32.a"
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                if u32_implib.exists():
+                    cmd.append(str(u32_implib))
+                comctl32_implib = repo_root / "build" / "libcomctl32.a"
+                cmd.append(f"-Wl,--out-implib,{comctl32_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -557,6 +581,30 @@ def main():
         ]
         run_command(cmd_snd, "sndrec.exe")
         print(f"      {GREEN}Compiled sndrec.exe ({snd_out.stat().st_size:,} bytes, dynamic KERNEL32+WINMM IAT){RESET}")
+
+    # Build authentic Milestone 60 User-Mode Runtime & Win32 Subsystem Parity Suite
+    # (imports KERNEL32 + USER32 + UCRTBASE + OLE32 + SHELL32 + COMCTL32 -> 0 direct syscalls!)
+    ucrt_implib     = repo_root / "build" / "libucrtbase.a"
+    ole32_implib    = repo_root / "build" / "libole32.a"
+    shell32_implib  = repo_root / "build" / "libshell32.a"
+    comctl32_implib = repo_root / "build" / "libcomctl32.a"
+    m60_src = repo_root / "tools" / "win32_um_runtime_test.cpp"
+    if (kernel32_implib.exists() and user32_implib.exists() and ucrt_implib.exists()
+            and ole32_implib.exists() and shell32_implib.exists() and comctl32_implib.exists()
+            and m60_src.exists()):
+        m60_out = system32 / "win32_um_runtime_test.exe"
+        cmd_m60 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-ffreestanding",
+            "-fno-exceptions", "-fno-rtti", "-funwind-tables", "-fno-stack-protector", "-mno-red-zone",
+            "-mno-stack-arg-probe", "-O2", f"-I{include_dir}",
+            "-Wl,--subsystem,console", "-Wl,-e,WinMainEntry", "-Wl,--dynamicbase",
+            "-nostdlib", str(m60_src),
+            str(kernel32_implib), str(user32_implib), str(ucrt_implib),
+            str(ole32_implib), str(shell32_implib), str(comctl32_implib),
+            "-o", str(m60_out)
+        ]
+        run_command(cmd_m60, "win32_um_runtime_test.exe")
+        print(f"      {GREEN}Compiled win32_um_runtime_test.exe ({m60_out.stat().st_size:,} bytes, dynamic 6-DLL Win32+UCRT+COM+Shell+ComCtl IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
