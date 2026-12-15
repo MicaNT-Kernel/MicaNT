@@ -175,7 +175,9 @@ static void PrintAudioInfo(void* hOut) noexcept {
         ExitProcess(1);
     }
 
-    PrintLine(hOut, "MicaNT Multimedia Audio Configuration (winmm.dll -> Intel AC'97 PCIe DMA)");
+    PrintLine(hOut, (info.vraSupported == 2u)
+        ? "MicaNT Multimedia Audio Configuration (winmm.dll -> Intel ICH9 HD Audio DMA)"
+        : "MicaNT Multimedia Audio Configuration (winmm.dll -> Intel AC'97 PCIe DMA)");
     char line[160]{};
     AppendStr(line, sizeof(line), "  Controller PCI . . : ");
     AppendU64(line, sizeof(line), info.pciBus); AppendStr(line, sizeof(line), ":");
@@ -187,10 +189,17 @@ static void PrintAudioInfo(void* hOut) noexcept {
     PrintLine(hOut, line);
 
     line[0] = '\0';
-    AppendStr(line, sizeof(line), "  I/O Ports & Format : NAMBAR=0x");
-    AppendHex16(line, sizeof(line), info.nambarPort);
-    AppendStr(line, sizeof(line), " NABMBAR=0x");
-    AppendHex16(line, sizeof(line), info.nabmbarPort);
+    if (info.vraSupported == 2u) {
+        AppendStr(line, sizeof(line), "  HDA Codec & Format : Codec=0x");
+        AppendHex16(line, sizeof(line), info.nambarPort);
+        AppendStr(line, sizeof(line), ":");
+        AppendHex16(line, sizeof(line), info.nabmbarPort);
+    } else {
+        AppendStr(line, sizeof(line), "  I/O Ports & Format : NAMBAR=0x");
+        AppendHex16(line, sizeof(line), info.nambarPort);
+        AppendStr(line, sizeof(line), " NABMBAR=0x");
+        AppendHex16(line, sizeof(line), info.nabmbarPort);
+    }
     AppendStr(line, sizeof(line), " | ");
     AppendU64(line, sizeof(line), info.sampleRate);
     AppendStr(line, sizeof(line), "Hz ");
@@ -321,7 +330,7 @@ static int PlayNtfsWavFile(void* hOut, const char* asciiPath) noexcept {
     char done[160]{};
     AppendStr(done, sizeof(done), "[winmm] waveOutWrite COMPLETE: Streamed ");
     AppendU64(done, sizeof(done), dataSize / 4u);
-    AppendStr(done, sizeof(done), " stereo PCM frames via Intel AC'97 DMA!");
+    AppendStr(done, sizeof(done), " stereo PCM frames via Intel HD Audio / AC'97 DMA!");
     PrintLine(hOut, done);
     return 0;
 }

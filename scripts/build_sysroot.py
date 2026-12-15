@@ -260,6 +260,9 @@ def main():
                 cmd.append(f"-Wl,--out-implib,{ws2_implib}")
             elif name == "winmm.dll":
                 ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
                 if ntdll_implib.exists():
                     cmd.append(str(ntdll_implib))
                 winmm_implib = repo_root / "build" / "libwinmm.a"
@@ -313,8 +316,9 @@ def main():
         ("tools/drivers/tcpip_driver.cpp",    "tcpip.sys",      True),
         ("tools/drivers/win32k_driver.cpp",   "win32k.sys",     True),
         ("tools/drivers/fltmgr_driver.cpp",   "fltmgr.sys",     True),
-        ("tools/drivers/driver_template.cpp", "xhci.sys",     False),
-        ("tools/drivers/driver_template.cpp", "usbhub.sys",   False),
+        ("tools/drivers/hdaudio_driver.cpp",  "hdaudio.sys",    True),
+        ("tools/drivers/xhci_driver.cpp",     "xhci.sys",       True),
+        ("tools/drivers/usbhub_driver.cpp",   "usbhub.sys",     True),
         ("tools/drivers/driver_template.cpp", "extfs.sys",    False),
         ("tools/drivers/null_driver.cpp",     "null.sys",       True),
         ("tools/drivers/beep_driver.cpp",     "beep.sys",       True),
@@ -566,7 +570,7 @@ def main():
                 run_command(cmd_net, exe_name)
                 print(f"      {GREEN}Compiled {exe_name} ({nout.stat().st_size:,} bytes, dynamic KERNEL32+WS2_32 IAT){RESET}")
 
-    # Build authentic dynamic Ring-3 Multimedia Audio App (imports KERNEL32.dll + WINMM.dll -> NTDLL.dll)
+    # Build authentic dynamic Ring-3 Multimedia Audio App & Milestone 61 Audio/USB Suite
     winmm_implib = repo_root / "build" / "libwinmm.a"
     snd_src = repo_root / "tools" / "sndrec_app.cpp"
     if kernel32_implib.exists() and winmm_implib.exists() and snd_src.exists():
@@ -574,13 +578,27 @@ def main():
         cmd_snd = [
             cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-ffreestanding",
             "-fno-exceptions", "-fno-rtti", "-fno-stack-protector", "-mno-red-zone",
-            "-mno-stack-arg-probe", "-O2",
+            "-mno-stack-arg-probe", "-O2", f"-I{include_dir}",
             "-Wl,--subsystem,console", "-Wl,-e,WinMainEntry", "-Wl,--dynamicbase",
             "-nostdlib", str(snd_src), str(kernel32_implib), str(winmm_implib),
             "-o", str(snd_out)
         ]
         run_command(cmd_snd, "sndrec.exe")
         print(f"      {GREEN}Compiled sndrec.exe ({snd_out.stat().st_size:,} bytes, dynamic KERNEL32+WINMM IAT){RESET}")
+
+    m61_src = repo_root / "tools" / "win32_audio_usb_test.cpp"
+    if kernel32_implib.exists() and winmm_implib.exists() and user32_implib.exists() and m61_src.exists():
+        m61_out = system32 / "win32_audio_usb_test.exe"
+        cmd_m61 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-ffreestanding",
+            "-fno-exceptions", "-fno-rtti", "-fno-stack-protector", "-mno-red-zone",
+            "-mno-stack-arg-probe", "-O2", f"-I{include_dir}",
+            "-Wl,--subsystem,console", "-Wl,-e,WinMainEntry", "-Wl,--dynamicbase",
+            "-nostdlib", str(m61_src), str(kernel32_implib), str(winmm_implib), str(user32_implib),
+            "-o", str(m61_out)
+        ]
+        run_command(cmd_m61, "win32_audio_usb_test.exe")
+        print(f"      {GREEN}Compiled win32_audio_usb_test.exe ({m61_out.stat().st_size:,} bytes, dynamic KERNEL32+WINMM+USER32 IAT){RESET}")
 
     # Build authentic Milestone 60 User-Mode Runtime & Win32 Subsystem Parity Suite
     # (imports KERNEL32 + USER32 + UCRTBASE + OLE32 + SHELL32 + COMCTL32 -> 0 direct syscalls!)

@@ -57,6 +57,8 @@
 #include "micant/km/drivers/net/e1000_baremetal.hpp"
 
 #include "micant/km/drivers/audio/ac97_baremetal.hpp"
+#include "micant/shared/abi/audio_usb.hpp"
+#include "micant/km/drivers/audio/hdaudio_baremetal.hpp"
 #include "micant/km/executive/ob_baremetal.hpp"
 #include "micant/km/executive/io_baremetal.hpp"
 #include "micant/km/executive/pnp_po_fltmgr_baremetal.hpp"
@@ -1245,6 +1247,7 @@ static bool HalpTerminateNonCurrentProcessFull(uint32_t targetPid, uint32_t exit
     micant::km::srm_baremetal::BareMetalSecurityMonitor::get().cleanupProcessTokens(targetPid);
     micant::km::net_stack::BareMetalNdisAfdEngine::get().cleanupProcessSockets(targetPid);
     micant::km::storage_stack::BareMetalStorageStack::get().cleanupProcessAliases(targetPid);
+    micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get().cleanupProcessStreams(targetPid);
     micant::km::io_baremetal::BareMetalIoCompletionManager::get().cleanupProcessIo(targetPid);
     PumpPendingAsyncPipeIrps();
     mp.wakeWaitersForIpc();
@@ -4316,7 +4319,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         tel.ldrTlsModulesDetected       = micant::km::pe_baremetal::BareMetalPeLoader::getTlsModulesDetected();
         tel.ldrDynamicLoadsTotal        = micant::km::pe_baremetal::BareMetalPeLoader::getDynamicLoadsTotal();
         tel.ldrDynamicUnloadsTotal      = micant::km::pe_baremetal::BareMetalPeLoader::getDynamicUnloadsTotal();
-        tel.wdkExportsTotal             = 124u;
+        tel.wdkExportsTotal             = 130u;
         return micant::km::smap::copyToUser(arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
     }
     if (ssn == 0xD3) { // NtCreateKeyExMica (arg1=MicaCmCreateKeyExReq*)
@@ -4488,7 +4491,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         auto& srm = micant::km::srm_baremetal::BareMetalSecurityMonitor::get();
         if (arg1 == 0ULL) {
             if (arg2 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
-            auto tel = srm.getSrmLsaTelemetry(124u);
+            auto tel = srm.getSrmLsaTelemetry(130u);
             return micant::km::smap::copyToUser(arg2, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         }
         if (arg1 == 1ULL) {
@@ -4609,7 +4612,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         auto& net = micant::km::net_stack::BareMetalNdisAfdEngine::get();
         if (arg1 == micant::abi::MICA_NET_Q_TELEMETRY) {
             if (arg2 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
-            auto tel = net.getTelemetry(124u);
+            auto tel = net.getTelemetry(130u);
             return micant::km::smap::copyToUser(arg2, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         }
         if (arg2 == 0ULL || arg3 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
@@ -4778,7 +4781,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
     }
     if (ssn == 0xE8) { // NtWin32kQueryTelemetryMica (arg1=MicaWin32kTelemetry*)
         if (arg1 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
-        auto tel = micant::km::win32k_baremetal::BareMetalWin32kCompositor::get().getTelemetry(124u);
+        auto tel = micant::km::win32k_baremetal::BareMetalWin32kCompositor::get().getTelemetry(130u);
         return micant::km::smap::copyToUser(arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
     }
 
@@ -4970,6 +4973,187 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         micant::abi::MicaStorageTelemetry tel{};
         micant::km::storage_stack::BareMetalStorageStack::get().queryTelemetry(&tel);
         return micant::km::smap::copyToUser(arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+    }
+
+    // --- Milestone 61: SMAP-Hardened Intel HDA / AC'97 Audio & USB 3.0 xHCI Syscalls (0xA0..0xA3, 0xEB..0xEC) ---
+    if (ssn == 0xA0) { // NtAudioQueryDevice (Live Intel ICH9 HDA / AC'97 PCIe DMA Telemetry, SMAP Locked!)
+        if (arg1 == 0ULL || arg2 < sizeof(micant::km::ac97_baremetal::NtAudioDeviceInfo)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::km::ac97_baremetal::NtAudioDeviceInfo info{};
+        micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get().queryLegacyDeviceInfo(info);
+        return micant::km::smap::copyToUser(arg1, &info, sizeof(info)) ? 0ULL : 0xC0000005ULL;
+    }
+    if (ssn == 0xA1) { // NtAudioOpenStream (Per-PID 48 kHz 16-bit Stereo PCM Stream -> Intel HDA/AC'97 DMA)
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        return micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get().openStreamForPid(
+            callerPid, static_cast<uint32_t>(arg1), static_cast<uint32_t>(arg2), static_cast<uint32_t>(arg3)
+        );
+    }
+    if (ssn == 0xA2) { // NtAudioWritePcm (SMAP-Hardened Chunked Ring-3 -> Hardware HDA/AC'97 BDL DMA!)
+        struct NtAudioWriteK { uint64_t hStream; uint64_t bufPtr; uint32_t len; int32_t outWritten; };
+        if (arg1 == 0ULL) return 0xC0000005ULL;
+        NtAudioWriteK req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        if (req.bufPtr == 0ULL || req.len < 4u || req.len > (4u * 1024u * 1024u)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        alignas(64) static uint8_t s_audioStageBuf[65536]{};
+        uint32_t totalLen = req.len & ~3u;
+        uint32_t off = 0u;
+        int32_t totalWritten = 0;
+        while (off < totalLen) {
+            uint32_t chunk = totalLen - off;
+            if (chunk > sizeof(s_audioStageBuf)) chunk = static_cast<uint32_t>(sizeof(s_audioStageBuf));
+            if (!micant::km::smap::copyFromUser(s_audioStageBuf, req.bufPtr + off, chunk)) {
+                return 0xC0000005ULL;
+            }
+            int32_t w = micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get().writePcm(
+                req.hStream, callerPid, s_audioStageBuf, chunk
+            );
+            if (w < 0) { totalWritten = -1; break; }
+            if (w == 0) break;
+            totalWritten += w;
+            off += chunk;
+        }
+        req.outWritten = totalWritten;
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return (totalWritten >= 0) ? 0ULL : 0xC0000001ULL;
+    }
+    if (ssn == 0xA3) { // NtAudioCloseStream
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        return micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get().closeStream(arg1, callerPid)
+            ? 0ULL : 0xC0000008ULL;
+    }
+    if (ssn == 0xEB) { // NtAudioControlMica (arg1=MicaAudioControlReq*, SMAP Locked!)
+        if (arg1 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaAudioControlReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& aud = micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get();
+        int32_t opSt = 0;
+        switch (req.op) {
+            case micant::abi::MICA_AUDIO_OP_QUERY_TELEMETRY: {
+                if (req.userBufVa == 0ULL || req.userBufLen < sizeof(micant::abi::MicaAudioTelemetry)) {
+                    opSt = static_cast<int32_t>(0xC000000Du);
+                    break;
+                }
+                micant::abi::MicaAudioTelemetry tel{};
+                aud.queryTelemetry(tel);
+                if (!micant::km::smap::copyToUser(req.userBufVa, &tel, sizeof(tel))) return 0xC0000005ULL;
+                req.outValue = sizeof(tel);
+                break;
+            }
+            case micant::abi::MICA_AUDIO_OP_SET_VOLUME: {
+                if (!aud.setVolume(req.streamHandle, req.value)) opSt = static_cast<int32_t>(0xC0000008u);
+                break;
+            }
+            case micant::abi::MICA_AUDIO_OP_GET_VOLUME: {
+                uint32_t vol = 0u;
+                if (!aud.getVolume(req.streamHandle, vol)) opSt = static_cast<int32_t>(0xC0000008u);
+                else req.outValue = vol;
+                break;
+            }
+            case micant::abi::MICA_AUDIO_OP_CAPTURE_PCM: {
+                if (req.userBufVa == 0ULL || req.userBufLen == 0u) {
+                    opSt = static_cast<int32_t>(0xC000000Du);
+                    break;
+                }
+                alignas(64) static uint8_t s_capTmp[16384]{};
+                uint32_t want = (req.userBufLen > sizeof(s_capTmp)) ? static_cast<uint32_t>(sizeof(s_capTmp)) : req.userBufLen;
+                uint32_t got = aud.capturePcm(s_capTmp, want);
+                if (got > 0u && !micant::km::smap::copyToUser(req.userBufVa, s_capTmp, got)) return 0xC0000005ULL;
+                req.outValue = got;
+                break;
+            }
+            case micant::abi::MICA_AUDIO_OP_GET_POSITION: {
+                uint64_t pos = 0ULL;
+                if (!aud.getStreamPosition(req.streamHandle, pos)) opSt = static_cast<int32_t>(0xC0000008u);
+                else req.outValue = pos;
+                break;
+            }
+            case micant::abi::MICA_AUDIO_OP_RESET_STREAM: {
+                if (!aud.resetOrPauseStream(req.streamHandle, true, 0u)) opSt = static_cast<int32_t>(0xC0000008u);
+                break;
+            }
+            case micant::abi::MICA_AUDIO_OP_PAUSE_STREAM: {
+                if (!aud.resetOrPauseStream(req.streamHandle, false, req.value)) opSt = static_cast<int32_t>(0xC0000008u);
+                break;
+            }
+            default:
+                opSt = static_cast<int32_t>(0xC000000Du);
+                break;
+        }
+        req.outStatus = static_cast<uint32_t>(opSt);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(static_cast<uint32_t>(opSt));
+    }
+    if (ssn == 0xEC) { // NtUsbStackOpMica (arg1=MicaUsbStackReq*, SMAP Locked!)
+        if (arg1 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaUsbStackReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& xhci = micant::km::xhci_baremetal::XhciBareMetalEngine::get();
+        int32_t opSt = 0;
+        switch (req.op) {
+            case micant::abi::MICA_USB_OP_QUERY_TELEMETRY: {
+                if (req.userOutVa == 0ULL || req.userOutCap < sizeof(micant::abi::MicaUsbTelemetry)) {
+                    opSt = static_cast<int32_t>(0xC000000Du);
+                    break;
+                }
+                micant::abi::MicaUsbTelemetry tel{};
+                xhci.queryTelemetry(tel);
+                if (!micant::km::smap::copyToUser(req.userOutVa, &tel, sizeof(tel))) return 0xC0000005ULL;
+                req.outBytesReturned = static_cast<uint32_t>(sizeof(tel));
+                break;
+            }
+            case micant::abi::MICA_USB_OP_ENUM_DEVICES: {
+                if (req.userOutVa == 0ULL || req.userOutCap < sizeof(micant::abi::MicaUsbDeviceInfo)) {
+                    opSt = static_cast<int32_t>(0xC000000Du);
+                    break;
+                }
+                micant::abi::MicaUsbDeviceInfo devs[micant::abi::MICA_USB_MAX_DEVICES]{};
+                uint32_t maxDevs = req.userOutCap / static_cast<uint32_t>(sizeof(micant::abi::MicaUsbDeviceInfo));
+                if (maxDevs > micant::abi::MICA_USB_MAX_DEVICES) maxDevs = micant::abi::MICA_USB_MAX_DEVICES;
+                uint32_t n = xhci.enumDevices(devs, maxDevs);
+                if (n > 0u && !micant::km::smap::copyToUser(req.userOutVa, devs, n * sizeof(micant::abi::MicaUsbDeviceInfo))) {
+                    return 0xC0000005ULL;
+                }
+                req.outBytesReturned = n * static_cast<uint32_t>(sizeof(micant::abi::MicaUsbDeviceInfo));
+                break;
+            }
+            case micant::abi::MICA_USB_OP_GET_DESCRIPTOR: {
+                if (req.userOutVa == 0ULL || req.userOutCap == 0u) {
+                    opSt = static_cast<int32_t>(0xC000000Du);
+                    break;
+                }
+                uint8_t descBuf[128]{};
+                uint32_t cap = (req.userOutCap > sizeof(descBuf)) ? static_cast<uint32_t>(sizeof(descBuf)) : req.userOutCap;
+                uint32_t got = 0u;
+                opSt = xhci.submitGetDescriptorUrb(
+                    req.slotOrIndex, static_cast<uint8_t>(req.descType), static_cast<uint8_t>(req.descIndex),
+                    descBuf, cap, &got
+                );
+                if (opSt == 0 && got > 0u) {
+                    if (!micant::km::smap::copyToUser(req.userOutVa, descBuf, got)) return 0xC0000005ULL;
+                    req.outBytesReturned = got;
+                }
+                break;
+            }
+            case micant::abi::MICA_USB_OP_POLL_HID: {
+                char xc = 0; bool t = false, e = false, en = false;
+                (void)xhci.tryGetKeystroke(xc, t, e, en);
+                req.outBytesReturned = xhci.getTransferCount();
+                break;
+            }
+            default:
+                opSt = static_cast<int32_t>(0xC000000Du);
+                break;
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(static_cast<uint32_t>(opSt));
     }
 
     // Scoped STAC/CLAC guard for legacy user-buffer syscalls; CLAC automatically executes on return!
@@ -6004,7 +6188,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         case 0x0F: { // NtClose (Exact 8-bit Handle Tag Dispatch: Audio / UDP / TCP / Registry / SMP Thread / NTFS File)
             uint64_t tag = arg1 & 0xFF000000ULL;
             if (tag == micant::km::ac97_baremetal::AUDIO_STREAM_HANDLE_TAG) {
-                micant::km::ac97_baremetal::BareMetalAc97Engine::get().closeStream(arg1);
+                micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get().closeStream(arg1);
                 return 0;
             }
             if (tag == micant::km::e1000_baremetal::NET_UDP_HANDLE_TAG) {
@@ -7605,6 +7789,7 @@ static uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFram
             micant::km::srm_baremetal::BareMetalSecurityMonitor::get().cleanupProcessTokens(dyingPid);
             micant::km::net_stack::BareMetalNdisAfdEngine::get().cleanupProcessSockets(dyingPid);
             micant::km::storage_stack::BareMetalStorageStack::get().cleanupProcessAliases(dyingPid);
+            micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get().cleanupProcessStreams(dyingPid);
             micant::km::io_baremetal::BareMetalIoCompletionManager::get().cleanupProcessIo(dyingPid);
             PumpPendingAsyncPipeIrps();
             mp.wakeWaitersForIpc();
@@ -7684,6 +7869,7 @@ static uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFram
                 micant::km::srm_baremetal::BareMetalSecurityMonitor::get().cleanupProcessTokens(dyingPid);
                 micant::km::net_stack::BareMetalNdisAfdEngine::get().cleanupProcessSockets(dyingPid);
                 micant::km::storage_stack::BareMetalStorageStack::get().cleanupProcessAliases(dyingPid);
+                micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get().cleanupProcessStreams(dyingPid);
                 micant::km::io_baremetal::BareMetalIoCompletionManager::get().cleanupProcessIo(dyingPid);
                 PumpPendingAsyncPipeIrps();
                 mp.wakeWaitersForIpc();
@@ -8632,6 +8818,7 @@ static uint64_t KiDispatchHardwareExceptionImpl(
                 micant::km::srm_baremetal::BareMetalSecurityMonitor::get().cleanupProcessTokens(dyingPid);
                 micant::km::net_stack::BareMetalNdisAfdEngine::get().cleanupProcessSockets(dyingPid);
                 micant::km::storage_stack::BareMetalStorageStack::get().cleanupProcessAliases(dyingPid);
+                micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get().cleanupProcessStreams(dyingPid);
                 micant::km::io_baremetal::BareMetalIoCompletionManager::get().cleanupProcessIo(dyingPid);
                 PumpPendingAsyncPipeIrps();
                 mp.wakeWaitersForIpc();
@@ -13995,9 +14182,14 @@ extern "C" micant::NtStatus KiSystemStartup(
     uint64_t lastTsc = rdtsc();
     uint32_t lastDtsTemp = getCpuTemperatureC();
 
-    bool xhciKbdOk = micant::km::xhci_baremetal::XhciBareMetalEngine::get().initialize();
+    auto& xhciEng = micant::km::xhci_baremetal::XhciBareMetalEngine::get();
+    xhciEng.setMmioMapSink(&micant::km::mm_baremetal::BareMetalPaging::mapKernelMmio);
+    bool xhciKbdOk = xhciEng.initialize();
     if (xhciKbdOk) {
-        LogKernel("[USB] Intel xHCI 3.0: AMI Virtual Keyboard Online & Ready.");
+        char xLog[128];
+        copyStr(xLog, "[USB] xHCI 3.0 Online (PML4[500] MMIO) | Enumerated USB Devices=", sizeof(xLog));
+        appendU64Dec(xLog, sizeof(xLog), xhciEng.getDeviceCount());
+        LogKernel(xLog);
     } else {
         LogKernel("[USB] Intel xHCI 3.0: xHCI Controller probed (PS/2 + UART active).");
     }
@@ -14051,21 +14243,31 @@ extern "C" micant::NtStatus KiSystemStartup(
         LogKernel(dwmLog);
     }
     {
-        auto& ac97 = micant::km::ac97_baremetal::BareMetalAc97Engine::get();
-        if (ac97.initialize()) {
+        auto& hda = micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get();
+        hda.setMmioMapSink(&micant::km::mm_baremetal::BareMetalPaging::mapKernelMmio);
+        if (hda.initialize()) {
+            micant::abi::MicaAudioTelemetry atel{};
+            hda.queryTelemetry(atel);
             char audLog[160];
             static const char hx[] = "0123456789ABCDEF";
-            copyStr(audLog, "[AUDIO] Intel AC'97 (8086:", sizeof(audLog));
-            uint16_t did = ac97.getDeviceId();
+            copyStr(audLog, (atel.controllerKind == micant::abi::MICA_AUDIO_CTRL_HDA) ? "[AUDIO] Intel ICH9 HDA (" : "[AUDIO] Intel AC'97 (", sizeof(audLog));
+            uint16_t vid = atel.pciVendorId, did = atel.pciDeviceId;
+            char vh[5] = {hx[(vid>>12)&0xF], hx[(vid>>8)&0xF], hx[(vid>>4)&0xF], hx[vid&0xF], '\0'};
             char dh[5] = {hx[(did>>12)&0xF], hx[(did>>8)&0xF], hx[(did>>4)&0xF], hx[did&0xF], '\0'};
-            concatStr(audLog, dh, sizeof(audLog));
+            concatStr(audLog, vh, sizeof(audLog)); concatStr(audLog, ":", sizeof(audLog)); concatStr(audLog, dh, sizeof(audLog));
             concatStr(audLog, " @ PCI ", sizeof(audLog));
-            appendU64Dec(audLog, sizeof(audLog), ac97.getPciBus());
-            concatStr(audLog, ":", sizeof(audLog));
-            appendU64Dec(audLog, sizeof(audLog), ac97.getPciDev());
-            concatStr(audLog, ") Bus-Master DMA Ready | ", sizeof(audLog));
-            appendU64Dec(audLog, sizeof(audLog), ac97.getSampleRate());
-            concatStr(audLog, "Hz 16-bit Stereo!", sizeof(audLog));
+            appendU64Dec(audLog, sizeof(audLog), atel.pciBus); concatStr(audLog, ":", sizeof(audLog));
+            appendU64Dec(audLog, sizeof(audLog), atel.pciDev);
+            if (atel.controllerKind == micant::abi::MICA_AUDIO_CTRL_HDA) {
+                concatStr(audLog, ") Codec=0x", sizeof(audLog));
+                uint32_t cv = atel.codecVendorDevice;
+                char ch[9] = {hx[(cv>>28)&0xF], hx[(cv>>24)&0xF], hx[(cv>>20)&0xF], hx[(cv>>16)&0xF],
+                              hx[(cv>>12)&0xF], hx[(cv>>8)&0xF],  hx[(cv>>4)&0xF],  hx[cv&0xF], '\0'};
+                concatStr(audLog, ch, sizeof(audLog));
+                concatStr(audLog, " DAC=", sizeof(audLog)); appendU64Dec(audLog, sizeof(audLog), atel.dacNid);
+                concatStr(audLog, " Pin=", sizeof(audLog)); appendU64Dec(audLog, sizeof(audLog), atel.outPinNid);
+            }
+            concatStr(audLog, " | 48000Hz Stereo DMA Ready!", sizeof(audLog));
             LogKernel(audLog);
         }
     }

@@ -548,7 +548,7 @@ def main():
         "cmd.exe", "tasklist.exe", "taskkill.exe", "cksum.exe", "driverquery.exe", "sc.exe", "diskpart.exe", "prism3d.exe",
         "reg.exe", "ipconfig.exe", "ping.exe", "curl.exe", "nslookup.exe", "httpd.exe", "sndrec.exe",
         "win32_ntfs_probe.exe", "win32_proc_a.exe", "win32_proc_b.exe",
-        "win32_nt_suite.exe", "win32_section_test.exe", "win32_hal_sec_test.exe", "win32_mm_vmm_test.exe", "win32_ob_sync_test.exe", "win32_sched_irql_test.exe", "win32_ipc_pipe_alpc_test.exe", "win32_srm_security_test.exe", "win32_iocp_io_test.exe", "win32_seh_session_test.exe", "win32_job_apc_test.exe", "win32_smp_kprcb_test.exe", "win32_boot_hal_sec_test.exe", "win32_hal_full_test.exe", "win32_cpu_sec_full_test.exe", "win32_sched_smp_full_test.exe", "win32_mm_hmb_full_test.exe", "win32_ob_sync_full_test.exe", "win32_ob_scale_test.exe", "win32_mm_sched_scale_test.exe", "win32_boot_hal_sec_scale_test.exe", "win32_io_pnp_po_test.exe", "win32_cm_ldr_test.exe", "win32_cc_mm_test.exe", "win32_srm_lsa_test.exe", "win32_net_stack_test.exe", "win32_win32k_dwm_test.exe", "win32_storage_stack_test.exe", "win32_um_runtime_test.exe", "win32_gui_app.exe", "win32_smp_threads.exe",
+        "win32_nt_suite.exe", "win32_section_test.exe", "win32_hal_sec_test.exe", "win32_mm_vmm_test.exe", "win32_ob_sync_test.exe", "win32_sched_irql_test.exe", "win32_ipc_pipe_alpc_test.exe", "win32_srm_security_test.exe", "win32_iocp_io_test.exe", "win32_seh_session_test.exe", "win32_job_apc_test.exe", "win32_smp_kprcb_test.exe", "win32_boot_hal_sec_test.exe", "win32_hal_full_test.exe", "win32_cpu_sec_full_test.exe", "win32_sched_smp_full_test.exe", "win32_mm_hmb_full_test.exe", "win32_ob_sync_full_test.exe", "win32_ob_scale_test.exe", "win32_mm_sched_scale_test.exe", "win32_boot_hal_sec_scale_test.exe", "win32_io_pnp_po_test.exe", "win32_cm_ldr_test.exe", "win32_cc_mm_test.exe", "win32_srm_lsa_test.exe", "win32_net_stack_test.exe", "win32_win32k_dwm_test.exe", "win32_storage_stack_test.exe", "win32_um_runtime_test.exe", "win32_audio_usb_test.exe", "win32_gui_app.exe", "win32_smp_threads.exe",
         "smss.exe", "lsass.exe", "csrss.exe", "services.exe", "winlogon.exe", "explorer.exe", "taskmgr.exe", "notepad.exe",
     ]:
         fpath = sys32_dir / fname
@@ -557,7 +557,7 @@ def main():
 
     win_drivers_children = []
     drv_dir = sys32_dir / "drivers"
-    for dname in ["ntfs.sys", "storport.sys", "partmgr.sys", "mountmgr.sys", "ahci.sys", "fltmgr.sys", "tcpip.sys", "win32k.sys", "null.sys", "beep.sys", "micadiag.sys", "micacrypto.sys", "prismx.sys", "ext4fs.sys"]:
+    for dname in ["ntfs.sys", "storport.sys", "partmgr.sys", "mountmgr.sys", "ahci.sys", "fltmgr.sys", "tcpip.sys", "win32k.sys", "hdaudio.sys", "xhci.sys", "usbhub.sys", "null.sys", "beep.sys", "micadiag.sys", "micacrypto.sys", "prismx.sys", "ext4fs.sys"]:
         dpath = drv_dir / dname
         if dpath.exists():
             win_drivers_children.append(add_file(dir_win_drivers, dname, dpath.read_bytes()))

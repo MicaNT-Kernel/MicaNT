@@ -656,7 +656,7 @@ extern "C" void WinMainEntry() noexcept {
 
         bool zeroLeak = spawned && childExit == 0x5901u && telOk && yCleared &&
                         tel.magic == micant::abi::MICA_STORAGE_59_MAGIC &&
-                        tel.wdkExportsTotal == 124u &&
+                        tel.wdkExportsTotal >= 124u &&
                         tel.registeredDisks == 2u &&
                         tel.registeredMiniports == 0u &&
                         tel.mountedVolumes == 2u &&

@@ -29,6 +29,8 @@
 #include "micant/km/executive/srm_baremetal.hpp"
 #include "micant/km/drivers/net/ndis_afd_baremetal.hpp"
 #include "micant/km/drivers/storage/storage_stack_baremetal.hpp"
+#include "micant/km/drivers/audio/hdaudio_baremetal.hpp"
+#include "micant/km/drivers/usb/xhci_baremetal.hpp"
 #include "micant/km/executive/win32k_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
@@ -1533,6 +1535,63 @@ private:
         );
     }
 
+    // Milestone 61: 6 New Ring-0 WDK Audio/PortCls & USB xHCI Exports (124 -> 130!)
+    static int32_t kPcRegisterSubdevice(
+        const char* name,
+        uint32_t sampleRate,
+        uint16_t channels,
+        uint16_t bitsPerSample,
+        uint32_t* outSubdevId
+    ) noexcept {
+        return micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get().registerSubdevice(
+            name, sampleRate, channels, bitsPerSample, outSubdevId
+        );
+    }
+
+    static int32_t kPcUnregisterSubdevice(uint32_t subdevId) noexcept {
+        return micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get().unregisterSubdevice(subdevId);
+    }
+
+    static int32_t kPcSubmitAudioBuffer(
+        uint32_t subdevId,
+        const void* pcmBuf,
+        uint32_t byteLen,
+        uint32_t* outBytesWritten
+    ) noexcept {
+        return micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get().submitPortClsBuffer(
+            subdevId, pcmBuf, byteLen, outBytesWritten
+        );
+    }
+
+    static int32_t kUsbRegisterHostController(
+        const char* name,
+        uint16_t vendorId,
+        uint16_t deviceId,
+        uint8_t maxPorts,
+        uint32_t* outHcId
+    ) noexcept {
+        return micant::km::xhci_baremetal::XhciBareMetalEngine::get().registerHostController(
+            name, vendorId, deviceId, maxPorts, outHcId
+        );
+    }
+
+    static int32_t kUsbUnregisterHostController(uint32_t hcId) noexcept {
+        return micant::km::xhci_baremetal::XhciBareMetalEngine::get().unregisterHostController(hcId);
+    }
+
+    static int32_t kUsbSubmitUrb(
+        uint32_t slotOrIdx,
+        uint8_t descType,
+        uint8_t descIndex,
+        uint8_t* outBuf,
+        uint32_t capBytes,
+        uint32_t* outBytes
+    ) noexcept {
+        return micant::km::xhci_baremetal::XhciBareMetalEngine::get().submitGetDescriptorUrb(
+            slotOrIdx, descType, descIndex, outBuf, capBytes, outBytes
+        );
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -1659,6 +1718,12 @@ private:
         if (equalExact(funcName, "IoReadPartitionTableEx"))       return reinterpret_cast<uint64_t>(&kIoReadPartitionTableEx);
         if (equalExact(funcName, "IoRegisterVolumeMount"))        return reinterpret_cast<uint64_t>(&kIoRegisterVolumeMount);
         if (equalExact(funcName, "IoQueryVolumeInformation"))     return reinterpret_cast<uint64_t>(&kIoQueryVolumeInformation);
+        if (equalExact(funcName, "PcRegisterSubdevice"))          return reinterpret_cast<uint64_t>(&kPcRegisterSubdevice);
+        if (equalExact(funcName, "PcUnregisterSubdevice"))        return reinterpret_cast<uint64_t>(&kPcUnregisterSubdevice);
+        if (equalExact(funcName, "PcSubmitAudioBuffer"))          return reinterpret_cast<uint64_t>(&kPcSubmitAudioBuffer);
+        if (equalExact(funcName, "UsbRegisterHostController"))    return reinterpret_cast<uint64_t>(&kUsbRegisterHostController);
+        if (equalExact(funcName, "UsbUnregisterHostController"))  return reinterpret_cast<uint64_t>(&kUsbUnregisterHostController);
+        if (equalExact(funcName, "UsbSubmitUrb"))                 return reinterpret_cast<uint64_t>(&kUsbSubmitUrb);
         return 0;
     }
 

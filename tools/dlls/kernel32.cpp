@@ -28,6 +28,7 @@
 #include "micant/shared/abi/cm_ldr.hpp"
 #include "micant/shared/abi/cc.hpp"
 #include "micant/shared/abi/storage_stack.hpp"
+#include "micant/shared/abi/audio_usb.hpp"
 
 extern "C" {
 
@@ -277,6 +278,8 @@ __declspec(dllimport) uint64_t NtSetFilePointerMica(micant::abi::MicaSetFilePoin
 __declspec(dllimport) uint64_t NtControlCacheMica(micant::abi::MicaCcControlReq* req) noexcept;
 __declspec(dllimport) uint64_t NtStorageStackOpMica(micant::abi::MicaStorageOpReq* req) noexcept;
 __declspec(dllimport) uint64_t NtQueryStorageStackTelemetryMica(micant::abi::MicaStorageTelemetry* outTel) noexcept;
+__declspec(dllimport) uint64_t NtAudioControlMica(micant::abi::MicaAudioControlReq* req) noexcept;
+__declspec(dllimport) uint64_t NtUsbStackOpMica(micant::abi::MicaUsbStackReq* req) noexcept;
 __declspec(dllimport) void     RtlRaiseException(micant::abi::MicaExceptionRecord* excRec) noexcept;
 __declspec(dllimport) void     MicaNtCaptureContext(micant::abi::MicaContext64* ctx) noexcept;
 __declspec(dllimport) void     MicaNtRestoreContext(micant::abi::MicaContext64* ctx, micant::abi::MicaExceptionRecord* excRec) noexcept;
@@ -4598,6 +4601,26 @@ __declspec(dllexport) void* FlsGetValue(uint32_t dwFlsIndex) noexcept {
     }
     K32SetLastErrorRaw(0u);
     return nullptr;
+}
+
+// ============================================================================
+// Milestone 61: Audio / Intel HDA & USB 3.0 xHCI Win32 Gateways (0 Syscalls!)
+// ============================================================================
+
+__declspec(dllexport) int32_t AudioControlMica(micant::abi::MicaAudioControlReq* req) noexcept {
+    if (!req) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtAudioControlMica(req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t UsbStackOpMica(micant::abi::MicaUsbStackReq* req) noexcept {
+    if (!req) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtUsbStackOpMica(req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
 }
 
 } // extern "C"
