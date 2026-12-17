@@ -379,17 +379,17 @@ void runTest1_CrossCr3VmAndSuspend() noexcept {
         void* hThr  = OpenThread(micant::abi::MICA_THREAD_ALL_ACCESS, 0, pi.dwThreadId);
         if (hProc && hThr) {
             // Test nested SuspendThread (0 -> 1 -> 2) & ResumeThread (2 -> 1 -> 0)
+            // plus Cross-process CR3 ReadProcessMemory while target is pinned on initial value,
+            // then WriteProcessMemory + FlushInstructionCache to release target cleanly (race-free on SMP)!
             s1 = SuspendThread(hThr);
             s2 = SuspendThread(hThr);
-
-            // Cross-process CR3 ReadProcessMemory + WriteProcessMemory + FlushInstructionCache!
             (void)ReadProcessMemory(hProc, reinterpret_cast<const void*>(box->targetVarVa), &readBack, 8u, &nr);
+            r1 = ResumeThread(hThr);
+            r2 = ResumeThread(hThr);
+
             uint64_t patched = 0xAABBCCDDEEFF0011ULL;
             (void)WriteProcessMemory(hProc, reinterpret_cast<void*>(box->targetVarVa), &patched, 8u, &nw);
             flushOk = FlushInstructionCache(hProc, reinterpret_cast<const void*>(box->targetVarVa), 8u);
-
-            r1 = ResumeThread(hThr);
-            r2 = ResumeThread(hThr);
         }
         if (hThr)  CloseHandle(hThr);
         if (hProc) CloseHandle(hProc);

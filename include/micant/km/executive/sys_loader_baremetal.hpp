@@ -32,6 +32,7 @@
 #include "micant/km/drivers/audio/hdaudio_baremetal.hpp"
 #include "micant/km/drivers/usb/xhci_baremetal.hpp"
 #include "micant/km/executive/dbg_etw_baremetal.hpp"
+#include "micant/km/executive/cng_ci_baremetal.hpp"
 #include "micant/km/executive/win32k_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
@@ -1643,6 +1644,64 @@ private:
         return micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::get().psRemoveLoadImageNotifyRoutine(routine);
     }
 
+    // Milestone 63: 6 Authentic Ring-0 WDK CNG / Code Integrity Exports (136 -> 142)
+    static int32_t kBCryptOpenAlgorithmProvider(void** outAlgHandle, uint32_t algId, uint32_t flags) noexcept {
+        return micant::km::cng_ci::BareMetalCngCiEngine::get().wdkOpenAlgorithmProvider(outAlgHandle, algId, flags);
+    }
+
+    static int32_t kBCryptCloseAlgorithmProvider(void* algHandle, uint32_t flags) noexcept {
+        return micant::km::cng_ci::BareMetalCngCiEngine::get().wdkCloseAlgorithmProvider(algHandle, flags);
+    }
+
+    static int32_t kBCryptHash(
+        void* algHandle,
+        const uint8_t* secret, uint32_t secretLen,
+        const uint8_t* input, uint32_t inputLen,
+        uint8_t* output, uint32_t outputLen
+    ) noexcept {
+        return micant::km::cng_ci::BareMetalCngCiEngine::get().wdkHash(
+            algHandle, secret, secretLen, input, inputLen, output, outputLen
+        );
+    }
+
+    static int32_t kBCryptEncrypt(
+        void* algHandle,
+        const uint8_t* key32,
+        const uint8_t* iv12,
+        const uint8_t* aad, uint32_t aadLen,
+        const uint8_t* pt, uint32_t ptLen,
+        uint8_t* ct, uint8_t outTag16[16]
+    ) noexcept {
+        return micant::km::cng_ci::BareMetalCngCiEngine::get().wdkEncrypt(
+            algHandle, key32, iv12, aad, aadLen, pt, ptLen, ct, outTag16
+        );
+    }
+
+    static int32_t kBCryptDecrypt(
+        void* algHandle,
+        const uint8_t* key32,
+        const uint8_t* iv12,
+        const uint8_t* aad, uint32_t aadLen,
+        const uint8_t* ct, uint32_t ctLen,
+        const uint8_t tag16[16], uint8_t* pt
+    ) noexcept {
+        return micant::km::cng_ci::BareMetalCngCiEngine::get().wdkDecrypt(
+            algHandle, key32, iv12, aad, aadLen, ct, ctLen, tag16, pt
+        );
+    }
+
+    static int32_t kCiValidateImageHash(
+        const char* imagePath,
+        const char* sigPath,
+        const uint8_t* rawBuf,
+        uint32_t rawLen,
+        micant::abi::MicaCiValidateResult* outResult
+    ) noexcept {
+        return micant::km::cng_ci::BareMetalCngCiEngine::get().wdkCiValidateImageHash(
+            imagePath, sigPath, rawBuf, rawLen, outResult
+        );
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -1781,6 +1840,12 @@ private:
         if (equalExact(funcName, "PsSetCreateProcessNotifyRoutineEx")) return reinterpret_cast<uint64_t>(&kPsSetCreateProcessNotifyRoutineEx);
         if (equalExact(funcName, "PsSetLoadImageNotifyRoutine"))  return reinterpret_cast<uint64_t>(&kPsSetLoadImageNotifyRoutine);
         if (equalExact(funcName, "PsRemoveLoadImageNotifyRoutine")) return reinterpret_cast<uint64_t>(&kPsRemoveLoadImageNotifyRoutine);
+        if (equalExact(funcName, "BCryptOpenAlgorithmProvider"))    return reinterpret_cast<uint64_t>(&kBCryptOpenAlgorithmProvider);
+        if (equalExact(funcName, "BCryptCloseAlgorithmProvider"))   return reinterpret_cast<uint64_t>(&kBCryptCloseAlgorithmProvider);
+        if (equalExact(funcName, "BCryptHash"))                     return reinterpret_cast<uint64_t>(&kBCryptHash);
+        if (equalExact(funcName, "BCryptEncrypt"))                  return reinterpret_cast<uint64_t>(&kBCryptEncrypt);
+        if (equalExact(funcName, "BCryptDecrypt"))                  return reinterpret_cast<uint64_t>(&kBCryptDecrypt);
+        if (equalExact(funcName, "CiValidateImageHash"))            return reinterpret_cast<uint64_t>(&kCiValidateImageHash);
         return 0;
     }
 

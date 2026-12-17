@@ -185,7 +185,8 @@ def main():
     manifest_bytes = _ed25519_sign_manifest(krnl_out.read_bytes())
     sig_out = micant_efi_dir / "ntoskrnl.sig"
     sig_out.write_bytes(manifest_bytes)
-    print(f"      {GREEN}ntoskrnl.exe deployed & RFC 8032 Ed25519-signed -> EFI/MicaNT/ntoskrnl.sig (128 B){RESET}")
+    (system32 / "ntoskrnl.sig").write_bytes(manifest_bytes)
+    print(f"      {GREEN}ntoskrnl.exe deployed & RFC 8032 Ed25519-signed -> EFI/MicaNT/ntoskrnl.sig & System32/ntoskrnl.sig (128 B){RESET}")
 
     # 4. Build Known DLLs
     print(f"{YELLOW}[3/6] Compiling Known DLLs into System32...{RESET}")
@@ -204,6 +205,8 @@ def main():
         ("tools/dlls/comctl32.cpp", "comctl32.dll"),
         ("tools/dlls/comdlg32.cpp", "comdlg32.dll"),
         ("tools/dlls/shlwapi.cpp", "shlwapi.dll"),
+        ("tools/dlls/bcrypt.cpp", "bcrypt.dll"),
+        ("tools/dlls/crypt32.cpp", "crypt32.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -297,6 +300,21 @@ def main():
                     cmd.append(str(u32_implib))
                 comctl32_implib = repo_root / "build" / "libcomctl32.a"
                 cmd.append(f"-Wl,--out-implib,{comctl32_implib}")
+            elif name == "bcrypt.dll":
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                bcrypt_implib = repo_root / "build" / "libbcrypt.a"
+                cmd.append(f"-Wl,--out-implib,{bcrypt_implib}")
+            elif name == "crypt32.dll":
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                crypt32_implib = repo_root / "build" / "libcrypt32.a"
+                cmd.append(f"-Wl,--out-implib,{crypt32_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -320,6 +338,8 @@ def main():
         ("tools/drivers/xhci_driver.cpp",     "xhci.sys",       True),
         ("tools/drivers/usbhub_driver.cpp",   "usbhub.sys",     True),
         ("tools/drivers/etwdrv_driver.cpp",   "etwdrv.sys",     True),
+        ("tools/drivers/ksecdd_driver.cpp",   "ksecdd.sys",     True),
+        ("tools/drivers/ci_driver.cpp",       "ci.sys",         True),
         ("tools/drivers/driver_template.cpp", "extfs.sys",    False),
         ("tools/drivers/null_driver.cpp",     "null.sys",       True),
         ("tools/drivers/beep_driver.cpp",     "beep.sys",       True),
@@ -626,6 +646,40 @@ def main():
         ]
         run_command(cmd_m60, "win32_um_runtime_test.exe")
         print(f"      {GREEN}Compiled win32_um_runtime_test.exe ({m60_out.stat().st_size:,} bytes, dynamic 6-DLL Win32+UCRT+COM+Shell+ComCtl IAT){RESET}")
+
+    # Build Milestone 63 0-syscall certutil.exe & CNG/DPAPI/CertStore/CodeIntegrity Suite
+    bcrypt_implib  = repo_root / "build" / "libbcrypt.a"
+    crypt32_implib = repo_root / "build" / "libcrypt32.a"
+    certutil_src   = repo_root / "tools" / "certutil_app.cpp"
+    if kernel32_implib.exists() and bcrypt_implib.exists() and crypt32_implib.exists() and certutil_src.exists():
+        certutil_out = system32 / "certutil.exe"
+        cmd_cu = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-ffreestanding",
+            "-fno-exceptions", "-fno-rtti", "-fno-stack-protector", "-mno-red-zone",
+            "-mno-stack-arg-probe", "-O2", f"-I{include_dir}",
+            "-Wl,--subsystem,console", "-Wl,-e,WinMainEntry", "-Wl,--dynamicbase",
+            "-nostdlib", str(certutil_src),
+            str(kernel32_implib), str(bcrypt_implib), str(crypt32_implib),
+            "-o", str(certutil_out)
+        ]
+        run_command(cmd_cu, "certutil.exe")
+        print(f"      {GREEN}Compiled certutil.exe ({certutil_out.stat().st_size:,} bytes, dynamic KERNEL32+BCRYPT+CRYPT32 IAT){RESET}")
+
+    m63_src = repo_root / "tools" / "win32_cng_ci_test.cpp"
+    if (kernel32_implib.exists() and advapi32_implib.exists() and bcrypt_implib.exists()
+            and crypt32_implib.exists() and m63_src.exists()):
+        m63_out = system32 / "win32_cng_ci_test.exe"
+        cmd_m63 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-ffreestanding",
+            "-fno-exceptions", "-fno-rtti", "-funwind-tables", "-fno-stack-protector", "-mno-red-zone",
+            "-mno-stack-arg-probe", "-O2", f"-I{include_dir}",
+            "-Wl,--subsystem,console", "-Wl,-e,WinMainEntry", "-Wl,--dynamicbase",
+            "-nostdlib", str(m63_src),
+            str(kernel32_implib), str(advapi32_implib), str(bcrypt_implib), str(crypt32_implib),
+            "-o", str(m63_out)
+        ]
+        run_command(cmd_m63, "win32_cng_ci_test.exe")
+        print(f"      {GREEN}Compiled win32_cng_ci_test.exe ({m63_out.stat().st_size:,} bytes, dynamic KERNEL32+ADVAPI32+BCRYPT+CRYPT32 IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

@@ -43,6 +43,7 @@
 #include "micant/shared/abi/net_stack.hpp"
 #include "micant/shared/abi/win32k_dwm.hpp"
 #include "micant/shared/abi/storage_stack.hpp"
+#include "micant/shared/abi/cng_ci.hpp"
 #include "micant/shared/abi/audio_usb.hpp"
 #include "micant/shared/abi/dbg_etw.hpp"
 
@@ -4222,6 +4223,24 @@ __declspec(dllexport) uint64_t NtDebugContinue(uint32_t targetPid, uint32_t targ
     req.targetTid = targetTid;
     req.param32   = continueStatus;
     return NtDebugOpMica(&req);
+}
+
+// ============================================================================
+// Milestone 63: CNG Crypto (0xF1), DPAPI/CertStore (0xF2) & Code Integrity (0xF3)
+// ============================================================================
+__declspec(dllexport) uint64_t NtCngCryptoOpMica(micant::abi::MicaCngOpReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xF1, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtDpapiCertOpMica(micant::abi::MicaDpapiCertOpReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xF2, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtCodeIntegrityOpMica(micant::abi::MicaCiOpReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xF3, reinterpret_cast<uint64_t>(req), 0, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

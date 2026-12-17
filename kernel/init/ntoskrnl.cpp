@@ -61,6 +61,8 @@
 #include "micant/km/drivers/audio/hdaudio_baremetal.hpp"
 #include "micant/shared/abi/dbg_etw.hpp"
 #include "micant/km/executive/dbg_etw_baremetal.hpp"
+#include "micant/shared/abi/cng_ci.hpp"
+#include "micant/km/executive/cng_ci_baremetal.hpp"
 #include "micant/km/executive/ob_baremetal.hpp"
 #include "micant/km/executive/io_baremetal.hpp"
 #include "micant/km/executive/pnp_po_fltmgr_baremetal.hpp"
@@ -1250,6 +1252,7 @@ static bool HalpTerminateNonCurrentProcessFull(uint32_t targetPid, uint32_t exit
     micant::km::net_stack::BareMetalNdisAfdEngine::get().cleanupProcessSockets(targetPid);
     micant::km::storage_stack::BareMetalStorageStack::get().cleanupProcessAliases(targetPid);
     micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get().cleanupProcessStreams(targetPid);
+    micant::km::cng_ci::BareMetalCngCiEngine::get().cleanupProcess(targetPid);
     {
         uint32_t orphans[16]{};
         size_t orphanCnt = 0;
@@ -5637,6 +5640,438 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         return static_cast<uint64_t>(st);
     }
 
+    // --- Milestone 63: SMAP-Hardened CNG Crypto, SID-Bound DPAPI/CertStore & Code Integrity Syscalls (0xF1..0xF3) ---
+    if (ssn == 0xF1) { // NtCngCryptoOpMica (arg1 = MicaCngOpReq*, SMAP Locked!)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaCngOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& mp  = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        auto& cng = micant::km::cng_ci::BareMetalCngCiEngine::get();
+
+        static uint8_t s_cngIn[4096]{};
+        static uint8_t s_cngOut[4096]{};
+        static uint8_t s_cngKey[256]{};
+        static uint8_t s_cngIv[128]{};
+        static uint8_t s_cngAad[512]{};
+        int32_t st = static_cast<int32_t>(0xC000000Du);
+
+        switch (req.op) {
+            case micant::abi::MICA_CNG_OP_OPEN_ALG: {
+                uint64_t h = 0;
+                st = cng.openAlgorithm(callerPid, req.algId, req.flags, h);
+                req.handle = h;
+                break;
+            }
+            case micant::abi::MICA_CNG_OP_CLOSE_ALG: {
+                st = cng.closeAlgorithm(callerPid, req.handle);
+                break;
+            }
+            case micant::abi::MICA_CNG_OP_CREATE_HASH: {
+                if (req.keyOrSaltLen > sizeof(s_cngKey)) { st = static_cast<int32_t>(0xC000000Du); break; }
+                if (req.keyOrSaltLen > 0) {
+                    if (!req.keyOrSaltPtr || !micant::km::smap::copyFromUser(s_cngKey, req.keyOrSaltPtr, req.keyOrSaltLen)) {
+                        return 0xC0000005ULL;
+                    }
+                }
+                uint64_t hHash = 0;
+                st = cng.createHash(callerPid, req.handle, req.keyOrSaltLen ? s_cngKey : nullptr, req.keyOrSaltLen, hHash);
+                micant::km::cng_ci::secureZero(s_cngKey, req.keyOrSaltLen);
+                req.handle = hHash;
+                break;
+            }
+            case micant::abi::MICA_CNG_OP_HASH_DATA: {
+                if (req.inLen > sizeof(s_cngIn)) { st = static_cast<int32_t>(0xC000000Du); break; }
+                if (req.inLen > 0) {
+                    if (!req.inPtr || !micant::km::smap::copyFromUser(s_cngIn, req.inPtr, req.inLen)) return 0xC0000005ULL;
+                }
+                st = cng.hashData(callerPid, req.handle, req.inLen ? s_cngIn : nullptr, req.inLen);
+                break;
+            }
+            case micant::abi::MICA_CNG_OP_FINISH_HASH: {
+                uint32_t cap = (req.outCap > 64u) ? 64u : req.outCap;
+                uint32_t outLen = 0;
+                st = cng.finishHash(callerPid, req.handle, s_cngOut, cap, outLen);
+                if (st == 0 && outLen > 0) {
+                    if (!req.outPtr || !micant::km::smap::copyToUser(req.outPtr, s_cngOut, outLen)) return 0xC0000005ULL;
+                }
+                req.outBytes = outLen;
+                break;
+            }
+            case micant::abi::MICA_CNG_OP_DESTROY_HASH: {
+                st = cng.destroyHash(callerPid, req.handle);
+                break;
+            }
+            case micant::abi::MICA_CNG_OP_ONESHOT_HASH: {
+                if (req.inLen > sizeof(s_cngIn) || req.keyOrSaltLen > sizeof(s_cngKey)) {
+                    st = static_cast<int32_t>(0xC000000Du); break;
+                }
+                if (req.inLen > 0 && (!req.inPtr || !micant::km::smap::copyFromUser(s_cngIn, req.inPtr, req.inLen))) return 0xC0000005ULL;
+                if (req.keyOrSaltLen > 0 && (!req.keyOrSaltPtr || !micant::km::smap::copyFromUser(s_cngKey, req.keyOrSaltPtr, req.keyOrSaltLen))) return 0xC0000005ULL;
+                uint32_t cap = (req.outCap > 64u) ? 64u : req.outCap;
+                uint32_t outLen = 0;
+                st = cng.oneshotHash(
+                    callerPid, req.handle,
+                    req.keyOrSaltLen ? s_cngKey : nullptr, req.keyOrSaltLen,
+                    req.inLen ? s_cngIn : nullptr, req.inLen,
+                    s_cngOut, cap, outLen
+                );
+                micant::km::cng_ci::secureZero(s_cngKey, req.keyOrSaltLen);
+                if (st == 0 && outLen > 0) {
+                    if (!req.outPtr || !micant::km::smap::copyToUser(req.outPtr, s_cngOut, outLen)) return 0xC0000005ULL;
+                }
+                req.outBytes = outLen;
+                break;
+            }
+            case micant::abi::MICA_CNG_OP_GEN_SYM_KEY: {
+                if (req.keyOrSaltLen > sizeof(s_cngKey) || !req.keyOrSaltPtr) { st = static_cast<int32_t>(0xC000000Du); break; }
+                if (!micant::km::smap::copyFromUser(s_cngKey, req.keyOrSaltPtr, req.keyOrSaltLen)) return 0xC0000005ULL;
+                uint64_t hKey = 0;
+                st = cng.generateSymmetricKey(callerPid, req.handle, s_cngKey, req.keyOrSaltLen, hKey);
+                micant::km::cng_ci::secureZero(s_cngKey, req.keyOrSaltLen);
+                req.handle = hKey;
+                break;
+            }
+            case micant::abi::MICA_CNG_OP_DESTROY_KEY: {
+                st = cng.destroyKey(callerPid, req.handle);
+                break;
+            }
+            case micant::abi::MICA_CNG_OP_ENCRYPT_AEAD: {
+                if (req.inLen > sizeof(s_cngIn) || req.outCap < req.inLen ||
+                    req.ivOrInfoLen == 0 || req.ivOrInfoLen > sizeof(s_cngIv) ||
+                    req.aadLen > sizeof(s_cngAad) || req.tagLen < 16u || !req.tagPtr) {
+                    st = static_cast<int32_t>(0xC000000Du); break;
+                }
+                if (req.inLen > 0 && (!req.inPtr || !micant::km::smap::copyFromUser(s_cngIn, req.inPtr, req.inLen))) return 0xC0000005ULL;
+                if (!req.ivOrInfoPtr || !micant::km::smap::copyFromUser(s_cngIv, req.ivOrInfoPtr, req.ivOrInfoLen)) return 0xC0000005ULL;
+                if (req.aadLen > 0 && (!req.aadPtr || !micant::km::smap::copyFromUser(s_cngAad, req.aadPtr, req.aadLen))) return 0xC0000005ULL;
+                uint8_t tag16[16]{};
+                st = cng.encryptAead(
+                    callerPid, req.handle,
+                    s_cngIv, req.ivOrInfoLen,
+                    req.aadLen ? s_cngAad : nullptr, req.aadLen,
+                    req.inLen ? s_cngIn : nullptr, req.inLen,
+                    s_cngOut, tag16
+                );
+                if (st == 0) {
+                    if (req.inLen > 0 && (!req.outPtr || !micant::km::smap::copyToUser(req.outPtr, s_cngOut, req.inLen))) return 0xC0000005ULL;
+                    if (!micant::km::smap::copyToUser(req.tagPtr, tag16, 16u)) return 0xC0000005ULL;
+                    req.outBytes = req.inLen;
+                }
+                break;
+            }
+            case micant::abi::MICA_CNG_OP_DECRYPT_AEAD: {
+                if (req.inLen > sizeof(s_cngIn) || req.outCap < req.inLen ||
+                    req.ivOrInfoLen == 0 || req.ivOrInfoLen > sizeof(s_cngIv) ||
+                    req.aadLen > sizeof(s_cngAad) || req.tagLen < 16u || !req.tagPtr) {
+                    st = static_cast<int32_t>(0xC000000Du); break;
+                }
+                if (req.inLen > 0 && (!req.inPtr || !micant::km::smap::copyFromUser(s_cngIn, req.inPtr, req.inLen))) return 0xC0000005ULL;
+                if (!req.ivOrInfoPtr || !micant::km::smap::copyFromUser(s_cngIv, req.ivOrInfoPtr, req.ivOrInfoLen)) return 0xC0000005ULL;
+                if (req.aadLen > 0 && (!req.aadPtr || !micant::km::smap::copyFromUser(s_cngAad, req.aadPtr, req.aadLen))) return 0xC0000005ULL;
+                uint8_t tag16[16]{};
+                if (!micant::km::smap::copyFromUser(tag16, req.tagPtr, 16u)) return 0xC0000005ULL;
+                st = cng.decryptAead(
+                    callerPid, req.handle,
+                    s_cngIv, req.ivOrInfoLen,
+                    req.aadLen ? s_cngAad : nullptr, req.aadLen,
+                    req.inLen ? s_cngIn : nullptr, req.inLen,
+                    tag16, s_cngOut
+                );
+                if (st == 0) {
+                    if (req.inLen > 0 && (!req.outPtr || !micant::km::smap::copyToUser(req.outPtr, s_cngOut, req.inLen))) return 0xC0000005ULL;
+                    req.outBytes = req.inLen;
+                } else if (req.inLen > 0 && req.outPtr) {
+                    micant::km::cng_ci::secureZero(s_cngOut, req.inLen);
+                    (void)micant::km::smap::copyToUser(req.outPtr, s_cngOut, req.inLen);
+                }
+                break;
+            }
+            case micant::abi::MICA_CNG_OP_PBKDF2: {
+                if (req.inLen > sizeof(s_cngIn) || req.keyOrSaltLen > sizeof(s_cngKey) ||
+                    req.outCap == 0 || req.outCap > 256u || !req.outPtr) {
+                    st = static_cast<int32_t>(0xC000000Du); break;
+                }
+                if (req.inLen > 0 && (!req.inPtr || !micant::km::smap::copyFromUser(s_cngIn, req.inPtr, req.inLen))) return 0xC0000005ULL;
+                if (req.keyOrSaltLen > 0 && (!req.keyOrSaltPtr || !micant::km::smap::copyFromUser(s_cngKey, req.keyOrSaltPtr, req.keyOrSaltLen))) return 0xC0000005ULL;
+                st = cng.derivePbkdf2(
+                    req.inLen ? s_cngIn : nullptr, req.inLen,
+                    req.keyOrSaltLen ? s_cngKey : nullptr, req.keyOrSaltLen,
+                    req.auxParam, s_cngOut, req.outCap
+                );
+                micant::km::cng_ci::secureZero(s_cngIn, req.inLen);
+                if (st == 0) {
+                    if (!micant::km::smap::copyToUser(req.outPtr, s_cngOut, req.outCap)) return 0xC0000005ULL;
+                    req.outBytes = req.outCap;
+                }
+                break;
+            }
+            case micant::abi::MICA_CNG_OP_HKDF: {
+                if (req.inLen > sizeof(s_cngIn) || req.keyOrSaltLen > sizeof(s_cngKey) ||
+                    req.ivOrInfoLen > sizeof(s_cngIv) || req.outCap == 0 || req.outCap > 256u || !req.outPtr) {
+                    st = static_cast<int32_t>(0xC000000Du); break;
+                }
+                if (req.inLen > 0 && (!req.inPtr || !micant::km::smap::copyFromUser(s_cngIn, req.inPtr, req.inLen))) return 0xC0000005ULL;
+                if (req.keyOrSaltLen > 0 && (!req.keyOrSaltPtr || !micant::km::smap::copyFromUser(s_cngKey, req.keyOrSaltPtr, req.keyOrSaltLen))) return 0xC0000005ULL;
+                if (req.ivOrInfoLen > 0 && (!req.ivOrInfoPtr || !micant::km::smap::copyFromUser(s_cngIv, req.ivOrInfoPtr, req.ivOrInfoLen))) return 0xC0000005ULL;
+                st = cng.deriveHkdf(
+                    req.keyOrSaltLen ? s_cngKey : nullptr, req.keyOrSaltLen,
+                    req.inLen ? s_cngIn : nullptr, req.inLen,
+                    req.ivOrInfoLen ? s_cngIv : nullptr, req.ivOrInfoLen,
+                    s_cngOut, req.outCap
+                );
+                micant::km::cng_ci::secureZero(s_cngIn, req.inLen);
+                if (st == 0) {
+                    if (!micant::km::smap::copyToUser(req.outPtr, s_cngOut, req.outCap)) return 0xC0000005ULL;
+                    req.outBytes = req.outCap;
+                }
+                break;
+            }
+            case micant::abi::MICA_CNG_OP_VERIFY_ED25519: {
+                if (req.inLen > sizeof(s_cngIn) || req.keyOrSaltLen != 32u || req.ivOrInfoLen != 64u ||
+                    !req.keyOrSaltPtr || !req.ivOrInfoPtr) {
+                    st = static_cast<int32_t>(0xC000000Du); break;
+                }
+                if (req.inLen > 0 && (!req.inPtr || !micant::km::smap::copyFromUser(s_cngIn, req.inPtr, req.inLen))) return 0xC0000005ULL;
+                if (!micant::km::smap::copyFromUser(s_cngKey, req.keyOrSaltPtr, 32u)) return 0xC0000005ULL;
+                if (!micant::km::smap::copyFromUser(s_cngIv, req.ivOrInfoPtr, 64u)) return 0xC0000005ULL;
+                st = cng.verifyEd25519Sig(s_cngIv, req.inLen ? s_cngIn : nullptr, req.inLen, s_cngKey);
+                break;
+            }
+            case micant::abi::MICA_CNG_OP_GEN_RANDOM: {
+                if (req.outCap == 0 || req.outCap > sizeof(s_cngOut) || !req.outPtr) {
+                    st = static_cast<int32_t>(0xC000000Du); break;
+                }
+                st = cng.genRandom(s_cngOut, req.outCap);
+                if (st == 0) {
+                    if (!micant::km::smap::copyToUser(req.outPtr, s_cngOut, req.outCap)) return 0xC0000005ULL;
+                    req.outBytes = req.outCap;
+                }
+                break;
+            }
+            case micant::abi::MICA_CNG_OP_QUERY_TELEMETRY: {
+                if (!req.outPtr || req.outCap < sizeof(micant::abi::MicaCngCiTelemetry)) {
+                    st = static_cast<int32_t>(0xC0000023u); break;
+                }
+                micant::abi::MicaCngCiTelemetry tel{};
+                cng.queryTelemetry(tel);
+                if (!micant::km::smap::copyToUser(req.outPtr, &tel, sizeof(tel))) return 0xC0000005ULL;
+                req.outBytes = sizeof(tel);
+                st = 0;
+                break;
+            }
+            default:
+                st = static_cast<int32_t>(0xC000000Du);
+                break;
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(static_cast<uint32_t>(st));
+    }
+
+    if (ssn == 0xF2) { // NtDpapiCertOpMica (arg1 = MicaDpapiCertOpReq*, SMAP Locked!)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaDpapiCertOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.storeName[sizeof(req.storeName) - 1] = '\0';
+        auto& mp  = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        auto& cng = micant::km::cng_ci::BareMetalCngCiEngine::get();
+
+        static uint8_t s_dpIn[4224]{};
+        static uint8_t s_dpOut[4224]{};
+        static uint8_t s_dpEnt[128]{};
+        int32_t st = static_cast<int32_t>(0xC000000Du);
+
+        switch (req.op) {
+            case micant::abi::MICA_DPAPI_OP_PROTECT: {
+                if (req.inLen == 0 || req.inLen > 4096u || !req.inPtr || req.entropyLen > sizeof(s_dpEnt)) {
+                    st = static_cast<int32_t>(0xC000000Du); break;
+                }
+                if (!micant::km::smap::copyFromUser(s_dpIn, req.inPtr, req.inLen)) return 0xC0000005ULL;
+                if (req.entropyLen > 0 && (!req.entropyPtr || !micant::km::smap::copyFromUser(s_dpEnt, req.entropyPtr, req.entropyLen))) return 0xC0000005ULL;
+                uint32_t cap = (req.outCap > sizeof(s_dpOut)) ? static_cast<uint32_t>(sizeof(s_dpOut)) : req.outCap;
+                uint32_t outLen = 0;
+                st = cng.dpapiProtect(
+                    callerPid, req.flags, s_dpIn, req.inLen,
+                    req.entropyLen ? s_dpEnt : nullptr, req.entropyLen,
+                    req.outPtr ? s_dpOut : nullptr, cap, outLen
+                );
+                micant::km::cng_ci::secureZero(s_dpIn, req.inLen);
+                micant::km::cng_ci::secureZero(s_dpEnt, req.entropyLen);
+                req.outLen = outLen;
+                if (st == 0 && outLen > 0) {
+                    if (!req.outPtr || !micant::km::smap::copyToUser(req.outPtr, s_dpOut, outLen)) return 0xC0000005ULL;
+                }
+                break;
+            }
+            case micant::abi::MICA_DPAPI_OP_UNPROTECT: {
+                if (req.inLen == 0 || req.inLen > sizeof(s_dpIn) || !req.inPtr || req.entropyLen > sizeof(s_dpEnt)) {
+                    st = static_cast<int32_t>(0xC000000Du); break;
+                }
+                if (!micant::km::smap::copyFromUser(s_dpIn, req.inPtr, req.inLen)) return 0xC0000005ULL;
+                if (req.entropyLen > 0 && (!req.entropyPtr || !micant::km::smap::copyFromUser(s_dpEnt, req.entropyPtr, req.entropyLen))) return 0xC0000005ULL;
+                uint32_t cap = (req.outCap > sizeof(s_dpOut)) ? static_cast<uint32_t>(sizeof(s_dpOut)) : req.outCap;
+                uint32_t outLen = 0;
+                st = cng.dpapiUnprotect(
+                    callerPid, s_dpIn, req.inLen,
+                    req.entropyLen ? s_dpEnt : nullptr, req.entropyLen,
+                    req.outPtr ? s_dpOut : nullptr, cap, outLen
+                );
+                micant::km::cng_ci::secureZero(s_dpEnt, req.entropyLen);
+                req.outLen = outLen;
+                if (st == 0 && outLen > 0) {
+                    if (!req.outPtr || !micant::km::smap::copyToUser(req.outPtr, s_dpOut, outLen)) return 0xC0000005ULL;
+                    micant::km::cng_ci::secureZero(s_dpOut, outLen);
+                }
+                break;
+            }
+            case micant::abi::MICA_CERT_OP_OPEN_STORE: {
+                uint64_t h = 0;
+                st = cng.certOpenStore(callerPid, req.storeName, h);
+                req.handle = h;
+                break;
+            }
+            case micant::abi::MICA_CERT_OP_CLOSE_STORE: {
+                st = cng.certCloseStore(callerPid, req.handle);
+                break;
+            }
+            case micant::abi::MICA_CERT_OP_ENUM: {
+                if (!req.outPtr || req.outCap < sizeof(micant::abi::MicaCertInfo)) {
+                    st = static_cast<int32_t>(0xC0000023u); break;
+                }
+                micant::abi::MicaCertInfo ci{};
+                st = cng.certEnum(callerPid, req.handle, req.index, ci);
+                if (st == 0) {
+                    if (!micant::km::smap::copyToUser(req.outPtr, &ci, sizeof(ci))) return 0xC0000005ULL;
+                    req.outLen = sizeof(ci);
+                }
+                break;
+            }
+            case micant::abi::MICA_CERT_OP_FIND_THUMBPRINT: {
+                if (!req.inPtr || req.inLen != 32u || !req.outPtr || req.outCap < sizeof(micant::abi::MicaCertInfo)) {
+                    st = static_cast<int32_t>(0xC000000Du); break;
+                }
+                uint8_t thumb[32]{};
+                if (!micant::km::smap::copyFromUser(thumb, req.inPtr, 32u)) return 0xC0000005ULL;
+                micant::abi::MicaCertInfo ci{};
+                st = cng.certFindByThumbprint(callerPid, req.handle, thumb, ci);
+                if (st == 0) {
+                    if (!micant::km::smap::copyToUser(req.outPtr, &ci, sizeof(ci))) return 0xC0000005ULL;
+                    req.outLen = sizeof(ci);
+                }
+                break;
+            }
+            case micant::abi::MICA_CERT_OP_FIND_SUBJECT: {
+                if (!req.inPtr || req.inLen == 0 || req.inLen >= 64u || !req.outPtr || req.outCap < sizeof(micant::abi::MicaCertInfo)) {
+                    st = static_cast<int32_t>(0xC000000Du); break;
+                }
+                char subj[64]{};
+                if (!micant::km::smap::copyFromUser(subj, req.inPtr, req.inLen)) return 0xC0000005ULL;
+                subj[req.inLen] = '\0';
+                micant::abi::MicaCertInfo ci{};
+                st = cng.certFindBySubject(callerPid, req.handle, subj, ci);
+                if (st == 0) {
+                    if (!micant::km::smap::copyToUser(req.outPtr, &ci, sizeof(ci))) return 0xC0000005ULL;
+                    req.outLen = sizeof(ci);
+                }
+                break;
+            }
+            case micant::abi::MICA_CERT_OP_VERIFY_CHAIN: {
+                uint32_t verified = 0;
+                st = cng.certVerifyChain(req.index, verified);
+                req.verifiedOut = verified;
+                break;
+            }
+            case micant::abi::MICA_CERT_OP_ADD_CERT: {
+                if (!req.inPtr || req.inLen < sizeof(micant::abi::MicaCertInfo)) {
+                    st = static_cast<int32_t>(0xC000000Du); break;
+                }
+                micant::abi::MicaCertInfo inCi{};
+                if (!micant::km::smap::copyFromUser(&inCi, req.inPtr, sizeof(inCi))) return 0xC0000005ULL;
+                inCi.subject[sizeof(inCi.subject) - 1] = '\0';
+                inCi.issuer[sizeof(inCi.issuer) - 1]   = '\0';
+                uint32_t newId = 0;
+                st = cng.certAdd(callerPid, req.handle, inCi, newId);
+                req.index = newId;
+                break;
+            }
+            default:
+                st = static_cast<int32_t>(0xC000000Du);
+                break;
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(static_cast<uint32_t>(st));
+    }
+
+    if (ssn == 0xF3) { // NtCodeIntegrityOpMica (arg1 = MicaCiOpReq*, SMAP Locked!)
+        if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaCiOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.imagePath[sizeof(req.imagePath) - 1] = '\0';
+        req.sigPath[sizeof(req.sigPath) - 1]     = '\0';
+        auto& mp  = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        auto& cng = micant::km::cng_ci::BareMetalCngCiEngine::get();
+
+        static uint8_t s_ciBuf[4096]{};
+        static uint8_t s_ciSig[256]{};
+        int32_t st = static_cast<int32_t>(0xC000000Du);
+
+        switch (req.op) {
+            case micant::abi::MICA_CI_OP_VALIDATE_FILE: {
+                if (!req.outPtr || req.outCap < sizeof(micant::abi::MicaCiValidateResult)) {
+                    st = static_cast<int32_t>(0xC0000023u); break;
+                }
+                micant::abi::MicaCiValidateResult res{};
+                st = cng.ciValidateFile(req.imagePath, req.sigPath, res);
+                if (!micant::km::smap::copyToUser(req.outPtr, &res, sizeof(res))) return 0xC0000005ULL;
+                break;
+            }
+            case micant::abi::MICA_CI_OP_VALIDATE_BUFFER: {
+                if (req.inLen == 0 || req.inLen > sizeof(s_ciBuf) || req.sigLen > sizeof(s_ciSig) ||
+                    !req.inPtr || !req.outPtr || req.outCap < sizeof(micant::abi::MicaCiValidateResult)) {
+                    st = static_cast<int32_t>(0xC000000Du); break;
+                }
+                if (!micant::km::smap::copyFromUser(s_ciBuf, req.inPtr, req.inLen)) return 0xC0000005ULL;
+                if (req.sigLen > 0 && (!req.sigPtr || !micant::km::smap::copyFromUser(s_ciSig, req.sigPtr, req.sigLen))) return 0xC0000005ULL;
+                micant::abi::MicaCiValidateResult res{};
+                st = cng.ciValidateBuffer(s_ciBuf, req.inLen, req.sigLen ? s_ciSig : nullptr, req.sigLen, res);
+                if (!micant::km::smap::copyToUser(req.outPtr, &res, sizeof(res))) return 0xC0000005ULL;
+                break;
+            }
+            case micant::abi::MICA_CI_OP_GET_POLICY: {
+                req.policyOut = cng.ciGetPolicy();
+                st = 0;
+                break;
+            }
+            case micant::abi::MICA_CI_OP_SET_POLICY: {
+                if (!micant::km::srm_baremetal::BareMetalSecurityMonitor::get().seSinglePrivilegeCheck(
+                        callerPid, micant::abi::MICA_SE_LOAD_DRIVER_PRIVILEGE)) {
+                    st = static_cast<int32_t>(0xC0000061u);
+                } else {
+                    st = cng.ciSetPolicy(req.flags);
+                    req.policyOut = cng.ciGetPolicy();
+                }
+                break;
+            }
+            case micant::abi::MICA_CI_OP_QUERY_TELEMETRY: {
+                if (!req.outPtr || req.outCap < sizeof(micant::abi::MicaCngCiTelemetry)) {
+                    st = static_cast<int32_t>(0xC0000023u); break;
+                }
+                micant::abi::MicaCngCiTelemetry tel{};
+                cng.queryTelemetry(tel);
+                if (!micant::km::smap::copyToUser(req.outPtr, &tel, sizeof(tel))) return 0xC0000005ULL;
+                st = 0;
+                break;
+            }
+            default:
+                st = static_cast<int32_t>(0xC000000Du);
+                break;
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(static_cast<uint32_t>(st));
+    }
+
     // Scoped STAC/CLAC guard for legacy user-buffer syscalls; CLAC automatically executes on return!
     micant::km::smap::SmapUserAccessGuard legacyUac;
 
@@ -6682,6 +7117,14 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
                 uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
                 return micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::get().closeProcessOrThreadHandle(callerPid, arg1);
+            }
+            if (tag == micant::abi::MICA_CNG_ALG_HANDLE_TAG || tag == micant::abi::MICA_CNG_HASH_HANDLE_TAG ||
+                tag == micant::abi::MICA_CNG_KEY_HANDLE_TAG || tag == micant::abi::MICA_CERT_STORE_HANDLE_TAG) {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                return static_cast<uint64_t>(static_cast<uint32_t>(
+                    micant::km::cng_ci::BareMetalCngCiEngine::get().closeHandle(callerPid, arg1)
+                ));
             }
             if (tag == micant::abi::MICA_DBG_HANDLE_TAG) {
                 auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
@@ -8298,6 +8741,7 @@ static uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFram
             micant::km::net_stack::BareMetalNdisAfdEngine::get().cleanupProcessSockets(dyingPid);
             micant::km::storage_stack::BareMetalStorageStack::get().cleanupProcessAliases(dyingPid);
             micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get().cleanupProcessStreams(dyingPid);
+            micant::km::cng_ci::BareMetalCngCiEngine::get().cleanupProcess(dyingPid);
             {
                 uint32_t orphans[16]{};
                 size_t orphanCnt = 0;
@@ -8390,6 +8834,7 @@ static uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFram
                 micant::km::net_stack::BareMetalNdisAfdEngine::get().cleanupProcessSockets(dyingPid);
                 micant::km::storage_stack::BareMetalStorageStack::get().cleanupProcessAliases(dyingPid);
                 micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get().cleanupProcessStreams(dyingPid);
+            micant::km::cng_ci::BareMetalCngCiEngine::get().cleanupProcess(dyingPid);
                 {
                     uint32_t orphans[16]{};
                     size_t orphanCnt = 0;
@@ -9390,6 +9835,7 @@ static uint64_t KiDispatchHardwareExceptionImpl(
                 micant::km::net_stack::BareMetalNdisAfdEngine::get().cleanupProcessSockets(dyingPid);
                 micant::km::storage_stack::BareMetalStorageStack::get().cleanupProcessAliases(dyingPid);
                 micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get().cleanupProcessStreams(dyingPid);
+            micant::km::cng_ci::BareMetalCngCiEngine::get().cleanupProcess(dyingPid);
                 {
                     uint32_t orphans[16]{};
                     size_t orphanCnt = 0;
@@ -14857,6 +15303,52 @@ extern "C" micant::NtStatus KiSystemStartup(
     {
         micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::get().initialize();
         LogKernel("[Dbgk/ETW] NT Kernel Logger, Hardware #BP/#DB Dbgk & 5-Stream MDMP Engine Online!");
+    }
+    {
+        auto csprngSink = [](uint8_t* dst, size_t len) noexcept {
+            (void)micant::km::sec_baremetal::BareMetalKernelSec::get().generateRandomBytes(dst, len);
+        };
+        auto sidSink = [](uint32_t pid, micant::abi::MicaSid& outSid) noexcept -> bool {
+            return micant::km::srm_baremetal::BareMetalSecurityMonitor::get().getEffectiveUserSid(pid, outSid);
+        };
+        auto ntfsOpenSink = [](const char* path, uint64_t* outMft, uint64_t* outSize) noexcept -> bool {
+            if (!path || !outMft || !outSize) return false;
+            const char* p = path;
+            if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':') p += 2;
+            while (*p == '\\' || *p == '/') ++p;
+            if (!*p) return false;
+            micant::km::ntfs_baremetal::NtfsDirEntry ent{};
+            if (!micant::km::ntfs_baremetal::BareMetalNtfsVolume::get().findPath(p, ent) || ent.isDirectory) {
+                return false;
+            }
+            *outMft  = ent.mftRecordNumber;
+            *outSize = ent.fileSize;
+            return true;
+        };
+        auto ntfsReadSink = [](uint64_t mft, uint64_t off, void* dst, size_t len, size_t* outRead) noexcept -> bool {
+            size_t got = 0;
+            bool ok = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get().readFileRange(mft, off, dst, len, got);
+            if (outRead) *outRead = got;
+            return ok;
+        };
+        uint64_t bootFt = micant::km::hal_ioapic::BareMetalRtcEngine::get().getBootFileTime100ns();
+        if (bootFt == 0ULL) bootFt = 133769000000000000ULL;
+        micant::km::cng_ci::BareMetalCngCiEngine::get().init(
+            csprngSink, sidSink, ntfsOpenSink, ntfsReadSink, bootFt
+        );
+        micant::abi::MicaCngCiTelemetry ctel{};
+        micant::km::cng_ci::BareMetalCngCiEngine::get().queryTelemetry(ctel);
+        char cngLog[160]{};
+        copyStr(cngLog, "[CNG/DPAPI/Ci] ksecdd Online | HW(AES-NI=", sizeof(cngLog));
+        appendU64Dec(cngLog, sizeof(cngLog), ctel.hwAesNiSupported);
+        concatStr(cngLog, " SHA-NI=", sizeof(cngLog));
+        appendU64Dec(cngLog, sizeof(cngLog), ctel.hwShaNiSupported);
+        concatStr(cngLog, " RDRAND=", sizeof(cngLog));
+        appendU64Dec(cngLog, sizeof(cngLog), ctel.hwRdrandSupported);
+        concatStr(cngLog, ") | Certs=", sizeof(cngLog));
+        appendU64Dec(cngLog, sizeof(cngLog), ctel.totalCertsInStore);
+        concatStr(cngLog, " | CiPolicy=ENFORCE", sizeof(cngLog));
+        LogKernel(cngLog);
     }
 
     bool s_showDesktop = false;

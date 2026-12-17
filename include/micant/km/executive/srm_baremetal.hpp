@@ -1609,6 +1609,16 @@ public:
         ++m_totalWdkSeCalls;
         return m_auditEnabled ? 1u : 0u;
     }
+
+    // Milestone 63: Live Effective Access Token User SID query for Ring-0 DPAPI binding
+    // (respects active Thread Impersonation Token if impersonating, else Primary Token!)
+    bool getEffectiveUserSid(uint32_t pid, MicaSid& outSid) noexcept {
+        ScopedLock g(m_lock);
+        int slot = effectiveTokenSlotLocked(pid);
+        if (slot < 0) return false;
+        outSid = m_tokens[slot].userSid;
+        return true;
+    }
 };
 
 } // namespace micant::km::srm_baremetal
