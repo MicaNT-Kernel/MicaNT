@@ -44,6 +44,7 @@
 #include "micant/shared/abi/win32k_dwm.hpp"
 #include "micant/shared/abi/storage_stack.hpp"
 #include "micant/shared/abi/audio_usb.hpp"
+#include "micant/shared/abi/dbg_etw.hpp"
 
 extern "C" {
 
@@ -3205,10 +3206,26 @@ __declspec(dllexport) uint64_t NtWaitForMultipleObjects(
 // ============================================================================
 
 __declspec(dllexport) uint64_t NtSuspendThread(void* threadHandle, uint32_t* previousSuspendCount) noexcept {
+    if ((reinterpret_cast<uint64_t>(threadHandle) & 0xFF000000ULL) == micant::abi::MICA_THREAD_HANDLE_TAG) {
+        micant::abi::MicaProcVmCtxReq req{};
+        req.op     = micant::abi::MICA_VMCTX_OP_SUSPEND_THREAD;
+        req.handle = reinterpret_cast<uint64_t>(threadHandle);
+        uint64_t st = NtSyscall3(0xED, reinterpret_cast<uint64_t>(&req), 0, 0);
+        if (previousSuspendCount) *previousSuspendCount = static_cast<uint32_t>(req.outValue);
+        return st;
+    }
     return NtSyscall3(0x61, reinterpret_cast<uint64_t>(threadHandle), reinterpret_cast<uint64_t>(previousSuspendCount), 0);
 }
 
 __declspec(dllexport) uint64_t NtResumeThread(void* threadHandle, uint32_t* previousSuspendCount) noexcept {
+    if ((reinterpret_cast<uint64_t>(threadHandle) & 0xFF000000ULL) == micant::abi::MICA_THREAD_HANDLE_TAG) {
+        micant::abi::MicaProcVmCtxReq req{};
+        req.op     = micant::abi::MICA_VMCTX_OP_RESUME_THREAD;
+        req.handle = reinterpret_cast<uint64_t>(threadHandle);
+        uint64_t st = NtSyscall3(0xED, reinterpret_cast<uint64_t>(&req), 0, 0);
+        if (previousSuspendCount) *previousSuspendCount = static_cast<uint32_t>(req.outValue);
+        return st;
+    }
     return NtSyscall3(0x62, reinterpret_cast<uint64_t>(threadHandle), reinterpret_cast<uint64_t>(previousSuspendCount), 0);
 }
 
@@ -4092,6 +4109,119 @@ __declspec(dllexport) uint64_t NtAudioControlMica(micant::abi::MicaAudioControlR
 __declspec(dllexport) uint64_t NtUsbStackOpMica(micant::abi::MicaUsbStackReq* req) noexcept {
     if (!req) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0xEC, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+// ============================================================================
+// Milestone 62: Cross-Process VM/Context, Dbgk, ETW & MDMP Syscalls (0xED..0xF0)
+// ============================================================================
+__declspec(dllexport) uint64_t NtProcessVmContextOpMica(micant::abi::MicaProcVmCtxReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xED, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtDebugOpMica(micant::abi::MicaDebugOpReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xEE, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtEtwOpMica(micant::abi::MicaEtwOpReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xEF, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtWriteCrashDumpMica(micant::abi::MicaCrashDumpReq* req) noexcept {
+    if (!req) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xF0, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+__declspec(dllexport) uint64_t NtReadVirtualMemory(
+    void* processHandle, const void* baseAddress, void* buffer, size_t numberOfBytesToRead, size_t* numberOfBytesRead
+) noexcept {
+    micant::abi::MicaProcVmCtxReq req{};
+    req.op         = micant::abi::MICA_VMCTX_OP_READ_VM;
+    req.handle     = reinterpret_cast<uint64_t>(processHandle);
+    req.remoteVa   = reinterpret_cast<uint64_t>(baseAddress);
+    req.localBufVa = reinterpret_cast<uint64_t>(buffer);
+    req.byteLength = numberOfBytesToRead;
+    uint64_t st = NtProcessVmContextOpMica(&req);
+    if (numberOfBytesRead) *numberOfBytesRead = static_cast<size_t>(req.outValue);
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtWriteVirtualMemory(
+    void* processHandle, void* baseAddress, const void* buffer, size_t numberOfBytesToWrite, size_t* numberOfBytesWritten
+) noexcept {
+    micant::abi::MicaProcVmCtxReq req{};
+    req.op         = micant::abi::MICA_VMCTX_OP_WRITE_VM;
+    req.handle     = reinterpret_cast<uint64_t>(processHandle);
+    req.remoteVa   = reinterpret_cast<uint64_t>(baseAddress);
+    req.localBufVa = reinterpret_cast<uint64_t>(buffer);
+    req.byteLength = numberOfBytesToWrite;
+    uint64_t st = NtProcessVmContextOpMica(&req);
+    if (numberOfBytesWritten) *numberOfBytesWritten = static_cast<size_t>(req.outValue);
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtGetContextThread(void* threadHandle, micant::abi::MicaThreadContext64* ctx) noexcept {
+    micant::abi::MicaProcVmCtxReq req{};
+    req.op         = micant::abi::MICA_VMCTX_OP_GET_CONTEXT;
+    req.handle     = reinterpret_cast<uint64_t>(threadHandle);
+    req.localBufVa = reinterpret_cast<uint64_t>(ctx);
+    req.byteLength = sizeof(micant::abi::MicaThreadContext64);
+    return NtProcessVmContextOpMica(&req);
+}
+
+__declspec(dllexport) uint64_t NtSetContextThread(void* threadHandle, const micant::abi::MicaThreadContext64* ctx) noexcept {
+    micant::abi::MicaProcVmCtxReq req{};
+    req.op         = micant::abi::MICA_VMCTX_OP_SET_CONTEXT;
+    req.handle     = reinterpret_cast<uint64_t>(threadHandle);
+    req.localBufVa = reinterpret_cast<uint64_t>(ctx);
+    req.byteLength = sizeof(micant::abi::MicaThreadContext64);
+    return NtProcessVmContextOpMica(&req);
+}
+
+__declspec(dllexport) uint64_t NtCreateDebugObject(void** outDbgHandle, uint32_t /*desiredAccess*/) noexcept {
+    if (!outDbgHandle) return NT_STATUS_INVALID_PARAMETER;
+    micant::abi::MicaDebugOpReq req{};
+    req.op = micant::abi::MICA_DBG_OP_CREATE_OBJECT;
+    uint64_t st = NtDebugOpMica(&req);
+    if (st == 0ULL) *outDbgHandle = reinterpret_cast<void*>(req.outValue);
+    return st;
+}
+
+__declspec(dllexport) uint64_t NtDebugActiveProcess(uint32_t targetPid, void* dbgHandle) noexcept {
+    micant::abi::MicaDebugOpReq req{};
+    req.op          = micant::abi::MICA_DBG_OP_ATTACH_PROCESS;
+    req.targetPid   = targetPid;
+    req.debugHandle = reinterpret_cast<uint64_t>(dbgHandle);
+    return NtDebugOpMica(&req);
+}
+
+__declspec(dllexport) uint64_t NtRemoveProcessDebug(uint32_t targetPid, void* dbgHandle) noexcept {
+    micant::abi::MicaDebugOpReq req{};
+    req.op          = micant::abi::MICA_DBG_OP_DETACH_PROCESS;
+    req.targetPid   = targetPid;
+    req.debugHandle = reinterpret_cast<uint64_t>(dbgHandle);
+    return NtDebugOpMica(&req);
+}
+
+__declspec(dllexport) uint64_t NtWaitForDebugEvent(void* dbgHandle, micant::abi::MicaDebugEvent* outEv) noexcept {
+    if (!outEv) return NT_STATUS_INVALID_PARAMETER;
+    micant::abi::MicaDebugOpReq req{};
+    req.op          = micant::abi::MICA_DBG_OP_WAIT_EVENT;
+    req.debugHandle = reinterpret_cast<uint64_t>(dbgHandle);
+    req.userBufVa   = reinterpret_cast<uint64_t>(outEv);
+    req.userBufLen  = sizeof(micant::abi::MicaDebugEvent);
+    return NtDebugOpMica(&req);
+}
+
+__declspec(dllexport) uint64_t NtDebugContinue(uint32_t targetPid, uint32_t targetTid, uint32_t continueStatus) noexcept {
+    micant::abi::MicaDebugOpReq req{};
+    req.op        = micant::abi::MICA_DBG_OP_CONTINUE_EVENT;
+    req.targetPid = targetPid;
+    req.targetTid = targetTid;
+    req.param32   = continueStatus;
+    return NtDebugOpMica(&req);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

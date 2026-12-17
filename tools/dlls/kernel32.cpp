@@ -29,6 +29,7 @@
 #include "micant/shared/abi/cc.hpp"
 #include "micant/shared/abi/storage_stack.hpp"
 #include "micant/shared/abi/audio_usb.hpp"
+#include "micant/shared/abi/dbg_etw.hpp"
 
 extern "C" {
 
@@ -280,6 +281,9 @@ __declspec(dllimport) uint64_t NtStorageStackOpMica(micant::abi::MicaStorageOpRe
 __declspec(dllimport) uint64_t NtQueryStorageStackTelemetryMica(micant::abi::MicaStorageTelemetry* outTel) noexcept;
 __declspec(dllimport) uint64_t NtAudioControlMica(micant::abi::MicaAudioControlReq* req) noexcept;
 __declspec(dllimport) uint64_t NtUsbStackOpMica(micant::abi::MicaUsbStackReq* req) noexcept;
+__declspec(dllimport) uint64_t NtProcessVmContextOpMica(micant::abi::MicaProcVmCtxReq* req) noexcept;
+__declspec(dllimport) uint64_t NtDebugOpMica(micant::abi::MicaDebugOpReq* req) noexcept;
+__declspec(dllimport) uint64_t NtWriteCrashDumpMica(micant::abi::MicaCrashDumpReq* req) noexcept;
 __declspec(dllimport) void     RtlRaiseException(micant::abi::MicaExceptionRecord* excRec) noexcept;
 __declspec(dllimport) void     MicaNtCaptureContext(micant::abi::MicaContext64* ctx) noexcept;
 __declspec(dllimport) void     MicaNtRestoreContext(micant::abi::MicaContext64* ctx, micant::abi::MicaExceptionRecord* excRec) noexcept;
@@ -4618,6 +4622,255 @@ __declspec(dllexport) int32_t AudioControlMica(micant::abi::MicaAudioControlReq*
 __declspec(dllexport) int32_t UsbStackOpMica(micant::abi::MicaUsbStackReq* req) noexcept {
     if (!req) { K32SetLastErrorRaw(87u); return 0; }
     uint64_t st = NtUsbStackOpMica(req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// ============================================================================
+// Milestone 62: Win32 Cross-Process VM, Thread Context, Dbgk & MDMP APIs (0 Syscalls!)
+// ============================================================================
+
+__declspec(dllexport) void* OpenProcess(uint32_t dwDesiredAccess, int32_t /*bInheritHandle*/, uint32_t dwProcessId) noexcept {
+    micant::abi::MicaProcVmCtxReq req{};
+    req.op             = micant::abi::MICA_VMCTX_OP_OPEN_PROCESS;
+    req.desiredAccess  = dwDesiredAccess;
+    req.targetPidOrTid = dwProcessId;
+    uint64_t st = NtProcessVmContextOpMica(&req);
+    if (!NtSucceeded(st) || req.outValue == 0ULL) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(st));
+        return nullptr;
+    }
+    K32SetLastErrorRaw(0u);
+    return reinterpret_cast<void*>(req.outValue);
+}
+
+__declspec(dllexport) void* OpenThread(uint32_t dwDesiredAccess, int32_t /*bInheritHandle*/, uint32_t dwThreadId) noexcept {
+    micant::abi::MicaProcVmCtxReq req{};
+    req.op             = micant::abi::MICA_VMCTX_OP_OPEN_THREAD;
+    req.desiredAccess  = dwDesiredAccess;
+    req.targetPidOrTid = dwThreadId;
+    uint64_t st = NtProcessVmContextOpMica(&req);
+    if (!NtSucceeded(st) || req.outValue == 0ULL) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(st));
+        return nullptr;
+    }
+    K32SetLastErrorRaw(0u);
+    return reinterpret_cast<void*>(req.outValue);
+}
+
+__declspec(dllexport) int32_t ReadProcessMemory(
+    void* hProcess,
+    const void* lpBaseAddress,
+    void* lpBuffer,
+    size_t nSize,
+    size_t* lpNumberOfBytesRead
+) noexcept {
+    if (!lpBuffer || nSize == 0) { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaProcVmCtxReq req{};
+    req.op         = micant::abi::MICA_VMCTX_OP_READ_VM;
+    req.handle     = reinterpret_cast<uint64_t>(hProcess);
+    req.remoteVa   = reinterpret_cast<uint64_t>(lpBaseAddress);
+    req.localBufVa = reinterpret_cast<uint64_t>(lpBuffer);
+    req.byteLength = nSize;
+    uint64_t st = NtProcessVmContextOpMica(&req);
+    if (lpNumberOfBytesRead) *lpNumberOfBytesRead = static_cast<size_t>(req.outValue);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t WriteProcessMemory(
+    void* hProcess,
+    void* lpBaseAddress,
+    const void* lpBuffer,
+    size_t nSize,
+    size_t* lpNumberOfBytesWritten
+) noexcept {
+    if (!lpBuffer || nSize == 0) { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaProcVmCtxReq req{};
+    req.op         = micant::abi::MICA_VMCTX_OP_WRITE_VM;
+    req.handle     = reinterpret_cast<uint64_t>(hProcess);
+    req.remoteVa   = reinterpret_cast<uint64_t>(lpBaseAddress);
+    req.localBufVa = reinterpret_cast<uint64_t>(lpBuffer);
+    req.byteLength = nSize;
+    uint64_t st = NtProcessVmContextOpMica(&req);
+    if (lpNumberOfBytesWritten) *lpNumberOfBytesWritten = static_cast<size_t>(req.outValue);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t FlushInstructionCache(void* hProcess, const void* lpBaseAddress, size_t dwSize) noexcept {
+    micant::abi::MicaProcVmCtxReq req{};
+    req.op         = micant::abi::MICA_VMCTX_OP_FLUSH_ICACHE;
+    req.handle     = reinterpret_cast<uint64_t>(hProcess);
+    req.remoteVa   = reinterpret_cast<uint64_t>(lpBaseAddress);
+    req.byteLength = dwSize;
+    uint64_t st = NtProcessVmContextOpMica(&req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetThreadContext(void* hThread, micant::abi::MicaThreadContext64* lpContext) noexcept {
+    if (!lpContext) { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaProcVmCtxReq req{};
+    req.op         = micant::abi::MICA_VMCTX_OP_GET_CONTEXT;
+    req.handle     = reinterpret_cast<uint64_t>(hThread);
+    req.localBufVa = reinterpret_cast<uint64_t>(lpContext);
+    req.byteLength = sizeof(micant::abi::MicaThreadContext64);
+    uint64_t st = NtProcessVmContextOpMica(&req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t SetThreadContext(void* hThread, const micant::abi::MicaThreadContext64* lpContext) noexcept {
+    if (!lpContext) { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaProcVmCtxReq req{};
+    req.op         = micant::abi::MICA_VMCTX_OP_SET_CONTEXT;
+    req.handle     = reinterpret_cast<uint64_t>(hThread);
+    req.localBufVa = reinterpret_cast<uint64_t>(lpContext);
+    req.byteLength = sizeof(micant::abi::MicaThreadContext64);
+    uint64_t st = NtProcessVmContextOpMica(&req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// Authentic zero-syscall Windows x64 IsDebuggerPresent(): reads PEB->BeingDebugged (+0x02) via GS:[0x60]!
+__declspec(dllexport) int32_t IsDebuggerPresent() noexcept {
+#if defined(__x86_64__)
+    uint64_t peb = 0;
+    __asm__ __volatile__("mov %%gs:0x60, %0" : "=r"(peb));
+    if (peb != 0ULL) {
+        return (*reinterpret_cast<const volatile uint8_t*>(peb + micant::abi::MICA_PEB_BEING_DEBUGGED_OFFSET) != 0u) ? 1 : 0;
+    }
+#endif
+    return 0;
+}
+
+__declspec(dllexport) int32_t CheckRemoteDebuggerPresent(void* hProcess, int32_t* pbDebuggerPresent) noexcept {
+    if (!pbDebuggerPresent) { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaProcVmCtxReq req{};
+    req.op     = micant::abi::MICA_VMCTX_OP_CHECK_REMOTE_DBG;
+    req.handle = reinterpret_cast<uint64_t>(hProcess);
+    uint64_t st = NtProcessVmContextOpMica(&req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    *pbDebuggerPresent = (req.outValue != 0ULL) ? 1 : 0;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t DebugActiveProcess(uint32_t dwProcessId) noexcept {
+    micant::abi::MicaDebugOpReq req{};
+    req.op        = micant::abi::MICA_DBG_OP_ATTACH_PROCESS;
+    req.targetPid = dwProcessId;
+    uint64_t st = NtDebugOpMica(&req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t DebugActiveProcessStop(uint32_t dwProcessId) noexcept {
+    micant::abi::MicaDebugOpReq req{};
+    req.op        = micant::abi::MICA_DBG_OP_DETACH_PROCESS;
+    req.targetPid = dwProcessId;
+    uint64_t st = NtDebugOpMica(&req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t WaitForDebugEvent(micant::abi::MicaDebugEvent* lpDebugEvent, uint32_t dwMilliseconds) noexcept {
+    if (!lpDebugEvent) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t startMs = GetTickCount64();
+    while (true) {
+        micant::abi::MicaDebugOpReq req{};
+        req.op         = micant::abi::MICA_DBG_OP_WAIT_EVENT;
+        req.userBufVa  = reinterpret_cast<uint64_t>(lpDebugEvent);
+        req.userBufLen = sizeof(micant::abi::MicaDebugEvent);
+        uint64_t st = NtDebugOpMica(&req);
+        if (st == 0ULL) {
+            K32SetLastErrorRaw(0u);
+            return 1;
+        }
+        if (st != 0x00000102ULL) {
+            K32SetLastErrorRaw(K32NtStatusToWin32(st));
+            return 0;
+        }
+        if (dwMilliseconds == 0u) {
+            K32SetLastErrorRaw(121u); // ERROR_SEM_TIMEOUT
+            return 0;
+        }
+        if (dwMilliseconds != 0xFFFFFFFFu && (GetTickCount64() - startMs) >= static_cast<uint64_t>(dwMilliseconds)) {
+            K32SetLastErrorRaw(121u);
+            return 0;
+        }
+        if (NtYieldExecution() != 0ULL) {
+            Sleep(1u);
+        }
+    }
+}
+
+__declspec(dllexport) int32_t ContinueDebugEvent(uint32_t dwProcessId, uint32_t dwThreadId, uint32_t dwContinueStatus) noexcept {
+    micant::abi::MicaDebugOpReq req{};
+    req.op        = micant::abi::MICA_DBG_OP_CONTINUE_EVENT;
+    req.targetPid = dwProcessId;
+    req.targetTid = dwThreadId;
+    req.param32   = dwContinueStatus;
+    uint64_t st = NtDebugOpMica(&req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) void OutputDebugStringA(const char* lpOutputString) noexcept {
+    if (!lpOutputString) return;
+    uint32_t len = 0u;
+    while (lpOutputString[len] && len < 63u) ++len;
+    micant::abi::MicaDebugOpReq req{};
+    req.op         = micant::abi::MICA_DBG_OP_OUTPUT_STRING;
+    req.param32    = 0u; // ANSI
+    req.userBufVa  = reinterpret_cast<uint64_t>(lpOutputString);
+    req.userBufLen = len;
+    (void)NtDebugOpMica(&req);
+}
+
+__declspec(dllexport) void OutputDebugStringW(const wchar_t* lpOutputString) noexcept {
+    if (!lpOutputString) return;
+    uint32_t len = 0u;
+    while (lpOutputString[len] && len < 63u) ++len;
+    micant::abi::MicaDebugOpReq req{};
+    req.op         = micant::abi::MICA_DBG_OP_OUTPUT_STRING;
+    req.param32    = 1u; // UTF-16LE
+    req.userBufVa  = reinterpret_cast<uint64_t>(lpOutputString);
+    req.userBufLen = len;
+    (void)NtDebugOpMica(&req);
+}
+
+__declspec(dllexport) void DebugBreak() noexcept {
+#if defined(__x86_64__)
+    __asm__ __volatile__("int3" ::: "memory");
+#endif
+}
+
+__declspec(dllexport) int32_t QueryDbgTelemetryMica(micant::abi::MicaDbgTelemetry* outTel) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaDebugOpReq req{};
+    req.op         = micant::abi::MICA_DBG_OP_QUERY_TELEMETRY;
+    req.userBufVa  = reinterpret_cast<uint64_t>(outTel);
+    req.userBufLen = sizeof(micant::abi::MicaDbgTelemetry);
+    uint64_t st = NtDebugOpMica(&req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t MiniDumpWriteDumpMica(micant::abi::MicaCrashDumpReq* req) noexcept {
+    if (!req) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtWriteCrashDumpMica(req);
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;

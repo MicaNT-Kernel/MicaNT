@@ -59,6 +59,8 @@
 #include "micant/km/drivers/audio/ac97_baremetal.hpp"
 #include "micant/shared/abi/audio_usb.hpp"
 #include "micant/km/drivers/audio/hdaudio_baremetal.hpp"
+#include "micant/shared/abi/dbg_etw.hpp"
+#include "micant/km/executive/dbg_etw_baremetal.hpp"
 #include "micant/km/executive/ob_baremetal.hpp"
 #include "micant/km/executive/io_baremetal.hpp"
 #include "micant/km/executive/pnp_po_fltmgr_baremetal.hpp"
@@ -1248,6 +1250,22 @@ static bool HalpTerminateNonCurrentProcessFull(uint32_t targetPid, uint32_t exit
     micant::km::net_stack::BareMetalNdisAfdEngine::get().cleanupProcessSockets(targetPid);
     micant::km::storage_stack::BareMetalStorageStack::get().cleanupProcessAliases(targetPid);
     micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get().cleanupProcessStreams(targetPid);
+    {
+        uint32_t orphans[16]{};
+        size_t orphanCnt = 0;
+        uint32_t wokenDbg = 0u;
+        uint32_t tmpTid = 0u;
+        uint64_t tmpIb = 0ULL, tmpEp = 0ULL;
+        char tName[64]{};
+        (void)mp.getProcessBasicDebugInfo(targetPid, tmpTid, tmpIb, tmpEp, tName, sizeof(tName));
+        micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::get().onProcessExitAndCleanup(
+            targetPid, exitCode, tName, orphans, orphanCnt, 16, wokenDbg
+        );
+        for (size_t oi = 0; oi < orphanCnt; ++oi) {
+            mp.setProcessBeingDebugged(orphans[oi], 0u, 0u, false);
+            mp.resumeProcessFromDebug(orphans[oi]);
+        }
+    }
     micant::km::io_baremetal::BareMetalIoCompletionManager::get().cleanupProcessIo(targetPid);
     PumpPendingAsyncPipeIrps();
     mp.wakeWaitersForIpc();
@@ -5156,6 +5174,469 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         return static_cast<uint64_t>(static_cast<uint32_t>(opSt));
     }
 
+    // --- Milestone 62: SMAP-Hardened Cross-Process VM/Context, Dbgk, ETW & MDMP Syscalls (0xED..0xF0) ---
+    if (ssn == 0xED) { // NtProcessVmContextOpMica (arg1=MicaProcVmCtxReq*, SMAP Locked!)
+        if (arg1 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaProcVmCtxReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        auto& de = micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t st = 0u;
+
+        switch (req.op) {
+            case micant::abi::MICA_VMCTX_OP_OPEN_PROCESS: {
+                uint32_t tid = 0u;
+                uint64_t ib = 0ULL, ep = 0ULL;
+                if (req.targetPidOrTid == 0u || !mp.getProcessBasicDebugInfo(req.targetPidOrTid, tid, ib, ep, nullptr, 0)) {
+                    st = 0xC000000Bu; // STATUS_INVALID_CID
+                    break;
+                }
+                uint64_t hOut = 0ULL;
+                st = de.openProcessOrThreadHandle(callerPid, false, req.targetPidOrTid, tid, req.desiredAccess, hOut);
+                req.outValue = hOut;
+                break;
+            }
+            case micant::abi::MICA_VMCTX_OP_OPEN_THREAD: {
+                uint32_t pid = mp.findPidByTid(req.targetPidOrTid);
+                if (pid == 0u) {
+                    // Also allow passing PID if TID wasn't matched directly
+                    uint32_t tid = 0u; uint64_t ib = 0ULL, ep = 0ULL;
+                    if (mp.getProcessBasicDebugInfo(req.targetPidOrTid, tid, ib, ep, nullptr, 0)) {
+                        pid = req.targetPidOrTid;
+                        req.targetPidOrTid = tid;
+                    }
+                }
+                if (pid == 0u) { st = 0xC000000Bu; break; }
+                uint64_t hOut = 0ULL;
+                st = de.openProcessOrThreadHandle(callerPid, true, pid, req.targetPidOrTid, req.desiredAccess, hOut);
+                req.outValue = hOut;
+                break;
+            }
+            case micant::abi::MICA_VMCTX_OP_READ_VM: {
+                uint32_t tPid = 0u, tTid = 0u;
+                if (!de.resolveProcessOrThreadHandle(callerPid, req.handle, false, micant::abi::MICA_PROCESS_VM_READ, tPid, tTid)) {
+                    st = 0xC0000008u; break;
+                }
+                if (req.localBufVa == 0ULL || req.byteLength == 0ULL || req.byteLength > 65536ULL) {
+                    st = 0xC000000Du; break;
+                }
+                alignas(64) static uint8_t s_vmStage[65536]{};
+                size_t got = 0;
+                if (!mp.readTargetVirtualMemory(tPid, req.remoteVa, s_vmStage, static_cast<size_t>(req.byteLength), got)) {
+                    st = 0xC0000005u; break;
+                }
+                if (!micant::km::smap::copyToUser(req.localBufVa, s_vmStage, got)) return 0xC0000005ULL;
+                de.noteVmRead();
+                req.outValue = got;
+                break;
+            }
+            case micant::abi::MICA_VMCTX_OP_WRITE_VM: {
+                uint32_t tPid = 0u, tTid = 0u;
+                if (!de.resolveProcessOrThreadHandle(callerPid, req.handle, false, micant::abi::MICA_PROCESS_VM_WRITE, tPid, tTid)) {
+                    st = 0xC0000008u; break;
+                }
+                if (req.localBufVa == 0ULL || req.byteLength == 0ULL || req.byteLength > 65536ULL) {
+                    st = 0xC000000Du; break;
+                }
+                alignas(64) static uint8_t s_vmStageW[65536]{};
+                if (!micant::km::smap::copyFromUser(s_vmStageW, req.localBufVa, static_cast<size_t>(req.byteLength))) {
+                    return 0xC0000005ULL;
+                }
+                size_t wr = 0;
+                if (!mp.writeTargetVirtualMemory(tPid, req.remoteVa, s_vmStageW, static_cast<size_t>(req.byteLength), wr, true)) {
+                    st = 0xC0000005u; break;
+                }
+                de.noteVmWrite();
+                req.outValue = wr;
+                break;
+            }
+            case micant::abi::MICA_VMCTX_OP_GET_CONTEXT: {
+                uint32_t tPid = 0u, tTid = 0u;
+                if (!de.resolveProcessOrThreadHandle(callerPid, req.handle, true, micant::abi::MICA_THREAD_GET_CONTEXT, tPid, tTid)) {
+                    st = 0xC0000008u; break;
+                }
+                if (req.localBufVa == 0ULL || req.byteLength < sizeof(micant::abi::MicaThreadContext64)) {
+                    st = 0xC000000Du; break;
+                }
+                micant::abi::MicaThreadContext64 ctx{};
+                if (!micant::km::smap::copyFromUser(&ctx, req.localBufVa, sizeof(ctx))) return 0xC0000005ULL;
+                if (!mp.getTargetContext(tPid, ctx)) { st = 0xC000000Bu; break; }
+                if (!micant::km::smap::copyToUser(req.localBufVa, &ctx, sizeof(ctx))) return 0xC0000005ULL;
+                de.noteContextOp();
+                req.outValue = sizeof(ctx);
+                break;
+            }
+            case micant::abi::MICA_VMCTX_OP_SET_CONTEXT: {
+                uint32_t tPid = 0u, tTid = 0u;
+                if (!de.resolveProcessOrThreadHandle(callerPid, req.handle, true, micant::abi::MICA_THREAD_SET_CONTEXT, tPid, tTid)) {
+                    st = 0xC0000008u; break;
+                }
+                if (req.localBufVa == 0ULL || req.byteLength < sizeof(micant::abi::MicaThreadContext64)) {
+                    st = 0xC000000Du; break;
+                }
+                micant::abi::MicaThreadContext64 ctx{};
+                if (!micant::km::smap::copyFromUser(&ctx, req.localBufVa, sizeof(ctx))) return 0xC0000005ULL;
+                if (!mp.setTargetContext(tPid, ctx)) { st = 0xC000000Du; break; }
+                de.noteContextOp();
+                req.outValue = 1ULL;
+                break;
+            }
+            case micant::abi::MICA_VMCTX_OP_SUSPEND_THREAD: {
+                uint32_t tPid = 0u, tTid = 0u;
+                if (!de.resolveProcessOrThreadHandle(callerPid, req.handle, true, micant::abi::MICA_THREAD_SUSPEND_RESUME, tPid, tTid)) {
+                    st = 0xC0000008u; break;
+                }
+                uint32_t prevCnt = 0u;
+                if (!mp.suspendProcessByPid(tPid, prevCnt)) { st = 0xC000000Du; break; }
+                req.outValue = prevCnt;
+                break;
+            }
+            case micant::abi::MICA_VMCTX_OP_RESUME_THREAD: {
+                uint32_t tPid = 0u, tTid = 0u;
+                if (!de.resolveProcessOrThreadHandle(callerPid, req.handle, true, micant::abi::MICA_THREAD_SUSPEND_RESUME, tPid, tTid)) {
+                    st = 0xC0000008u; break;
+                }
+                uint32_t prevCnt = 0u;
+                if (!mp.resumeProcessByPid(tPid, prevCnt)) { st = 0xC000000Du; break; }
+                req.outValue = prevCnt;
+                break;
+            }
+            case micant::abi::MICA_VMCTX_OP_CHECK_REMOTE_DBG: {
+                uint32_t tPid = 0u, tTid = 0u;
+                if (!de.resolveProcessOrThreadHandle(callerPid, req.handle, false, micant::abi::MICA_PROCESS_QUERY_INFORMATION, tPid, tTid)) {
+                    st = 0xC0000008u; break;
+                }
+                req.outValue = mp.isProcessDebugged(tPid) ? 1ULL : 0ULL;
+                break;
+            }
+            case micant::abi::MICA_VMCTX_OP_FLUSH_ICACHE: {
+#if defined(__x86_64__)
+                __asm__ __volatile__("mfence" ::: "memory");
+#endif
+                req.outValue = 1ULL;
+                break;
+            }
+            default:
+                st = 0xC000000Du;
+                break;
+        }
+        req.outStatus = st;
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0xEE) { // NtDebugOpMica (arg1=MicaDebugOpReq*, SMAP Locked!)
+        if (arg1 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaDebugOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        auto& de = micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t callerTid = mp.getCurrentProcess() ? mp.getCurrentProcess()->tid : (callerPid + 100u);
+        uint32_t st = 0u;
+
+        switch (req.op) {
+            case micant::abi::MICA_DBG_OP_CREATE_OBJECT: {
+                uint64_t hDbg = 0ULL;
+                st = de.createDebugObject(callerPid, hDbg);
+                req.outValue = hDbg;
+                break;
+            }
+            case micant::abi::MICA_DBG_OP_ATTACH_PROCESS: {
+                if (req.targetPid == 0u || req.targetPid == callerPid) { st = 0xC000000Du; break; }
+                uint32_t tTid = 0u;
+                uint64_t imgBase = 0ULL, entryVa = 0ULL;
+                char imgName[64]{};
+                if (!mp.getProcessBasicDebugInfo(req.targetPid, tTid, imgBase, entryVa, imgName, sizeof(imgName))) {
+                    st = 0xC000000Bu; break;
+                }
+                uint64_t hDbg = req.debugHandle;
+                if (hDbg == 0ULL) {
+                    st = de.findOrCreateDefaultDebugObject(callerPid, hDbg);
+                    if (st != 0u) break;
+                }
+                uint32_t dbgSlot = 0u;
+                st = de.attachTargetToDebugObject(callerPid, hDbg, req.targetPid, tTid, imgBase, entryVa, imgName, dbgSlot);
+                if (st == 0u) {
+                    mp.setProcessBeingDebugged(req.targetPid, dbgSlot, callerPid, true);
+                    req.outValue = hDbg;
+                }
+                break;
+            }
+            case micant::abi::MICA_DBG_OP_DETACH_PROCESS: {
+                st = de.detachTargetFromDebugObject(callerPid, req.debugHandle, req.targetPid);
+                if (st == 0u) {
+                    mp.setProcessBeingDebugged(req.targetPid, 0u, 0u, false);
+                    mp.resumeProcessFromDebug(req.targetPid);
+                }
+                break;
+            }
+            case micant::abi::MICA_DBG_OP_WAIT_EVENT: {
+                if (req.userBufVa == 0ULL || req.userBufLen < sizeof(micant::abi::MicaDebugEvent)) {
+                    st = 0xC000000Du; break;
+                }
+                micant::abi::MicaDebugEvent ev{};
+                st = de.tryDequeueDebugEvent(callerPid, req.debugHandle, ev);
+                if (st == 0u) {
+                    if (!micant::km::smap::copyToUser(req.userBufVa, &ev, sizeof(ev))) return 0xC0000005ULL;
+                    req.outValue = sizeof(ev);
+                }
+                break;
+            }
+            case micant::abi::MICA_DBG_OP_CONTINUE_EVENT: {
+                if (req.targetPid == 0u) { st = 0xC000000Du; break; }
+                if (de.shouldResumeTargetOnContinue(callerPid, req.debugHandle, req.targetPid)) {
+                    if (!mp.resumeProcessFromDebug(req.targetPid)) { st = 0xC000000Bu; break; }
+                }
+                req.outValue = 1ULL;
+                break;
+            }
+            case micant::abi::MICA_DBG_OP_OUTPUT_STRING: {
+                char msgBuf[64]{};
+                uint32_t cpyLen = 0u;
+                if (req.userBufVa != 0ULL && req.userBufLen > 0u) {
+                    if (req.param32 != 0u) {
+                        uint16_t wTmp[64]{};
+                        uint32_t wChars = req.userBufLen > 63u ? 63u : req.userBufLen;
+                        if (!micant::km::smap::copyFromUser(wTmp, req.userBufVa, wChars * sizeof(uint16_t))) {
+                            return 0xC0000005ULL;
+                        }
+                        for (uint32_t i = 0; i < wChars && wTmp[i] != 0u; ++i) {
+                            msgBuf[i] = static_cast<char>(wTmp[i] & 0x7Fu);
+                            cpyLen = i + 1u;
+                        }
+                    } else {
+                        uint32_t aChars = req.userBufLen > 63u ? 63u : req.userBufLen;
+                        if (!micant::km::smap::copyFromUser(msgBuf, req.userBufVa, aChars)) {
+                            return 0xC0000005ULL;
+                        }
+                        msgBuf[aChars] = '\0';
+                        while (cpyLen < aChars && msgBuf[cpyLen]) ++cpyLen;
+                    }
+                    msgBuf[cpyLen] = '\0';
+                }
+                UartSerial::print("[Kd/OutputDebugString] PID=");
+                UartSerial::printDec(callerPid);
+                UartSerial::print(": ");
+                UartSerial::print(msgBuf);
+                UartSerial::print("\r\n");
+
+                if (mp.isProcessDebugged(callerPid)) {
+                    micant::abi::MicaDebugEvent ev{};
+                    ev.dwDebugEventCode = micant::abi::MICA_DBG_EVENT_OUTPUT_STRING;
+                    ev.dwProcessId      = callerPid;
+                    ev.dwThreadId       = callerTid;
+                    ev.stringRemoteVa   = req.userBufVa;
+                    ev.stringLength     = cpyLen;
+                    ev.stringIsUnicode  = req.param32;
+                    for (uint32_t i = 0; i <= cpyLen && i < 64u; ++i) ev.inlineText[i] = msgBuf[i];
+                    uint32_t dbgPid = 0u;
+                    if (de.enqueueEventForTargetPid(callerPid, ev, dbgPid)) {
+                        mp.wakeWaitersForIpc();
+                        req.outValue = 1ULL;
+                    }
+                }
+                break;
+            }
+            case micant::abi::MICA_DBG_OP_QUERY_TELEMETRY: {
+                if (req.userBufVa == 0ULL || req.userBufLen < sizeof(micant::abi::MicaDbgTelemetry)) {
+                    st = 0xC000000Du; break;
+                }
+                micant::abi::MicaDbgTelemetry tel{};
+                de.queryDbgTelemetry(tel);
+                if (!micant::km::smap::copyToUser(req.userBufVa, &tel, sizeof(tel))) return 0xC0000005ULL;
+                req.outValue = sizeof(tel);
+                break;
+            }
+            default:
+                st = 0xC000000Du;
+                break;
+        }
+        req.outStatus = st;
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0xEF) { // NtEtwOpMica (arg1=MicaEtwOpReq*, SMAP Locked!)
+        if (arg1 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaEtwOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.name[63] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        auto& de = micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t callerTid = mp.getCurrentProcess() ? mp.getCurrentProcess()->tid : (callerPid + 100u);
+        uint8_t  cpuCore   = static_cast<uint8_t>(micant::km::smp_baremetal::BareMetalSmpEngine::get().getCurrentLogicalCoreIdx());
+        uint32_t st = 0u;
+
+        switch (req.op) {
+            case micant::abi::MICA_ETW_OP_START_TRACE: {
+                uint32_t sid = 0u;
+                st = de.startTraceSession(callerPid, req.name, sid);
+                req.sessionId = sid;
+                req.handleOrReg = static_cast<uint64_t>(sid);
+                break;
+            }
+            case micant::abi::MICA_ETW_OP_STOP_TRACE: {
+                st = de.stopTraceSession(callerPid, req.sessionId, req.name);
+                break;
+            }
+            case micant::abi::MICA_ETW_OP_QUERY_TRACE: {
+                if (req.userBufVa == 0ULL || req.userBufLen < sizeof(micant::abi::MicaEtwSessionInfo)) {
+                    st = 0xC000000Du; break;
+                }
+                micant::abi::MicaEtwSessionInfo info{};
+                st = de.querySessionByNameOrId(req.sessionId, req.name, info);
+                if (st == 0u) {
+                    if (!micant::km::smap::copyToUser(req.userBufVa, &info, sizeof(info))) return 0xC0000005ULL;
+                    req.outCount = 1u;
+                }
+                break;
+            }
+            case micant::abi::MICA_ETW_OP_QUERY_ALL_TRACES: {
+                if (req.userBufVa == 0ULL || req.userBufLen < sizeof(micant::abi::MicaEtwSessionInfo)) {
+                    st = 0xC000000Du; break;
+                }
+                micant::abi::MicaEtwSessionInfo arr[micant::km::dbg_etw_baremetal::MAX_ETW_SESSIONS]{};
+                uint32_t maxN = req.userBufLen / static_cast<uint32_t>(sizeof(micant::abi::MicaEtwSessionInfo));
+                if (maxN > micant::km::dbg_etw_baremetal::MAX_ETW_SESSIONS) maxN = micant::km::dbg_etw_baremetal::MAX_ETW_SESSIONS;
+                uint32_t cnt = 0u;
+                st = de.queryAllSessions(arr, maxN, cnt);
+                if (st == 0u && cnt > 0u) {
+                    if (!micant::km::smap::copyToUser(req.userBufVa, arr, cnt * sizeof(micant::abi::MicaEtwSessionInfo))) {
+                        return 0xC0000005ULL;
+                    }
+                }
+                req.outCount = cnt;
+                break;
+            }
+            case micant::abi::MICA_ETW_OP_ENABLE_PROVIDER: {
+                st = de.enableProviderOnSession(req.sessionId, req.providerGuid, req.controlCode, req.level, req.matchAnyKeyword);
+                break;
+            }
+            case micant::abi::MICA_ETW_OP_REGISTER_PROVIDER: {
+                uint64_t regH = 0ULL;
+                st = static_cast<uint32_t>(de.registerProvider(callerPid, false, &req.providerGuid, nullptr, nullptr, &regH));
+                req.handleOrReg = regH;
+                break;
+            }
+            case micant::abi::MICA_ETW_OP_UNREGISTER_PROVIDER: {
+                st = static_cast<uint32_t>(de.unregisterProvider(callerPid, false, req.handleOrReg));
+                break;
+            }
+            case micant::abi::MICA_ETW_OP_WRITE_EVENT: {
+                uint8_t payBuf[72]{};
+                uint32_t payLen = req.userBufLen > 72u ? 72u : req.userBufLen;
+                if (payLen > 0u && req.userBufVa != 0ULL) {
+                    if (!micant::km::smap::copyFromUser(payBuf, req.userBufVa, payLen)) return 0xC0000005ULL;
+                }
+                st = static_cast<uint32_t>(de.writeEvent(
+                    callerPid, callerTid, cpuCore, false, req.handleOrReg, &req.desc, payBuf, payLen
+                ));
+                break;
+            }
+            case micant::abi::MICA_ETW_OP_READ_EVENTS: {
+                if (req.userBufVa == 0ULL || req.userBufLen < sizeof(micant::abi::MicaEtwEventRecord)) {
+                    st = 0xC000000Du; break;
+                }
+                static micant::abi::MicaEtwEventRecord s_etwReadBuf[micant::km::dbg_etw_baremetal::MAX_ETW_SESSION_EVENTS]{};
+                uint32_t maxRecs = req.userBufLen / static_cast<uint32_t>(sizeof(micant::abi::MicaEtwEventRecord));
+                if (maxRecs > micant::km::dbg_etw_baremetal::MAX_ETW_SESSION_EVENTS) {
+                    maxRecs = micant::km::dbg_etw_baremetal::MAX_ETW_SESSION_EVENTS;
+                }
+                uint32_t cnt = 0u, lastSeq = req.cursorSeq;
+                st = de.readSessionEvents(req.sessionId, req.name, req.cursorSeq, s_etwReadBuf, maxRecs, cnt, lastSeq);
+                if (st == 0u && cnt > 0u) {
+                    if (!micant::km::smap::copyToUser(req.userBufVa, s_etwReadBuf, cnt * sizeof(micant::abi::MicaEtwEventRecord))) {
+                        return 0xC0000005ULL;
+                    }
+                }
+                req.outCount = cnt;
+                req.cursorSeq = lastSeq;
+                break;
+            }
+            case micant::abi::MICA_ETW_OP_QUERY_TELEMETRY: {
+                if (req.userBufVa == 0ULL || req.userBufLen < sizeof(micant::abi::MicaEtwTelemetry)) {
+                    st = 0xC000000Du; break;
+                }
+                micant::abi::MicaEtwTelemetry tel{};
+                de.queryEtwTelemetry(tel);
+                if (!micant::km::smap::copyToUser(req.userBufVa, &tel, sizeof(tel))) return 0xC0000005ULL;
+                req.outCount = sizeof(tel);
+                break;
+            }
+            default:
+                st = 0xC000000Du;
+                break;
+        }
+        req.outStatus = st;
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0xF0) { // NtWriteCrashDumpMica (Authentic Windows MDMP 0x504D444D Minidump -> NTFS 3.1, SMAP Locked!)
+        if (arg1 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaCrashDumpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.ntfsPath[95] = '\0';
+
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        auto& de = micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t tPid = req.targetPid ? req.targetPid : callerPid;
+
+        uint32_t tid = 0u, susp = 0u, prioCls = 0u, prio = 0u, stackGot = 0u, modCount = 0u;
+        uint64_t tebVa = 0ULL, stackVa = 0ULL;
+        micant::abi::MicaThreadContext64 ctx{};
+        alignas(16) static uint8_t s_dumpStackBuf[2048]{};
+        static micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::DumpModuleInput s_dumpMods[16]{};
+        alignas(16) static uint8_t s_mdmpImage[8192]{};
+
+        uint32_t st = 0u;
+        if (!mp.snapshotProcessForMinidump(
+                tPid, tid, susp, prioCls, prio, tebVa, stackVa,
+                s_dumpStackBuf, sizeof(s_dumpStackBuf), stackGot, ctx,
+                s_dumpMods, 16u, modCount)) {
+            st = 0xC000000Bu;
+        } else {
+            uint32_t cpus = static_cast<uint32_t>(micant::km::smp_baremetal::BareMetalSmpEngine::get().getOnlineCoreCount());
+            uint32_t crc = 0u;
+            uint32_t totalBytes = micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::buildMinidumpImage(
+                s_mdmpImage, sizeof(s_mdmpImage), cpus, tid, susp, prioCls, prio,
+                tebVa, stackVa, s_dumpStackBuf, stackGot, ctx,
+                req.exceptionCode, req.exceptionAddress, s_dumpMods, modCount, crc
+            );
+            if (totalBytes == 0u) {
+                st = 0xC0000001u;
+            } else {
+                const char* p = req.ntfsPath;
+                if ((p[0] == 'C' || p[0] == 'c') && p[1] == ':') p += 2;
+                while (*p == '\\' || *p == '/') ++p;
+                if (!*p || !micant::km::ntfs_baremetal::BareMetalNtfsVolume::get().writeFile(p, s_mdmpImage, totalBytes)) {
+                    st = 0xC0000001u;
+                } else {
+                    de.noteMinidump();
+                    struct MdmpPay { uint32_t pid; uint32_t bytes; uint32_t crc; uint32_t streams; } pay{
+                        tPid, totalBytes, crc, 5u
+                    };
+                    de.emitKernelEvent(
+                        micant::abi::MICA_ETW_GUID_KERNEL_DEBUG,
+                        micant::abi::MICA_ETW_EID_MINIDUMP,
+                        micant::abi::MICA_TRACE_LEVEL_INFORMATION, 11u, 0x20ULL,
+                        tPid, tid, 0u, &pay, sizeof(pay)
+                    );
+                    req.outBytesWritten = totalBytes;
+                    req.outStreamCount  = 5u;
+                    req.outCrc32        = crc;
+                }
+            }
+        }
+        req.outStatus = st;
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
     // Scoped STAC/CLAC guard for legacy user-buffer syscalls; CLAC automatically executes on return!
     micant::km::smap::SmapUserAccessGuard legacyUac;
 
@@ -5443,6 +5924,12 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             }
             if (hasStartupInfo && ((startupInfo.flags & micant::abi::MICA_STARTF_SMP_PARALLEL) != 0u)) {
                 KiDispatchReadyProcessesToIdleAps();
+            }
+            // Milestone 62: Emit live Microsoft-Windows-Kernel-Process & Image-Load ETW + WDK PsNotify callbacks!
+            {
+                auto& de = micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::get();
+                de.notifyProcessCreate(child->pid, parentPid, child->tid, child->imageName, 0u);
+                de.notifyImageLoad(micant::km::ps_baremetal::PROC_VA_IMAGE_BASE, child->exeSizeOfImage, false, child->pid, child->imageName, 0u);
             }
             UartSerial::print(spawnedFromExt4 ? "  -> NtCreateUserProcess (SSN 0x58 Ext4 E:\\ LSW180): Spawned '"
                                               : "  -> NtCreateUserProcess (SSN 0x58): Spawned '");
@@ -6190,6 +6677,27 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             if (tag == micant::km::ac97_baremetal::AUDIO_STREAM_HANDLE_TAG) {
                 micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get().closeStream(arg1);
                 return 0;
+            }
+            if (tag == micant::abi::MICA_PROC_HANDLE_TAG || tag == micant::abi::MICA_THREAD_HANDLE_TAG) {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                return micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::get().closeProcessOrThreadHandle(callerPid, arg1);
+            }
+            if (tag == micant::abi::MICA_DBG_HANDLE_TAG) {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                uint32_t detached[16]{};
+                size_t detachedCnt = 0;
+                uint32_t st = micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::get().closeDebugObject(
+                    callerPid, arg1, detached, detachedCnt, 16
+                );
+                if (st == 0u) {
+                    for (size_t di = 0; di < detachedCnt; ++di) {
+                        mp.setProcessBeingDebugged(detached[di], 0u, 0u, false);
+                        mp.resumeProcessFromDebug(detached[di]);
+                    }
+                }
+                return st;
             }
             if (tag == micant::km::e1000_baremetal::NET_UDP_HANDLE_TAG) {
                 micant::km::e1000_baremetal::BareMetalE1000Engine::get().udpClose(arg1);
@@ -7790,6 +8298,18 @@ static uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFram
             micant::km::net_stack::BareMetalNdisAfdEngine::get().cleanupProcessSockets(dyingPid);
             micant::km::storage_stack::BareMetalStorageStack::get().cleanupProcessAliases(dyingPid);
             micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get().cleanupProcessStreams(dyingPid);
+            {
+                uint32_t orphans[16]{};
+                size_t orphanCnt = 0;
+                uint32_t wokenDbg = 0u;
+                micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::get().onProcessExitAndCleanup(
+                    dyingPid, ntCode, curP->imageName, orphans, orphanCnt, 16, wokenDbg
+                );
+                for (size_t oi = 0; oi < orphanCnt; ++oi) {
+                    mp.setProcessBeingDebugged(orphans[oi], 0u, 0u, false);
+                    mp.resumeProcessFromDebug(orphans[oi]);
+                }
+            }
             micant::km::io_baremetal::BareMetalIoCompletionManager::get().cleanupProcessIo(dyingPid);
             PumpPendingAsyncPipeIrps();
             mp.wakeWaitersForIpc();
@@ -7870,6 +8390,18 @@ static uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFram
                 micant::km::net_stack::BareMetalNdisAfdEngine::get().cleanupProcessSockets(dyingPid);
                 micant::km::storage_stack::BareMetalStorageStack::get().cleanupProcessAliases(dyingPid);
                 micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get().cleanupProcessStreams(dyingPid);
+                {
+                    uint32_t orphans[16]{};
+                    size_t orphanCnt = 0;
+                    uint32_t wokenDbg = 0u;
+                    micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::get().onProcessExitAndCleanup(
+                        dyingPid, static_cast<uint32_t>(arg2), curP->imageName, orphans, orphanCnt, 16, wokenDbg
+                    );
+                    for (size_t oi = 0; oi < orphanCnt; ++oi) {
+                        mp.setProcessBeingDebugged(orphans[oi], 0u, 0u, false);
+                        mp.resumeProcessFromDebug(orphans[oi]);
+                    }
+                }
                 micant::km::io_baremetal::BareMetalIoCompletionManager::get().cleanupProcessIo(dyingPid);
                 PumpPendingAsyncPipeIrps();
                 mp.wakeWaitersForIpc();
@@ -8749,6 +9281,45 @@ static uint64_t KiDispatchHardwareExceptionImpl(
         auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
         if (mp.isActive()) {
             auto* curP = mp.getCurrentProcess();
+            // Milestone 62: Authentic NT DbgkForwardException — First-Chance Hardware #BP (Vector 3) &
+            // #DB (Vector 1 Single-Step/DR0-3) intercept when an active Ring-3 debugger is attached!
+            if (curP && curP->debuggerPid != 0u && (raw->vector == 0x03 || raw->vector == 0x01)) {
+                micant::km::ps_baremetal::TrapFrame64 dbgTf{};
+                micant::km::exc_baremetal::rawFrameToTrapFrame(*raw, dbgTf);
+                if (raw->vector == 0x01) {
+                    // Clear RFLAGS.TF so ContinueDebugEvent does not single-step endlessly unless re-armed!
+                    dbgTf.rflags &= ~(1ULL << 8);
+                }
+                micant::abi::MicaDebugEvent dbgEv{};
+                dbgEv.dwDebugEventCode = micant::abi::MICA_DBG_EVENT_EXCEPTION;
+                dbgEv.dwProcessId      = curP->pid;
+                dbgEv.dwThreadId       = curP->tid;
+                dbgEv.firstChance      = 1u;
+                dbgEv.exceptionCode    = (raw->vector == 0x03) ? 0x80000003u : 0x80000004u;
+                dbgEv.exceptionAddress = (raw->vector == 0x03 && raw->rip > 0ULL) ? (raw->rip - 1ULL) : raw->rip;
+
+                uint32_t dbgPid = 0u;
+                if (micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::get().enqueueEventForTargetPid(
+                        curP->pid, dbgEv, dbgPid)) {
+                    UartSerial::print("[Dbgk] Hardware ");
+                    UartSerial::print(raw->vector == 0x03 ? "#BP (int3)" : "#DB (SingleStep)");
+                    UartSerial::print(" in PID=");
+                    UartSerial::printDec(curP->pid);
+                    UartSerial::print(" Addr=0x");
+                    UartSerial::printHex64(dbgEv.exceptionAddress);
+                    UartSerial::print(" -> Suspended & Delivered to Debugger PID=");
+                    UartSerial::printDec(dbgPid);
+                    UartSerial::print("\r\n");
+
+                    uint32_t pausedPid = 0u, nextPid = 0u;
+                    if (mp.suspendCurrentProcessForDebug(
+                            &dbgTf, fxBuf, pausedPid, nextPid,
+                            &HalpQueryMonotonicMs, &KiDispatchReadyProcessesToIdleAps)) {
+                        micant::km::exc_baremetal::trapFrameToRawFrame(dbgTf, *raw);
+                        return 0ULL;
+                    }
+                }
+            }
             // Tier 1: Deliver authentic x64 EXCEPTION_RECORD + MicaContext64 to Ring-3 KiUserExceptionDispatcher
             if (curP && micant::km::exc_baremetal::deliverExceptionToUserDispatcher(
                     raw, curP, ntCode, faultCr2, &micant::km::mm_baremetal::BareMetalVadTable::get())) {
@@ -8819,6 +9390,18 @@ static uint64_t KiDispatchHardwareExceptionImpl(
                 micant::km::net_stack::BareMetalNdisAfdEngine::get().cleanupProcessSockets(dyingPid);
                 micant::km::storage_stack::BareMetalStorageStack::get().cleanupProcessAliases(dyingPid);
                 micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get().cleanupProcessStreams(dyingPid);
+                {
+                    uint32_t orphans[16]{};
+                    size_t orphanCnt = 0;
+                    uint32_t wokenDbg = 0u;
+                    micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::get().onProcessExitAndCleanup(
+                        dyingPid, ntCode, curP->imageName, orphans, orphanCnt, 16, wokenDbg
+                    );
+                    for (size_t oi = 0; oi < orphanCnt; ++oi) {
+                        mp.setProcessBeingDebugged(orphans[oi], 0u, 0u, false);
+                        mp.resumeProcessFromDebug(orphans[oi]);
+                    }
+                }
                 micant::km::io_baremetal::BareMetalIoCompletionManager::get().cleanupProcessIo(dyingPid);
                 PumpPendingAsyncPipeIrps();
                 mp.wakeWaitersForIpc();
@@ -14270,6 +14853,10 @@ extern "C" micant::NtStatus KiSystemStartup(
             concatStr(audLog, " | 48000Hz Stereo DMA Ready!", sizeof(audLog));
             LogKernel(audLog);
         }
+    }
+    {
+        micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::get().initialize();
+        LogKernel("[Dbgk/ETW] NT Kernel Logger, Hardware #BP/#DB Dbgk & 5-Stream MDMP Engine Online!");
     }
 
     bool s_showDesktop = false;

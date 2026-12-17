@@ -15,6 +15,7 @@
 #include "micant/shared/abi/security.hpp"
 #include "micant/shared/abi/cm_ldr.hpp"
 #include "micant/shared/abi/lsa_audit.hpp"
+#include "micant/shared/abi/dbg_etw.hpp"
 
 extern "C" {
 
@@ -100,6 +101,7 @@ __declspec(dllimport) uint64_t NtCreateToken(micant::abi::MicaCreateTokenReq* re
 __declspec(dllimport) uint64_t NtImpersonateTokenMica(micant::abi::MicaImpersonateReq* req) noexcept;
 __declspec(dllimport) uint64_t NtQuerySecurityAuditLogMica(uint32_t op, void* outBuf, uint32_t* inMaxOutCount) noexcept;
 __declspec(dllimport) uint64_t NtLogonSessionOpMica(micant::abi::MicaLogonSessionOpReq* req) noexcept;
+__declspec(dllimport) uint64_t NtEtwOpMica(micant::abi::MicaEtwOpReq* req) noexcept;
 
 static constexpr uint32_t WIN_ERROR_SUCCESS             = 0u;
 static constexpr uint32_t WIN_ERROR_FILE_NOT_FOUND      = 2u;
@@ -1116,6 +1118,255 @@ __declspec(dllexport) bool QueryServiceStatus(void*, ServiceStatus* lpServiceSta
     if (!lpServiceStatus) return false;
     *lpServiceStatus = ServiceStatus{};
     return true;
+}
+
+// ============================================================================
+// 4. Milestone 62: Authentic Windows NT Event Tracing for Windows (ETW) APIs
+//    ZERO direct syscalls — strictly IAT into ntdll.dll!NtEtwOpMica!
+// ============================================================================
+
+struct AdvEtwConsumerSlot {
+    bool     inUse{false};
+    uint32_t sessionId{0};
+    uint32_t cursorSeq{0};
+    char     sessionName[64]{};
+    void (*eventCallback)(const micant::abi::MicaEtwEventRecord* ev, void* ctx) noexcept {nullptr};
+    void*    userCtx{nullptr};
+};
+
+static AdvEtwConsumerSlot s_etwConsumers[8]{};
+
+static void advWideToAscii(char* dst, size_t cap, const wchar_t* src) noexcept {
+    if (!dst || cap == 0) return;
+    size_t i = 0;
+    if (src) {
+        while (src[i] && i + 1 < cap) {
+            dst[i] = static_cast<char>(src[i] & 0x7Fu);
+            ++i;
+        }
+    }
+    dst[i] = '\0';
+}
+
+static void advAsciiCopy(char* dst, size_t cap, const char* src) noexcept {
+    if (!dst || cap == 0) return;
+    size_t i = 0;
+    if (src) {
+        while (src[i] && i + 1 < cap) { dst[i] = src[i]; ++i; }
+    }
+    dst[i] = '\0';
+}
+
+__declspec(dllexport) uint32_t StartTraceA(uint64_t* traceHandle, const char* instanceName, void* /*properties*/) noexcept {
+    if (!traceHandle || !instanceName || !instanceName[0]) return WIN_ERROR_INVALID_PARAM;
+    micant::abi::MicaEtwOpReq req{};
+    req.op = micant::abi::MICA_ETW_OP_START_TRACE;
+    advAsciiCopy(req.name, sizeof(req.name), instanceName);
+    uint64_t st = NtEtwOpMica(&req);
+    if (!NtOk(st)) return AdvNtStatusToWin32(st);
+    *traceHandle = req.handleOrReg;
+    return WIN_ERROR_SUCCESS;
+}
+
+__declspec(dllexport) uint32_t StartTraceW(uint64_t* traceHandle, const wchar_t* instanceName, void* properties) noexcept {
+    if (!traceHandle || !instanceName || !instanceName[0]) return WIN_ERROR_INVALID_PARAM;
+    char ascii[64]{};
+    advWideToAscii(ascii, sizeof(ascii), instanceName);
+    return StartTraceA(traceHandle, ascii, properties);
+}
+
+__declspec(dllexport) uint32_t ControlTraceA(
+    uint64_t traceHandle,
+    const char* instanceName,
+    micant::abi::MicaEtwSessionInfo* outInfo,
+    uint32_t controlCode
+) noexcept {
+    micant::abi::MicaEtwOpReq req{};
+    // controlCode: 0 = EVENT_TRACE_CONTROL_QUERY, 1 = EVENT_TRACE_CONTROL_STOP
+    req.op        = (controlCode == 1u) ? micant::abi::MICA_ETW_OP_STOP_TRACE : micant::abi::MICA_ETW_OP_QUERY_TRACE;
+    req.sessionId = static_cast<uint32_t>(traceHandle);
+    if (instanceName) advAsciiCopy(req.name, sizeof(req.name), instanceName);
+    if (outInfo && controlCode == 0u) {
+        req.userBufVa  = reinterpret_cast<uint64_t>(outInfo);
+        req.userBufLen = sizeof(micant::abi::MicaEtwSessionInfo);
+    }
+    uint64_t st = NtEtwOpMica(&req);
+    return NtOk(st) ? WIN_ERROR_SUCCESS : AdvNtStatusToWin32(st);
+}
+
+__declspec(dllexport) uint32_t ControlTraceW(
+    uint64_t traceHandle,
+    const wchar_t* instanceName,
+    micant::abi::MicaEtwSessionInfo* outInfo,
+    uint32_t controlCode
+) noexcept {
+    char ascii[64]{};
+    if (instanceName) advWideToAscii(ascii, sizeof(ascii), instanceName);
+    return ControlTraceA(traceHandle, instanceName ? ascii : nullptr, outInfo, controlCode);
+}
+
+__declspec(dllexport) uint32_t QueryAllTracesW(
+    micant::abi::MicaEtwSessionInfo* outArray,
+    uint32_t arrayCount,
+    uint32_t* outSessionCount
+) noexcept {
+    if (!outArray || arrayCount == 0u || !outSessionCount) return WIN_ERROR_INVALID_PARAM;
+    micant::abi::MicaEtwOpReq req{};
+    req.op         = micant::abi::MICA_ETW_OP_QUERY_ALL_TRACES;
+    req.userBufVa  = reinterpret_cast<uint64_t>(outArray);
+    req.userBufLen = arrayCount * static_cast<uint32_t>(sizeof(micant::abi::MicaEtwSessionInfo));
+    uint64_t st = NtEtwOpMica(&req);
+    if (!NtOk(st)) return AdvNtStatusToWin32(st);
+    *outSessionCount = req.outCount;
+    return WIN_ERROR_SUCCESS;
+}
+
+__declspec(dllexport) uint32_t EnableTraceEx2(
+    uint64_t traceHandle,
+    const micant::abi::MicaGuid* providerId,
+    uint32_t controlCode,
+    uint8_t level,
+    uint64_t matchAnyKeyword,
+    uint64_t /*matchAllKeyword*/,
+    uint32_t /*timeout*/,
+    void* /*enableParams*/
+) noexcept {
+    if (!providerId) return WIN_ERROR_INVALID_PARAM;
+    micant::abi::MicaEtwOpReq req{};
+    req.op              = micant::abi::MICA_ETW_OP_ENABLE_PROVIDER;
+    req.sessionId       = static_cast<uint32_t>(traceHandle);
+    req.providerGuid    = *providerId;
+    req.controlCode     = controlCode;
+    req.level           = level;
+    req.matchAnyKeyword = matchAnyKeyword;
+    uint64_t st = NtEtwOpMica(&req);
+    return NtOk(st) ? WIN_ERROR_SUCCESS : AdvNtStatusToWin32(st);
+}
+
+__declspec(dllexport) uint32_t EventRegister(
+    const micant::abi::MicaGuid* providerId,
+    void* /*enableCallback*/,
+    void* /*callbackContext*/,
+    uint64_t* outRegHandle
+) noexcept {
+    if (!providerId || !outRegHandle) return WIN_ERROR_INVALID_PARAM;
+    micant::abi::MicaEtwOpReq req{};
+    req.op           = micant::abi::MICA_ETW_OP_REGISTER_PROVIDER;
+    req.providerGuid = *providerId;
+    uint64_t st = NtEtwOpMica(&req);
+    if (!NtOk(st)) return AdvNtStatusToWin32(st);
+    *outRegHandle = req.handleOrReg;
+    return WIN_ERROR_SUCCESS;
+}
+
+__declspec(dllexport) uint32_t EventUnregister(uint64_t regHandle) noexcept {
+    micant::abi::MicaEtwOpReq req{};
+    req.op          = micant::abi::MICA_ETW_OP_UNREGISTER_PROVIDER;
+    req.handleOrReg = regHandle;
+    uint64_t st = NtEtwOpMica(&req);
+    return NtOk(st) ? WIN_ERROR_SUCCESS : AdvNtStatusToWin32(st);
+}
+
+__declspec(dllexport) uint32_t EventWrite(
+    uint64_t regHandle,
+    const micant::abi::MicaEtwEventDescriptor* eventDescriptor,
+    const void* payload,
+    uint32_t payloadLen
+) noexcept {
+    if (!eventDescriptor) return WIN_ERROR_INVALID_PARAM;
+    micant::abi::MicaEtwOpReq req{};
+    req.op          = micant::abi::MICA_ETW_OP_WRITE_EVENT;
+    req.handleOrReg = regHandle;
+    req.desc        = *eventDescriptor;
+    req.userBufVa   = reinterpret_cast<uint64_t>(payload);
+    req.userBufLen  = payloadLen;
+    uint64_t st = NtEtwOpMica(&req);
+    return NtOk(st) ? WIN_ERROR_SUCCESS : AdvNtStatusToWin32(st);
+}
+
+__declspec(dllexport) uint32_t EventWriteString(
+    uint64_t regHandle,
+    uint8_t level,
+    uint64_t keyword,
+    const char* messageAscii
+) noexcept {
+    if (!messageAscii) return WIN_ERROR_INVALID_PARAM;
+    uint32_t len = 0u;
+    while (messageAscii[len] && len < 71u) ++len;
+    micant::abi::MicaEtwEventDescriptor desc{};
+    desc.id      = 0xFF01u;
+    desc.version = 1u;
+    desc.level   = level;
+    desc.keyword = keyword;
+    return EventWrite(regHandle, &desc, messageAscii, len + 1u);
+}
+
+using MicaEtwRecordCallbackFn = void (*)(const micant::abi::MicaEtwEventRecord* ev, void* ctx) noexcept;
+
+__declspec(dllexport) uint64_t OpenTraceW(
+    const wchar_t* sessionNameW,
+    MicaEtwRecordCallbackFn callback,
+    void* userContext
+) noexcept {
+    if (!sessionNameW || !callback) return ~0ULL;
+    for (size_t i = 0; i < 8; ++i) {
+        if (!s_etwConsumers[i].inUse) {
+            auto& c = s_etwConsumers[i];
+            c.inUse         = true;
+            c.sessionId     = 0u;
+            c.cursorSeq     = 0u;
+            c.eventCallback = callback;
+            c.userCtx       = userContext;
+            advWideToAscii(c.sessionName, sizeof(c.sessionName), sessionNameW);
+            return 0x54520000ULL | static_cast<uint64_t>(i + 1u);
+        }
+    }
+    return ~0ULL;
+}
+
+__declspec(dllexport) uint32_t ProcessTrace(uint64_t traceConsumerHandle, uint32_t* outEventsProcessed) noexcept {
+    if ((traceConsumerHandle & 0xFFFF0000ULL) != 0x54520000ULL) return WIN_ERROR_INVALID_HANDLE;
+    size_t idx = static_cast<size_t>((traceConsumerHandle & 0xFFFFu) - 1u);
+    if (idx >= 8 || !s_etwConsumers[idx].inUse || !s_etwConsumers[idx].eventCallback) return WIN_ERROR_INVALID_HANDLE;
+
+    auto& c = s_etwConsumers[idx];
+    micant::abi::MicaEtwEventRecord batch[64]{};
+    micant::abi::MicaEtwOpReq req{};
+    req.op         = micant::abi::MICA_ETW_OP_READ_EVENTS;
+    req.sessionId  = c.sessionId;
+    req.cursorSeq  = c.cursorSeq;
+    req.userBufVa  = reinterpret_cast<uint64_t>(batch);
+    req.userBufLen = sizeof(batch);
+    advAsciiCopy(req.name, sizeof(req.name), c.sessionName);
+
+    uint64_t st = NtEtwOpMica(&req);
+    if (!NtOk(st)) return AdvNtStatusToWin32(st);
+    c.cursorSeq = req.cursorSeq;
+    for (uint32_t i = 0; i < req.outCount && i < 64u; ++i) {
+        c.eventCallback(&batch[i], c.userCtx);
+    }
+    if (outEventsProcessed) *outEventsProcessed = req.outCount;
+    return WIN_ERROR_SUCCESS;
+}
+
+__declspec(dllexport) uint32_t CloseTrace(uint64_t traceConsumerHandle) noexcept {
+    if ((traceConsumerHandle & 0xFFFF0000ULL) != 0x54520000ULL) return WIN_ERROR_INVALID_HANDLE;
+    size_t idx = static_cast<size_t>((traceConsumerHandle & 0xFFFFu) - 1u);
+    if (idx >= 8 || !s_etwConsumers[idx].inUse) return WIN_ERROR_INVALID_HANDLE;
+    s_etwConsumers[idx].inUse = false;
+    s_etwConsumers[idx].eventCallback = nullptr;
+    s_etwConsumers[idx].userCtx = nullptr;
+    return WIN_ERROR_SUCCESS;
+}
+
+__declspec(dllexport) uint32_t QueryEtwTelemetryMica(micant::abi::MicaEtwTelemetry* outTel) noexcept {
+    if (!outTel) return WIN_ERROR_INVALID_PARAM;
+    micant::abi::MicaEtwOpReq req{};
+    req.op         = micant::abi::MICA_ETW_OP_QUERY_TELEMETRY;
+    req.userBufVa  = reinterpret_cast<uint64_t>(outTel);
+    req.userBufLen = sizeof(micant::abi::MicaEtwTelemetry);
+    uint64_t st = NtEtwOpMica(&req);
+    return NtOk(st) ? WIN_ERROR_SUCCESS : AdvNtStatusToWin32(st);
 }
 
 } // extern "C"

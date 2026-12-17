@@ -319,6 +319,7 @@ def main():
         ("tools/drivers/hdaudio_driver.cpp",  "hdaudio.sys",    True),
         ("tools/drivers/xhci_driver.cpp",     "xhci.sys",       True),
         ("tools/drivers/usbhub_driver.cpp",   "usbhub.sys",     True),
+        ("tools/drivers/etwdrv_driver.cpp",   "etwdrv.sys",     True),
         ("tools/drivers/driver_template.cpp", "extfs.sys",    False),
         ("tools/drivers/null_driver.cpp",     "null.sys",       True),
         ("tools/drivers/beep_driver.cpp",     "beep.sys",       True),
@@ -507,6 +508,8 @@ def main():
             ("tools/winlogon_app.cpp",            "winlogon.exe",                False),
             ("tools/win32_seh_session_test.cpp",  "win32_seh_session_test.exe",  True),
             ("tools/win32_srm_lsa_test.cpp",      "win32_srm_lsa_test.exe",      False),
+            ("tools/xperf_app.cpp",               "xperf.exe",                   False),
+            ("tools/win32_dbg_etw_test.cpp",      "win32_dbg_etw_test.exe",      False),
         ]:
             src_f = repo_root / rel_src
             if src_f.exists():

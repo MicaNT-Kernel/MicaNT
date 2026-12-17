@@ -41,7 +41,7 @@ PART_CLUSTERS = PART_SECTORS // SECTORS_PER_CLUSTER
 
 MFT_START_CLUSTER = 4
 MFT_MIRR_CLUSTER = 128
-MFT_TOTAL_RECORDS = 128  # 128 KB = 32 clusters (clusters 4..35)
+MFT_TOTAL_RECORDS = 384  # 384 KB = 96 clusters (clusters 4..99) -> 250+ free MFT records!
 MFT_CLUSTERS = (MFT_TOTAL_RECORDS * MFT_RECORD_SIZE) // CLUSTER_SIZE
 
 NT_EPOCH_FILETIME = 133769000000000000  # Nov 2026 in 100ns intervals since 1601
@@ -515,6 +515,7 @@ def main():
     dir_win_drivers = next_mft; next_mft += 1
     dir_win_config = next_mft; next_mft += 1
     dir_win_media = next_mft; next_mft += 1
+    dir_win_minidump = next_mft; next_mft += 1
 
     # Create C:\MicaNT\system.ini
     system_ini_bytes = (
@@ -546,9 +547,9 @@ def main():
         "user32.dll", "gdi32.dll", "advapi32.dll", "ws2_32.dll", "winmm.dll", "ucrtbase.dll",
         "ole32.dll", "shell32.dll", "comctl32.dll",
         "cmd.exe", "tasklist.exe", "taskkill.exe", "cksum.exe", "driverquery.exe", "sc.exe", "diskpart.exe", "prism3d.exe",
-        "reg.exe", "ipconfig.exe", "ping.exe", "curl.exe", "nslookup.exe", "httpd.exe", "sndrec.exe",
+        "reg.exe", "ipconfig.exe", "ping.exe", "curl.exe", "nslookup.exe", "httpd.exe", "sndrec.exe", "xperf.exe",
         "win32_ntfs_probe.exe", "win32_proc_a.exe", "win32_proc_b.exe",
-        "win32_nt_suite.exe", "win32_section_test.exe", "win32_hal_sec_test.exe", "win32_mm_vmm_test.exe", "win32_ob_sync_test.exe", "win32_sched_irql_test.exe", "win32_ipc_pipe_alpc_test.exe", "win32_srm_security_test.exe", "win32_iocp_io_test.exe", "win32_seh_session_test.exe", "win32_job_apc_test.exe", "win32_smp_kprcb_test.exe", "win32_boot_hal_sec_test.exe", "win32_hal_full_test.exe", "win32_cpu_sec_full_test.exe", "win32_sched_smp_full_test.exe", "win32_mm_hmb_full_test.exe", "win32_ob_sync_full_test.exe", "win32_ob_scale_test.exe", "win32_mm_sched_scale_test.exe", "win32_boot_hal_sec_scale_test.exe", "win32_io_pnp_po_test.exe", "win32_cm_ldr_test.exe", "win32_cc_mm_test.exe", "win32_srm_lsa_test.exe", "win32_net_stack_test.exe", "win32_win32k_dwm_test.exe", "win32_storage_stack_test.exe", "win32_um_runtime_test.exe", "win32_audio_usb_test.exe", "win32_gui_app.exe", "win32_smp_threads.exe",
+        "win32_nt_suite.exe", "win32_section_test.exe", "win32_hal_sec_test.exe", "win32_mm_vmm_test.exe", "win32_ob_sync_test.exe", "win32_sched_irql_test.exe", "win32_ipc_pipe_alpc_test.exe", "win32_srm_security_test.exe", "win32_iocp_io_test.exe", "win32_seh_session_test.exe", "win32_job_apc_test.exe", "win32_smp_kprcb_test.exe", "win32_boot_hal_sec_test.exe", "win32_hal_full_test.exe", "win32_cpu_sec_full_test.exe", "win32_sched_smp_full_test.exe", "win32_mm_hmb_full_test.exe", "win32_ob_sync_full_test.exe", "win32_ob_scale_test.exe", "win32_mm_sched_scale_test.exe", "win32_boot_hal_sec_scale_test.exe", "win32_io_pnp_po_test.exe", "win32_cm_ldr_test.exe", "win32_cc_mm_test.exe", "win32_srm_lsa_test.exe", "win32_net_stack_test.exe", "win32_win32k_dwm_test.exe", "win32_storage_stack_test.exe", "win32_um_runtime_test.exe", "win32_audio_usb_test.exe", "win32_dbg_etw_test.exe", "win32_gui_app.exe", "win32_smp_threads.exe",
         "smss.exe", "lsass.exe", "csrss.exe", "services.exe", "winlogon.exe", "explorer.exe", "taskmgr.exe", "notepad.exe",
     ]:
         fpath = sys32_dir / fname
@@ -557,7 +558,7 @@ def main():
 
     win_drivers_children = []
     drv_dir = sys32_dir / "drivers"
-    for dname in ["ntfs.sys", "storport.sys", "partmgr.sys", "mountmgr.sys", "ahci.sys", "fltmgr.sys", "tcpip.sys", "win32k.sys", "hdaudio.sys", "xhci.sys", "usbhub.sys", "null.sys", "beep.sys", "micadiag.sys", "micacrypto.sys", "prismx.sys", "ext4fs.sys"]:
+    for dname in ["ntfs.sys", "storport.sys", "partmgr.sys", "mountmgr.sys", "ahci.sys", "fltmgr.sys", "tcpip.sys", "win32k.sys", "hdaudio.sys", "xhci.sys", "usbhub.sys", "etwdrv.sys", "null.sys", "beep.sys", "micadiag.sys", "micacrypto.sys", "prismx.sys", "ext4fs.sys"]:
         dpath = drv_dir / dname
         if dpath.exists():
             win_drivers_children.append(add_file(dir_win_drivers, dname, dpath.read_bytes()))
@@ -626,13 +627,16 @@ def main():
     mft_records[dir_micant_sys32] = build_dir_mft_record(dir_micant_sys32, dir_micant, "System32", micant_sys32_children, alloc_clusters, write_cluster)
     mft_records[dir_windows] = build_dir_mft_record(
         dir_windows, 5, "Windows",
-        [(dir_win_sys32, dir_windows, "System32", 0, 0, True), (dir_win_media, dir_windows, "Media", 0, 0, True)],
+        [(dir_win_sys32, dir_windows, "System32", 0, 0, True),
+         (dir_win_media, dir_windows, "Media", 0, 0, True),
+         (dir_win_minidump, dir_windows, "Minidump", 0, 0, True)],
         alloc_clusters, write_cluster
     )
     mft_records[dir_win_sys32] = build_dir_mft_record(dir_win_sys32, dir_windows, "System32", win_sys32_children, alloc_clusters, write_cluster)
     mft_records[dir_win_drivers] = build_dir_mft_record(dir_win_drivers, dir_win_sys32, "drivers", win_drivers_children, alloc_clusters, write_cluster)
     mft_records[dir_win_config] = build_dir_mft_record(dir_win_config, dir_win_sys32, "config", win_config_children, alloc_clusters, write_cluster)
     mft_records[dir_win_media] = build_dir_mft_record(dir_win_media, dir_windows, "Media", win_media_children, alloc_clusters, write_cluster)
+    mft_records[dir_win_minidump] = build_dir_mft_record(dir_win_minidump, dir_windows, "Minidump", [], alloc_clusters, write_cluster)
 
     # ------------------------------------------------------------------
     # 4. Build Core System MFT Metafiles (#0..#7)
@@ -707,7 +711,7 @@ def main():
     bitmap_bytes = bytearray((PART_CLUSTERS + 7) // 8)
     for c in range(next_free_cluster):
         bitmap_bytes[c >> 3] |= (1 << (c & 7))
-    bitmap_lcn = 64
+    bitmap_lcn = 112
     bitmap_clusters = (len(bitmap_bytes) + CLUSTER_SIZE - 1) // CLUSTER_SIZE
     write_cluster(bitmap_lcn, bytes(bitmap_bytes) + bytes(bitmap_clusters * CLUSTER_SIZE - len(bitmap_bytes)))
     mft_records[6] = build_mft_record(

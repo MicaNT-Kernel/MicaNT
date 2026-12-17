@@ -41,6 +41,7 @@
 #include "micant/shared/abi/ipc.hpp"
 #include "micant/shared/abi/seh.hpp"
 #include "micant/shared/abi/job_apc.hpp"
+#include "micant/shared/abi/dbg_etw.hpp"
 #include "micant/shared/abi/kprcb.hpp"
 #include "micant/shared/abi/cpu_sec.hpp"
 #include "micant/km/hal/cpu_sec_baremetal.hpp"
@@ -128,7 +129,9 @@ enum class Cr3WaitKind : uint8_t {
     ProcessExit       = 1,
     DispatcherObjects = 2,
     IpcEvent          = 3,
-    DelayExecution    = 4
+    DelayExecution    = 4,
+    DebugSuspended    = 5,
+    UserSuspended     = 6
 };
 
 struct Cr3ProcessSlot {
@@ -198,6 +201,16 @@ struct Cr3ProcessSlot {
     uint64_t     userApcDispatcher{0};       // Ring-3 ntdll!KiUserApcDispatcher VA
     bool         inUserException{false};     // Reentrancy guard against nested fatal faults
     uint32_t     mitigationFlags{micant::abi::MICA_MITFLAG_DEP_PERMANENT};
+    // Milestone 62: Authentic NT Dbgk / Context / Suspend State
+    uint32_t     suspendCount{0};
+    uint32_t     debugObjectSlot{0};
+    uint32_t     debuggerPid{0};
+    uint64_t     dr0{0};
+    uint64_t     dr1{0};
+    uint64_t     dr2{0};
+    uint64_t     dr3{0};
+    uint64_t     dr6{0};
+    uint64_t     dr7{0};
     mm_baremetal::BareMetalVadTable vadTable{};
     pe_baremetal::BareMetalPeLoader peLoader{};
 };
@@ -1723,6 +1736,10 @@ public:
         slot.groupId         = 0;
         slot.procDefaultCpuSetMask    = 0ULL;
         slot.threadSelectedCpuSetMask = 0ULL;
+        slot.suspendCount             = 0u;
+        slot.debugObjectSlot          = 0u;
+        slot.debuggerPid              = 0u;
+        slot.dr0 = slot.dr1 = slot.dr2 = slot.dr3 = slot.dr6 = slot.dr7 = 0ULL;
         slot.creationTime100ns = (m_globalSchedTick + 1ULL) * 100000ULL;
         slot.exitTime100ns     = 0ULL;
         slot.quantumReset      = 2u;
@@ -3119,6 +3136,510 @@ public:
         }
         unlockSchedIrqRestore(f);
         return false;
+    }
+
+    // ========================================================================
+    // Milestone 62: Cross-Process CR3 Virtual Memory, Thread Context,
+    //               Suspend/Resume & Dbgk Debug Suspension Helpers
+    // ========================================================================
+
+    uint32_t findPidByTid(uint32_t tid) const noexcept {
+        uint64_t f = lockSchedIrqSave();
+        uint32_t outPid = 0u;
+        for (size_t i = 0; i < MAX_PROCS; ++i) {
+            if (m_procs[i].inUse && m_procs[i].state != Cr3ProcState::Terminated && m_procs[i].tid == tid) {
+                outPid = m_procs[i].pid;
+                break;
+            }
+        }
+        unlockSchedIrqRestore(f);
+        return outPid;
+    }
+
+    bool getProcessBasicDebugInfo(
+        uint32_t targetPid,
+        uint32_t& outTid,
+        uint64_t& outImageBase,
+        uint64_t& outEntryVa,
+        char* outName,
+        size_t nameCap
+    ) const noexcept {
+        outTid = 0u;
+        outImageBase = 0ULL;
+        outEntryVa = 0ULL;
+        if (outName && nameCap > 0) outName[0] = '\0';
+        uint64_t f = lockSchedIrqSave();
+        int idx = findSlotByPid(targetPid);
+        if (idx < 0 || m_procs[idx].state == Cr3ProcState::Terminated) {
+            unlockSchedIrqRestore(f);
+            return false;
+        }
+        const auto& s = m_procs[idx];
+        outTid       = s.tid;
+        outImageBase = PROC_VA_IMAGE_BASE;
+        outEntryVa   = s.entryPointVa;
+        if (outName && nameCap > 0) {
+            size_t i = 0;
+            while (s.imageName[i] && i + 1 < nameCap) { outName[i] = s.imageName[i]; ++i; }
+            outName[i] = '\0';
+        }
+        unlockSchedIrqRestore(f);
+        return true;
+    }
+
+    bool setProcessBeingDebugged(
+        uint32_t targetPid,
+        uint32_t dbgObjSlot,
+        uint32_t dbgPid,
+        bool attached
+    ) noexcept {
+        uint64_t f = lockSchedIrqSave();
+        int idx = findSlotByPid(targetPid);
+        if (idx < 0 || m_procs[idx].state == Cr3ProcState::Terminated || m_procs[idx].cr3Phys == 0ULL) {
+            unlockSchedIrqRestore(f);
+            return false;
+        }
+        auto& s = m_procs[idx];
+        s.debugObjectSlot = attached ? dbgObjSlot : 0u;
+        s.debuggerPid     = attached ? dbgPid : 0u;
+        if (attached) {
+            // Keep debugged process on BSP so hardware #BP/#DB suspend/resume is 100% deterministic
+            s.apEligible = false;
+        }
+        uint64_t targetCr3 = s.cr3Phys;
+        unlockSchedIrqRestore(f);
+
+        // Write canonical Windows x64 PEB.BeingDebugged (+0x02) inside target CR3!
+        uint64_t savedCr3 = readCr3();
+        writeCr3(targetCr3);
+        {
+            micant::km::smap::SmapUserAccessGuard uac;
+            *reinterpret_cast<uint8_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_BEING_DEBUGGED_OFFSET) =
+                attached ? 1u : 0u;
+        }
+        writeCr3(savedCr3);
+        return true;
+    }
+
+    bool isProcessDebugged(
+        uint32_t targetPid,
+        uint32_t* outDbgObjSlot = nullptr,
+        uint32_t* outDbgPid = nullptr
+    ) const noexcept {
+        uint64_t f = lockSchedIrqSave();
+        int idx = findSlotByPid(targetPid);
+        bool dbg = false;
+        if (idx >= 0 && m_procs[idx].state != Cr3ProcState::Terminated && m_procs[idx].debuggerPid != 0u) {
+            dbg = true;
+            if (outDbgObjSlot) *outDbgObjSlot = m_procs[idx].debugObjectSlot;
+            if (outDbgPid)     *outDbgPid     = m_procs[idx].debuggerPid;
+        }
+        unlockSchedIrqRestore(f);
+        return dbg;
+    }
+
+    /**
+     * @brief Authentic NT MmCopyVirtualMemory (Read): translates across targetPid's isolated CR3
+     *        after validating every 4 KiB page is canonical Ring-3 PRESENT|USER!
+     */
+    bool readTargetVirtualMemory(
+        uint32_t targetPid,
+        uint64_t userVa,
+        void* kernelDst,
+        size_t len,
+        size_t& outRead
+    ) noexcept {
+        outRead = 0;
+        if (!kernelDst || len == 0 || len > (64u * 1024u)) return false;
+        if (userVa < mm_baremetal::USER_SPACE_MIN || userVa > mm_baremetal::USER_SPACE_MAX) return false;
+        if (len > (mm_baremetal::USER_SPACE_MAX - userVa + 1ULL)) return false;
+
+        uint64_t f = lockSchedIrqSave();
+        int idx = findSlotByPid(targetPid);
+        if (idx < 0 || m_procs[idx].state == Cr3ProcState::Terminated || m_procs[idx].cr3Phys == 0ULL) {
+            unlockSchedIrqRestore(f);
+            return false;
+        }
+        uint64_t targetCr3 = m_procs[idx].cr3Phys;
+        unlockSchedIrqRestore(f);
+
+        uint64_t firstPage = userVa & ~mm_baremetal::PAGE_MASK_4KB;
+        uint64_t lastPage  = (userVa + len - 1ULL) & ~mm_baremetal::PAGE_MASK_4KB;
+        constexpr uint64_t reqFlags = mm_baremetal::PTE_PRESENT | mm_baremetal::PTE_USER;
+        for (uint64_t p = firstPage; p <= lastPage; p += mm_baremetal::PAGE_SIZE_4KB) {
+            uint64_t pte = mm_baremetal::BareMetalPaging::getRawPte(targetCr3, p);
+            if ((pte & reqFlags) != reqFlags || (pte & mm_baremetal::PTE_GUARD) != 0ULL) {
+                return false;
+            }
+        }
+
+        uint64_t savedCr3 = readCr3();
+        writeCr3(targetCr3);
+        {
+            micant::km::smap::SmapUserAccessGuard uac;
+            std::memcpy(kernelDst, reinterpret_cast<const void*>(userVa), len);
+        }
+        writeCr3(savedCr3);
+        outRead = len;
+        return true;
+    }
+
+    /**
+     * @brief Authentic NT MmCopyVirtualMemory (Write): writes across targetPid's isolated CR3!
+     *        Handles CoW splitting and preserves W^X when patching software breakpoints into R-X pages.
+     */
+    bool writeTargetVirtualMemory(
+        uint32_t targetPid,
+        uint64_t userVa,
+        const void* kernelSrc,
+        size_t len,
+        size_t& outWritten,
+        bool allowCodePatch = true
+    ) noexcept {
+        outWritten = 0;
+        if (!kernelSrc || len == 0 || len > (64u * 1024u)) return false;
+        if (userVa < mm_baremetal::USER_SPACE_MIN || userVa > mm_baremetal::USER_SPACE_MAX) return false;
+        if (len > (mm_baremetal::USER_SPACE_MAX - userVa + 1ULL)) return false;
+
+        uint64_t f = lockSchedIrqSave();
+        int idx = findSlotByPid(targetPid);
+        if (idx < 0 || m_procs[idx].state == Cr3ProcState::Terminated || m_procs[idx].cr3Phys == 0ULL) {
+            unlockSchedIrqRestore(f);
+            return false;
+        }
+        uint64_t targetCr3 = m_procs[idx].cr3Phys;
+        unlockSchedIrqRestore(f);
+
+        uint64_t firstPage = userVa & ~mm_baremetal::PAGE_MASK_4KB;
+        uint64_t lastPage  = (userVa + len - 1ULL) & ~mm_baremetal::PAGE_MASK_4KB;
+        constexpr uint64_t reqFlags = mm_baremetal::PTE_PRESENT | mm_baremetal::PTE_USER;
+        uint64_t savedPtes[17]{};
+        size_t   pageCnt = 0;
+
+        for (uint64_t p = firstPage; p <= lastPage; p += mm_baremetal::PAGE_SIZE_4KB) {
+            uint64_t pte = mm_baremetal::BareMetalPaging::getRawPte(targetCr3, p);
+            if ((pte & reqFlags) != reqFlags || (pte & mm_baremetal::PTE_GUARD) != 0ULL) {
+                return false;
+            }
+            if ((pte & mm_baremetal::PTE_WRITABLE) == 0ULL && !allowCodePatch) {
+                return false;
+            }
+            if (pageCnt < 17) savedPtes[pageCnt++] = pte;
+        }
+
+        // Temporarily elevate R-X pages for debugger patch if needed, preserving W^X immediately after!
+        size_t pi = 0;
+        for (uint64_t p = firstPage; p <= lastPage; p += mm_baremetal::PAGE_SIZE_4KB, ++pi) {
+            uint64_t orig = (pi < 17) ? savedPtes[pi] : 0ULL;
+            if ((orig & mm_baremetal::PTE_WRITABLE) == 0ULL) {
+                uint64_t tempFlags = (orig & ~mm_baremetal::PTE_PHYS_MASK) | mm_baremetal::PTE_WRITABLE;
+                mm_baremetal::BareMetalPaging::protectPageRange(targetCr3, p, mm_baremetal::PAGE_SIZE_4KB, tempFlags);
+            }
+        }
+
+        uint64_t savedCr3 = readCr3();
+        writeCr3(targetCr3);
+        {
+            micant::km::smap::SmapUserAccessGuard uac;
+            std::memcpy(reinterpret_cast<void*>(userVa), kernelSrc, len);
+        }
+        writeCr3(savedCr3);
+
+        // Restore exact original W^X PTE flags on any temporarily patched code pages
+        pi = 0;
+        for (uint64_t p = firstPage; p <= lastPage; p += mm_baremetal::PAGE_SIZE_4KB, ++pi) {
+            uint64_t orig = (pi < 17) ? savedPtes[pi] : 0ULL;
+            if ((orig & mm_baremetal::PTE_WRITABLE) == 0ULL) {
+                uint64_t origFlags = (orig & ~mm_baremetal::PTE_PHYS_MASK);
+                mm_baremetal::BareMetalPaging::protectPageRange(targetCr3, p, mm_baremetal::PAGE_SIZE_4KB, origFlags);
+            }
+        }
+
+        outWritten = len;
+        return true;
+    }
+
+    bool getTargetContext(uint32_t targetPid, micant::abi::MicaThreadContext64& outCtx) const noexcept {
+        uint32_t reqFlags = outCtx.contextFlags ? outCtx.contextFlags : micant::abi::MICA_CTX64_ALL;
+        std::memset(&outCtx, 0, sizeof(outCtx));
+        outCtx.contextFlags = reqFlags;
+
+        uint64_t f = lockSchedIrqSave();
+        int idx = findSlotByPid(targetPid);
+        if (idx < 0 || m_procs[idx].state == Cr3ProcState::Terminated) {
+            unlockSchedIrqRestore(f);
+            return false;
+        }
+        const auto& s = m_procs[idx];
+        const auto& tf = s.trapFrame;
+        outCtx.dr0 = s.dr0; outCtx.dr1 = s.dr1; outCtx.dr2 = s.dr2;
+        outCtx.dr3 = s.dr3; outCtx.dr6 = s.dr6; outCtx.dr7 = s.dr7;
+        outCtx.rax = tf.rax; outCtx.rbx = tf.rbx; outCtx.rcx = tf.rcx; outCtx.rdx = tf.rdx;
+        outCtx.rsi = tf.rsi; outCtx.rdi = tf.rdi; outCtx.rbp = tf.rbp; outCtx.rsp = tf.rsp;
+        outCtx.r8  = tf.r8;  outCtx.r9  = tf.r9;  outCtx.r10 = tf.r10; outCtx.r11 = tf.r11;
+        outCtx.r12 = tf.r12; outCtx.r13 = tf.r13; outCtx.r14 = tf.r14; outCtx.r15 = tf.r15;
+        outCtx.rip    = tf.rip;
+        outCtx.rflags = tf.rflags;
+        outCtx.segCs  = tf.cs;
+        outCtx.segSs  = tf.ss;
+        unlockSchedIrqRestore(f);
+        return true;
+    }
+
+    bool setTargetContext(uint32_t targetPid, const micant::abi::MicaThreadContext64& inCtx) noexcept {
+        uint64_t f = lockSchedIrqSave();
+        int idx = findSlotByPid(targetPid);
+        if (idx < 0 || m_procs[idx].state == Cr3ProcState::Terminated) {
+            unlockSchedIrqRestore(f);
+            return false;
+        }
+        auto& s = m_procs[idx];
+        auto& tf = s.trapFrame;
+        uint32_t cf = inCtx.contextFlags ? inCtx.contextFlags : micant::abi::MICA_CTX64_ALL;
+        if ((cf & micant::abi::MICA_CTX64_CONTROL) == micant::abi::MICA_CTX64_CONTROL) {
+            if (inCtx.rip < mm_baremetal::USER_SPACE_MIN || inCtx.rip > mm_baremetal::USER_SPACE_MAX ||
+                inCtx.rsp < mm_baremetal::USER_SPACE_MIN || inCtx.rsp > mm_baremetal::USER_SPACE_MAX) {
+                unlockSchedIrqRestore(f);
+                return false;
+            }
+            tf.rip = inCtx.rip;
+            tf.rsp = inCtx.rsp;
+            // Strictly sanitize RFLAGS: clear IOPL(12:13), AC(18), VM/VIF; enforce IF(9)=1; preserve TF(8) for hardware single-step!
+            uint64_t safeFlags = (inCtx.rflags & 0x00000DD5ULL) | 0x00000202ULL;
+            tf.rflags = safeFlags;
+            tf.cs = micant::cpu::SELECTOR_UCODE64;
+            tf.ss = micant::cpu::SELECTOR_UDATA64;
+        }
+        if ((cf & micant::abi::MICA_CTX64_INTEGER) == micant::abi::MICA_CTX64_INTEGER) {
+            tf.rax = inCtx.rax; tf.rbx = inCtx.rbx; tf.rcx = inCtx.rcx; tf.rdx = inCtx.rdx;
+            tf.rsi = inCtx.rsi; tf.rdi = inCtx.rdi; tf.rbp = inCtx.rbp;
+            tf.r8  = inCtx.r8;  tf.r9  = inCtx.r9;  tf.r10 = inCtx.r10; tf.r11 = inCtx.r11;
+            tf.r12 = inCtx.r12; tf.r13 = inCtx.r13; tf.r14 = inCtx.r14; tf.r15 = inCtx.r15;
+        }
+        if ((cf & micant::abi::MICA_CTX64_DEBUG_REGISTERS) == micant::abi::MICA_CTX64_DEBUG_REGISTERS) {
+            // Restrict DR0..DR3 strictly to canonical Ring-3 user addresses
+            s.dr0 = (inCtx.dr0 <= mm_baremetal::USER_SPACE_MAX) ? inCtx.dr0 : 0ULL;
+            s.dr1 = (inCtx.dr1 <= mm_baremetal::USER_SPACE_MAX) ? inCtx.dr1 : 0ULL;
+            s.dr2 = (inCtx.dr2 <= mm_baremetal::USER_SPACE_MAX) ? inCtx.dr2 : 0ULL;
+            s.dr3 = (inCtx.dr3 <= mm_baremetal::USER_SPACE_MAX) ? inCtx.dr3 : 0ULL;
+            s.dr6 = inCtx.dr6;
+            s.dr7 = inCtx.dr7 & 0xFFFF03FFULL;
+        }
+        unlockSchedIrqRestore(f);
+        return true;
+    }
+
+    bool suspendProcessByPid(uint32_t targetPid, uint32_t& outPrevCount) noexcept {
+        outPrevCount = 0u;
+        uint64_t f = lockSchedIrqSave();
+        int idx = findSlotByPid(targetPid);
+        if (idx < 0 || static_cast<size_t>(idx) == m_currentIdx ||
+            m_procs[idx].state == Cr3ProcState::Terminated) {
+            unlockSchedIrqRestore(f);
+            return false;
+        }
+        auto& s = m_procs[idx];
+        outPrevCount = s.suspendCount;
+        if (s.suspendCount < 127u) s.suspendCount++;
+        if (s.state == Cr3ProcState::Ready) {
+            s.state = Cr3ProcState::Waiting;
+            s.waitKind = Cr3WaitKind::UserSuspended;
+            recomputeReadySummaryLocked();
+        }
+        unlockSchedIrqRestore(f);
+        return true;
+    }
+
+    bool resumeProcessByPid(uint32_t targetPid, uint32_t& outPrevCount) noexcept {
+        outPrevCount = 0u;
+        uint64_t f = lockSchedIrqSave();
+        int idx = findSlotByPid(targetPid);
+        if (idx < 0 || m_procs[idx].state == Cr3ProcState::Terminated) {
+            unlockSchedIrqRestore(f);
+            return false;
+        }
+        auto& s = m_procs[idx];
+        outPrevCount = s.suspendCount;
+        if (s.suspendCount > 0u) s.suspendCount--;
+        if (s.suspendCount == 0u && s.state == Cr3ProcState::Waiting && s.waitKind == Cr3WaitKind::UserSuspended) {
+            s.waitKind = Cr3WaitKind::None;
+            markSlotReadyLocked(s);
+            recomputeReadySummaryLocked();
+        }
+        unlockSchedIrqRestore(f);
+        return true;
+    }
+
+    /**
+     * @brief Freeze the currently executing debuggee at hardware #BP/#DB and immediately switch BSP
+     *        to the attached debugger (or next Ready process)!
+     */
+    bool suspendCurrentProcessForDebug(
+        TrapFrame64* frame,
+        uint8_t* fxBuf,
+        uint32_t& outPausedPid,
+        uint32_t& outNextPid,
+        uint64_t (*nowMsFn)() = nullptr,
+        void (*dispatchApsFn)() = nullptr
+    ) noexcept {
+        outPausedPid = outNextPid = 0u;
+        if (!m_active || !frame) return false;
+
+        uint64_t f = lockSchedIrqSave();
+        auto& cur = m_procs[m_currentIdx];
+        outPausedPid = cur.pid;
+        uint32_t dbgPid = cur.debuggerPid;
+
+        cur.trapFrame = *frame;
+        if (fxBuf) {
+            std::memcpy(cur.fxState, fxBuf, 512);
+            cur.fxValid = true;
+        } else {
+            saveFxState(cur);
+        }
+        cur.state         = Cr3ProcState::Waiting;
+        cur.waitKind      = Cr3WaitKind::DebugSuspended;
+        cur.runningOnCore = INVALID_CORE_SLOT;
+        cur.waitCount++;
+        m_totalBlockingWaits++;
+
+        size_t prefIdx = MAX_PROCS;
+        if (dbgPid != 0u) {
+            int dIdx = findSlotByPid(dbgPid);
+            if (dIdx >= 0 && m_procs[dIdx].inUse && m_procs[dIdx].state != Cr3ProcState::Terminated) {
+                if (m_procs[dIdx].state == Cr3ProcState::Waiting &&
+                    (m_procs[dIdx].waitKind == Cr3WaitKind::IpcEvent ||
+                     m_procs[dIdx].waitKind == Cr3WaitKind::DelayExecution)) {
+                    m_procs[dIdx].waitKind = Cr3WaitKind::None;
+                    markSlotReadyLocked(m_procs[dIdx]);
+                    m_totalWaitWakeups++;
+                }
+                if (m_procs[dIdx].state == Cr3ProcState::Ready) {
+                    prefIdx = static_cast<size_t>(dIdx);
+                }
+            }
+        }
+        recomputeReadySummaryLocked();
+        unlockSchedIrqRestore(f);
+
+        uint64_t nextCr3 = 0ULL;
+        return switchBspToNextReadyOrIdleWait(
+            frame, fxBuf, nowMsFn, dispatchApsFn, outNextPid, nextCr3, prefIdx
+        );
+    }
+
+    bool resumeProcessFromDebug(uint32_t targetPid) noexcept {
+        uint64_t f = lockSchedIrqSave();
+        int idx = findSlotByPid(targetPid);
+        if (idx < 0 || m_procs[idx].state == Cr3ProcState::Terminated) {
+            unlockSchedIrqRestore(f);
+            return false;
+        }
+        auto& s = m_procs[idx];
+        if (s.state == Cr3ProcState::Waiting && s.waitKind == Cr3WaitKind::DebugSuspended) {
+            if (s.suspendCount > 0u) {
+                s.waitKind = Cr3WaitKind::UserSuspended;
+            } else {
+                s.waitKind = Cr3WaitKind::None;
+                markSlotReadyLocked(s);
+                recomputeReadySummaryLocked();
+            }
+        }
+        unlockSchedIrqRestore(f);
+        return true;
+    }
+
+    /**
+     * @brief Snapshot a target process's thread metadata, context, loaded modules & live stack
+     *        for authentic Windows MDMP Minidump generation.
+     */
+    template <typename ModOutT>
+    bool snapshotProcessForMinidump(
+        uint32_t targetPid,
+        uint32_t& outTid,
+        uint32_t& outSuspendCount,
+        uint32_t& outPrioClass,
+        uint32_t& outPrio,
+        uint64_t& outTebVa,
+        uint64_t& outStackVa,
+        uint8_t* outStackBuf,
+        uint32_t stackCap,
+        uint32_t& outStackCopied,
+        micant::abi::MicaThreadContext64& outCtx,
+        ModOutT* outMods,
+        uint32_t maxMods,
+        uint32_t& outModCount
+    ) noexcept {
+        outStackCopied = 0u;
+        outModCount = 0u;
+        uint64_t f = lockSchedIrqSave();
+        int idx = findSlotByPid(targetPid);
+        if (idx < 0 || m_procs[idx].state == Cr3ProcState::Terminated) {
+            unlockSchedIrqRestore(f);
+            return false;
+        }
+        const auto& s = m_procs[idx];
+        outTid          = s.tid;
+        outSuspendCount = s.suspendCount;
+        outPrioClass    = s.priorityClass;
+        outPrio         = static_cast<uint32_t>(s.dynamicPriority);
+        outTebVa        = s.tebVa;
+        outStackVa      = (s.trapFrame.rsp >= PROC_VA_STACK_GUARD_LIMIT && s.trapFrame.rsp < PROC_VA_STACK_BASE + PROC_STACK_SIZE)
+                          ? s.trapFrame.rsp : PROC_VA_STACK_BASE;
+        std::memset(&outCtx, 0, sizeof(outCtx));
+        outCtx.contextFlags = micant::abi::MICA_CTX64_ALL;
+        outCtx.dr0 = s.dr0; outCtx.dr1 = s.dr1; outCtx.dr2 = s.dr2;
+        outCtx.dr3 = s.dr3; outCtx.dr6 = s.dr6; outCtx.dr7 = s.dr7;
+        outCtx.rax = s.trapFrame.rax; outCtx.rbx = s.trapFrame.rbx; outCtx.rcx = s.trapFrame.rcx; outCtx.rdx = s.trapFrame.rdx;
+        outCtx.rsi = s.trapFrame.rsi; outCtx.rdi = s.trapFrame.rdi; outCtx.rbp = s.trapFrame.rbp; outCtx.rsp = s.trapFrame.rsp;
+        outCtx.r8  = s.trapFrame.r8;  outCtx.r9  = s.trapFrame.r9;  outCtx.r10 = s.trapFrame.r10; outCtx.r11 = s.trapFrame.r11;
+        outCtx.r12 = s.trapFrame.r12; outCtx.r13 = s.trapFrame.r13; outCtx.r14 = s.trapFrame.r14; outCtx.r15 = s.trapFrame.r15;
+        outCtx.rip    = s.trapFrame.rip;
+        outCtx.rflags = s.trapFrame.rflags;
+        outCtx.segCs  = s.trapFrame.cs;
+        outCtx.segSs  = s.trapFrame.ss;
+
+        // Main EXE module (slot 0)
+        if (outMods && outModCount < maxMods) {
+            auto& m0 = outMods[outModCount++];
+            m0.baseVa       = PROC_VA_IMAGE_BASE;
+            m0.sizeOfImage  = s.exeSizeOfImage ? s.exeSizeOfImage : static_cast<uint32_t>(PROC_IMAGE_SIZE);
+            m0.entryPointVa = s.entryPointVa;
+            m0.pdataRva     = s.exePdataRva;
+            m0.pdataSize    = s.exePdataSize;
+            size_t i = 0;
+            while (s.imageName[i] && i + 1 < sizeof(m0.name)) { m0.name[i] = s.imageName[i]; ++i; }
+            m0.name[i] = '\0';
+        }
+        // Loaded System32 DLLs
+        for (size_t d = 0; d < s.peLoader.getModuleSlotCap() && outMods && outModCount < maxMods; ++d) {
+            const auto* mod = s.peLoader.getModule(d);
+            if (!mod || !mod->inUse) continue;
+            auto& md = outMods[outModCount++];
+            md.baseVa       = mod->baseVa;
+            md.sizeOfImage  = mod->sizeOfImage;
+            md.entryPointVa = mod->entryPointVa;
+            md.pdataRva     = mod->exceptionDirRva;
+            md.pdataSize    = mod->exceptionDirSize;
+            size_t i = 0;
+            while (mod->name[i] && i + 1 < sizeof(md.name)) { md.name[i] = mod->name[i]; ++i; }
+            md.name[i] = '\0';
+        }
+        unlockSchedIrqRestore(f);
+
+        // Safely read up to stackCap bytes from target process's live stack
+        if (outStackBuf && stackCap > 0u) {
+            uint64_t stackEnd = PROC_VA_STACK_BASE + PROC_STACK_SIZE;
+            if (outStackVa < stackEnd) {
+                uint64_t avail = stackEnd - outStackVa;
+                size_t want = (avail < stackCap) ? static_cast<size_t>(avail) : static_cast<size_t>(stackCap);
+                size_t got = 0;
+                if (readTargetVirtualMemory(targetPid, outStackVa, outStackBuf, want, got)) {
+                    outStackCopied = static_cast<uint32_t>(got);
+                }
+            }
+        }
+        return true;
     }
 };
 

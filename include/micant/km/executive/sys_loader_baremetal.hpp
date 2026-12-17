@@ -31,6 +31,7 @@
 #include "micant/km/drivers/storage/storage_stack_baremetal.hpp"
 #include "micant/km/drivers/audio/hdaudio_baremetal.hpp"
 #include "micant/km/drivers/usb/xhci_baremetal.hpp"
+#include "micant/km/executive/dbg_etw_baremetal.hpp"
 #include "micant/km/executive/win32k_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
@@ -1592,6 +1593,56 @@ private:
         );
     }
 
+    // Milestone 62: 6 New Ring-0 WDK ETW & Process/Image Notify Exports (130 -> 136!)
+    static int32_t kEtwRegister(
+        const micant::abi::MicaGuid* providerId,
+        void* enableCallback,
+        void* callbackContext,
+        uint64_t* outRegHandle
+    ) noexcept {
+        return micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::get().registerProvider(
+            4u, true, providerId, enableCallback, callbackContext, outRegHandle
+        );
+    }
+
+    static int32_t kEtwUnregister(uint64_t regHandle) noexcept {
+        return micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::get().unregisterProvider(
+            4u, true, regHandle
+        );
+    }
+
+    static int32_t kEtwWrite(
+        uint64_t regHandle,
+        const micant::abi::MicaEtwEventDescriptor* desc,
+        const void* payload,
+        uint32_t payloadLen
+    ) noexcept {
+        return micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::get().writeEvent(
+            4u, 104u, 0u, true, regHandle, desc, payload, payloadLen
+        );
+    }
+
+    static int32_t kPsSetCreateProcessNotifyRoutineEx(
+        micant::abi::MicaPsCreateProcessNotifyExFn routine,
+        uint8_t remove
+    ) noexcept {
+        return micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::get().psSetCreateProcessNotifyRoutineEx(
+            routine, remove
+        );
+    }
+
+    static int32_t kPsSetLoadImageNotifyRoutine(
+        micant::abi::MicaPsLoadImageNotifyFn routine
+    ) noexcept {
+        return micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::get().psSetLoadImageNotifyRoutine(routine);
+    }
+
+    static int32_t kPsRemoveLoadImageNotifyRoutine(
+        micant::abi::MicaPsLoadImageNotifyFn routine
+    ) noexcept {
+        return micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::get().psRemoveLoadImageNotifyRoutine(routine);
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -1724,6 +1775,12 @@ private:
         if (equalExact(funcName, "UsbRegisterHostController"))    return reinterpret_cast<uint64_t>(&kUsbRegisterHostController);
         if (equalExact(funcName, "UsbUnregisterHostController"))  return reinterpret_cast<uint64_t>(&kUsbUnregisterHostController);
         if (equalExact(funcName, "UsbSubmitUrb"))                 return reinterpret_cast<uint64_t>(&kUsbSubmitUrb);
+        if (equalExact(funcName, "EtwRegister"))                  return reinterpret_cast<uint64_t>(&kEtwRegister);
+        if (equalExact(funcName, "EtwUnregister"))                return reinterpret_cast<uint64_t>(&kEtwUnregister);
+        if (equalExact(funcName, "EtwWrite"))                     return reinterpret_cast<uint64_t>(&kEtwWrite);
+        if (equalExact(funcName, "PsSetCreateProcessNotifyRoutineEx")) return reinterpret_cast<uint64_t>(&kPsSetCreateProcessNotifyRoutineEx);
+        if (equalExact(funcName, "PsSetLoadImageNotifyRoutine"))  return reinterpret_cast<uint64_t>(&kPsSetLoadImageNotifyRoutine);
+        if (equalExact(funcName, "PsRemoveLoadImageNotifyRoutine")) return reinterpret_cast<uint64_t>(&kPsRemoveLoadImageNotifyRoutine);
         return 0;
     }
 
@@ -2066,6 +2123,11 @@ public:
             if (slot.driverObj.driverUnload) {
                 m_regKernelCfgSink(reinterpret_cast<uint64_t>(slot.driverObj.driverUnload));
             }
+        }
+        if (slot.initStatus == 0) {
+            micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::get().notifyImageLoad(
+                slot.baseVa, slot.imageSize, true, 4u, slot.name
+            );
         }
         return &slot;
     }
