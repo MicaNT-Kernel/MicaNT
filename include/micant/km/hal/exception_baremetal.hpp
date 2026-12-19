@@ -178,22 +178,31 @@ inline bool deliverExceptionToUserDispatcher(
     }
 
     micant::abi::MicaContext64 ctx{};
-    ctx.contextFlags = micant::abi::MICA_CONTEXT_FULL;
     ctx.vector       = static_cast<uint32_t>(raw->vector);
     ctx.errorCode    = raw->errorCode;
     ctx.faultCr2     = faultCr2;
+    ctx.p6Home       = micant::abi::MICA_CONTEXT_HW_FAULT_TAG;
+    ctx.contextFlags = micant::abi::MICA_CONTEXT_FULL;
+    ctx.mxCsr        = 0x1F80u;
+    ctx.segCs        = static_cast<uint16_t>(raw->cs);
+    ctx.segDs        = 0x2Bu;
+    ctx.segEs        = 0x2Bu;
+    ctx.segFs        = 0x2Bu;
+    ctx.segGs        = 0x2Bu;
+    ctx.segSs        = static_cast<uint16_t>(raw->ss);
+    ctx.rflags       = static_cast<uint32_t>(raw->rflags);
     ctx.rax = raw->rax; ctx.rbx = raw->rbx; ctx.rcx = raw->rcx; ctx.rdx = raw->rdx;
     ctx.rsi = raw->rsi; ctx.rdi = raw->rdi; ctx.rbp = raw->rbp; ctx.rsp = raw->rsp;
     ctx.r8  = raw->r8;  ctx.r9  = raw->r9;  ctx.r10 = raw->r10; ctx.r11 = raw->r11;
     ctx.r12 = raw->r12; ctx.r13 = raw->r13; ctx.r14 = raw->r14; ctx.r15 = raw->r15;
-    ctx.rip    = raw->rip;
-    ctx.rflags = raw->rflags;
-    ctx.segCs  = raw->cs;
-    ctx.segSs  = raw->ss;
+    ctx.rip = raw->rip;
+    if (proc->fxValid) {
+        std::memcpy(ctx.fltSave, proc->fxState, sizeof(ctx.fltSave));
+    }
 
     // Carve 16-byte-aligned frame below user RSP with 128 B safety margin + Win64 ABI shadow space
     uint64_t sp = (raw->rsp - 128ULL) & ~0xFULL;
-    sp -= sizeof(micant::abi::MicaContext64);       // 192 B (16-byte aligned)
+    sp -= sizeof(micant::abi::MicaContext64);       // 1232 B (0x4D0, 16-byte aligned)
     uint64_t userCtxVa = sp;
     sp -= 160ULL;                                   // 152 B MicaExceptionRecord padded to 160 B
     uint64_t userExcVa = sp;

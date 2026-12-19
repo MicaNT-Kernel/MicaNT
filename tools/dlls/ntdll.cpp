@@ -43,6 +43,7 @@
 #include "micant/shared/abi/net_stack.hpp"
 #include "micant/shared/abi/win32k_dwm.hpp"
 #include "micant/shared/abi/storage_stack.hpp"
+#include "micant/shared/abi/apiset.hpp"
 #include "micant/shared/abi/cng_ci.hpp"
 #include "micant/shared/abi/audio_usb.hpp"
 #include "micant/shared/abi/dbg_etw.hpp"
@@ -2054,24 +2055,28 @@ __declspec(dllexport) uint64_t NtRaiseException(
 //      __C_specific_handler, RtlDispatchException, RtlRaiseException)
 // ============================================================================
 
-static_assert(__builtin_offsetof(micant::abi::MicaContext64, rax)    == 0x18);
-static_assert(__builtin_offsetof(micant::abi::MicaContext64, rbx)    == 0x20);
-static_assert(__builtin_offsetof(micant::abi::MicaContext64, rcx)    == 0x28);
-static_assert(__builtin_offsetof(micant::abi::MicaContext64, rdx)    == 0x30);
-static_assert(__builtin_offsetof(micant::abi::MicaContext64, rsi)    == 0x38);
-static_assert(__builtin_offsetof(micant::abi::MicaContext64, rdi)    == 0x40);
-static_assert(__builtin_offsetof(micant::abi::MicaContext64, rbp)    == 0x48);
-static_assert(__builtin_offsetof(micant::abi::MicaContext64, rsp)    == 0x50);
-static_assert(__builtin_offsetof(micant::abi::MicaContext64, r8)     == 0x58);
-static_assert(__builtin_offsetof(micant::abi::MicaContext64, r9)     == 0x60);
-static_assert(__builtin_offsetof(micant::abi::MicaContext64, r10)    == 0x68);
-static_assert(__builtin_offsetof(micant::abi::MicaContext64, r11)    == 0x70);
-static_assert(__builtin_offsetof(micant::abi::MicaContext64, r12)    == 0x78);
-static_assert(__builtin_offsetof(micant::abi::MicaContext64, r13)    == 0x80);
-static_assert(__builtin_offsetof(micant::abi::MicaContext64, r14)    == 0x88);
-static_assert(__builtin_offsetof(micant::abi::MicaContext64, r15)    == 0x90);
-static_assert(__builtin_offsetof(micant::abi::MicaContext64, rip)    == 0x98);
-static_assert(__builtin_offsetof(micant::abi::MicaContext64, rflags) == 0xA0);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, contextFlags) == 0x30);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, segCs)        == 0x38);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, segSs)        == 0x42);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, rflags)       == 0x44);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, rax)          == 0x78);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, rcx)          == 0x80);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, rdx)          == 0x88);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, rbx)          == 0x90);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, rsp)          == 0x98);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, rbp)          == 0xA0);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, rsi)          == 0xA8);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, rdi)          == 0xB0);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, r8)           == 0xB8);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, r9)           == 0xC0);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, r10)          == 0xC8);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, r11)          == 0xD0);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, r12)          == 0xD8);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, r13)          == 0xE0);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, r14)          == 0xE8);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, r15)          == 0xF0);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, rip)          == 0xF8);
+static_assert(__builtin_offsetof(micant::abi::MicaContext64, fltSave)      == 0x100);
 
 static inline uint64_t* SehContextRegPtr(micant::abi::MicaContext64* ctx, uint8_t regIdx) noexcept {
     switch (regIdx & 0x0Fu) {
@@ -2118,35 +2123,53 @@ static DynamicFuncTableSlot s_dynFuncTables[MAX_DYNAMIC_FUNC_TABLES]{};
 __declspec(dllexport) __attribute__((naked)) void RtlCaptureContext(micant::abi::MicaContext64* /*ctx*/) noexcept {
 #if defined(__x86_64__)
     __asm__ __volatile__(
-        "movq %rax, 0x18(%rcx)\n\t"
-        "movq %rbx, 0x20(%rcx)\n\t"
-        "movq %rcx, 0x28(%rcx)\n\t"
-        "movq %rdx, 0x30(%rcx)\n\t"
-        "movq %rsi, 0x38(%rcx)\n\t"
-        "movq %rdi, 0x40(%rcx)\n\t"
-        "movq %rbp, 0x48(%rcx)\n\t"
-        "leaq 8(%rsp), %rax\n\t"
-        "movq %rax, 0x50(%rcx)\n\t"
-        "movq %r8,  0x58(%rcx)\n\t"
-        "movq %r9,  0x60(%rcx)\n\t"
-        "movq %r10, 0x68(%rcx)\n\t"
-        "movq %r11, 0x70(%rcx)\n\t"
-        "movq %r12, 0x78(%rcx)\n\t"
-        "movq %r13, 0x80(%rcx)\n\t"
-        "movq %r14, 0x88(%rcx)\n\t"
-        "movq %r15, 0x90(%rcx)\n\t"
-        "movq (%rsp), %rax\n\t"
-        "movq %rax, 0x98(%rcx)\n\t"
-        "pushfq\n\t"
-        "popq %rax\n\t"
-        "movq %rax, 0xA0(%rcx)\n\t"
-        "movl $0x00100003, (%rcx)\n\t"
-        "movl $0, 0x04(%rcx)\n\t"
+        "movq $0, 0x00(%rcx)\n\t"
         "movq $0, 0x08(%rcx)\n\t"
         "movq $0, 0x10(%rcx)\n\t"
-        "movq $0x33, 0xA8(%rcx)\n\t"
-        "movq $0x2B, 0xB0(%rcx)\n\t"
-        "movq 0x18(%rcx), %rax\n\t"
+        "movq $0, 0x18(%rcx)\n\t"
+        "movq $0, 0x20(%rcx)\n\t"
+        "movq $0, 0x28(%rcx)\n\t"
+        "movl $0x0010000B, 0x30(%rcx)\n\t"
+        "movl $0x00001F80, 0x34(%rcx)\n\t"
+        "movw $0x0033, 0x38(%rcx)\n\t"
+        "movw $0x002B, 0x3A(%rcx)\n\t"
+        "movw $0x002B, 0x3C(%rcx)\n\t"
+        "movw $0x002B, 0x3E(%rcx)\n\t"
+        "movw $0x002B, 0x40(%rcx)\n\t"
+        "movw $0x002B, 0x42(%rcx)\n\t"
+        "movq %rax, 0x78(%rcx)\n\t"
+        "movq %rcx, 0x80(%rcx)\n\t"
+        "movq %rdx, 0x88(%rcx)\n\t"
+        "movq %rbx, 0x90(%rcx)\n\t"
+        "leaq 8(%rsp), %rax\n\t"
+        "movq %rax, 0x98(%rcx)\n\t"
+        "movq %rbp, 0xA0(%rcx)\n\t"
+        "movq %rsi, 0xA8(%rcx)\n\t"
+        "movq %rdi, 0xB0(%rcx)\n\t"
+        "movq %r8,  0xB8(%rcx)\n\t"
+        "movq %r9,  0xC0(%rcx)\n\t"
+        "movq %r10, 0xC8(%rcx)\n\t"
+        "movq %r11, 0xD0(%rcx)\n\t"
+        "movq %r12, 0xD8(%rcx)\n\t"
+        "movq %r13, 0xE0(%rcx)\n\t"
+        "movq %r14, 0xE8(%rcx)\n\t"
+        "movq %r15, 0xF0(%rcx)\n\t"
+        "movq (%rsp), %rax\n\t"
+        "movq %rax, 0xF8(%rcx)\n\t"
+        "pushfq\n\t"
+        "popq %rax\n\t"
+        "movl %eax, 0x44(%rcx)\n\t"
+        "movdqu %xmm6,  0x200(%rcx)\n\t"
+        "movdqu %xmm7,  0x210(%rcx)\n\t"
+        "movdqu %xmm8,  0x220(%rcx)\n\t"
+        "movdqu %xmm9,  0x230(%rcx)\n\t"
+        "movdqu %xmm10, 0x240(%rcx)\n\t"
+        "movdqu %xmm11, 0x250(%rcx)\n\t"
+        "movdqu %xmm12, 0x260(%rcx)\n\t"
+        "movdqu %xmm13, 0x270(%rcx)\n\t"
+        "movdqu %xmm14, 0x280(%rcx)\n\t"
+        "movdqu %xmm15, 0x290(%rcx)\n\t"
+        "movq 0x78(%rcx), %rax\n\t"
         "retq\n\t"
     );
 #endif
@@ -2490,6 +2513,21 @@ __declspec(dllexport) void* RtlVirtualUnwind(
                         *reinterpret_cast<const uint64_t*>(contextRecord->rsp + raw32);
                     break;
                 }
+                case micant::abi::MICA_UWOP_SAVE_XMM128: {
+                    uint16_t raw16 = 0;
+                    memcpy(&raw16, &codes[i + 1], 2);
+                    uint64_t off = static_cast<uint64_t>(raw16) * 16ULL;
+                    memcpy(contextRecord->fltSave + 0xA0u + static_cast<size_t>(opInfo) * 16u,
+                           reinterpret_cast<const void*>(contextRecord->rsp + off), 16u);
+                    break;
+                }
+                case micant::abi::MICA_UWOP_SAVE_XMM128_FAR: {
+                    uint32_t raw32 = 0;
+                    memcpy(&raw32, &codes[i + 1], 4);
+                    memcpy(contextRecord->fltSave + 0xA0u + static_cast<size_t>(opInfo) * 16u,
+                           reinterpret_cast<const void*>(contextRecord->rsp + raw32), 16u);
+                    break;
+                }
                 case micant::abi::MICA_UWOP_PUSH_MACHFRAME: {
                     uint64_t frameBase = contextRecord->rsp + (opInfo != 0 ? 8ULL : 0ULL);
                     contextRecord->rip = *reinterpret_cast<const uint64_t*>(frameBase);
@@ -2566,11 +2604,13 @@ __declspec(dllexport) void RtlUnwindEx(
     micant::abi::MicaContext64 localCtx{};
     if (!ctxRec) ctxRec = &localCtx;
 
-    // Start unwinding from the provided faulting/exception context if populated (from RtlDispatchException),
-    // or capture current live context for direct user-initiated unwinds.
+    // Start unwinding from the provided faulting/exception context ONLY when tagged by
+    // Ring-0 hardware exception delivery or RtlRaiseException (MICA_CONTEXT_HW_FAULT_TAG);
+    // direct callers such as LLVM libunwind pass an uninitialized output CONTEXT buffer!
     micant::abi::MicaContext64 unwindCtx{};
     bool isFaultFrame = false;
-    if ((ctxRec->contextFlags & micant::abi::MICA_CONTEXT_CONTROL) != 0 &&
+    if (ctxRec->p6Home == micant::abi::MICA_CONTEXT_HW_FAULT_TAG &&
+        (ctxRec->contextFlags & micant::abi::MICA_CONTEXT_CONTROL) != 0 &&
         ctxRec->rip >= 0x10000ULL && ctxRec->rsp >= 0x10000ULL) {
         unwindCtx = *ctxRec;
         isFaultFrame = true;
@@ -2855,6 +2895,7 @@ __declspec(dllexport) void RtlRaiseException(micant::abi::MicaExceptionRecord* e
     if (excRec->exceptionAddress == 0) {
         excRec->exceptionAddress = ctx.rip;
     }
+    ctx.p6Home = micant::abi::MICA_CONTEXT_HW_FAULT_TAG;
     if (RtlDispatchException(excRec, &ctx) != 0u) {
         RtlRestoreContext(&ctx, excRec);
     }
@@ -2871,8 +2912,12 @@ __declspec(dllexport) void RtlRaiseException(micant::abi::MicaExceptionRecord* e
     NtTerminateProcess(nullptr, excRec->exceptionCode);
 }
 
-// Non-colliding forwarder aliases so kernel32.dll can import & re-export standard Win32 SEH names cleanly
-__declspec(dllexport) void MicaNtCaptureContext(micant::abi::MicaContext64* ctx) noexcept { RtlCaptureContext(ctx); }
+// Zero-frame naked tail-jump alias for RtlCaptureContext so kernel32->ntdll captures exact caller frame!
+__declspec(dllexport) __attribute__((naked)) void MicaNtCaptureContext(micant::abi::MicaContext64* /*ctx*/) noexcept {
+#if defined(__x86_64__)
+    __asm__ __volatile__("jmp RtlCaptureContext\n\t");
+#endif
+}
 __declspec(dllexport) void MicaNtRestoreContext(micant::abi::MicaContext64* ctx, micant::abi::MicaExceptionRecord* e) noexcept { RtlRestoreContext(ctx, e); }
 __declspec(dllexport) uint32_t MicaNtAddFunctionTable(const micant::abi::MicaRuntimeFunction* t, uint32_t c, uint64_t b) noexcept { return RtlAddFunctionTable(t, c, b); }
 __declspec(dllexport) uint32_t MicaNtDeleteFunctionTable(const micant::abi::MicaRuntimeFunction* t) noexcept { return RtlDeleteFunctionTable(t); }
@@ -4241,6 +4286,35 @@ __declspec(dllexport) uint64_t NtDpapiCertOpMica(micant::abi::MicaDpapiCertOpReq
 __declspec(dllexport) uint64_t NtCodeIntegrityOpMica(micant::abi::MicaCiOpReq* req) noexcept {
     if (!req) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0xF3, reinterpret_cast<uint64_t>(req), 0, 0);
+}
+
+// ============================================================================
+// Milestone 64: API-Set Schema v6 Resolver (PEB+0x68) & Scaling Telemetry (0xF4)
+// ============================================================================
+__declspec(dllexport) uint32_t LdrResolveApiSetNameMica(
+    const char* contractName,
+    char* outHostDll,
+    uint32_t outCap
+) noexcept {
+    if (!contractName || !outHostDll || outCap < 8u) return 0u;
+    uint64_t pebVa = SehReadPebVa();
+    if (pebVa >= 0x10000ULL) {
+        uint64_t apiSetPtr = *reinterpret_cast<const uint64_t*>(pebVa + micant::abi::MICA_PEB_APISET_PTR_OFFSET);
+        if (apiSetPtr >= 0x10000ULL &&
+            micant::abi::resolveApiSetV6InNamespace(
+                reinterpret_cast<const uint8_t*>(apiSetPtr), contractName, outHostDll, outCap)) {
+            return 1u;
+        }
+    }
+    return micant::abi::resolveApiSetHostAscii(contractName, outHostDll, outCap) ? 1u : 0u;
+}
+
+__declspec(dllexport) uint64_t NtQueryScalingCompatTelemetry(
+    micant::abi::MicaScalingCompatTelemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaScalingCompatTelemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xF4, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

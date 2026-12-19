@@ -41,6 +41,8 @@ namespace micant::km::smp_baremetal {
 
 inline constexpr size_t   MAX_HW_CORES             = 16;
 inline constexpr size_t   MAX_SMP_THREADS          = 16;
+inline constexpr size_t   MAX_SYS_THREADS          = 8;
+inline constexpr uint64_t SYS_THREAD_HANDLE_TAG    = 0x44000000ULL;
 inline constexpr uint64_t AP_TRAMPOLINE_PHYS       = 0x00008000ULL;
 inline constexpr uint8_t  AP_TRAMPOLINE_VECTOR     = 0x08;
 inline constexpr uint64_t AP_MAILBOX_PHYS          = 0x00008200ULL;
@@ -133,6 +135,7 @@ struct alignas(64) KpcrBareMetal64 {
     volatile uint32_t r3SyscallsHandled{0}; // +0x94: Total Ring-3 SYSCALLs handled via SWAPGS on this core
     volatile uint64_t activeThreadSlot{INVALID_THREAD_SLOT};  // +0x98
     volatile uint64_t pendingThreadSlot{INVALID_THREAD_SLOT}; // +0xA0
+    volatile uint64_t activeSysThreadSlot{INVALID_THREAD_SLOT}; // +0xA8
     // Per-CPU KPRCB (Kernel Processor Control Block) for Parallel Multi-Core CR3 Scheduling!
     KprcbBareMetal64  prcb{};
     // Per-CPU hardware GDT64 + TSS64 + GDTR64 (Intel SDM: each CPU core owns its own TSS descriptor!)
@@ -251,10 +254,25 @@ extern "C" void KiApIpiHandler();
 extern "C" void KiApSystemCall64Entry();
 
 class BareMetalSmpEngine {
+public:
+    struct KernelSystemThreadSlot {
+        volatile uint32_t                 state{0};         // 0=Free, 1=Queued, 2=Running, 3=Completed
+        uint32_t                          targetCoreIdx{1};
+        volatile uint32_t                 executedApicId{0};
+        volatile int32_t                  exitStatus{0};
+        micant::abi::MicaSysThreadRoutineFn startRoutine{nullptr};
+        void*                             startContext{nullptr};
+    };
+
 private:
-    KpcrBareMetal64 m_kpcrs[MAX_HW_CORES]{};
-    SmpThreadSlot   m_threads[MAX_SMP_THREADS]{};
-    TicketSpinLock  m_threadAllocLock{};
+    KpcrBareMetal64        m_kpcrs[MAX_HW_CORES]{};
+    SmpThreadSlot          m_threads[MAX_SMP_THREADS]{};
+    KernelSystemThreadSlot m_sysThreads[MAX_SYS_THREADS]{};
+    volatile uint32_t      m_sysThreadsCreated{0};
+    volatile uint32_t      m_sysThreadsCompleted{0};
+    volatile uint32_t      m_sysThreadsActive{0};
+    uint32_t               m_sysRrNextAp{1};
+    TicketSpinLock         m_threadAllocLock{};
     uint32_t        m_nextThreadId{5001};
     uint32_t        m_rrNextApIdx{1};
     uint32_t        m_madtCoreCount{1};
@@ -1853,6 +1871,9 @@ public:
                 executeRing3ThreadOnAp(kpcr, pendingSlot);
                 continue;
             }
+            if (tryExecutePendingSystemThreadOnAp(kpcr)) {
+                continue;
+            }
             ApProcessRunnerFn runner = __atomic_load_n(&m_apProcessRunner, __ATOMIC_ACQUIRE);
             if (runner && runner(kpcr)) {
                 continue;
@@ -2050,6 +2071,110 @@ public:
     [[nodiscard]] SmpThreadSlot* getThreadSlot(size_t slotIdx) noexcept {
         return (slotIdx > 0 && slotIdx < MAX_SMP_THREADS) ? &m_threads[slotIdx] : nullptr;
     }
+
+    // Milestone 64: Authentic Ring-0 PsCreateSystemThread / PsTerminateSystemThread on Physical AP Cores!
+    int32_t createKernelSystemThread(
+        void** outHandle,
+        micant::abi::MicaSysThreadRoutineFn startRoutine,
+        void* startContext
+    ) noexcept {
+        if (!outHandle || !startRoutine) return static_cast<int32_t>(0xC000000Du);
+        *outHandle = nullptr;
+        size_t chosen = MAX_SYS_THREADS;
+        for (size_t i = 0; i < MAX_SYS_THREADS; ++i) {
+            uint32_t cur = __atomic_load_n(&m_sysThreads[i].state, __ATOMIC_ACQUIRE);
+            if (cur == 0u || cur == 3u) {
+                uint32_t expected = cur;
+                if (__atomic_compare_exchange_n(&m_sysThreads[i].state, &expected, 4u /*Reserving*/, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    chosen = i;
+                    break;
+                }
+            }
+        }
+        if (chosen >= MAX_SYS_THREADS) return static_cast<int32_t>(0xC000009Au);
+
+        uint32_t targetCore = 0u;
+        if (m_onlineCoreCount > 1u) {
+            uint32_t rr = m_sysRrNextAp++;
+            targetCore = 1u + (rr % (m_onlineCoreCount - 1u));
+            if (targetCore >= m_madtCoreCount || __atomic_load_n(&m_kpcrs[targetCore].onlineFlag, __ATOMIC_ACQUIRE) == 0u) {
+                targetCore = 1u;
+            }
+        }
+        auto& st = m_sysThreads[chosen];
+        st.targetCoreIdx  = targetCore;
+        st.executedApicId = 0u;
+        st.exitStatus     = 0;
+        st.startRoutine   = startRoutine;
+        st.startContext   = startContext;
+        __atomic_fetch_add(&m_sysThreadsCreated, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&m_sysThreadsActive, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&st.state, 1u /*Queued*/, __ATOMIC_RELEASE);
+
+        *outHandle = reinterpret_cast<void*>(SYS_THREAD_HANDLE_TAG | static_cast<uint64_t>(chosen + 1u));
+        if (targetCore > 0u) {
+            sendDpcIpiToCore(targetCore);
+        } else {
+            // Single-core fallback: execute inline cleanly on BSP
+            uint32_t expected = 1u;
+            if (__atomic_compare_exchange_n(&st.state, &expected, 2u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                st.executedApicId = m_kpcrs[0].hardwareApicId;
+                __atomic_store_n(&m_kpcrs[0].activeSysThreadSlot, chosen, __ATOMIC_RELEASE);
+                startRoutine(startContext);
+                __atomic_store_n(&m_kpcrs[0].activeSysThreadSlot, INVALID_THREAD_SLOT, __ATOMIC_RELEASE);
+                __atomic_store_n(&st.state, 3u, __ATOMIC_RELEASE);
+                __atomic_fetch_add(&m_sysThreadsCompleted, 1u, __ATOMIC_RELAXED);
+                __atomic_fetch_sub(&m_sysThreadsActive, 1u, __ATOMIC_RELAXED);
+            }
+        }
+        return 0;
+    }
+
+    int32_t terminateCurrentSystemThread(int32_t exitStatus) noexcept {
+        uint32_t coreIdx = getCurrentLogicalCoreIdx();
+        if (coreIdx < MAX_HW_CORES) {
+            uint64_t slot = __atomic_load_n(&m_kpcrs[coreIdx].activeSysThreadSlot, __ATOMIC_ACQUIRE);
+            if (slot < MAX_SYS_THREADS) {
+                __atomic_store_n(&m_sysThreads[slot].exitStatus, exitStatus, __ATOMIC_RELEASE);
+                return 0;
+            }
+        }
+        return 0;
+    }
+
+    bool tryExecutePendingSystemThreadOnAp(KpcrBareMetal64& kpcr) noexcept {
+        for (size_t i = 0; i < MAX_SYS_THREADS; ++i) {
+            if (__atomic_load_n(&m_sysThreads[i].state, __ATOMIC_ACQUIRE) != 1u) continue;
+            if (m_sysThreads[i].targetCoreIdx != kpcr.logicalCoreIdx) continue;
+            uint32_t expected = 1u;
+            if (!__atomic_compare_exchange_n(&m_sysThreads[i].state, &expected, 2u /*Running*/, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                continue;
+            }
+            auto fn = m_sysThreads[i].startRoutine;
+            void* ctx = m_sysThreads[i].startContext;
+            __atomic_store_n(&m_sysThreads[i].executedApicId, kpcr.hardwareApicId, __ATOMIC_RELEASE);
+            __atomic_store_n(&kpcr.activeSysThreadSlot, i, __ATOMIC_RELEASE);
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+            if (m_kernelCr3Phys != 0) {
+                __asm__ __volatile__("mov %0, %%cr3" : : "r"(m_kernelCr3Phys) : "memory");
+            }
+            __asm__ __volatile__("sti" ::: "memory");
+#endif
+            if (fn) {
+                fn(ctx);
+            }
+            __atomic_store_n(&kpcr.activeSysThreadSlot, INVALID_THREAD_SLOT, __ATOMIC_RELEASE);
+            __atomic_store_n(&m_sysThreads[i].state, 3u /*Completed*/, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&m_sysThreadsCompleted, 1u, __ATOMIC_RELAXED);
+            __atomic_fetch_sub(&m_sysThreadsActive, 1u, __ATOMIC_RELAXED);
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] uint32_t getSysThreadsCreated() const noexcept { return __atomic_load_n(&m_sysThreadsCreated, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getSysThreadsCompleted() const noexcept { return __atomic_load_n(&m_sysThreadsCompleted, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getSysThreadsActive() const noexcept { return __atomic_load_n(&m_sysThreadsActive, __ATOMIC_ACQUIRE); }
 };
 
 extern "C" inline __attribute__((used)) void KiApSystemStartup64(uint64_t logicalCoreIdx) {

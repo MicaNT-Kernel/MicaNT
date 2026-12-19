@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+#include "micant/shared/abi/apiset.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 
 namespace micant::km::pe_baremetal {
@@ -186,6 +187,10 @@ struct LoadedPeModule {
     uint32_t exceptionDirSize{0};
     uint32_t tlsDirRva{0};
     uint64_t tlsCallbacksVa{0};
+    uint64_t tlsStartVa{0};
+    uint64_t tlsEndVa{0};
+    uint64_t tlsIndexVa{0};
+    uint32_t tlsZeroFill{0};
     uint16_t loadCount{0};      // 0xFFFF = static pinned, 1..N = dynamic LoadLibraryW
     uint16_t flags{0};
     uint32_t relocsApplied{0};
@@ -197,21 +202,27 @@ struct LoadedPeModule {
 alignas(4096) static uint8_t s_dllRawReadBuf[524288];
 
 class BareMetalPeLoader {
+public:
+    using MapRangeCallbackFn = bool (*)(uint64_t ctx, uint64_t va, size_t sizeBytes) noexcept;
+
 private:
-    static constexpr size_t MAX_MODULES = 16;
+    static constexpr size_t MAX_MODULES = 32;
     LoadedPeModule m_modules[MAX_MODULES]{};
     size_t         m_moduleCount{0};
 
-    uint8_t* m_dllArenaBase{nullptr};
-    size_t   m_dllArenaSize{0};
-    size_t   m_dllArenaOffset{0};
+    uint8_t*           m_dllArenaBase{nullptr};
+    size_t             m_dllArenaSize{0};
+    size_t             m_dllArenaOffset{0};
+    MapRangeCallbackFn m_mapRangeCb{nullptr};
+    uint64_t           m_mapRangeCtx{0};
 
-    // Global Milestone 54 PE32+ Loader telemetry counters (across all processes)
+    // Global Milestone 54/64 PE32+ Loader telemetry counters (across all processes)
     static inline volatile uint32_t s_forwardedExportsResolved{0};
     static inline volatile uint32_t s_ordinalImportsResolved{0};
     static inline volatile uint32_t s_tlsModulesDetected{0};
     static inline volatile uint32_t s_dynamicLoadsTotal{0};
     static inline volatile uint32_t s_dynamicUnloadsTotal{0};
+    static inline volatile uint32_t s_apiSetResolvesTotal{0};
 
     static inline char toLowerAscii(char c) noexcept {
         return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
@@ -254,6 +265,11 @@ private:
             return nullptr;
         }
         uint8_t* ptr = m_dllArenaBase + m_dllArenaOffset;
+        if (m_mapRangeCb) {
+            if (!m_mapRangeCb(m_mapRangeCtx, reinterpret_cast<uint64_t>(ptr), aligned)) {
+                return nullptr;
+            }
+        }
         m_dllArenaOffset += aligned;
         return ptr;
     }
@@ -264,15 +280,22 @@ public:
         return instance;
     }
 
-    void initialize(uint8_t* dllArenaBase, size_t dllArenaSize) noexcept {
-        m_dllArenaBase = dllArenaBase;
-        m_dllArenaSize = dllArenaSize;
+    void initialize(
+        uint8_t* dllArenaBase,
+        size_t dllArenaSize,
+        MapRangeCallbackFn mapRangeCb = nullptr,
+        uint64_t mapRangeCtx = 0ULL
+    ) noexcept {
+        m_dllArenaBase   = dllArenaBase;
+        m_dllArenaSize   = dllArenaSize;
         m_dllArenaOffset = 0;
-        m_moduleCount = 0;
+        m_mapRangeCb     = mapRangeCb;
+        m_mapRangeCtx    = mapRangeCtx;
+        m_moduleCount    = 0;
         for (size_t i = 0; i < MAX_MODULES; ++i) {
             m_modules[i] = LoadedPeModule{};
         }
-        if (m_dllArenaBase && m_dllArenaSize > 0) {
+        if (m_dllArenaBase && m_dllArenaSize > 0 && !m_mapRangeCb) {
             std::memset(m_dllArenaBase, 0, m_dllArenaSize);
         }
     }
@@ -288,11 +311,17 @@ public:
     [[nodiscard]] static uint32_t getTlsModulesDetected() noexcept { return __atomic_load_n(&s_tlsModulesDetected, __ATOMIC_RELAXED); }
     [[nodiscard]] static uint32_t getDynamicLoadsTotal() noexcept { return __atomic_load_n(&s_dynamicLoadsTotal, __ATOMIC_RELAXED); }
     [[nodiscard]] static uint32_t getDynamicUnloadsTotal() noexcept { return __atomic_load_n(&s_dynamicUnloadsTotal, __ATOMIC_RELAXED); }
+    [[nodiscard]] static uint32_t getApiSetResolvesTotal() noexcept { return __atomic_load_n(&s_apiSetResolvesTotal, __ATOMIC_RELAXED); }
 
     LoadedPeModule* findModuleMutable(const char* dllName) noexcept {
         if (!dllName) return nullptr;
+        char resolvedHost[64]{};
+        const char* lookupName = dllName;
+        if (micant::abi::resolveApiSetHostAscii(dllName, resolvedHost, sizeof(resolvedHost))) {
+            lookupName = resolvedHost;
+        }
         for (size_t i = 0; i < MAX_MODULES; ++i) {
-            if (m_modules[i].inUse && equalIgnoreCase(m_modules[i].name, dllName)) {
+            if (m_modules[i].inUse && equalIgnoreCase(m_modules[i].name, lookupName)) {
                 return &m_modules[i];
             }
         }
@@ -301,8 +330,13 @@ public:
 
     const LoadedPeModule* findModule(const char* dllName) const noexcept {
         if (!dllName) return nullptr;
+        char resolvedHost[64]{};
+        const char* lookupName = dllName;
+        if (micant::abi::resolveApiSetHostAscii(dllName, resolvedHost, sizeof(resolvedHost))) {
+            lookupName = resolvedHost;
+        }
         for (size_t i = 0; i < MAX_MODULES; ++i) {
-            if (m_modules[i].inUse && equalIgnoreCase(m_modules[i].name, dllName)) {
+            if (m_modules[i].inUse && equalIgnoreCase(m_modules[i].name, lookupName)) {
                 return &m_modules[i];
             }
         }
@@ -447,6 +481,18 @@ public:
                 tlsDir.virtualAddress + sizeof(ImageTlsDirectory64) <= imgSize) {
                 outMod.tlsDirRva = tlsDir.virtualAddress;
                 const auto* tls = reinterpret_cast<const ImageTlsDirectory64*>(destBuf + tlsDir.virtualAddress);
+                if (tls->startAddressOfRawData >= actualBase &&
+                    tls->endAddressOfRawData >= tls->startAddressOfRawData &&
+                    tls->endAddressOfRawData <= actualBase + imgSize) {
+                    outMod.tlsStartVa  = tls->startAddressOfRawData;
+                    outMod.tlsEndVa    = tls->endAddressOfRawData;
+                    outMod.tlsZeroFill = tls->sizeOfZeroFill;
+                }
+                if (tls->addressOfIndex >= actualBase &&
+                    tls->addressOfIndex + sizeof(uint32_t) <= actualBase + imgSize) {
+                    outMod.tlsIndexVa = tls->addressOfIndex;
+                    *reinterpret_cast<uint32_t*>(tls->addressOfIndex) = 0u;
+                }
                 if (tls->addressOfCallBacks >= actualBase &&
                     tls->addressOfCallBacks + sizeof(uint64_t) <= actualBase + imgSize) {
                     outMod.tlsCallbacksVa = tls->addressOfCallBacks;
@@ -625,6 +671,12 @@ public:
         bool isDynamicLoad = false
     ) noexcept {
         if (!dllName || !ntfs.isMounted()) return nullptr;
+        // Authentic Windows 10/11 API-Set Schema v6 contract resolution (api-ms-win-* -> host DLL)!
+        char apiSetHost[64]{};
+        if (micant::abi::resolveApiSetHostAscii(dllName, apiSetHost, sizeof(apiSetHost))) {
+            __atomic_fetch_add(&s_apiSetResolvesTotal, 1u, __ATOMIC_RELAXED);
+            dllName = apiSetHost;
+        }
         if (auto* existing = findModuleMutable(dllName)) {
             if (isDynamicLoad && existing->loadCount != 0xFFFFu) {
                 existing->loadCount++;

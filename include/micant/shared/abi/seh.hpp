@@ -130,12 +130,29 @@ struct MicaRaiseExceptionReq {
 static_assert(sizeof(MicaRaiseExceptionReq) == 24, "MicaRaiseExceptionReq must be 24 bytes");
 
 // ============================================================================
-// 3. Canonical Zero-Syscall PEB Loaded-Module Table (PEB + 0x1800)
+// 3. Canonical Zero-Syscall PEB Layout (32 KiB: PEB+0x0000 .. PEB+0x7FFF)
+//    - +0x0010: ImageBaseAddress (canonical Windows x64 PEB offset!)
+//    - +0x0068: ApiSetMap pointer -> PEB+0x4000 (Windows 10/11 API-Set v6!)
+//    - +0x1000: CommandLine ASCII (512 B)
+//    - +0x1400: CommandLine UTF-16LE (512 B)
+//    - +0x1600: Environment Block UTF-16LE (512 B)
+//    - +0x1800: PEB Loaded-Module Table (32 modules, 2,064 B)
+//    - +0x3800: Static TLS Pointer Array (TEB+0x58 ThreadLocalStoragePointer)
+//    - +0x3880: Static TLS Module 0 Data Block (up to 1,920 B)
+//    - +0x4000: Binary Windows 10/11 API_SET_NAMESPACE v6 (16 KiB)
 // ============================================================================
 
-inline constexpr uint32_t MICA_PEB_LDR_TABLE_OFFSET = 0x1800u;
-inline constexpr uint32_t MICA_PEB_LDR_MAGIC        = 0x52444C4Du; // "MLDR"
-inline constexpr uint32_t MICA_PEB_LDR_MAX_MODULES  = 16u;
+inline constexpr uint32_t MICA_PEB_IMAGE_BASE_OFFSET    = 0x0010u;
+inline constexpr uint32_t MICA_PEB_APISET_PTR_OFFSET    = 0x0068u;
+inline constexpr uint32_t MICA_TEB_TLS_PTR_OFFSET       = 0x0058u;
+inline constexpr uint32_t MICA_PEB_ENV_OFFSET           = 0x1600u;
+inline constexpr uint32_t MICA_PEB_LDR_TABLE_OFFSET     = 0x1800u;
+inline constexpr uint32_t MICA_PEB_TLS_ARRAY_OFFSET     = 0x3800u;
+inline constexpr uint32_t MICA_PEB_TLS_DATA_OFFSET      = 0x3880u;
+inline constexpr uint32_t MICA_PEB_APISET_TABLE_OFFSET  = 0x4000u;
+inline constexpr uint32_t MICA_PEB_APISET_TABLE_SIZE    = 16384u;
+inline constexpr uint32_t MICA_PEB_LDR_MAGIC            = 0x52444C4Du; // "MLDR"
+inline constexpr uint32_t MICA_PEB_LDR_MAX_MODULES      = 32u;
 
 struct MicaPebModuleEntry {
     uint64_t imageBase;
@@ -154,7 +171,7 @@ struct MicaPebLdrTable {
     uint64_t           reserved;
     MicaPebModuleEntry entries[MICA_PEB_LDR_MAX_MODULES];
 };
-static_assert(sizeof(MicaPebLdrTable) == 1040, "MicaPebLdrTable must be 1040 bytes");
+static_assert(sizeof(MicaPebLdrTable) == 2064, "MicaPebLdrTable must be 2064 bytes (32 modules)");
 
 // ============================================================================
 // 4. Canonical NT User-Mode Session Boot IPC Wire Contracts

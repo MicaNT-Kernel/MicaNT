@@ -48,6 +48,7 @@
 #include "micant/km/executive/pnp_po_fltmgr_baremetal.hpp"
 #include "micant/km/executive/cm_baremetal.hpp"
 #include "micant/shared/abi/cm_ldr.hpp"
+#include "micant/shared/abi/apiset.hpp"
 #include "micant/km/executive/srm_baremetal.hpp"
 #include "micant/km/executive/job_apc_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
@@ -59,11 +60,13 @@ namespace micant::km::ps_baremetal {
 // 1. Canonical Per-Process Virtual Address Layout (Private PML4[1])
 // ============================================================================
 
-inline constexpr uint64_t PROC_VA_IMAGE_BASE = 0x00000080'00000000ULL;
-inline constexpr size_t   PROC_IMAGE_SIZE    = 256 * 1024; // 256 KB (64 x 4KB pages)
+inline constexpr uint64_t PROC_VA_IMAGE_BASE       = 0x00000080'00000000ULL;
+inline constexpr size_t   PROC_IMAGE_SIZE          = 1536 * 1024;           // 1.5 MiB standard EXE window (below 0x1F0000 stack guard!)
+inline constexpr uint64_t PROC_VA_LARGE_IMAGE_BASE = 0x00000080'08000000ULL;
+inline constexpr size_t   PROC_LARGE_IMAGE_SIZE    = 16 * 1024 * 1024;      // 16 MiB large PE32+ EXE window
 
-inline constexpr uint64_t PROC_VA_DLL_BASE   = 0x00000080'00100000ULL;
-inline constexpr size_t   PROC_DLL_SIZE      = 512 * 1024; // 512 KB (128 x 4KB pages)
+inline constexpr uint64_t PROC_VA_DLL_BASE         = 0x00000080'10000000ULL;
+inline constexpr size_t   PROC_DLL_SIZE            = 8 * 1024 * 1024;       // 8 MiB on-demand PFN-mapped DLL arena (32 modules)
 
 inline constexpr uint64_t PROC_VA_STACK_GUARD_LIMIT = 0x00000080'001F0000ULL; // 64 KiB auto-grow reserve (0x1F0000 = overflow tripwire)
 inline constexpr size_t   PROC_STACK_RESERVE_TOTAL  = 128 * 1024;             // 64 KiB reserved/guard + 64 KiB committed
@@ -72,7 +75,7 @@ inline constexpr size_t   PROC_STACK_SIZE           = 64 * 1024;  // 64 KB (16 x
 inline constexpr uint64_t PROC_VA_STACK_TOP         = PROC_VA_STACK_BASE + PROC_STACK_SIZE - 8; // RSP % 16 == 8
 
 inline constexpr uint64_t PROC_VA_TEB_BASE   = 0x00000080'00300000ULL;
-inline constexpr size_t   PROC_TEB_SIZE      = 16 * 1024;  // 16 KB (4 x 4KB pages)
+inline constexpr size_t   PROC_TEB_SIZE      = 32 * 1024;  // 32 KB (8 x 4KB pages: PEB/TEB + Cmd/Env + 32-mod Ldr + TLS + API-Set v6)
 inline constexpr uint64_t PROC_VA_PEB        = PROC_VA_TEB_BASE + 0x0000ULL;
 inline constexpr uint64_t PROC_VA_TEB        = PROC_VA_TEB_BASE + 0x0200ULL;
 
@@ -169,6 +172,7 @@ struct Cr3ProcessSlot {
     char         imageName[64]{};
 
     uint64_t     cr3Phys{0};
+    uint64_t     exeBaseVa{PROC_VA_IMAGE_BASE};
     uint64_t     entryPointVa{0};
     uint64_t     pebVa{PROC_VA_PEB};
     uint64_t     tebVa{PROC_VA_TEB};
@@ -224,7 +228,7 @@ alignas(4096) static uint8_t s_mpExeRawBuf[524288];
 
 class BareMetalCr3ProcessManager {
 public:
-    static constexpr size_t MAX_PROCS     = 16;
+    static constexpr size_t MAX_PROCS     = 32;
     static constexpr size_t MAX_SMP_CORES = 16;
 
 private:
@@ -248,6 +252,7 @@ private:
     uint64_t       m_totalPrioritySwitches{0};
     uint64_t       m_totalPriorityBoosts{0};
     uint64_t       m_totalApCr3Dispatches{0};
+    uint32_t       m_totalLargeExeLoads{0};
     uint64_t       m_totalApCr3Switches{0};
     uint64_t       m_totalApPreemptions{0};
     uint64_t       m_totalSyscallMigrations{0};
@@ -1469,6 +1474,11 @@ public:
      *        and IF=1 preemptive TrapFrame64.
      * @return Process slot index (>= 0) on success, or -1 on error.
      */
+    static bool mapDllRangeForCr3(uint64_t procCr3, uint64_t va, size_t sizeBytes) noexcept {
+        const uint64_t rwxUser = mm_baremetal::PTE_PRESENT | mm_baremetal::PTE_WRITABLE | mm_baremetal::PTE_USER;
+        return mm_baremetal::BareMetalPaging::mapPrivateUserRange(procCr3, va, sizeBytes, rwxUser);
+    }
+
     int createProcessFromNtfs(
         ntfs_baremetal::BareMetalNtfsVolume& ntfs,
         const char* ntfsExePath,
@@ -1476,11 +1486,38 @@ public:
         const char* cmdLineAscii = nullptr
     ) noexcept {
         if (!ntfs.isMounted() || !ntfsExePath || m_kernelCr3Phys == 0) return -1;
-        size_t exeBytes = 0;
-        if (!ntfs.readFile(ntfsExePath, s_mpExeRawBuf, sizeof(s_mpExeRawBuf), exeBytes) || exeBytes < 128) {
+        ntfs_baremetal::NtfsDirEntry dirEnt{};
+        if (!ntfs.findPath(ntfsExePath, dirEnt) || dirEnt.isDirectory ||
+            dirEnt.fileSize < 128ULL || dirEnt.fileSize > PROC_LARGE_IMAGE_SIZE) {
             return -1;
         }
-        return createProcessFromPreloadedBuffer(ntfs, ntfsExePath, exeBytes, parentPid, cmdLineAscii);
+        size_t fileBytes = static_cast<size_t>(dirEnt.fileSize);
+        if (fileBytes <= sizeof(s_mpExeRawBuf)) {
+            size_t exeBytes = 0;
+            if (!ntfs.readFileRange(dirEnt.mftRecordNumber, 0ULL, s_mpExeRawBuf, sizeof(s_mpExeRawBuf), exeBytes) || exeBytes < 128) {
+                return -1;
+            }
+            return createProcessFromRawBuffer(ntfs, ntfsExePath, s_mpExeRawBuf, exeBytes, parentPid, cmdLineAscii);
+        }
+        // Multi-MB retail PE32+ executable: allocate temporary contiguous PFNs & reclaim immediately after mapping!
+        size_t stagePages = (fileBytes + 4095u) / 4096u;
+        uint64_t stagePhys = mm_baremetal::BareMetalPfnAllocator::get().allocateContiguousPages(stagePages);
+        if (stagePhys == 0ULL) return -1;
+        auto* stagePtr = reinterpret_cast<uint8_t*>(stagePhys);
+        size_t totalRead = 0;
+        while (totalRead < fileBytes) {
+            size_t chunk = fileBytes - totalRead;
+            if (chunk > 262144u) chunk = 262144u;
+            size_t got = 0;
+            if (!ntfs.readFileRange(dirEnt.mftRecordNumber, totalRead, stagePtr + totalRead, chunk, got) || got == 0) {
+                mm_baremetal::BareMetalPfnAllocator::get().freeContiguousPages(stagePhys, stagePages);
+                return -1;
+            }
+            totalRead += got;
+        }
+        int res = createProcessFromRawBuffer(ntfs, ntfsExePath, stagePtr, totalRead, parentPid, cmdLineAscii);
+        mm_baremetal::BareMetalPfnAllocator::get().freeContiguousPages(stagePhys, stagePages);
+        return res;
     }
 
     int createProcessFromBuffer(
@@ -1492,13 +1529,10 @@ public:
         const char* cmdLineAscii = nullptr
     ) noexcept {
         if (!ntfs.isMounted() || !imagePath || !peData || exeBytes < 128 ||
-            exeBytes > sizeof(s_mpExeRawBuf) || m_kernelCr3Phys == 0) {
+            exeBytes > PROC_LARGE_IMAGE_SIZE || m_kernelCr3Phys == 0) {
             return -1;
         }
-        if (peData != s_mpExeRawBuf) {
-            std::memcpy(s_mpExeRawBuf, peData, exeBytes);
-        }
-        return createProcessFromPreloadedBuffer(ntfs, imagePath, exeBytes, parentPid, cmdLineAscii);
+        return createProcessFromRawBuffer(ntfs, imagePath, peData, exeBytes, parentPid, cmdLineAscii);
     }
 
     int createProcessFromPreloadedBuffer(
@@ -1508,7 +1542,36 @@ public:
         uint32_t parentPid = 4,
         const char* cmdLineAscii = nullptr
     ) noexcept {
-        if (!ntfs.isMounted() || !ntfsExePath || exeBytes < 128 || m_kernelCr3Phys == 0) return -1;
+        return createProcessFromRawBuffer(ntfs, ntfsExePath, s_mpExeRawBuf, exeBytes, parentPid, cmdLineAscii);
+    }
+
+    int createProcessFromRawBuffer(
+        ntfs_baremetal::BareMetalNtfsVolume& ntfs,
+        const char* ntfsExePath,
+        const uint8_t* rawExeBuf,
+        size_t exeBytes,
+        uint32_t parentPid = 4,
+        const char* cmdLineAscii = nullptr
+    ) noexcept {
+        if (!ntfs.isMounted() || !ntfsExePath || !rawExeBuf || exeBytes < sizeof(pe_baremetal::DosHeader) || m_kernelCr3Phys == 0) {
+            return -1;
+        }
+
+        // Peek PE32+ OptionalHeader.SizeOfImage BEFORE allocating private PML4 pages so we map
+        // exact demand-sized pages (zero wasted PFNs) and support up to 16 MiB retail EXEs!
+        const auto* dosPeek = reinterpret_cast<const pe_baremetal::DosHeader*>(rawExeBuf);
+        if (dosPeek->e_magic != 0x5A4D || dosPeek->e_lfanew < 0) return -1;
+        size_t ntPeekOff = static_cast<size_t>(dosPeek->e_lfanew);
+        if (ntPeekOff + sizeof(pe_baremetal::NtHeaders64) > exeBytes) return -1;
+        const auto* ntPeek = reinterpret_cast<const pe_baremetal::NtHeaders64*>(rawExeBuf + ntPeekOff);
+        if (ntPeek->signature != 0x00004550u || ntPeek->fileHeader.machine != 0x8664u ||
+            ntPeek->optionalHeader.magic != 0x020Bu) {
+            return -1;
+        }
+        size_t rawImgSize = ntPeek->optionalHeader.sizeOfImage;
+        if (rawImgSize == 0 || rawImgSize > PROC_LARGE_IMAGE_SIZE) return -1;
+        size_t mappedImgBytes = (rawImgSize + 4095u) & ~size_t{4095u};
+        uint64_t chosenExeBase = (mappedImgBytes <= PROC_IMAGE_SIZE) ? PROC_VA_IMAGE_BASE : PROC_VA_LARGE_IMAGE_BASE;
 
         int freeSlot = -1;
         for (size_t i = 0; i < MAX_PROCS; ++i) {
@@ -1549,10 +1612,10 @@ public:
         uint64_t procCr3 = mm_baremetal::BareMetalPaging::cloneKernelPml4(m_kernelCr3Phys);
         if (procCr3 == 0) return -1;
 
-        // 3. Map private PFN-backed physical pages into canonical PML4[1] virtual layout
+        // 3. Map exact demand-sized EXE pages + Stack + 32 KiB TEB/PEB/ApiSetMap
+        //    (DLL pages inside the 8 MiB DLL arena are mapped lazily on demand per DLL!)
         const uint64_t rwxUser = mm_baremetal::PTE_PRESENT | mm_baremetal::PTE_WRITABLE | mm_baremetal::PTE_USER;
-        if (!mm_baremetal::BareMetalPaging::mapPrivateUserRange(procCr3, PROC_VA_IMAGE_BASE, PROC_IMAGE_SIZE, rwxUser) ||
-            !mm_baremetal::BareMetalPaging::mapPrivateUserRange(procCr3, PROC_VA_DLL_BASE,   PROC_DLL_SIZE,   rwxUser) ||
+        if (!mm_baremetal::BareMetalPaging::mapPrivateUserRange(procCr3, chosenExeBase,      mappedImgBytes,  rwxUser) ||
             !mm_baremetal::BareMetalPaging::mapPrivateUserRange(procCr3, PROC_VA_STACK_BASE, PROC_STACK_SIZE, rwxUser) ||
             !mm_baremetal::BareMetalPaging::mapPrivateUserRange(procCr3, PROC_VA_TEB_BASE,   PROC_TEB_SIZE,   rwxUser)) {
             mm_baremetal::BareMetalPaging::destroyProcessPml4(procCr3);
@@ -1579,11 +1642,14 @@ public:
         {
             micant::km::smap::SmapUserAccessGuard uac;
 
-            slot.peLoader.initialize(reinterpret_cast<uint8_t*>(PROC_VA_DLL_BASE), PROC_DLL_SIZE);
+            slot.peLoader.initialize(
+                reinterpret_cast<uint8_t*>(PROC_VA_DLL_BASE), PROC_DLL_SIZE,
+                &mapDllRangeForCr3, procCr3
+            );
 
             mapped = slot.peLoader.mapAndRelocateImage(
-                s_mpExeRawBuf, exeBytes,
-                reinterpret_cast<uint8_t*>(PROC_VA_IMAGE_BASE), PROC_IMAGE_SIZE,
+                rawExeBuf, exeBytes,
+                reinterpret_cast<uint8_t*>(chosenExeBase), mappedImgBytes,
                 ntfsExePath, exeMod
             );
             importsOk = mapped && slot.peLoader.bindImportsFromNtfs(ntfs, exeMod);
@@ -1598,8 +1664,8 @@ public:
             }
 
             if (mapped && importsOk && allDllsOk && exeMod.entryPointVa != 0) {
-                // 5. Populate canonical Windows x64 TEB (+0x30 Self, +0x40 PID, +0x48 TID, +0x60 PEB)
-                //    and ProcessParameters CommandLine at PEB+0x1000 (ASCII) & PEB+0x1400 (UTF-16LE)
+                // 5. Populate canonical Windows x64 TEB (+0x30 Self, +0x40 PID, +0x48 TID, +0x58 StaticTLS, +0x60 PEB)
+                //    and PEB (+0x10 ImageBaseAddress, +0x68 ApiSetMap -> PEB+0x4000, +0x1000/+0x1400 CmdLine, +0x1600 Env)
                 pid = m_nextPid++;
                 tid = pid + 100;
                 std::memset(reinterpret_cast<void*>(PROC_VA_TEB_BASE), 0, PROC_TEB_SIZE);
@@ -1607,12 +1673,53 @@ public:
                 *reinterpret_cast<uint32_t*>(PROC_VA_TEB + 0x40) = pid;
                 *reinterpret_cast<uint32_t*>(PROC_VA_TEB + 0x48) = tid;
                 *reinterpret_cast<uint64_t*>(PROC_VA_TEB + 0x60) = PROC_VA_PEB;
+
+                // Canonical Windows x64 PEB.ImageBaseAddress (+0x10) & PEB.ApiSetMap (+0x68 -> PEB+0x4000)
+                *reinterpret_cast<uint64_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_IMAGE_BASE_OFFSET) = exeMod.baseVa;
+                const uint64_t apiSetVa = PROC_VA_PEB + micant::abi::MICA_PEB_APISET_TABLE_OFFSET;
+                (void)micant::abi::buildApiSetNamespaceV6(
+                    reinterpret_cast<uint8_t*>(apiSetVa), micant::abi::MICA_PEB_APISET_TABLE_SIZE
+                );
+                *reinterpret_cast<uint64_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_APISET_PTR_OFFSET) = apiSetVa;
+
+                // Canonical Windows x64 Static TLS array (TEB+0x58 ThreadLocalStoragePointer)
+                const uint64_t tlsArrVa  = PROC_VA_PEB + micant::abi::MICA_PEB_TLS_ARRAY_OFFSET;
+                const uint64_t tlsDataVa = PROC_VA_PEB + micant::abi::MICA_PEB_TLS_DATA_OFFSET;
+                auto* tlsArr = reinterpret_cast<uint64_t*>(tlsArrVa);
+                tlsArr[0] = tlsDataVa;
+                if (exeMod.tlsStartVa != 0ULL && exeMod.tlsEndVa > exeMod.tlsStartVa) {
+                    size_t rawTlsLen = static_cast<size_t>(exeMod.tlsEndVa - exeMod.tlsStartVa);
+                    if (rawTlsLen > 1920u) rawTlsLen = 1920u;
+                    std::memcpy(reinterpret_cast<void*>(tlsDataVa),
+                                reinterpret_cast<const void*>(exeMod.tlsStartVa), rawTlsLen);
+                }
+                *reinterpret_cast<uint64_t*>(PROC_VA_TEB + micant::abi::MICA_TEB_TLS_PTR_OFFSET) = tlsArrVa;
+
+                // Default canonical Windows environment block (double-NUL UTF-16LE at PEB+0x1600)
+                static constexpr const char* kDefaultEnv[] = {
+                    "OS=MicaNT",
+                    "SYSTEMROOT=C:\\Windows",
+                    "WINDIR=C:\\Windows",
+                    "COMSPEC=C:\\Windows\\System32\\cmd.exe",
+                    "PATH=C:\\Windows\\System32;C:\\MicaNT",
+                    "PROCESSOR_ARCHITECTURE=AMD64"
+                };
+                auto* envW = reinterpret_cast<uint16_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_ENV_OFFSET);
+                size_t ewPos = 0;
+                for (const char* kv : kDefaultEnv) {
+                    for (size_t k = 0; kv[k] && ewPos + 2 < 254; ++k) {
+                        envW[ewPos++] = static_cast<uint16_t>(static_cast<unsigned char>(kv[k]));
+                    }
+                    if (ewPos + 1 < 254) envW[ewPos++] = 0u;
+                }
+                envW[ewPos] = 0u;
+
                 // Default canonical console stdio handles in PEB (+0x90/+0x98/+0xA0)
                 *reinterpret_cast<uint64_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_STDIN_OFFSET)  = 0x10ULL;
                 *reinterpret_cast<uint64_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_STDOUT_OFFSET) = 0x14ULL;
                 *reinterpret_cast<uint64_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_STDERR_OFFSET) = 0x18ULL;
 
-                // Populate zero-syscall PEB Loaded-Module Table (+0x1800) for x64 .pdata SEH & PE32+ Ldr/TLS!
+                // Populate zero-syscall PEB Loaded-Module Table (+0x1800, 32 modules) for x64 .pdata SEH & Ldr/TLS!
                 writePebLdrTable(
                     slot.peLoader, ntfsExePath, exeMod.baseVa, exeMod.sizeOfImage,
                     exeMod.exceptionDirRva, exeMod.exceptionDirSize, exeMod.entryPointVa, exeMod.tlsCallbacksVa
@@ -1685,6 +1792,7 @@ public:
         copyShortName(slot.imageName, ntfsExePath, sizeof(slot.imageName));
 
         slot.cr3Phys = procCr3;
+        slot.exeBaseVa = exeMod.baseVa;
         slot.mitigationFlags = micant::abi::MICA_MITFLAG_DEP_PERMANENT;
         micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().bindProcessShadow(
             static_cast<size_t>(freeSlot), procCr3);
@@ -1703,11 +1811,14 @@ public:
         slot.dllImportsBound = dllImports;
 
         slot.vadTable.initialize();
-        slot.vadTable.registerRegion(PROC_VA_IMAGE_BASE, PROC_IMAGE_SIZE, mm_baremetal::MEM_COMMIT, mm_baremetal::PAGE_EXECUTE_READWRITE);
-        slot.vadTable.registerRegion(PROC_VA_DLL_BASE,   PROC_DLL_SIZE,   mm_baremetal::MEM_COMMIT, mm_baremetal::PAGE_EXECUTE_READWRITE);
+        slot.vadTable.registerRegion(exeMod.baseVa,    mappedImgBytes, mm_baremetal::MEM_COMMIT, mm_baremetal::PAGE_EXECUTE_READWRITE);
+        slot.vadTable.registerRegion(PROC_VA_DLL_BASE, PROC_DLL_SIZE,  mm_baremetal::MEM_COMMIT, mm_baremetal::PAGE_EXECUTE_READWRITE);
         slot.vadTable.registerRegion(PROC_VA_STACK_GUARD_LIMIT, PROC_STACK_RESERVE_TOTAL, mm_baremetal::MEM_COMMIT | mm_baremetal::MEM_RESERVE, mm_baremetal::PAGE_READWRITE, true);
-        slot.vadTable.registerRegion(PROC_VA_TEB_BASE,   PROC_TEB_SIZE,   mm_baremetal::MEM_COMMIT, mm_baremetal::PAGE_READWRITE);
+        slot.vadTable.registerRegion(PROC_VA_TEB_BASE, PROC_TEB_SIZE,  mm_baremetal::MEM_COMMIT, mm_baremetal::PAGE_READWRITE);
         slot.vadTable.setNextDynamicVa(PROC_VA_HEAP_BASE);
+        if (exeMod.sizeOfImage > 262144u) {
+            __atomic_fetch_add(&m_totalLargeExeLoads, 1u, __ATOMIC_RELAXED);
+        }
 
         // Hardware IRETQ frame: route PE32+ images with static TLS directory through ntdll!LdrInitializeThunk
         // so PIMAGE_TLS_CALLBACK(DLL_PROCESS_ATTACH) & static DllMain execute BEFORE WinMainEntry!
@@ -1773,7 +1884,7 @@ public:
             }
             cur->dllCount = static_cast<uint32_t>(cur->peLoader.getLoadedModuleCount());
             writePebLdrTable(
-                cur->peLoader, cur->imageName, PROC_VA_IMAGE_BASE, cur->exeSizeOfImage,
+                cur->peLoader, cur->imageName, cur->exeBaseVa, cur->exeSizeOfImage,
                 cur->exePdataRva, cur->exePdataSize, cur->entryPointVa, cur->exeTlsCallbacksVa
             );
         }
@@ -1790,10 +1901,22 @@ public:
         if (!cur->peLoader.unloadModuleByBase(moduleBase, forceFinalUnload)) return false;
         cur->dllCount = static_cast<uint32_t>(cur->peLoader.getLoadedModuleCount());
         writePebLdrTable(
-            cur->peLoader, cur->imageName, PROC_VA_IMAGE_BASE, cur->exeSizeOfImage,
+            cur->peLoader, cur->imageName, cur->exeBaseVa, cur->exeSizeOfImage,
             cur->exePdataRva, cur->exePdataSize, cur->entryPointVa, cur->exeTlsCallbacksVa
         );
         return true;
+    }
+
+    [[nodiscard]] uint32_t getTotalLargeExeLoads() const noexcept {
+        return __atomic_load_n(&m_totalLargeExeLoads, __ATOMIC_RELAXED);
+    }
+
+    [[nodiscard]] uint32_t getActiveProcessCount() const noexcept {
+        uint32_t cnt = 0;
+        for (size_t i = 0; i < MAX_PROCS; ++i) {
+            if (m_procs[i].inUse && m_procs[i].state != Cr3ProcState::Terminated) cnt++;
+        }
+        return cnt;
     }
 
     /**
@@ -3602,7 +3725,7 @@ public:
         // Main EXE module (slot 0)
         if (outMods && outModCount < maxMods) {
             auto& m0 = outMods[outModCount++];
-            m0.baseVa       = PROC_VA_IMAGE_BASE;
+            m0.baseVa       = s.exeBaseVa;
             m0.sizeOfImage  = s.exeSizeOfImage ? s.exeSizeOfImage : static_cast<uint32_t>(PROC_IMAGE_SIZE);
             m0.entryPointVa = s.entryPointVa;
             m0.pdataRva     = s.exePdataRva;

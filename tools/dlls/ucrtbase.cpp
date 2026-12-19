@@ -50,6 +50,14 @@ __declspec(dllimport) int32_t  SetFilePointerEx(
 __declspec(dllimport) int32_t  FlushFileBuffers(void* hFile) noexcept;
 __declspec(dllimport) int32_t  CloseHandle(void* hObject) noexcept;
 __declspec(dllimport) void     ExitProcess(uint32_t uExitCode) noexcept;
+__declspec(dllimport) const char* GetCommandLineA() noexcept;
+__declspec(dllimport) uint32_t GetEnvironmentVariableA(const char* lpName, char* lpBuffer, uint32_t nSize) noexcept;
+__declspec(dllimport) wchar_t* GetEnvironmentStringsW() noexcept;
+__declspec(dllimport) int32_t  FreeEnvironmentStringsW(wchar_t* block) noexcept;
+__declspec(dllimport) void*    CreateThread(
+    void* lpThreadAttributes, size_t dwStackSize, uint32_t (*lpStartAddress)(void*),
+    void* lpParameter, uint32_t dwCreationFlags, uint32_t* lpThreadId
+) noexcept;
 
 bool DllMain(void*, unsigned long, void*) noexcept {
     return true;
@@ -485,15 +493,56 @@ __declspec(dllexport) int vsnprintf(char* out, size_t cap, const char* fmt, va_l
             ++p;
             if (*p == 'l') { lenMod = 2; ++p; }
             else lenMod = 1;
-        } else if (*p == 'z') {
+        } else if (*p == 'z' || *p == 'j' || *p == 't') {
             lenMod = 2;
             ++p;
+        } else if (*p == 'I' && p[1] == '6' && p[2] == '4') {
+            lenMod = 2;
+            p += 3;
+        } else if (*p == 'h') {
+            ++p;
+            if (*p == 'h') ++p;
         }
 
         char spec = *p;
         if (spec == '\0') break;
 
-        if (spec == 'c') {
+        if (spec == 'f' || spec == 'F' || spec == 'g' || spec == 'G' || spec == 'e' || spec == 'E') {
+            double dv = va_arg(ap, double);
+            bool fneg = (dv < 0.0);
+            if (fneg) dv = -dv;
+            int fp = (prec >= 0) ? prec : 6;
+            if (fp > 9) fp = 9;
+            double scale = 1.0;
+            for (int k = 0; k < fp; ++k) scale *= 10.0;
+            uint64_t scaled = static_cast<uint64_t>(dv * scale + 0.5);
+            uint64_t iscale = static_cast<uint64_t>(scale);
+            uint64_t ipart = (iscale > 0ULL) ? (scaled / iscale) : scaled;
+            uint64_t fpart = (iscale > 0ULL) ? (scaled % iscale) : 0ULL;
+            char fbuf[64]{};
+            int flen = 0;
+            if (fneg) fbuf[flen++] = '-';
+            else if (plusSign) fbuf[flen++] = '+';
+            else if (spaceSign) fbuf[flen++] = ' ';
+            char idig[24]{};
+            int idlen = 0;
+            if (ipart == 0ULL) idig[idlen++] = '0';
+            else { while (ipart > 0ULL) { idig[idlen++] = static_cast<char>('0' + (ipart % 10ULL)); ipart /= 10ULL; } }
+            for (int i = idlen - 1; i >= 0; --i) fbuf[flen++] = idig[i];
+            if (fp > 0) {
+                fbuf[flen++] = '.';
+                char fdig[12]{};
+                for (int i = fp - 1; i >= 0; --i) {
+                    fdig[i] = static_cast<char>('0' + (fpart % 10ULL));
+                    fpart /= 10ULL;
+                }
+                for (int i = 0; i < fp; ++i) fbuf[flen++] = fdig[i];
+            }
+            int pad = (width > flen) ? (width - flen) : 0;
+            if (!leftAlign) { for (int i = 0; i < pad; ++i) emit(zeroPad ? '0' : ' '); }
+            for (int i = 0; i < flen; ++i) emit(fbuf[i]);
+            if (leftAlign)  { for (int i = 0; i < pad; ++i) emit(' '); }
+        } else if (spec == 'c') {
             char ch = static_cast<char>(va_arg(ap, int));
             if (!leftAlign) { for (int w = 1; w < width; ++w) emit(' '); }
             emit(ch);
@@ -1040,5 +1089,474 @@ __declspec(dllexport) void abort() noexcept {
     ExitProcess(3u);
     while (true) {}
 }
+
+// ============================================================================
+// 8. Milestone 64: Full Windows 10/11 UCRT Startup & C++23 Runtime Surface
+//    (Resolves all api-ms-win-crt-*-l1-1-0.dll contracts for unmodified EXEs!)
+// ============================================================================
+
+static int    s_crtCommode = 0;
+static int    s_crtFmode   = 0x4000; // _O_TEXT
+static int    s_crtNewMode = 0;
+static int    s_crtArgc    = 0;
+static char*  s_crtArgv[64]{};
+static char   s_crtArgBuf[512]{};
+static bool   s_crtArgvInit = false;
+static char*  s_crtEnvPtrs[40]{};
+static char   s_crtEnvBuf[2048]{};
+static bool   s_crtEnvInit = false;
+static char   s_crtGetenvTmp[256]{};
+
+__declspec(dllexport) int* __p__commode() noexcept { return &s_crtCommode; }
+__declspec(dllexport) int* __p__fmode() noexcept   { return &s_crtFmode; }
+
+__declspec(dllexport) int _configure_narrow_argv(int /*mode*/) noexcept {
+    if (s_crtArgvInit) return 0;
+    s_crtArgvInit = true;
+    const char* cmd = GetCommandLineA();
+    if (!cmd || cmd[0] == '\0') cmd = "app.exe";
+    size_t dst = 0u;
+    int argc = 0;
+    const char* p = cmd;
+    while (*p != '\0' && argc < 63) {
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p == '\0') break;
+        if (dst + 2u >= sizeof(s_crtArgBuf)) break;
+        s_crtArgv[argc++] = &s_crtArgBuf[dst];
+        bool inQuotes = false;
+        while (*p != '\0') {
+            if (*p == '"') {
+                inQuotes = !inQuotes;
+                ++p;
+                continue;
+            }
+            if (!inQuotes && (*p == ' ' || *p == '\t')) break;
+            if (dst + 2u < sizeof(s_crtArgBuf)) s_crtArgBuf[dst++] = *p;
+            ++p;
+        }
+        s_crtArgBuf[dst++] = '\0';
+    }
+    if (argc == 0) {
+        s_crtArgBuf[0] = 'a'; s_crtArgBuf[1] = '\0';
+        s_crtArgv[0] = &s_crtArgBuf[0];
+        argc = 1;
+    }
+    s_crtArgv[argc] = nullptr;
+    s_crtArgc = argc;
+    return 0;
+}
+
+__declspec(dllexport) int*   __p___argc() noexcept { if (!s_crtArgvInit) (void)_configure_narrow_argv(1); return &s_crtArgc; }
+__declspec(dllexport) char*** __p___argv() noexcept { if (!s_crtArgvInit) (void)_configure_narrow_argv(1); static char** ptr = s_crtArgv; return &ptr; }
+
+__declspec(dllexport) int _initialize_narrow_environment() noexcept {
+    if (s_crtEnvInit) return 0;
+    s_crtEnvInit = true;
+    wchar_t* block = GetEnvironmentStringsW();
+    size_t outIdx = 0u;
+    size_t dst = 0u;
+    if (block) {
+        const wchar_t* p = block;
+        while (*p != L'\0' && outIdx < 39u) {
+            if (dst + 2u >= sizeof(s_crtEnvBuf)) break;
+            s_crtEnvPtrs[outIdx++] = &s_crtEnvBuf[dst];
+            while (*p != L'\0') {
+                if (dst + 2u < sizeof(s_crtEnvBuf)) {
+                    s_crtEnvBuf[dst++] = static_cast<char>(*p & 0xFFu);
+                }
+                ++p;
+            }
+            s_crtEnvBuf[dst++] = '\0';
+            ++p;
+        }
+        FreeEnvironmentStringsW(block);
+    }
+    s_crtEnvPtrs[outIdx] = nullptr;
+    return 0;
+}
+
+__declspec(dllexport) char*** __p__environ() noexcept {
+    if (!s_crtEnvInit) (void)_initialize_narrow_environment();
+    static char** envPtr = s_crtEnvPtrs;
+    return &envPtr;
+}
+
+__declspec(dllexport) char* getenv(const char* name) noexcept {
+    if (!name || name[0] == '\0') return nullptr;
+    uint32_t n = GetEnvironmentVariableA(name, s_crtGetenvTmp, sizeof(s_crtGetenvTmp));
+    return (n > 0u && n < sizeof(s_crtGetenvTmp)) ? s_crtGetenvTmp : nullptr;
+}
+
+using CrtInitVoidFn = void (*)();
+using CrtInitIntFn  = int (*)();
+
+__declspec(dllexport) void _initterm(CrtInitVoidFn* first, CrtInitVoidFn* last) noexcept {
+    if (!first || !last) return;
+    for (auto* it = first; it < last; ++it) {
+        if (*it != nullptr) (*it)();
+    }
+}
+
+__declspec(dllexport) int _initterm_e(CrtInitIntFn* first, CrtInitIntFn* last) noexcept {
+    if (!first || !last) return 0;
+    for (auto* it = first; it < last; ++it) {
+        if (*it != nullptr) {
+            int rc = (*it)();
+            if (rc != 0) return rc;
+        }
+    }
+    return 0;
+}
+
+__declspec(dllexport) int _crt_atexit(AtExitFn func) noexcept { return atexit(func); }
+
+struct UcrtOnExitTable {
+    AtExitFn* first;
+    AtExitFn* last;
+    AtExitFn* end;
+};
+
+__declspec(dllexport) int _initialize_onexit_table(UcrtOnExitTable* tbl) noexcept {
+    if (!tbl) return -1;
+    tbl->first = tbl->last = tbl->end = nullptr;
+    return 0;
+}
+
+__declspec(dllexport) int _register_onexit_function(UcrtOnExitTable* /*tbl*/, AtExitFn fn) noexcept {
+    return atexit(fn);
+}
+
+__declspec(dllexport) int _execute_onexit_table(UcrtOnExitTable* /*tbl*/) noexcept {
+    while (true) {
+        ucrtLockAcquire();
+        AtExitFn fn = (s_atExitCount > 0u) ? s_atExitFuncs[--s_atExitCount] : nullptr;
+        ucrtLockRelease();
+        if (!fn) break;
+        fn();
+    }
+    return 0;
+}
+
+__declspec(dllexport) void _cexit() noexcept {
+    (void)_execute_onexit_table(nullptr);
+    (void)fflush(nullptr);
+}
+
+__declspec(dllexport) void _c_exit() noexcept { (void)fflush(nullptr); }
+__declspec(dllexport) void _exit(int code) noexcept { ExitProcess(static_cast<uint32_t>(code)); while (true) {} }
+__declspec(dllexport) void _set_app_type(int /*appType*/) noexcept {}
+__declspec(dllexport) int  _set_new_mode(int mode) noexcept { int old = s_crtNewMode; s_crtNewMode = mode; return old; }
+__declspec(dllexport) void* _set_invalid_parameter_handler(void* /*handler*/) noexcept { return nullptr; }
+__declspec(dllexport) int  _configthreadlocale(int /*flag*/) noexcept { return 2 /*_DISABLE_PER_THREAD_LOCALE*/; }
+__declspec(dllexport) int  _seh_filter_exe(uint32_t /*code*/, void* /*ep*/) noexcept { return 0 /*EXCEPTION_CONTINUE_SEARCH*/; }
+__declspec(dllexport) int  _seh_filter_dll(uint32_t /*code*/, void* /*ep*/) noexcept { return 0; }
+__declspec(dllexport) void __setusermatherr(void* /*handler*/) noexcept {}
+
+__declspec(dllexport) int __stdio_common_vfprintf(
+    uint64_t /*options*/, void* stream, const char* fmt, void* /*locale*/, va_list ap
+) noexcept {
+    char buf[2048];
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    if (n > 0 && stream) {
+        size_t toWrite = static_cast<size_t>((n < static_cast<int>(sizeof(buf) - 1u)) ? n : static_cast<int>(sizeof(buf) - 1u));
+        (void)fwrite(buf, 1u, toWrite, stream);
+    }
+    return n;
+}
+
+__declspec(dllexport) int __stdio_common_vfwprintf(
+    uint64_t /*options*/, void* stream, const wchar_t* fmt, void* /*locale*/, va_list ap
+) noexcept {
+    if (!fmt) return 0;
+    char narrowFmt[512]{};
+    size_t i = 0u;
+    while (fmt[i] != L'\0' && i + 1u < sizeof(narrowFmt)) {
+        narrowFmt[i] = static_cast<char>(fmt[i] & 0xFFu);
+        ++i;
+    }
+    narrowFmt[i] = '\0';
+    return __stdio_common_vfprintf(0ULL, stream, narrowFmt, nullptr, ap);
+}
+
+__declspec(dllexport) int __stdio_common_vsprintf(
+    uint64_t /*options*/, char* buf, size_t cap, const char* fmt, void* /*locale*/, va_list ap
+) noexcept {
+    return vsnprintf(buf, cap, fmt, ap);
+}
+
+__declspec(dllexport) int __stdio_common_vsnprintf_s(
+    uint64_t /*options*/, char* buf, size_t cap, size_t /*maxCount*/, const char* fmt, void* /*locale*/, va_list ap
+) noexcept {
+    return vsnprintf(buf, cap, fmt, ap);
+}
+
+__declspec(dllexport) int fprintf(void* stream, const char* fmt, ...) noexcept {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = __stdio_common_vfprintf(0ULL, stream, fmt, nullptr, ap);
+    va_end(ap);
+    return r;
+}
+
+__declspec(dllexport) int setvbuf(void* stream, char* /*buf*/, int /*mode*/, size_t /*size*/) noexcept {
+    auto* f = static_cast<MicaCrtFile*>(stream);
+    if (!f || f->magic != UCRT_FILE_MAGIC) return -1;
+    return 0;
+}
+
+__declspec(dllexport) int _fileno(void* stream) noexcept {
+    ucrtEnsureStdFiles();
+    if (stream == &s_stdFiles[0]) return 0;
+    if (stream == &s_stdFiles[1]) return 1;
+    if (stream == &s_stdFiles[2]) return 2;
+    auto* f = static_cast<MicaCrtFile*>(stream);
+    if (!f || f->magic != UCRT_FILE_MAGIC) return -1;
+    return 3;
+}
+
+__declspec(dllexport) int _setmode(int /*fd*/, int mode) noexcept { return mode; }
+__declspec(dllexport) void _lock_file(void* /*stream*/) noexcept { ucrtLockAcquire(); }
+__declspec(dllexport) void _unlock_file(void* /*stream*/) noexcept { ucrtLockRelease(); }
+
+__declspec(dllexport) int fputwc(wchar_t wc, void* stream) noexcept {
+    return fputc(static_cast<int>(wc & 0xFFu), stream);
+}
+
+__declspec(dllexport) size_t wcslen(const wchar_t* s) noexcept {
+    if (!s) return 0u;
+    size_t n = 0u;
+    while (s[n] != L'\0') ++n;
+    return n;
+}
+
+__declspec(dllexport) size_t wcsnlen(const wchar_t* s, size_t maxlen) noexcept {
+    if (!s) return 0u;
+    size_t n = 0u;
+    while (n < maxlen && s[n] != L'\0') ++n;
+    return n;
+}
+
+__declspec(dllexport) int wcscmp(const wchar_t* a, const wchar_t* b) noexcept {
+    while (*a && (*a == *b)) { ++a; ++b; }
+    return static_cast<int>(*a) - static_cast<int>(*b);
+}
+
+__declspec(dllexport) wchar_t* wcscpy(wchar_t* dst, const wchar_t* src) noexcept {
+    wchar_t* out = dst;
+    while ((*dst++ = *src++) != L'\0') {}
+    return out;
+}
+
+__declspec(dllexport) void* _aligned_malloc(size_t size, size_t alignment) noexcept {
+    if (alignment < sizeof(void*)) alignment = sizeof(void*);
+    size_t extra = alignment - 1u + sizeof(void*);
+    void* raw = malloc(size + extra);
+    if (!raw) return nullptr;
+    uintptr_t aligned = (reinterpret_cast<uintptr_t>(raw) + sizeof(void*) + alignment - 1u) & ~(alignment - 1u);
+    reinterpret_cast<void**>(aligned)[-1] = raw;
+    return reinterpret_cast<void*>(aligned);
+}
+
+__declspec(dllexport) void _aligned_free(void* ptr) noexcept {
+    if (!ptr) return;
+    void* raw = reinterpret_cast<void**>(ptr)[-1];
+    free(raw);
+}
+
+__declspec(dllexport) uintptr_t _beginthreadex(
+    void* security, unsigned stackSize, unsigned (*startAddr)(void*),
+    void* argList, unsigned initFlag, unsigned* thrdAddr
+) noexcept {
+    uint32_t tid = 0u;
+    void* h = CreateThread(
+        security, stackSize,
+        reinterpret_cast<uint32_t (*)(void*)>(startAddr),
+        argList, initFlag, &tid
+    );
+    if (thrdAddr) *thrdAddr = tid;
+    return reinterpret_cast<uintptr_t>(h);
+}
+
+__declspec(dllexport) void _assert(const char* expr, const char* file, unsigned line) noexcept {
+    printf("Assertion failed: %s (%s:%u)\r\n", expr ? expr : "?", file ? file : "?", line);
+    abort();
+}
+
+__declspec(dllexport) const char* strerror(int errnum) noexcept {
+    switch (errnum) {
+        case 0:          return "No error";
+        case UCRT_ENOENT:return "No such file or directory";
+        case UCRT_EBADF: return "Bad file descriptor";
+        case UCRT_ENOMEM:return "Not enough memory";
+        case UCRT_EINVAL:return "Invalid argument";
+        case UCRT_ERANGE:return "Result too large";
+        default:         return "Unknown error";
+    }
+}
+
+struct UcrtLconv {
+    char* decimal_point;
+    char* thousands_sep;
+    char* grouping;
+    char* int_curr_symbol;
+    char* currency_symbol;
+    char* mon_decimal_point;
+    char* mon_thousands_sep;
+    char* mon_grouping;
+    char* positive_sign;
+    char* negative_sign;
+    char  int_frac_digits;
+    char  frac_digits;
+    char  p_cs_precedes;
+    char  p_sep_by_space;
+    char  n_cs_precedes;
+    char  n_sep_by_space;
+    char  p_sign_posn;
+    char  n_sign_posn;
+};
+static char s_lcDot[]   = ".";
+static char s_lcEmpty[] = "";
+static UcrtLconv s_cLocaleConv = {
+    s_lcDot, s_lcEmpty, s_lcEmpty, s_lcEmpty, s_lcEmpty,
+    s_lcEmpty, s_lcEmpty, s_lcEmpty, s_lcEmpty, s_lcEmpty,
+    127, 127, 127, 127, 127, 127, 127, 127
+};
+
+__declspec(dllexport) UcrtLconv* localeconv() noexcept { return &s_cLocaleConv; }
+__declspec(dllexport) unsigned   ___lc_codepage_func() noexcept { return 65001u; }
+__declspec(dllexport) int        ___mb_cur_max_func() noexcept { return 1; }
+
+__declspec(dllexport) size_t mbrtowc(wchar_t* pwc, const char* s, size_t n, void* /*ps*/) noexcept {
+    if (!s) return 0u;
+    if (n == 0u) return static_cast<size_t>(-2);
+    unsigned char ch = static_cast<unsigned char>(s[0]);
+    if (pwc) *pwc = static_cast<wchar_t>(ch);
+    return (ch == 0u) ? 0u : 1u;
+}
+
+__declspec(dllexport) size_t wcrtomb(char* s, wchar_t wc, void* /*ps*/) noexcept {
+    if (!s) return 1u;
+    s[0] = static_cast<char>(wc & 0xFFu);
+    return 1u;
+}
+
+__declspec(dllexport) unsigned long long strtoull(const char* nptr, char** endptr, int base) noexcept {
+    const char* s = nptr;
+    while (s && ucrtIsSpace(*s)) ++s;
+    bool neg = false;
+    if (s && (*s == '+' || *s == '-')) { neg = (*s == '-'); ++s; }
+    if (base == 0) {
+        if (s && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { base = 16; s += 2; }
+        else if (s && s[0] == '0') { base = 8; ++s; }
+        else base = 10;
+    } else if (base == 16 && s && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        s += 2;
+    }
+    if (base < 2 || base > 36) { *_errno() = UCRT_EINVAL; if (endptr) *endptr = const_cast<char*>(nptr); return 0ULL; }
+    uint64_t acc = 0ULL;
+    bool any = false;
+    const char* p = s;
+    while (p && *p) {
+        int d = -1;
+        if (*p >= '0' && *p <= '9') d = *p - '0';
+        else if (*p >= 'a' && *p <= 'z') d = *p - 'a' + 10;
+        else if (*p >= 'A' && *p <= 'Z') d = *p - 'A' + 10;
+        if (d < 0 || d >= base) break;
+        any = true;
+        acc = acc * static_cast<uint64_t>(base) + static_cast<uint64_t>(d);
+        ++p;
+    }
+    if (endptr) *endptr = const_cast<char*>(any ? p : nptr);
+    return neg ? (0ULL - acc) : acc;
+}
+
+__declspec(dllexport) long long strtoll(const char* nptr, char** endptr, int base) noexcept {
+    const char* s = nptr;
+    while (s && ucrtIsSpace(*s)) ++s;
+    bool neg = false;
+    if (s && (*s == '+' || *s == '-')) { neg = (*s == '-'); ++s; }
+    char* ep = nullptr;
+    unsigned long long mag = strtoull(s, &ep, base);
+    if (endptr) *endptr = (ep == s) ? const_cast<char*>(nptr) : ep;
+    return neg ? -static_cast<long long>(mag) : static_cast<long long>(mag);
+}
+
+__declspec(dllexport) double strtod(const char* nptr, char** endptr) noexcept {
+    const char* s = nptr;
+    while (s && ucrtIsSpace(*s)) ++s;
+    bool neg = false;
+    if (s && (*s == '+' || *s == '-')) { neg = (*s == '-'); ++s; }
+    double val = 0.0;
+    bool any = false;
+    while (s && ucrtIsDigit(*s)) { val = val * 10.0 + static_cast<double>(*s - '0'); ++s; any = true; }
+    if (s && *s == '.') {
+        ++s;
+        double frac = 0.1;
+        while (ucrtIsDigit(*s)) { val += static_cast<double>(*s - '0') * frac; frac *= 0.1; ++s; any = true; }
+    }
+    if (endptr) *endptr = const_cast<char*>(any ? s : nptr);
+    return neg ? -val : val;
+}
+
+__declspec(dllexport) float strtof(const char* nptr, char** endptr) noexcept {
+    return static_cast<float>(strtod(nptr, endptr));
+}
+
+static size_t ucrtNarrowCopy(char* dst, size_t cap, const wchar_t* src) noexcept {
+    size_t i = 0u;
+    while (src && src[i] != L'\0' && i + 1u < cap) { dst[i] = static_cast<char>(src[i] & 0xFFu); ++i; }
+    dst[i] = '\0';
+    return i;
+}
+
+__declspec(dllexport) long wcstol(const wchar_t* s, wchar_t** endptr, int base) noexcept {
+    char tmp[128]{}; ucrtNarrowCopy(tmp, sizeof(tmp), s);
+    char* ep = nullptr; long r = strtol(tmp, &ep, base);
+    if (endptr) *endptr = const_cast<wchar_t*>(s + (ep - tmp));
+    return r;
+}
+
+__declspec(dllexport) unsigned long wcstoul(const wchar_t* s, wchar_t** endptr, int base) noexcept {
+    char tmp[128]{}; ucrtNarrowCopy(tmp, sizeof(tmp), s);
+    char* ep = nullptr; unsigned long r = strtoul(tmp, &ep, base);
+    if (endptr) *endptr = const_cast<wchar_t*>(s + (ep - tmp));
+    return r;
+}
+
+__declspec(dllexport) long long wcstoll(const wchar_t* s, wchar_t** endptr, int base) noexcept {
+    char tmp[128]{}; ucrtNarrowCopy(tmp, sizeof(tmp), s);
+    char* ep = nullptr; long long r = strtoll(tmp, &ep, base);
+    if (endptr) *endptr = const_cast<wchar_t*>(s + (ep - tmp));
+    return r;
+}
+
+__declspec(dllexport) unsigned long long wcstoull(const wchar_t* s, wchar_t** endptr, int base) noexcept {
+    char tmp[128]{}; ucrtNarrowCopy(tmp, sizeof(tmp), s);
+    char* ep = nullptr; unsigned long long r = strtoull(tmp, &ep, base);
+    if (endptr) *endptr = const_cast<wchar_t*>(s + (ep - tmp));
+    return r;
+}
+
+__declspec(dllexport) double wcstod(const wchar_t* s, wchar_t** endptr) noexcept {
+    char tmp[128]{}; ucrtNarrowCopy(tmp, sizeof(tmp), s);
+    char* ep = nullptr; double r = strtod(tmp, &ep);
+    if (endptr) *endptr = const_cast<wchar_t*>(s + (ep - tmp));
+    return r;
+}
+
+__declspec(dllexport) double sqrt(double x) noexcept {
+    if (x <= 0.0) return 0.0;
+#if defined(__x86_64__)
+    double out = 0.0;
+    __asm__ __volatile__("sqrtsd %1, %0" : "=x"(out) : "x"(x));
+    return out;
+#else
+    double g = x * 0.5;
+    for (int i = 0; i < 20; ++i) g = 0.5 * (g + x / g);
+    return g;
+#endif
+}
+
+__declspec(dllexport) double fabs(double x) noexcept { return (x < 0.0) ? -x : x; }
 
 } // extern "C"

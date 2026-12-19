@@ -1177,9 +1177,10 @@ static bool HalpTryDeliverUserApcBsp(
     kCtx.r8     = frame->r8;  kCtx.r9  = frame->r9;  kCtx.r10 = frame->r10; kCtx.r11 = frame->r11;
     kCtx.r12    = frame->r12; kCtx.r13 = frame->r13; kCtx.r14 = frame->r14; kCtx.r15 = frame->r15;
     kCtx.rip    = frame->rip;
-    kCtx.rflags = frame->rflags;
-    kCtx.segCs  = frame->cs;
-    kCtx.segSs  = frame->ss;
+    kCtx.rflags = static_cast<uint32_t>(frame->rflags);
+    kCtx.segCs  = static_cast<uint16_t>(frame->cs);
+    kCtx.segSs  = static_cast<uint16_t>(frame->ss);
+    kCtx.mxCsr  = 0x1F80u;
 
     uint64_t dummyRet = 0;
     if (!micant::km::smap::copyToUser(ctxVa, &kCtx, sizeof(kCtx)) ||
@@ -1878,7 +1879,8 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
          ssn == 0xCC || ssn == 0xCD || ssn == 0xCE ||
          ssn == 0xCF || ssn == 0xD0 || ssn == 0xD1 ||
          ssn == 0xD2 || ssn == 0xD3 || ssn == 0xD4 ||
-         ssn == 0xD5 || ssn == 0xD6 || ssn == 0xD7 || ssn == 0xD8);
+         ssn == 0xD5 || ssn == 0xD6 || ssn == 0xD7 || ssn == 0xD8 ||
+         ssn == 0xF1 || ssn == 0xF2 || ssn == 0xF3 || ssn == 0xF4);
     {
         auto& mpAcc = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
         if (mpAcc.isActive()) mpAcc.noteCurrentProcessSyscall(mpAcc.getCurrentIndex());
@@ -6072,6 +6074,37 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         return static_cast<uint64_t>(static_cast<uint32_t>(st));
     }
 
+    if (ssn == 0xF4) { // NtQueryScalingCompatTelemetry (arg1 = MicaScalingCompatTelemetry*, arg2 = len, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaScalingCompatTelemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        auto& mp     = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        auto& smp    = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+        auto& sysLdr = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+        micant::abi::MicaScalingCompatTelemetry tel{};
+        tel.maxProcs            = static_cast<uint32_t>(micant::km::ps_baremetal::BareMetalCr3ProcessManager::MAX_PROCS);
+        tel.maxPebLdrModules    = micant::abi::MICA_PEB_LDR_MAX_MODULES;
+        tel.maxLowExeBytes      = static_cast<uint32_t>(micant::km::ps_baremetal::PROC_IMAGE_SIZE);
+        tel.maxLargeExeBytes    = static_cast<uint32_t>(micant::km::ps_baremetal::PROC_LARGE_IMAGE_SIZE);
+        tel.maxDllArenaBytes    = static_cast<uint32_t>(micant::km::ps_baremetal::PROC_DLL_SIZE);
+        tel.apiSetVersion       = micant::abi::MICA_APISET_SCHEMA_VERSION_6;
+        tel.apiSetContractCount = micant::abi::MICA_APISET_CONTRACT_COUNT;
+        tel.apiSetResolvesTotal = micant::km::pe_baremetal::BareMetalPeLoader::getApiSetResolvesTotal();
+        tel.largeExeLoadsTotal  = mp.getTotalLargeExeLoads();
+        tel.activeProcesses     = mp.getActiveProcessCount();
+        tel.sysThreadsCreated   = smp.getSysThreadsCreated();
+        tel.sysThreadsCompleted = smp.getSysThreadsCompleted();
+        tel.sysThreadsActive    = smp.getSysThreadsActive();
+        tel.lookasideAllocs     = sysLdr.getLookasideAllocs();
+        tel.lookasideFrees      = sysLdr.getLookasideFrees();
+        tel.mdlsAllocated       = sysLdr.getMdlsAllocated();
+        tel.mdlsFreed           = sysLdr.getMdlsFreed();
+        tel.wdkExportCount      = 150u;
+        tel.contextStructSize   = static_cast<uint32_t>(sizeof(micant::abi::MicaContext64));
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     // Scoped STAC/CLAC guard for legacy user-buffer syscalls; CLAC automatically executes on return!
     micant::km::smap::SmapUserAccessGuard legacyUac;
 
@@ -6308,16 +6341,44 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             bool spawnedFromExt4 = false;
             const char* ext4ExecRel = nullptr;
             if (isExt4DrivePath(asciiPath, ext4ExecRel)) {
-                // Milestone 30/31 (LSW 180): Execute native Win32 PE32+ binary directly off writable AHCI Linux Ext4 (E:\) via Ring-0 ext4fs.sys!
+                // Milestone 30/31/64 (LSW 180): Execute native Win32 PE32+ binary (incl. multi-MB retail EXEs!)
+                // directly off writable AHCI Linux Ext4 (E:\) via Ring-0 ext4fs.sys!
                 size_t ext4Bytes = 0;
-                bool readOk = readExt4FileSmapLocked(asciiPath, s_ntfsSyscallReadBuf, sizeof(s_ntfsSyscallReadBuf), ext4Bytes);
+                uint64_t ext4StagePhys = 0;
+                size_t ext4StagePages = 0;
+                bool readOk = false;
+                uint8_t* readDst = s_ntfsSyscallReadBuf;
+                size_t   readCap = sizeof(s_ntfsSyscallReadBuf);
+                {
+                    micant::km::smap::clacIfSmap();
+                    micant::abi::MicaExt4FileInfoReq stReq{};
+                    copyStr(stReq.name, ext4ExecRel, sizeof(stReq.name));
+                    stReq.createIfMissing = 0u;
+                    uint64_t stInfo = 0;
+                    if (micant::km::sys_loader::BareMetalSysDriverLoader::get().dispatchIrpToDevice(
+                            "\\Device\\Ext4Vol", micant::abi::MICA_IRP_MJ_DEVICE_CONTROL,
+                            &stReq, sizeof(stReq), sizeof(stReq), micant::abi::MICA_IOCTL_EXT4_OPEN_STAT, stInfo) == 0 &&
+                        stReq.isDirectory == 0u && stReq.fileSize > readCap &&
+                        stReq.fileSize <= micant::km::ps_baremetal::PROC_LARGE_IMAGE_SIZE) {
+                        ext4StagePages = (static_cast<size_t>(stReq.fileSize) + 4095u) / 4096u;
+                        ext4StagePhys  = micant::km::mm_baremetal::BareMetalPfnAllocator::get().allocateContiguousPages(ext4StagePages);
+                        if (ext4StagePhys != 0ULL) {
+                            readDst = reinterpret_cast<uint8_t*>(ext4StagePhys);
+                            readCap = ext4StagePages * 4096u;
+                        }
+                    }
+                }
+                readOk = readExt4FileSmapLocked(asciiPath, readDst, readCap, ext4Bytes);
                 micant::km::smap::stacIfSmap();
                 if (readOk && ext4Bytes >= 128u) {
                     childSlot = mp.createProcessFromBuffer(
-                        ntfs, asciiPath, s_ntfsSyscallReadBuf, ext4Bytes, parentPid,
+                        ntfs, asciiPath, readDst, ext4Bytes, parentPid,
                         cmdLineAscii[0] ? cmdLineAscii : nullptr
                     );
                     spawnedFromExt4 = (childSlot >= 0);
+                }
+                if (ext4StagePhys != 0ULL) {
+                    micant::km::mm_baremetal::BareMetalPfnAllocator::get().freeContiguousPages(ext4StagePhys, ext4StagePages);
                 }
             } else {
                 childSlot = mp.createProcessFromNtfs(ntfs, asciiPath, parentPid, cmdLineAscii[0] ? cmdLineAscii : nullptr);
@@ -6364,7 +6425,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             {
                 auto& de = micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::get();
                 de.notifyProcessCreate(child->pid, parentPid, child->tid, child->imageName, 0u);
-                de.notifyImageLoad(micant::km::ps_baremetal::PROC_VA_IMAGE_BASE, child->exeSizeOfImage, false, child->pid, child->imageName, 0u);
+                de.notifyImageLoad(child->exeBaseVa, child->exeSizeOfImage, false, child->pid, child->imageName, 0u);
             }
             UartSerial::print(spawnedFromExt4 ? "  -> NtCreateUserProcess (SSN 0x58 Ext4 E:\\ LSW180): Spawned '"
                                               : "  -> NtCreateUserProcess (SSN 0x58): Spawned '");
@@ -8642,9 +8703,13 @@ static uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFram
             frame->r12    = kCtx.r12; frame->r13 = kCtx.r13; frame->r14 = kCtx.r14; frame->r15 = kCtx.r15;
             frame->rip    = kCtx.rip;
             // Strictly sanitize RFLAGS (clear IOPL/AC/TF, enforce IF=1) and force Ring-3 selectors!
-            frame->rflags = micant::km::exc_baremetal::sanitizeUserRflags(kCtx.rflags);
+            frame->rflags = micant::km::exc_baremetal::sanitizeUserRflags(static_cast<uint64_t>(kCtx.rflags));
             frame->cs     = micant::cpu::SELECTOR_UCODE64;
             frame->ss     = micant::cpu::SELECTOR_UDATA64;
+            if (fxBuf && (kCtx.contextFlags & micant::abi::MICA_CONTEXT_FLOATING_POINT) != 0u) {
+                // Restore non-volatile Win64 XMM6..XMM15 (fltSave + 0x100, 160 B) without clobbering FCW/MXCSR
+                std::memcpy(fxBuf + 0x100, kCtx.fltSave + 0x100, 160u);
+            }
             bool wasHardwareExc = curP->inUserException;
             curP->inUserException = false;
             if (wasHardwareExc) {
@@ -10510,9 +10575,10 @@ static bool HalpTryDeliverUserApcAp(
     kCtx.r8     = frame->r8;  kCtx.r9  = frame->r9;  kCtx.r10 = frame->r10; kCtx.r11 = frame->r11;
     kCtx.r12    = frame->r12; kCtx.r13 = frame->r13; kCtx.r14 = frame->r14; kCtx.r15 = frame->r15;
     kCtx.rip    = frame->rip;
-    kCtx.rflags = frame->rflags;
-    kCtx.segCs  = frame->cs;
-    kCtx.segSs  = frame->ss;
+    kCtx.rflags = static_cast<uint32_t>(frame->rflags);
+    kCtx.segCs  = static_cast<uint16_t>(frame->cs);
+    kCtx.segSs  = static_cast<uint16_t>(frame->ss);
+    kCtx.mxCsr  = 0x1F80u;
 
     uint64_t dummyRet = 0;
     if (!ApCopyToUser(th, ownerProc, ctxVa, &kCtx, sizeof(kCtx)) ||
@@ -10875,9 +10941,12 @@ static uint64_t KiApSyscallDispatchImpl(
         frame->r8     = kCtx.r8;  frame->r9  = kCtx.r9;  frame->r10 = kCtx.r10; frame->r11 = kCtx.r11;
         frame->r12    = kCtx.r12; frame->r13 = kCtx.r13; frame->r14 = kCtx.r14; frame->r15 = kCtx.r15;
         frame->rip    = kCtx.rip;
-        frame->rflags = micant::km::exc_baremetal::sanitizeUserRflags(kCtx.rflags);
+        frame->rflags = micant::km::exc_baremetal::sanitizeUserRflags(static_cast<uint64_t>(kCtx.rflags));
         frame->cs     = micant::cpu::SELECTOR_UCODE64;
         frame->ss     = micant::cpu::SELECTOR_UDATA64;
+        if (fxBuf && (kCtx.contextFlags & micant::abi::MICA_CONTEXT_FLOATING_POINT) != 0u) {
+            std::memcpy(fxBuf + 0x100, kCtx.fltSave + 0x100, 160u);
+        }
         if (isCr3Proc) {
             if (auto* curProcMut = mp.getSlotMut(static_cast<size_t>(procSlotIdx)); curProcMut && curProcMut->inUserException) {
                 curProcMut->inUserException = false;
@@ -14024,6 +14093,14 @@ extern "C" micant::NtStatus KiSystemStartup(
                 auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
                 return mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
             });
+            sysLdr.setSysThreadSinks(
+                [](void** outHandle, micant::abi::MicaSysThreadRoutineFn routine, void* ctx) noexcept -> int32_t {
+                    return micant::km::smp_baremetal::BareMetalSmpEngine::get().createKernelSystemThread(outHandle, routine, ctx);
+                },
+                [](int32_t exitStatus) noexcept -> int32_t {
+                    return micant::km::smp_baremetal::BareMetalSmpEngine::get().terminateCurrentSystemThread(exitStatus);
+                }
+            );
             // Milestone 45: Wire authentic NT HAL WDK exports (28 total) into .sys IAT resolver!
             sysLdr.setHalSinks(
                 [](uint32_t us) noexcept {

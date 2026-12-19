@@ -43,7 +43,7 @@
 
 namespace micant::km::cpu_sec_baremetal {
 
-inline constexpr size_t KPTI_MAX_PROCESS_SLOTS = 16;
+inline constexpr size_t KPTI_MAX_PROCESS_SLOTS = 32;
 
 // Dedicated 4 KiB Ring-0 secret page: Present (P=1, RW-NX) in kernelCr3,
 // UNMAPPED (P=0 NOT PRESENT) in EVERY Ring-3 KPTI userCr3!

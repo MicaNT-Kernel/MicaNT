@@ -43,7 +43,7 @@ public:
     static constexpr size_t MAX_PIPES        = 16;
     static constexpr size_t PIPE_BUF_CAP     = 4096;
     static constexpr size_t MAX_MSG_FRAMES   = 32;
-    static constexpr size_t MAX_PROC_TABLES  = 16;
+    static constexpr size_t MAX_PROC_TABLES  = 32;
     static constexpr size_t HANDLES_PER_PROC = 24;
 
 private:
@@ -730,7 +730,7 @@ class BareMetalAlpcManager {
 public:
     static constexpr size_t MAX_PORTS        = 16;
     static constexpr size_t MAX_QUEUE_DEPTH  = 8;
-    static constexpr size_t MAX_PROC_TABLES  = 16;
+    static constexpr size_t MAX_PROC_TABLES  = 32;
     static constexpr size_t HANDLES_PER_PROC = 16;
 
 private:

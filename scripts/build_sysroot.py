@@ -200,6 +200,7 @@ def main():
         ("tools/dlls/ws2_32.cpp", "ws2_32.dll"),
         ("tools/dlls/winmm.cpp", "winmm.dll"),
         ("tools/dlls/ucrtbase.cpp", "ucrtbase.dll"),
+        ("tools/dlls/vcruntime140.cpp", "vcruntime140.dll"),
         ("tools/dlls/ole32.cpp", "ole32.dll"),
         ("tools/dlls/shell32.cpp", "shell32.dll"),
         ("tools/dlls/comctl32.cpp", "comctl32.dll"),
@@ -276,6 +277,15 @@ def main():
                     cmd.append(str(k32_implib))
                 ucrt_implib = repo_root / "build" / "libucrtbase.a"
                 cmd.append(f"-Wl,--out-implib,{ucrt_implib}")
+            elif name == "vcruntime140.dll":
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                vcr_implib = repo_root / "build" / "libvcruntime140.a"
+                cmd.append(f"-Wl,--out-implib,{vcr_implib}")
             elif name == "ole32.dll":
                 k32_implib = repo_root / "build" / "libkernel32.a"
                 if k32_implib.exists():
@@ -680,6 +690,43 @@ def main():
         ]
         run_command(cmd_m63, "win32_cng_ci_test.exe")
         print(f"      {GREEN}Compiled win32_cng_ci_test.exe ({m63_out.stat().st_size:,} bytes, dynamic KERNEL32+ADVAPI32+BCRYPT+CRYPT32 IAT){RESET}")
+
+    # Build Milestone 64 Unmodified Retail Standard-Toolchain Windows PE32+ Binaries
+    # (NO -ffreestanding, NO -nostdlib, NO MicaNT headers — 100% genuine retail Win64 UCRT/C++23!)
+    unmod_cxx_src = repo_root / "tools" / "unmod_cxx23_app.cpp"
+    if unmod_cxx_src.exists():
+        unmod_cxx_out = system32 / "unmod_cxx23_app.exe"
+        cmd_ucxx = [
+            cxx, "-std=c++23", "-O2", "-static-libstdc++", "-static-libgcc",
+            str(unmod_cxx_src), "-o", str(unmod_cxx_out)
+        ]
+        run_command(cmd_ucxx, "unmod_cxx23_app.exe (Unmodified Retail C++23)")
+        print(f"      {GREEN}Compiled unmod_cxx23_app.exe ({unmod_cxx_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 STL+EH, UCRT API-Set v6){RESET}")
+
+    unmod_c_src = repo_root / "tools" / "unmod_c_app.cpp"
+    if unmod_c_src.exists():
+        unmod_c_out = system32 / "unmod_c_app.exe"
+        cmd_uc = [
+            cxx, "-x", "c", "-O2", "-Wl,-s",
+            str(unmod_c_src), "-o", str(unmod_c_out)
+        ]
+        run_command(cmd_uc, "unmod_c_app.exe (Unmodified Retail UCRT C)")
+        print(f"      {GREEN}Compiled unmod_c_app.exe ({unmod_c_out.stat().st_size:,} bytes, UNMODIFIED RETAIL UCRT C, API-Set v6){RESET}")
+
+    m64_src = repo_root / "tools" / "win32_unmod_scale_test.cpp"
+    if kernel32_implib.exists() and m64_src.exists():
+        m64_out = system32 / "win32_unmod_scale_test.exe"
+        cmd_m64 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-ffreestanding",
+            "-fno-exceptions", "-fno-rtti", "-funwind-tables", "-fno-stack-protector", "-mno-red-zone",
+            "-mno-stack-arg-probe", "-O2", f"-I{include_dir}",
+            "-Wl,--subsystem,console", "-Wl,-e,WinMainEntry", "-Wl,--dynamicbase",
+            "-nostdlib", str(m64_src),
+            str(kernel32_implib),
+            "-o", str(m64_out)
+        ]
+        run_command(cmd_m64, "win32_unmod_scale_test.exe")
+        print(f"      {GREEN}Compiled win32_unmod_scale_test.exe ({m64_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

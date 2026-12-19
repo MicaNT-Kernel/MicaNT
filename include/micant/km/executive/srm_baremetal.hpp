@@ -50,8 +50,8 @@ using namespace micant::abi;
 
 class BareMetalSecurityMonitor {
 public:
-    static constexpr size_t MAX_TOKENS         = 32;
-    static constexpr size_t MAX_PROC_BINDINGS  = 24;
+    static constexpr size_t MAX_TOKENS         = 64;
+    static constexpr size_t MAX_PROC_BINDINGS  = 40;
     static constexpr size_t MAX_TOKEN_HANDLES  = 64;
     static constexpr size_t MAX_LOGON_SESSIONS = 16;
     static constexpr size_t MAX_AUDIT_ENTRIES  = 64;

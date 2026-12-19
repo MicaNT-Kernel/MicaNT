@@ -110,6 +110,8 @@ public:
     using CmRegCbSinkFn         = int32_t (*)(micant::abi::MicaCmRegistryCallbackFn fn, uint32_t altitude, void* ctx, uint64_t* outCookie) noexcept;
     using CmUnregCbSinkFn       = int32_t (*)(uint64_t cookie) noexcept;
     using CurrentPidSinkFn      = uint32_t (*)() noexcept;
+    using SysThreadCreateSinkFn = int32_t (*)(void** outHandle, micant::abi::MicaSysThreadRoutineFn routine, void* ctx) noexcept;
+    using SysThreadTermSinkFn   = int32_t (*)(int32_t exitStatus) noexcept;
 
 private:
     struct ContigAllocEntry {
@@ -180,6 +182,12 @@ private:
     CmRegCbSinkFn                 m_cmRegCbSink{nullptr};
     CmUnregCbSinkFn               m_cmUnregCbSink{nullptr};
     CurrentPidSinkFn              m_curPidSink{nullptr};
+    SysThreadCreateSinkFn         m_sysThreadCreateSink{nullptr};
+    SysThreadTermSinkFn           m_sysThreadTermSink{nullptr};
+    volatile uint32_t             m_lookasideAllocs{0};
+    volatile uint32_t             m_lookasideFrees{0};
+    volatile uint32_t             m_mdlsAllocated{0};
+    volatile uint32_t             m_mdlsFreed{0};
 
     static inline char toLowerAscii(char c) noexcept {
         return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
@@ -1702,6 +1710,122 @@ private:
         );
     }
 
+    // Milestone 64: Authentic Ring-0 PsCreateSystemThread / PsTerminateSystemThread /
+    //               NPAGED_LOOKASIDE_LIST / IoAllocateMdl / IoFreeMdl (142 -> 150 WDK Exports!)
+    static int32_t kPsCreateSystemThread(
+        void** outThreadHandle,
+        uint32_t /*desiredAccess*/,
+        void* /*objectAttributes*/,
+        void* /*processHandle*/,
+        void* /*clientId*/,
+        micant::abi::MicaSysThreadRoutineFn startRoutine,
+        void* startContext
+    ) noexcept {
+        auto& self = get();
+        if (!self.m_sysThreadCreateSink) return static_cast<int32_t>(0xC0000001u);
+        return self.m_sysThreadCreateSink(outThreadHandle, startRoutine, startContext);
+    }
+
+    static int32_t kPsTerminateSystemThread(int32_t exitStatus) noexcept {
+        auto& self = get();
+        if (!self.m_sysThreadTermSink) return 0;
+        return self.m_sysThreadTermSink(exitStatus);
+    }
+
+    static void kExInitializeNPagedLookasideList(
+        micant::abi::MicaWdkLookasideList* list,
+        void* /*allocFn*/,
+        void* /*freeFn*/,
+        uint32_t /*flags*/,
+        size_t size,
+        uint32_t tag,
+        uint16_t depth
+    ) noexcept {
+        if (!list) return;
+        std::memset(list, 0, sizeof(*list));
+        list->magic     = 0x4C415349u; // 'LASI'
+        list->entrySize = static_cast<uint32_t>(size ? size : 64u);
+        list->tag       = tag ? tag : 0x6973614Cu;
+        list->depth     = (depth > 0u && depth <= 4u) ? static_cast<uint32_t>(depth) : 4u;
+    }
+
+    static void kExDeleteNPagedLookasideList(micant::abi::MicaWdkLookasideList* list) noexcept {
+        if (!list || list->magic != 0x4C415349u) return;
+        auto& kp = mm_baremetal::BareMetalHmbKernelPool::get();
+        while (list->cachedCount > 0u) {
+            list->cachedCount--;
+            uint64_t ptr = list->freeSlots[list->cachedCount];
+            list->freeSlots[list->cachedCount] = 0ULL;
+            if (ptr != 0ULL) kp.free(reinterpret_cast<void*>(ptr));
+        }
+        list->magic = 0u;
+    }
+
+    static void* kExAllocateFromNPagedLookasideList(micant::abi::MicaWdkLookasideList* list) noexcept {
+        if (!list || list->magic != 0x4C415349u) return nullptr;
+        __atomic_fetch_add(&get().m_lookasideAllocs, 1u, __ATOMIC_RELAXED);
+        list->totalAllocates++;
+        if (list->cachedCount > 0u) {
+            list->cachedCount--;
+            uint64_t ptr = list->freeSlots[list->cachedCount];
+            list->freeSlots[list->cachedCount] = 0ULL;
+            list->allocateHits++;
+            return reinterpret_cast<void*>(ptr);
+        }
+        return mm_baremetal::BareMetalHmbKernelPool::get().allocate(list->entrySize, list->tag);
+    }
+
+    static void kExFreeToNPagedLookasideList(micant::abi::MicaWdkLookasideList* list, void* entry) noexcept {
+        if (!list || list->magic != 0x4C415349u || !entry) return;
+        __atomic_fetch_add(&get().m_lookasideFrees, 1u, __ATOMIC_RELAXED);
+        list->totalFrees++;
+        if (list->cachedCount < list->depth && list->cachedCount < 4u) {
+            list->freeSlots[list->cachedCount++] = reinterpret_cast<uint64_t>(entry);
+            return;
+        }
+        mm_baremetal::BareMetalHmbKernelPool::get().free(entry);
+    }
+
+    static micant::abi::MicaWdkMdl* kIoAllocateMdl(
+        void* virtualAddress,
+        uint32_t length,
+        uint8_t /*secondaryBuffer*/,
+        uint8_t /*chargeQuota*/,
+        void* /*irp*/
+    ) noexcept {
+        if (!virtualAddress || length == 0u) return nullptr;
+        auto* mdl = static_cast<micant::abi::MicaWdkMdl*>(
+            mm_baremetal::BareMetalHmbKernelPool::get().allocate(sizeof(micant::abi::MicaWdkMdl), 0x206C644Du /*'Mdl '*/)
+        );
+        if (!mdl) return nullptr;
+        for (size_t i = 0; i < sizeof(micant::abi::MicaWdkMdl); ++i) {
+            reinterpret_cast<uint8_t*>(mdl)[i] = 0u;
+        }
+        uint64_t va = reinterpret_cast<uint64_t>(virtualAddress);
+        uint64_t startVa = va & ~4095ULL;
+        uint32_t byteOff = static_cast<uint32_t>(va & 4095ULL);
+        uint32_t pages = static_cast<uint32_t>((static_cast<uint64_t>(byteOff) + length + 4095ULL) / 4096ULL);
+        if (pages > 8u) pages = 8u;
+        mdl->magic      = 0x4D444C36u; // 'MDL6'
+        mdl->flags      = (va >= 0xFFFF800000000000ULL) ? 0x02u : 0x00u;
+        mdl->startVa    = startVa;
+        mdl->byteOffset = byteOff;
+        mdl->byteCount  = length;
+        mdl->pageCount  = pages;
+        for (uint32_t p = 0; p < pages; ++p) {
+            mdl->pfnArray[p] = kMmGetPhysicalAddress(reinterpret_cast<void*>(startVa + static_cast<uint64_t>(p) * 4096ULL));
+        }
+        __atomic_fetch_add(&get().m_mdlsAllocated, 1u, __ATOMIC_RELAXED);
+        return mdl;
+    }
+
+    static void kIoFreeMdl(micant::abi::MicaWdkMdl* mdl) noexcept {
+        if (!mdl || mdl->magic != 0x4D444C36u) return;
+        mdl->magic = 0u;
+        mm_baremetal::BareMetalHmbKernelPool::get().free(mdl);
+        __atomic_fetch_add(&get().m_mdlsFreed, 1u, __ATOMIC_RELAXED);
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -1846,6 +1970,14 @@ private:
         if (equalExact(funcName, "BCryptEncrypt"))                  return reinterpret_cast<uint64_t>(&kBCryptEncrypt);
         if (equalExact(funcName, "BCryptDecrypt"))                  return reinterpret_cast<uint64_t>(&kBCryptDecrypt);
         if (equalExact(funcName, "CiValidateImageHash"))            return reinterpret_cast<uint64_t>(&kCiValidateImageHash);
+        if (equalExact(funcName, "PsCreateSystemThread"))           return reinterpret_cast<uint64_t>(&kPsCreateSystemThread);
+        if (equalExact(funcName, "PsTerminateSystemThread"))        return reinterpret_cast<uint64_t>(&kPsTerminateSystemThread);
+        if (equalExact(funcName, "ExInitializeNPagedLookasideList"))   return reinterpret_cast<uint64_t>(&kExInitializeNPagedLookasideList);
+        if (equalExact(funcName, "ExDeleteNPagedLookasideList"))       return reinterpret_cast<uint64_t>(&kExDeleteNPagedLookasideList);
+        if (equalExact(funcName, "ExAllocateFromNPagedLookasideList")) return reinterpret_cast<uint64_t>(&kExAllocateFromNPagedLookasideList);
+        if (equalExact(funcName, "ExFreeToNPagedLookasideList"))       return reinterpret_cast<uint64_t>(&kExFreeToNPagedLookasideList);
+        if (equalExact(funcName, "IoAllocateMdl"))                  return reinterpret_cast<uint64_t>(&kIoAllocateMdl);
+        if (equalExact(funcName, "IoFreeMdl"))                      return reinterpret_cast<uint64_t>(&kIoFreeMdl);
         return 0;
     }
 
@@ -2034,6 +2166,16 @@ public:
     void setCurrentPidSink(CurrentPidSinkFn curPid) noexcept {
         m_curPidSink = curPid;
     }
+
+    void setSysThreadSinks(SysThreadCreateSinkFn createSink, SysThreadTermSinkFn termSink) noexcept {
+        m_sysThreadCreateSink = createSink;
+        m_sysThreadTermSink   = termSink;
+    }
+
+    [[nodiscard]] uint32_t getLookasideAllocs() const noexcept { return __atomic_load_n(&m_lookasideAllocs, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getLookasideFrees() const noexcept  { return __atomic_load_n(&m_lookasideFrees, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getMdlsAllocated() const noexcept   { return __atomic_load_n(&m_mdlsAllocated, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getMdlsFreed() const noexcept       { return __atomic_load_n(&m_mdlsFreed, __ATOMIC_ACQUIRE); }
 
     const LoadedSysDriver* findDriverByName(const char* name) const noexcept {
         if (!name) return nullptr;

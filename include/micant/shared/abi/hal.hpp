@@ -37,11 +37,18 @@ inline constexpr uint32_t MICA_STATUS_PRIVILEGED_INSTRUCTION   = 0xC0000096u; //
 inline constexpr int32_t MICA_EXCEPTION_CONTINUE_EXECUTION     = -1;
 inline constexpr int32_t MICA_EXCEPTION_CONTINUE_SEARCH        = 0;
 
-// Context Flags
+// Context Flags (exact Windows x64 CONTEXT_* constants)
 inline constexpr uint32_t MICA_CONTEXT_AMD64                   = 0x00100000u;
 inline constexpr uint32_t MICA_CONTEXT_CONTROL                 = MICA_CONTEXT_AMD64 | 0x00000001u;
 inline constexpr uint32_t MICA_CONTEXT_INTEGER                 = MICA_CONTEXT_AMD64 | 0x00000002u;
-inline constexpr uint32_t MICA_CONTEXT_FULL                    = MICA_CONTEXT_CONTROL | MICA_CONTEXT_INTEGER;
+inline constexpr uint32_t MICA_CONTEXT_SEGMENTS                = MICA_CONTEXT_AMD64 | 0x00000004u;
+inline constexpr uint32_t MICA_CONTEXT_FLOATING_POINT          = MICA_CONTEXT_AMD64 | 0x00000008u;
+inline constexpr uint32_t MICA_CONTEXT_DEBUG_REGISTERS         = MICA_CONTEXT_AMD64 | 0x00000010u;
+inline constexpr uint32_t MICA_CONTEXT_FULL                    = MICA_CONTEXT_CONTROL | MICA_CONTEXT_INTEGER | MICA_CONTEXT_FLOATING_POINT;
+
+// Tag stored in P6Home by Ring-0 hardware exception delivery & RtlRaiseException
+// so RtlUnwindEx distinguishes hardware-trap frames from direct libunwind calls.
+inline constexpr uint64_t MICA_CONTEXT_HW_FAULT_TAG            = 0x4D494341464C5431ULL; // "MICAFLT1"
 
 // Binary-compatible with 64-bit Windows EXCEPTION_RECORD (152 bytes exact)
 struct MicaExceptionRecord {
@@ -55,34 +62,81 @@ struct MicaExceptionRecord {
 };
 static_assert(sizeof(MicaExceptionRecord) == 152, "MicaExceptionRecord must match x64 EXCEPTION_RECORD (152 B)");
 
-// Hardware x86_64 User-Mode Exception Context (passed to VEH & NtContinue)
+// Binary-exact 1,232-byte (0x4D0) Windows x64 CONTEXT structure (16-byte aligned).
+// Every register offset matches official Microsoft x64 <winnt.h> CONTEXT so unmodified
+// retail Windows PE32+ binaries, LLVM libunwind, MSVC CRT, and C++ EH interoperate natively!
 struct alignas(16) MicaContext64 {
-    uint32_t contextFlags;
-    uint32_t vector;
-    uint64_t errorCode;
-    uint64_t faultCr2;
-    uint64_t rax;
-    uint64_t rbx;
-    uint64_t rcx;
-    uint64_t rdx;
-    uint64_t rsi;
-    uint64_t rdi;
-    uint64_t rbp;
-    uint64_t rsp;
-    uint64_t r8;
-    uint64_t r9;
-    uint64_t r10;
-    uint64_t r11;
-    uint64_t r12;
-    uint64_t r13;
-    uint64_t r14;
-    uint64_t r15;
-    uint64_t rip;
-    uint64_t rflags;
-    uint64_t segCs;
-    uint64_t segSs;
+    // Register parameter home addresses (0x00..0x2F); P1Home..P3Home carry kernel fault metadata
+    uint32_t vector;        // +0x00 (P1Home low)
+    uint32_t p1HomeHi;      // +0x04 (P1Home high)
+    uint64_t errorCode;     // +0x08 (P2Home)
+    uint64_t faultCr2;      // +0x10 (P3Home)
+    uint64_t p4Home;        // +0x18 (P4Home)
+    uint64_t p5Home;        // +0x20 (P5Home)
+    uint64_t p6Home;        // +0x28 (P6Home: MICA_CONTEXT_HW_FAULT_TAG on kernel traps)
+
+    // Control flags & segment/status registers (0x30..0x47)
+    uint32_t contextFlags;  // +0x30
+    uint32_t mxCsr;         // +0x34
+    uint16_t segCs;         // +0x38
+    uint16_t segDs;         // +0x3A
+    uint16_t segEs;         // +0x3C
+    uint16_t segFs;         // +0x3E
+    uint16_t segGs;         // +0x40
+    uint16_t segSs;         // +0x42
+    uint32_t rflags;        // +0x44 (Windows EFlags)
+
+    // Debug registers (0x48..0x77)
+    uint64_t dr0;           // +0x48
+    uint64_t dr1;           // +0x50
+    uint64_t dr2;           // +0x58
+    uint64_t dr3;           // +0x60
+    uint64_t dr6;           // +0x68
+    uint64_t dr7;           // +0x70
+
+    // Integer general-purpose registers & RIP (0x78..0xFF)
+    uint64_t rax;           // +0x78
+    uint64_t rcx;           // +0x80
+    uint64_t rdx;           // +0x88
+    uint64_t rbx;           // +0x90
+    uint64_t rsp;           // +0x98
+    uint64_t rbp;           // +0xA0
+    uint64_t rsi;           // +0xA8
+    uint64_t rdi;           // +0xB0
+    uint64_t r8;            // +0xB8
+    uint64_t r9;            // +0xC0
+    uint64_t r10;           // +0xC8
+    uint64_t r11;           // +0xD0
+    uint64_t r12;           // +0xD8
+    uint64_t r13;           // +0xE0
+    uint64_t r14;           // +0xE8
+    uint64_t r15;           // +0xF0
+    uint64_t rip;           // +0xF8
+
+    // XSAVE/FXSAVE floating-point & XMM0..XMM15 state (0x100..0x2FF; Xmm0 @ 0x1A0..Xmm15 @ 0x290)
+    alignas(16) uint8_t fltSave[512];
+
+    // VectorRegister[26] + VectorControl + DebugControl/LastBranch/LastException (0x300..0x4CF)
+    uint8_t  vectorAndDebug[0x1D0];
 };
-static_assert(sizeof(MicaContext64) == 192, "MicaContext64 must be 192 bytes (16-byte aligned)");
+static_assert(sizeof(MicaContext64) == 1232, "MicaContext64 must match x64 CONTEXT (1232 B / 0x4D0)");
+static_assert(offsetof(MicaContext64, contextFlags) == 0x30);
+static_assert(offsetof(MicaContext64, segCs)        == 0x38);
+static_assert(offsetof(MicaContext64, segSs)        == 0x42);
+static_assert(offsetof(MicaContext64, rflags)       == 0x44);
+static_assert(offsetof(MicaContext64, dr0)          == 0x48);
+static_assert(offsetof(MicaContext64, rax)          == 0x78);
+static_assert(offsetof(MicaContext64, rcx)          == 0x80);
+static_assert(offsetof(MicaContext64, rdx)          == 0x88);
+static_assert(offsetof(MicaContext64, rbx)          == 0x90);
+static_assert(offsetof(MicaContext64, rsp)          == 0x98);
+static_assert(offsetof(MicaContext64, rbp)          == 0xA0);
+static_assert(offsetof(MicaContext64, rsi)          == 0xA8);
+static_assert(offsetof(MicaContext64, rdi)          == 0xB0);
+static_assert(offsetof(MicaContext64, r8)           == 0xB8);
+static_assert(offsetof(MicaContext64, r15)          == 0xF0);
+static_assert(offsetof(MicaContext64, rip)          == 0xF8);
+static_assert(offsetof(MicaContext64, fltSave)      == 0x100);
 
 // Binary-compatible with Windows EXCEPTION_POINTERS
 struct MicaExceptionPointers {

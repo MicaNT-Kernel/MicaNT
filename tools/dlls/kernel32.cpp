@@ -30,6 +30,7 @@
 #include "micant/shared/abi/storage_stack.hpp"
 #include "micant/shared/abi/audio_usb.hpp"
 #include "micant/shared/abi/dbg_etw.hpp"
+#include "micant/shared/abi/apiset.hpp"
 
 extern "C" {
 
@@ -304,6 +305,8 @@ __declspec(dllimport) uint32_t RtlValidateHeap(void* heapHandle, uint32_t flags,
 __declspec(dllimport) uint32_t RtlQueryHeapStatsMica(void* heapHandle, uint32_t* outAlloc, uint32_t* outFree, uint32_t* outCoalesce, uint32_t* outSegs) noexcept;
 __declspec(dllimport) void*    RtlSetUnhandledExceptionFilter(void* newFilter) noexcept;
 __declspec(dllimport) int32_t  RtlCallUnhandledExceptionFilter(micant::abi::MicaExceptionPointers* ep) noexcept;
+__declspec(dllimport) uint32_t LdrResolveApiSetNameMica(const char* contractName, char* outHostDll, uint32_t outCap) noexcept;
+__declspec(dllimport) uint64_t NtQueryScalingCompatTelemetry(micant::abi::MicaScalingCompatTelemetry* outTel, uint32_t outLen) noexcept;
 
 struct Win32StartupInfoW {
     uint32_t cb;
@@ -1354,6 +1357,14 @@ __declspec(dllexport) const wchar_t* GetCommandLineW() noexcept {
 
 __declspec(dllexport) void* GetModuleHandleW(const wchar_t* lpModuleName) noexcept {
     if (!lpModuleName) {
+#if defined(__x86_64__)
+        uint64_t peb = 0ULL;
+        __asm__ __volatile__("movq %%gs:0x60, %0" : "=r"(peb));
+        if (peb >= 0x10000ULL) {
+            uint64_t imgBase = *reinterpret_cast<const uint64_t*>(peb + micant::abi::MICA_PEB_IMAGE_BASE_OFFSET);
+            if (imgBase >= 0x10000ULL) return reinterpret_cast<void*>(imgBase);
+        }
+#endif
         return reinterpret_cast<void*>(0x0000008000000000ULL);
     }
     UnicodeString uName{0, 0, nullptr};
@@ -1416,7 +1427,7 @@ __declspec(dllexport) void* GetProcAddress(void* hModule, const char* lpProcName
 
 __declspec(dllexport) uint32_t GetModuleFileNameA(void* hModule, char* lpFilename, uint32_t nSize) noexcept {
     if (!lpFilename || nSize == 0u) return 0u;
-    uint64_t targetBase = hModule ? reinterpret_cast<uint64_t>(hModule) : 0x0000008000000000ULL;
+    uint64_t targetBase = hModule ? reinterpret_cast<uint64_t>(hModule) : reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
 #if defined(__x86_64__)
     uint64_t peb = 0ULL;
     __asm__ __volatile__("movq %%gs:0x60, %0" : "=r"(peb));
@@ -2288,8 +2299,10 @@ __declspec(dllexport) void RaiseException(
     RtlRaiseException(&rec);
 }
 
-__declspec(dllexport) void RtlCaptureContext(micant::abi::MicaContext64* ctx) noexcept {
-    MicaNtCaptureContext(ctx);
+__declspec(dllexport) __attribute__((naked)) void RtlCaptureContext(micant::abi::MicaContext64* /*ctx*/) noexcept {
+#if defined(__x86_64__)
+    __asm__ __volatile__("jmp *__imp_MicaNtCaptureContext(%rip)\n\t");
+#endif
 }
 
 __declspec(dllexport) void RtlRestoreContext(
@@ -4871,6 +4884,373 @@ __declspec(dllexport) int32_t QueryDbgTelemetryMica(micant::abi::MicaDbgTelemetr
 __declspec(dllexport) int32_t MiniDumpWriteDumpMica(micant::abi::MicaCrashDumpReq* req) noexcept {
     if (!req) { K32SetLastErrorRaw(87u); return 0; }
     uint64_t st = NtWriteCrashDumpMica(req);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// ============================================================================
+// Milestone 64: Standard Retail Win32 Compatibility Exports
+//   (GetThreadId, UTF-8/UTF-16 MultiByteToWideChar / WideCharToMultiByte,
+//    Process Environment Variables, API-Set v6 & Scaling Telemetry)
+// ============================================================================
+
+__declspec(dllexport) uint32_t GetThreadId(void* hThread) noexcept {
+    if (!hThread) { K32SetLastErrorRaw(6u); return 0u; }
+    uint64_t hv = reinterpret_cast<uint64_t>(hThread);
+    if (hv == ~1ULL || hv == 0xFFFFFFFFFFFFFFFEULL) {
+        return GetCurrentThreadId();
+    }
+    if ((hv & 0xFF000000ULL) == 0x42000000ULL) {
+        return static_cast<uint32_t>(hv & 0x00FFFFFFULL);
+    }
+    if ((hv & 0xFF000000ULL) == 0x40000000ULL) {
+        uint32_t slot = static_cast<uint32_t>(hv & 0x00FFFFFFULL);
+        return 5000u + slot;
+    }
+    return GetCurrentThreadId();
+}
+
+__declspec(dllexport) int32_t MultiByteToWideChar(
+    uint32_t codePage,
+    uint32_t /*dwFlags*/,
+    const char* lpMultiByteStr,
+    int32_t cbMultiByte,
+    wchar_t* lpWideCharStr,
+    int32_t cchWideChar
+) noexcept {
+    if (!lpMultiByteStr || cbMultiByte == 0 || cchWideChar < 0) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    const bool isUtf8 = (codePage == 65001u /*CP_UTF8*/);
+    size_t inLen = 0u;
+    bool includeNul = false;
+    if (cbMultiByte < 0) {
+        while (lpMultiByteStr[inLen] != '\0') ++inLen;
+        includeNul = true;
+    } else {
+        inLen = static_cast<size_t>(cbMultiByte);
+    }
+
+    int32_t needed = 0;
+    size_t i = 0u;
+    while (i < inLen) {
+        uint32_t cp = static_cast<unsigned char>(lpMultiByteStr[i]);
+        if (isUtf8 && cp >= 0x80u) {
+            if ((cp & 0xE0u) == 0xC0u && i + 1u < inLen) {
+                cp = ((cp & 0x1Fu) << 6) | (static_cast<unsigned char>(lpMultiByteStr[i + 1u]) & 0x3Fu);
+                i += 2u;
+            } else if ((cp & 0xF0u) == 0xE0u && i + 2u < inLen) {
+                cp = ((cp & 0x0Fu) << 12) |
+                     ((static_cast<unsigned char>(lpMultiByteStr[i + 1u]) & 0x3Fu) << 6) |
+                     (static_cast<unsigned char>(lpMultiByteStr[i + 2u]) & 0x3Fu);
+                i += 3u;
+            } else if ((cp & 0xF8u) == 0xF0u && i + 3u < inLen) {
+                cp = ((cp & 0x07u) << 18) |
+                     ((static_cast<unsigned char>(lpMultiByteStr[i + 1u]) & 0x3Fu) << 12) |
+                     ((static_cast<unsigned char>(lpMultiByteStr[i + 2u]) & 0x3Fu) << 6) |
+                     (static_cast<unsigned char>(lpMultiByteStr[i + 3u]) & 0x3Fu);
+                i += 4u;
+            } else {
+                cp = 0xFFFDu;
+                ++i;
+            }
+        } else {
+            ++i;
+        }
+        if (cp <= 0xFFFFu) {
+            if (cchWideChar > 0) {
+                if (!lpWideCharStr || needed >= cchWideChar) { K32SetLastErrorRaw(122u); return 0; }
+                lpWideCharStr[needed] = static_cast<wchar_t>(cp);
+            }
+            needed++;
+        } else {
+            cp -= 0x10000u;
+            wchar_t hi = static_cast<wchar_t>(0xD800u + (cp >> 10));
+            wchar_t lo = static_cast<wchar_t>(0xDC00u + (cp & 0x3FFu));
+            if (cchWideChar > 0) {
+                if (!lpWideCharStr || needed + 1 >= cchWideChar) { K32SetLastErrorRaw(122u); return 0; }
+                lpWideCharStr[needed]     = hi;
+                lpWideCharStr[needed + 1] = lo;
+            }
+            needed += 2;
+        }
+    }
+    if (includeNul) {
+        if (cchWideChar > 0) {
+            if (!lpWideCharStr || needed >= cchWideChar) { K32SetLastErrorRaw(122u); return 0; }
+            lpWideCharStr[needed] = L'\0';
+        }
+        needed++;
+    }
+    K32SetLastErrorRaw(0u);
+    return needed;
+}
+
+__declspec(dllexport) int32_t WideCharToMultiByte(
+    uint32_t codePage,
+    uint32_t /*dwFlags*/,
+    const wchar_t* lpWideCharStr,
+    int32_t cchWideChar,
+    char* lpMultiByteStr,
+    int32_t cbMultiByte,
+    const char* lpDefaultChar,
+    int32_t* lpUsedDefaultChar
+) noexcept {
+    if (!lpWideCharStr || cchWideChar == 0 || cbMultiByte < 0) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    if (lpUsedDefaultChar) *lpUsedDefaultChar = 0;
+    const bool isUtf8 = (codePage == 65001u /*CP_UTF8*/);
+    const char defCh = lpDefaultChar ? *lpDefaultChar : '?';
+    size_t inLen = 0u;
+    bool includeNul = false;
+    if (cchWideChar < 0) {
+        while (lpWideCharStr[inLen] != L'\0') ++inLen;
+        includeNul = true;
+    } else {
+        inLen = static_cast<size_t>(cchWideChar);
+    }
+
+    int32_t needed = 0;
+    size_t i = 0u;
+    while (i < inLen) {
+        uint32_t cp = static_cast<uint16_t>(lpWideCharStr[i++]);
+        if (isUtf8 && cp >= 0xD800u && cp <= 0xDBFFu && i < inLen) {
+            uint32_t lo = static_cast<uint16_t>(lpWideCharStr[i]);
+            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                ++i;
+            }
+        }
+        char enc[4]{};
+        int32_t encLen = 0;
+        if (!isUtf8) {
+            if (cp <= 0xFFu) {
+                enc[0] = static_cast<char>(cp);
+            } else {
+                enc[0] = defCh;
+                if (lpUsedDefaultChar) *lpUsedDefaultChar = 1;
+            }
+            encLen = 1;
+        } else if (cp < 0x80u) {
+            enc[0] = static_cast<char>(cp);
+            encLen = 1;
+        } else if (cp < 0x800u) {
+            enc[0] = static_cast<char>(0xC0u | (cp >> 6));
+            enc[1] = static_cast<char>(0x80u | (cp & 0x3Fu));
+            encLen = 2;
+        } else if (cp < 0x10000u) {
+            enc[0] = static_cast<char>(0xE0u | (cp >> 12));
+            enc[1] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+            enc[2] = static_cast<char>(0x80u | (cp & 0x3Fu));
+            encLen = 3;
+        } else {
+            enc[0] = static_cast<char>(0xF0u | (cp >> 18));
+            enc[1] = static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu));
+            enc[2] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+            enc[3] = static_cast<char>(0x80u | (cp & 0x3Fu));
+            encLen = 4;
+        }
+        if (cbMultiByte > 0) {
+            if (!lpMultiByteStr || needed + encLen > cbMultiByte) { K32SetLastErrorRaw(122u); return 0; }
+            for (int32_t k = 0; k < encLen; ++k) lpMultiByteStr[needed + k] = enc[k];
+        }
+        needed += encLen;
+    }
+    if (includeNul) {
+        if (cbMultiByte > 0) {
+            if (!lpMultiByteStr || needed >= cbMultiByte) { K32SetLastErrorRaw(122u); return 0; }
+            lpMultiByteStr[needed] = '\0';
+        }
+        needed++;
+    }
+    K32SetLastErrorRaw(0u);
+    return needed;
+}
+
+// Per-process mutable environment store seeded lazily from PEB+0x1600
+struct K32EnvEntry {
+    bool    inUse;
+    wchar_t name[64];
+    wchar_t value[192];
+};
+static constexpr size_t K32_MAX_ENV_VARS = 32u;
+static K32EnvEntry s_k32EnvVars[K32_MAX_ENV_VARS]{};
+static bool        s_k32EnvInit = false;
+
+static inline wchar_t K32LowerW(wchar_t c) noexcept {
+    return (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + 32) : c;
+}
+
+static bool K32EqIgnoreCaseW(const wchar_t* a, const wchar_t* b) noexcept {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (K32LowerW(*a++) != K32LowerW(*b++)) return false;
+    }
+    return *a == L'\0' && *b == L'\0';
+}
+
+static void K32EnsureEnvInit() noexcept {
+    if (s_k32EnvInit) return;
+    s_k32EnvInit = true;
+    size_t slot = 0u;
+#if defined(__x86_64__)
+    uint64_t peb = 0ULL;
+    __asm__ __volatile__("movq %%gs:0x60, %0" : "=r"(peb));
+    if (peb >= 0x10000ULL) {
+        const auto* p = reinterpret_cast<const uint16_t*>(peb + micant::abi::MICA_PEB_ENV_OFFSET);
+        while (*p != 0u && slot < K32_MAX_ENV_VARS) {
+            size_t nPos = 0u;
+            while (*p != 0u && *p != L'=') {
+                if (nPos + 1u < 64u) s_k32EnvVars[slot].name[nPos++] = static_cast<wchar_t>(*p);
+                ++p;
+            }
+            s_k32EnvVars[slot].name[nPos] = L'\0';
+            if (*p == L'=') ++p;
+            size_t vPos = 0u;
+            while (*p != 0u) {
+                if (vPos + 1u < 192u) s_k32EnvVars[slot].value[vPos++] = static_cast<wchar_t>(*p);
+                ++p;
+            }
+            s_k32EnvVars[slot].value[vPos] = L'\0';
+            if (nPos > 0u) {
+                s_k32EnvVars[slot].inUse = true;
+                slot++;
+            }
+            if (*p == 0u) ++p;
+        }
+    }
+#endif
+    if (slot == 0u) {
+        const wchar_t* defK = L"OS";
+        const wchar_t* defV = L"MicaNT";
+        s_k32EnvVars[0].inUse = true;
+        for (size_t i = 0; defK[i]; ++i) s_k32EnvVars[0].name[i] = defK[i];
+        for (size_t i = 0; defV[i]; ++i) s_k32EnvVars[0].value[i] = defV[i];
+    }
+}
+
+__declspec(dllexport) uint32_t GetEnvironmentVariableW(const wchar_t* lpName, wchar_t* lpBuffer, uint32_t nSize) noexcept {
+    if (!lpName || lpName[0] == L'\0') { K32SetLastErrorRaw(203u /*ERROR_ENVVAR_NOT_FOUND*/); return 0u; }
+    K32EnsureEnvInit();
+    for (size_t i = 0; i < K32_MAX_ENV_VARS; ++i) {
+        if (!s_k32EnvVars[i].inUse || !K32EqIgnoreCaseW(s_k32EnvVars[i].name, lpName)) continue;
+        uint32_t vLen = 0u;
+        while (s_k32EnvVars[i].value[vLen] != L'\0') ++vLen;
+        if (!lpBuffer || nSize < vLen + 1u) {
+            K32SetLastErrorRaw(0u);
+            return vLen + 1u;
+        }
+        for (uint32_t k = 0; k <= vLen; ++k) lpBuffer[k] = s_k32EnvVars[i].value[k];
+        K32SetLastErrorRaw(0u);
+        return vLen;
+    }
+    K32SetLastErrorRaw(203u);
+    return 0u;
+}
+
+__declspec(dllexport) uint32_t GetEnvironmentVariableA(const char* lpName, char* lpBuffer, uint32_t nSize) noexcept {
+    if (!lpName || lpName[0] == '\0') { K32SetLastErrorRaw(203u); return 0u; }
+    wchar_t nameW[64]{};
+    wchar_t valW[192]{};
+    size_t i = 0u;
+    for (; lpName[i] && i + 1u < 64u; ++i) nameW[i] = static_cast<wchar_t>(static_cast<unsigned char>(lpName[i]));
+    nameW[i] = L'\0';
+    uint32_t wLen = GetEnvironmentVariableW(nameW, valW, 192u);
+    if (wLen == 0u || wLen >= 192u) return 0u;
+    if (!lpBuffer || nSize < wLen + 1u) return wLen + 1u;
+    for (uint32_t k = 0; k <= wLen; ++k) lpBuffer[k] = static_cast<char>(valW[k] & 0xFFu);
+    K32SetLastErrorRaw(0u);
+    return wLen;
+}
+
+__declspec(dllexport) int32_t SetEnvironmentVariableW(const wchar_t* lpName, const wchar_t* lpValue) noexcept {
+    if (!lpName || lpName[0] == L'\0') { K32SetLastErrorRaw(87u); return 0; }
+    K32EnsureEnvInit();
+    size_t freeSlot = K32_MAX_ENV_VARS;
+    for (size_t i = 0; i < K32_MAX_ENV_VARS; ++i) {
+        if (s_k32EnvVars[i].inUse && K32EqIgnoreCaseW(s_k32EnvVars[i].name, lpName)) {
+            if (!lpValue) {
+                s_k32EnvVars[i].inUse = false;
+                s_k32EnvVars[i].name[0] = L'\0';
+                s_k32EnvVars[i].value[0] = L'\0';
+                K32SetLastErrorRaw(0u);
+                return 1;
+            }
+            size_t k = 0u;
+            for (; lpValue[k] && k + 1u < 192u; ++k) s_k32EnvVars[i].value[k] = lpValue[k];
+            s_k32EnvVars[i].value[k] = L'\0';
+            K32SetLastErrorRaw(0u);
+            return 1;
+        }
+        if (!s_k32EnvVars[i].inUse && freeSlot == K32_MAX_ENV_VARS) freeSlot = i;
+    }
+    if (!lpValue) { K32SetLastErrorRaw(0u); return 1; }
+    if (freeSlot >= K32_MAX_ENV_VARS) { K32SetLastErrorRaw(8u); return 0; }
+    s_k32EnvVars[freeSlot].inUse = true;
+    size_t ni = 0u;
+    for (; lpName[ni] && ni + 1u < 64u; ++ni) s_k32EnvVars[freeSlot].name[ni] = lpName[ni];
+    s_k32EnvVars[freeSlot].name[ni] = L'\0';
+    size_t vi = 0u;
+    for (; lpValue[vi] && vi + 1u < 192u; ++vi) s_k32EnvVars[freeSlot].value[vi] = lpValue[vi];
+    s_k32EnvVars[freeSlot].value[vi] = L'\0';
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t SetEnvironmentVariableA(const char* lpName, const char* lpValue) noexcept {
+    if (!lpName || lpName[0] == '\0') { K32SetLastErrorRaw(87u); return 0; }
+    wchar_t nameW[64]{};
+    wchar_t valW[192]{};
+    size_t i = 0u;
+    for (; lpName[i] && i + 1u < 64u; ++i) nameW[i] = static_cast<wchar_t>(static_cast<unsigned char>(lpName[i]));
+    nameW[i] = L'\0';
+    if (!lpValue) return SetEnvironmentVariableW(nameW, nullptr);
+    size_t j = 0u;
+    for (; lpValue[j] && j + 1u < 192u; ++j) valW[j] = static_cast<wchar_t>(static_cast<unsigned char>(lpValue[j]));
+    valW[j] = L'\0';
+    return SetEnvironmentVariableW(nameW, valW);
+}
+
+__declspec(dllexport) wchar_t* GetEnvironmentStringsW() noexcept {
+    K32EnsureEnvInit();
+    size_t totalWchars = 1u; // trailing double-NUL
+    for (size_t i = 0; i < K32_MAX_ENV_VARS; ++i) {
+        if (!s_k32EnvVars[i].inUse) continue;
+        size_t nl = 0u, vl = 0u;
+        while (s_k32EnvVars[i].name[nl]) ++nl;
+        while (s_k32EnvVars[i].value[vl]) ++vl;
+        totalWchars += nl + 1u + vl + 1u;
+    }
+    auto* block = static_cast<wchar_t*>(RtlAllocateHeap(RtlGetProcessHeapMica(), 0x08u, totalWchars * sizeof(wchar_t)));
+    if (!block) return nullptr;
+    size_t pos = 0u;
+    for (size_t i = 0; i < K32_MAX_ENV_VARS; ++i) {
+        if (!s_k32EnvVars[i].inUse) continue;
+        for (size_t k = 0; s_k32EnvVars[i].name[k]; ++k) block[pos++] = s_k32EnvVars[i].name[k];
+        block[pos++] = L'=';
+        for (size_t k = 0; s_k32EnvVars[i].value[k]; ++k) block[pos++] = s_k32EnvVars[i].value[k];
+        block[pos++] = L'\0';
+    }
+    block[pos] = L'\0';
+    return block;
+}
+
+__declspec(dllexport) int32_t FreeEnvironmentStringsW(wchar_t* lpszEnvironmentBlock) noexcept {
+    if (!lpszEnvironmentBlock) return 0;
+    return RtlFreeHeap(RtlGetProcessHeapMica(), 0u, lpszEnvironmentBlock) ? 1 : 0;
+}
+
+__declspec(dllexport) int32_t ResolveApiSetNameMica(const char* contractName, char* outHostDll, uint32_t outCap) noexcept {
+    return static_cast<int32_t>(LdrResolveApiSetNameMica(contractName, outHostDll, outCap));
+}
+
+__declspec(dllexport) int32_t QueryScalingCompatTelemetryMica(micant::abi::MicaScalingCompatTelemetry* outTel) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryScalingCompatTelemetry(outTel, sizeof(micant::abi::MicaScalingCompatTelemetry));
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;
