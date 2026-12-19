@@ -1258,7 +1258,8 @@ public:
         uint64_t tebVa,
         const void* trapFrame160,
         const uint8_t* fxState512,
-        bool fxValid
+        bool fxValid,
+        uint64_t fsBase = 0ULL
     ) noexcept {
         if (procCr3 == 0 || !trapFrame160) return;
 #if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
@@ -1269,12 +1270,14 @@ public:
             uint64_t procCr3;      // +0x10
             uint64_t trapFramePtr; // +0x18
             uint64_t fxStatePtr;   // +0x20
+            uint64_t fsBase;       // +0x28
         } la{
             kpcr.self,
             tebVa,
             launchCr3,
             reinterpret_cast<uint64_t>(trapFrame160),
-            fxValid ? reinterpret_cast<uint64_t>(fxState512) : 0ULL
+            fxValid ? reinterpret_cast<uint64_t>(fxState512) : 0ULL,
+            fsBase
         };
 
         register uint64_t r_la __asm__("r9") = reinterpret_cast<uint64_t>(&la);
@@ -1307,12 +1310,19 @@ public:
             // Switch hardware CR3 to isolated process PML4!
             "movq 0x10(%%r9), %%rax\n\t"
             "movq %%rax, %%cr3\n\t"
-            // Load Ring-3 segment selectors BEFORE programming GS MSRs!
+            // Load Ring-3 segment selectors BEFORE programming FS/GS MSRs!
             "movw $0x002B, %%ax\n\t"
             "movw %%ax, %%ds\n\t"
             "movw %%ax, %%es\n\t"
             "movw %%ax, %%fs\n\t"
             "movw %%ax, %%gs\n\t"
+            // MSR_FS_BASE = fsBase (TEB32 for WoW64 processes, 0 for native x64!)
+            "movq 0x28(%%r9), %%r11\n\t"
+            "movl $0xC0000100, %%ecx\n\t"
+            "movq %%r11, %%rax\n\t"
+            "movq %%r11, %%rdx\n\t"
+            "shrq $32, %%rdx\n\t"
+            "wrmsr\n\t"
             // MSR_KERNEL_GS_BASE = kpcrAddr (restored on SWAPGS SYSCALL/IRQ!)
             "movl $0xC0000102, %%ecx\n\t"
             "movq %%r10, %%rax\n\t"
@@ -1351,7 +1361,7 @@ public:
             : "rax", "rcx", "rdx", "r8", "r10", "r11", "memory"
         );
 #else
-        (void)kpcr; (void)tebVa; (void)fxState512; (void)fxValid;
+        (void)kpcr; (void)tebVa; (void)fxState512; (void)fxValid; (void)fsBase;
 #endif
     }
 

@@ -43,6 +43,7 @@
 #include "micant/shared/abi/job_apc.hpp"
 #include "micant/shared/abi/dbg_etw.hpp"
 #include "micant/shared/abi/kprcb.hpp"
+#include "micant/km/executive/wow64_baremetal.hpp"
 #include "micant/shared/abi/cpu_sec.hpp"
 #include "micant/km/hal/cpu_sec_baremetal.hpp"
 #include "micant/km/executive/pnp_po_fltmgr_baremetal.hpp"
@@ -215,6 +216,25 @@ struct Cr3ProcessSlot {
     uint64_t     dr3{0};
     uint64_t     dr6{0};
     uint64_t     dr7{0};
+    // Milestone 65: Authentic Hardware WoW64 (32-Bit x86 Compatibility Mode) State
+    struct Wow64Region {
+        bool     inUse{false};
+        uint32_t baseVa{0};
+        uint32_t sizeBytes{0};
+        uint32_t allocProtect{0};
+        uint32_t curProtect{0};
+        uint32_t state{0};
+        uint32_t type{0};
+    };
+    static constexpr size_t MAX_WOW64_REGIONS = 48u;
+    bool         isWow64{false};
+    bool         wow64FsRedirDisabled{false};
+    uint64_t     wow64Pdpt0Phys{0};
+    uint32_t     wow64Peb32Va{0};
+    uint32_t     wow64Teb32Va{0};
+    uint32_t     wow64VadNext{micant::abi::WOW64_HEAP_BASE};
+    uint32_t     wow64NextDllVa{micant::abi::WOW64_DLL_BASE};
+    Wow64Region  wow64Regions[MAX_WOW64_REGIONS]{};
     mm_baremetal::BareMetalVadTable vadTable{};
     pe_baremetal::BareMetalPeLoader peLoader{};
 };
@@ -337,8 +357,18 @@ private:
 #endif
     }
 
-    static inline void writeGsBase(uint64_t tebVa) noexcept {
+    static inline void writeGsBase(uint64_t tebVa, uint64_t fsTeb32 = 0ULL) noexcept {
         micant::cpu::cpuWrmsr(micant::cpu::MSR_GS_BASE, tebVa);
+        micant::cpu::writeFsBase(fsTeb32);
+    }
+
+    void reclaimWow64LowMemory(uint64_t wow64Pdpt0Phys) noexcept {
+        if (wow64Pdpt0Phys == 0ULL) return;
+        uint64_t kusdPhys = micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().getKusdPhys();
+        size_t lowRecl = mm_baremetal::BareMetalPaging::destroyWow64LowPdpt0(wow64Pdpt0Phys, kusdPhys);
+        m_totalPagesReclaimed += lowRecl;
+        __atomic_fetch_add(&wow64_baremetal::BareMetalWow64Counters::get().lowPagesReclaimed,
+                           static_cast<uint32_t>(lowRecl), __ATOMIC_RELAXED);
     }
 
     static void copyShortName(char* dst, const char* src, size_t cap) noexcept {
@@ -1557,6 +1587,12 @@ public:
             return -1;
         }
 
+        // Milestone 65: Auto-detect 32-bit Windows PE32 (IMAGE_FILE_MACHINE_I386 / 0x010B)
+        // and dispatch directly into Hardware WoW64 Compatibility Mode (CS=0x23)!
+        if (wow64_baremetal::isPe32Image(rawExeBuf, exeBytes)) {
+            return createWow64ProcessFromRawBuffer(ntfs, ntfsExePath, rawExeBuf, exeBytes, parentPid, cmdLineAscii);
+        }
+
         // Peek PE32+ OptionalHeader.SizeOfImage BEFORE allocating private PML4 pages so we map
         // exact demand-sized pages (zero wasted PFNs) and support up to 16 MiB retail EXEs!
         const auto* dosPeek = reinterpret_cast<const pe_baremetal::DosHeader*>(rawExeBuf);
@@ -1593,13 +1629,18 @@ public:
                 uint64_t fRec = lockSchedIrqSave();
                 m_procs[freeSlot].inUse = false;
                 uint64_t oldCr3 = m_procs[freeSlot].cr3Phys;
+                uint64_t oldWowPdpt0 = m_procs[freeSlot].wow64Pdpt0Phys;
                 m_procs[freeSlot].cr3Phys = 0;
+                m_procs[freeSlot].wow64Pdpt0Phys = 0;
                 uint32_t oldPid = m_procs[freeSlot].pid;
                 micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessShadow(static_cast<size_t>(freeSlot));
                 micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessCfg(oldPid);
                 micant::km::pnp_po_flt::BareMetalPowerManager::get().releaseProcessExecutionState(oldPid);
                 micant::km::cm_baremetal::BareMetalConfigManager::get().releaseProcessResources(oldPid);
                 unlockSchedIrqRestore(fRec);
+                if (oldWowPdpt0 != 0) {
+                    reclaimWow64LowMemory(oldWowPdpt0);
+                }
                 if (oldCr3 != 0) {
                     m_totalPagesReclaimed += mm_baremetal::BareMetalPaging::destroyProcessPml4(oldCr3);
                 }
@@ -1863,6 +1904,482 @@ public:
     }
 
     /**
+     * @brief Milestone 65: Spawn an authentic 32-bit x86 Windows PE32 (0x010B) process
+     *        in hardware Compatibility Mode (CS=0x23, DS/ES/FS/SS=0x2B, IA32_FS_BASE=TEB32),
+     *        with private <4 GiB KPTI uPml4[0], 64-bit wow64cpu.dll Heaven's Gate bridge,
+     *        C:\Windows\SysWOW64\ 32-bit DLL suite, dual PEB64/PEB32 + TEB64/TEB32, & API-Set v6!
+     */
+    int createWow64ProcessFromRawBuffer(
+        ntfs_baremetal::BareMetalNtfsVolume& ntfs,
+        const char* ntfsExePath,
+        const uint8_t* rawExeBuf,
+        size_t exeBytes,
+        uint32_t parentPid = 4,
+        const char* cmdLineAscii = nullptr
+    ) noexcept {
+        if (!ntfs.isMounted() || !ntfsExePath || !wow64_baremetal::isPe32Image(rawExeBuf, exeBytes) || m_kernelCr3Phys == 0) {
+            return -1;
+        }
+
+        int freeSlot = -1;
+        for (size_t i = 0; i < MAX_PROCS; ++i) {
+            if (!m_procs[i].inUse) {
+                freeSlot = static_cast<int>(i);
+                break;
+            }
+        }
+        if (freeSlot < 0) {
+            uint32_t oldestPid = 0xFFFFFFFFu;
+            for (size_t i = 0; i < MAX_PROCS; ++i) {
+                if (m_procs[i].inUse && m_procs[i].state == Cr3ProcState::Terminated && m_procs[i].pid < oldestPid) {
+                    oldestPid = m_procs[i].pid;
+                    freeSlot = static_cast<int>(i);
+                }
+            }
+            if (freeSlot >= 0) {
+                uint64_t fRec = lockSchedIrqSave();
+                m_procs[freeSlot].inUse = false;
+                uint64_t oldCr3 = m_procs[freeSlot].cr3Phys;
+                uint64_t oldWowPdpt0 = m_procs[freeSlot].wow64Pdpt0Phys;
+                m_procs[freeSlot].cr3Phys = 0;
+                m_procs[freeSlot].wow64Pdpt0Phys = 0;
+                uint32_t oldPid = m_procs[freeSlot].pid;
+                micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessShadow(static_cast<size_t>(freeSlot));
+                micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessCfg(oldPid);
+                micant::km::pnp_po_flt::BareMetalPowerManager::get().releaseProcessExecutionState(oldPid);
+                micant::km::cm_baremetal::BareMetalConfigManager::get().releaseProcessResources(oldPid);
+                unlockSchedIrqRestore(fRec);
+                if (oldWowPdpt0 != 0) reclaimWow64LowMemory(oldWowPdpt0);
+                if (oldCr3 != 0) m_totalPagesReclaimed += mm_baremetal::BareMetalPaging::destroyProcessPml4(oldCr3);
+                m_totalSlotsRecycled++;
+            }
+        }
+        if (freeSlot < 0) return -1;
+
+        // 1. Allocate isolated 64-bit PML4 (PML4[1] holds 64-bit stack, TEB64/PEB64, 64-bit ntdll.dll, & 64 KiB bounce)
+        uint64_t procCr3 = mm_baremetal::BareMetalPaging::cloneKernelPml4(m_kernelCr3Phys);
+        if (procCr3 == 0) return -1;
+
+        const uint64_t rwxUser = mm_baremetal::PTE_PRESENT | mm_baremetal::PTE_WRITABLE | mm_baremetal::PTE_USER;
+        if (!mm_baremetal::BareMetalPaging::mapPrivateUserRange(procCr3, PROC_VA_STACK_BASE, PROC_STACK_SIZE, rwxUser) ||
+            !mm_baremetal::BareMetalPaging::mapPrivateUserRange(procCr3, PROC_VA_TEB_BASE,   PROC_TEB_SIZE,   rwxUser) ||
+            !mm_baremetal::BareMetalPaging::mapPrivateUserRange(procCr3, micant::abi::WOW64_BOUNCE64_VA, micant::abi::WOW64_BOUNCE64_SIZE, rwxUser)) {
+            mm_baremetal::BareMetalPaging::destroyProcessPml4(procCr3);
+            return -1;
+        }
+
+        // 2. Allocate private <4 GiB WoW64 PDPT0 (seeded with RO KUSER_SHARED_DATA @ 0x7FFE0000!)
+        auto& cpuSec = micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get();
+        size_t lowPages = 0;
+        uint64_t wowPdpt0 = mm_baremetal::BareMetalPaging::createWow64LowPdpt0(cpuSec.getKusdPte(), lowPages);
+        if (wowPdpt0 == 0) {
+            mm_baremetal::BareMetalPaging::destroyProcessPml4(procCr3);
+            return -1;
+        }
+
+        auto& slot = m_procs[freeSlot];
+        slot = Cr3ProcessSlot{};
+
+        // 3. Map 64-bit ntdll.dll into procCr3 PML4[1] AND bind 64-bit wow64cpu.dll (<4 GiB)
+        //    while procCr3 is active so resolveExportByName can read ntdll.dll's EAT at PML4[1]!
+        uint64_t savedCr3 = readCr3();
+        writeCr3(procCr3);
+        uint32_t pid = m_nextPid++;
+        uint32_t tid = 2100u + (pid - 2000u);
+        bool ntdll64Ok = false;
+        uint32_t gateStubVa = 0u, cpuEntry64Va = 0u;
+        bool cpuBridgeOk = false;
+        {
+            micant::km::smap::SmapUserAccessGuard uac;
+            auto mapRangeCb = [](uint64_t ctx, uint64_t va, size_t bytes) noexcept -> bool {
+                constexpr uint64_t kFlags = mm_baremetal::PTE_PRESENT | mm_baremetal::PTE_WRITABLE | mm_baremetal::PTE_USER;
+                return mm_baremetal::BareMetalPaging::mapPrivateUserRange(ctx, va, bytes, kFlags);
+            };
+            slot.peLoader.initialize(reinterpret_cast<uint8_t*>(PROC_VA_DLL_BASE), PROC_DLL_SIZE, mapRangeCb, procCr3);
+            ntdll64Ok = (slot.peLoader.loadSystemDllFromNtfs(ntfs, "ntdll.dll", false) != nullptr);
+
+            // Populate TEB64 & PEB64 (for 64-bit wow64cpu.dll execution in CS=0x33!)
+            std::memset(reinterpret_cast<void*>(PROC_VA_TEB_BASE), 0, PROC_TEB_SIZE);
+            *reinterpret_cast<uint64_t*>(PROC_VA_TEB + 0x08) = PROC_VA_STACK_TOP;
+            *reinterpret_cast<uint64_t*>(PROC_VA_TEB + 0x10) = PROC_VA_STACK_BASE;
+            *reinterpret_cast<uint64_t*>(PROC_VA_TEB + 0x30) = PROC_VA_TEB;
+            *reinterpret_cast<uint64_t*>(PROC_VA_TEB + 0x40) = pid;
+            *reinterpret_cast<uint64_t*>(PROC_VA_TEB + 0x48) = tid;
+            *reinterpret_cast<uint64_t*>(PROC_VA_TEB + 0x60) = PROC_VA_PEB;
+            *reinterpret_cast<uint64_t*>(PROC_VA_PEB + 0x10) = micant::abi::WOW64_EXE_BASE;
+            *reinterpret_cast<uint64_t*>(PROC_VA_PEB + 0xB0) = micant::abi::WOW64_BOUNCE64_VA;
+            *reinterpret_cast<uint64_t*>(PROC_VA_PEB + 0xB8) = micant::abi::WOW64_PEB32_VA;
+            *reinterpret_cast<uint64_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_STDIN_OFFSET)  = 0x10ULL;
+            *reinterpret_cast<uint64_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_STDOUT_OFFSET) = 0x11ULL;
+            *reinterpret_cast<uint64_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_STDERR_OFFSET) = 0x12ULL;
+
+            // 4. Load 64-bit wow64cpu.dll @ 0x78000000 (<4 GiB) + emit 7-byte Heaven's Gate stub @ 0x78FE0000!
+            cpuBridgeOk = ntdll64Ok &&
+                wow64_baremetal::loadWow64CpuBridge(ntfs, wowPdpt0, slot.peLoader, gateStubVa, cpuEntry64Va, lowPages);
+        }
+        writeCr3(savedCr3);
+
+        // 5. Load 32-bit PE32 EXE @ 0x00400000 + recursively load 32-bit C:\Windows\SysWOW64\*.dll via API-Set v6!
+        static wow64_baremetal::BareMetalPe32Loader s_pe32Ldr;
+        s_pe32Ldr.initialize(wowPdpt0);
+        wow64_baremetal::LoadedPe32Module exe32{};
+        wow64_baremetal::LoadedPe32Module ntdll32{};
+        bool exe32Ok = cpuBridgeOk &&
+            s_pe32Ldr.loadPe32FromBuffer(ntfs, rawExeBuf, exeBytes, ntfsExePath, micant::abi::WOW64_EXE_BASE, exe32) &&
+            s_pe32Ldr.loadSysWow64Dll(ntfs, "ntdll.dll", ntdll32);
+
+        // 6. Map 32-bit TEB32/PEB32 (0x7EF00000, 40 KiB RW+NX) & 32-bit Stack (0x7F000000, 64 KiB RW+NX)
+        const uint64_t rwNxUser = mm_baremetal::PTE_USER | mm_baremetal::PTE_WRITABLE | mm_baremetal::PTE_NO_EXECUTE;
+        bool mem32Ok = exe32Ok &&
+            wow64_baremetal::allocAndMapWow64Range(wowPdpt0, micant::abi::WOW64_TEB32_VA, micant::abi::WOW64_TEB_PEB_SIZE, rwNxUser, lowPages) &&
+            wow64_baremetal::allocAndMapWow64Range(wowPdpt0, micant::abi::WOW64_STACK_BASE, micant::abi::WOW64_STACK_SIZE, rwNxUser, lowPages);
+        lowPages += s_pe32Ldr.getPagesAllocated();
+
+        if (!mem32Ok || exe32.entryPointVa == 0u) {
+            reclaimWow64LowMemory(wowPdpt0);
+            mm_baremetal::BareMetalPaging::destroyProcessPml4(procCr3);
+            slot = Cr3ProcessSlot{};
+            return -1;
+        }
+
+        // 7. Populate canonical 32-bit TEB32, PEB32, API-Set Schema v6, Static TLS32, CommandLine, & Environment!
+        const uint32_t teb32 = micant::abi::WOW64_TEB32_VA;
+        const uint32_t peb32 = micant::abi::WOW64_PEB32_VA;
+        (void)wow64_baremetal::writeWow64U32(wowPdpt0, teb32 + micant::abi::TEB32_EXCEPTION_LIST_OFF, 0xFFFFFFFFu);
+        (void)wow64_baremetal::writeWow64U32(wowPdpt0, teb32 + micant::abi::TEB32_STACK_BASE_OFF,     micant::abi::WOW64_STACK_BASE + micant::abi::WOW64_STACK_SIZE);
+        (void)wow64_baremetal::writeWow64U32(wowPdpt0, teb32 + micant::abi::TEB32_STACK_LIMIT_OFF,    micant::abi::WOW64_STACK_BASE);
+        (void)wow64_baremetal::writeWow64U32(wowPdpt0, teb32 + micant::abi::TEB32_SELF_OFF,           teb32);
+        (void)wow64_baremetal::writeWow64U32(wowPdpt0, teb32 + micant::abi::TEB32_PID_OFF,            pid);
+        (void)wow64_baremetal::writeWow64U32(wowPdpt0, teb32 + micant::abi::TEB32_TID_OFF,            tid);
+        (void)wow64_baremetal::writeWow64U32(wowPdpt0, teb32 + micant::abi::TEB32_TLS_PTR_OFF,        peb32 + micant::abi::PEB32_TLS_ARRAY_OFF);
+        (void)wow64_baremetal::writeWow64U32(wowPdpt0, teb32 + micant::abi::TEB32_PEB_OFF,            peb32);
+        (void)wow64_baremetal::writeWow64U32(wowPdpt0, teb32 + micant::abi::TEB32_WOW32RESERVED_OFF,  gateStubVa);
+
+        // Static TLS32 data copy (if PE32 image has a TLS template)
+        uint32_t tlsDataDst32 = peb32 + micant::abi::PEB32_TLS_DATA_OFF;
+        (void)wow64_baremetal::writeWow64U32(wowPdpt0, peb32 + micant::abi::PEB32_TLS_ARRAY_OFF, tlsDataDst32);
+        if (exe32.tlsStartVa != 0u && exe32.tlsEndVa > exe32.tlsStartVa) {
+            uint32_t rawTlsLen = exe32.tlsEndVa - exe32.tlsStartVa;
+            if (rawTlsLen > 1024u) rawTlsLen = 1024u;
+            uint8_t tlsTmp[1024]{};
+            if (wow64_baremetal::readWow64Bytes(wowPdpt0, exe32.tlsStartVa, tlsTmp, rawTlsLen)) {
+                (void)wow64_baremetal::writeWow64Bytes(wowPdpt0, tlsDataDst32, tlsTmp, rawTlsLen);
+            }
+        }
+
+        // PEB32 fields
+        (void)wow64_baremetal::writeWow64U32(wowPdpt0, peb32 + micant::abi::PEB32_IMAGE_BASE_OFF, exe32.baseVa);
+        (void)wow64_baremetal::writeWow64U32(wowPdpt0, peb32 + micant::abi::PEB32_APISET_MAP_OFF, peb32 + micant::abi::PEB32_APISET_TABLE_OFF);
+        (void)wow64_baremetal::writeWow64U32(wowPdpt0, peb32 + micant::abi::PEB32_STD_IN_OFF,     0x10u);
+        (void)wow64_baremetal::writeWow64U32(wowPdpt0, peb32 + micant::abi::PEB32_STD_OUT_OFF,    0x11u);
+        (void)wow64_baremetal::writeWow64U32(wowPdpt0, peb32 + micant::abi::PEB32_STD_ERR_OFF,    0x12u);
+
+        // Serialize Windows 10/11 binary API-Set Schema v6 directly into PEB32+0x4000!
+        static uint8_t s_apiSet32Tmp[16384];
+        size_t apiSz = micant::abi::buildApiSetNamespaceV6(s_apiSet32Tmp, sizeof(s_apiSet32Tmp));
+        if (apiSz > 0) {
+            (void)wow64_baremetal::writeWow64Bytes(wowPdpt0, peb32 + micant::abi::PEB32_APISET_TABLE_OFF, s_apiSet32Tmp, apiSz);
+        }
+
+        // Command line (UTF-16LE) -> PEB32+0x1000
+        const char* cmdSrc = (cmdLineAscii && cmdLineAscii[0]) ? cmdLineAscii : ntfsExePath;
+        uint16_t cmdW[256]{};
+        size_t ci = 0;
+        for (; cmdSrc[ci] && ci < 255u; ++ci) cmdW[ci] = static_cast<uint16_t>(static_cast<uint8_t>(cmdSrc[ci]));
+        cmdW[ci] = 0u;
+        (void)wow64_baremetal::writeWow64Bytes(wowPdpt0, peb32 + micant::abi::PEB32_CMDLINE_OFF, cmdW, (ci + 1u) * 2u);
+
+        // Environment block (UTF-16LE double-NUL) -> PEB32+0x1600
+        static constexpr const char* kWowEnv[] = {
+            "OS=MicaNT",
+            "SYSTEMROOT=C:\\Windows",
+            "WINDIR=C:\\Windows",
+            "PROCESSOR_ARCHITECTURE=x86",
+            "PROCESSOR_ARCHITEW6432=AMD64",
+            "PATH=C:\\Windows\\SysWOW64;C:\\Windows\\System32;C:\\Windows",
+        };
+        uint16_t envW[256]{};
+        size_t ep = 0;
+        for (const char* kv : kWowEnv) {
+            for (size_t k = 0; kv[k] && ep + 2 < 256u; ++k) envW[ep++] = static_cast<uint16_t>(static_cast<uint8_t>(kv[k]));
+            if (ep + 1 < 256u) envW[ep++] = 0u;
+        }
+        if (ep < 256u) envW[ep++] = 0u;
+        (void)wow64_baremetal::writeWow64Bytes(wowPdpt0, peb32 + micant::abi::PEB32_ENV_OFF, envW, ep * 2u);
+
+        // PEB32 Ldr Table -> PEB32+0x1800
+        s_pe32Ldr.writePeb32LdrTable(peb32);
+
+        // Locate 32-bit SysWOW64\ntdll.dll!LdrInitializeThunk32 so DllMain + static TLS callbacks run!
+        uint32_t ldrInit32Va = s_pe32Ldr.resolveExport(ntdll32, "LdrInitializeThunk32");
+
+        // 8. Initialize Cr3ProcessSlot for Hardware Compatibility Mode (CS=0x0023!)
+        slot.pid = pid;
+        slot.tid = tid;
+        slot.parentPid = parentPid;
+        slot.sessionId = getProcessSessionId(parentPid);
+        slot.exitCode = NT_STILL_ACTIVE;
+        copyShortName(slot.imageName, ntfsExePath, sizeof(slot.imageName));
+
+        slot.cr3Phys = procCr3;
+        slot.isWow64 = true;
+        slot.wow64FsRedirDisabled = false;
+        slot.wow64Pdpt0Phys = wowPdpt0;
+        slot.wow64Peb32Va   = peb32;
+        slot.wow64Teb32Va   = teb32;
+        slot.wow64VadNext   = micant::abi::WOW64_HEAP_BASE;
+        slot.wow64NextDllVa = s_pe32Ldr.getNextDllVa();
+        slot.exeBaseVa      = exe32.baseVa;
+        slot.entryPointVa   = exe32.entryPointVa;
+        slot.pebVa          = PROC_VA_PEB;
+        slot.tebVa          = PROC_VA_TEB;
+        slot.exeRelocs      = exe32.relocsApplied;
+        slot.exeImportsBound= exe32.importsBound;
+        slot.exeSizeOfImage = exe32.sizeOfImage;
+        slot.dllCount       = static_cast<uint32_t>(s_pe32Ldr.getModuleCount());
+        slot.mitigationFlags= micant::abi::MICA_MITFLAG_DEP_PERMANENT;
+
+        // Bind custom WoW64 <4 GiB PDPT0 into this process's KPTI shadow User PML4[0]!
+        cpuSec.bindProcessShadow(static_cast<size_t>(freeSlot), procCr3, wowPdpt0);
+
+        slot.vadTable.initialize();
+        slot.vadTable.registerRegion(PROC_VA_STACK_BASE, PROC_STACK_SIZE, mm_baremetal::MEM_COMMIT, mm_baremetal::PAGE_READWRITE);
+        slot.vadTable.registerRegion(PROC_VA_TEB_BASE,   PROC_TEB_SIZE,   mm_baremetal::MEM_COMMIT, mm_baremetal::PAGE_READWRITE);
+        slot.vadTable.registerRegion(micant::abi::WOW64_BOUNCE64_VA, micant::abi::WOW64_BOUNCE64_SIZE, mm_baremetal::MEM_COMMIT, mm_baremetal::PAGE_READWRITE);
+        slot.vadTable.setNextDynamicVa(PROC_VA_HEAP_BASE + 0x100000ULL);
+
+        // Authentic Hardware x86_64 32-Bit Compatibility Mode IRETQ Frame (CS=0x0023, SS=0x002B!)
+        slot.trapFrame.rip    = (ldrInit32Va != 0u) ? static_cast<uint64_t>(ldrInit32Va) : static_cast<uint64_t>(exe32.entryPointVa);
+        slot.trapFrame.cs     = micant::cpu::SELECTOR_UCODE32; // 0x0023 (32-bit Compatibility Mode!)
+        slot.trapFrame.rflags = 0x00000202ULL;
+        slot.trapFrame.rsp    = micant::abi::WOW64_STACK_TOP;
+        slot.trapFrame.ss     = micant::cpu::SELECTOR_UDATA64; // 0x002B (Flat 4 GiB 32-bit Data/Stack!)
+
+        std::memset(slot.fxState, 0, sizeof(slot.fxState));
+        *reinterpret_cast<uint16_t*>(slot.fxState + 0)  = 0x037Fu;
+        *reinterpret_cast<uint32_t*>(slot.fxState + 24) = 0x1F80u;
+        slot.fxValid = true;
+
+        micant::km::srm_baremetal::BareMetalSecurityMonitor::get().inheritProcessToken(parentPid, pid);
+
+        auto& wc = wow64_baremetal::BareMetalWow64Counters::get();
+        __atomic_fetch_add(&wc.procsCreated, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&wc.procsActive,  1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&wc.lowPagesMapped, static_cast<uint32_t>(lowPages), __ATOMIC_RELAXED);
+
+        uint64_t fPub = lockSchedIrqSave();
+        slot.runningOnCore   = INVALID_CORE_SLOT;
+        slot.lastCoreIdx     = 0;
+        slot.apEligible      = false;
+        slot.requiresBspOnce = false;
+        slot.groupId         = 0;
+        slot.creationTime100ns = (m_globalSchedTick + 1ULL) * 100000ULL;
+        slot.quantumReset      = 2u;
+        slot.quantumRemaining  = 2u;
+        slot.inUse             = true;
+        markSlotReadyLocked(slot);
+        m_totalProcessesCreated++;
+        unlockSchedIrqRestore(fPub);
+        return freeSlot;
+    }
+
+    [[nodiscard]] bool isProcessWow64(uint32_t pid) const noexcept {
+        int idx = findSlotByPid(pid);
+        return (idx >= 0 && m_procs[idx].inUse && m_procs[idx].isWow64);
+    }
+
+    [[nodiscard]] uint64_t getProcessPeb32Va(uint32_t pid) const noexcept {
+        int idx = findSlotByPid(pid);
+        return (idx >= 0 && m_procs[idx].inUse && m_procs[idx].isWow64)
+               ? static_cast<uint64_t>(m_procs[idx].wow64Peb32Va) : 0ULL;
+    }
+
+    [[nodiscard]] bool getWow64FsRedirDisabled(uint32_t pid) const noexcept {
+        int idx = findSlotByPid(pid);
+        return (idx >= 0 && m_procs[idx].inUse && m_procs[idx].isWow64 && m_procs[idx].wow64FsRedirDisabled);
+    }
+
+    bool setWow64FsRedirDisabled(uint32_t pid, bool disabled, bool& outPrev) noexcept {
+        int idx = findSlotByPid(pid);
+        if (idx < 0 || !m_procs[idx].inUse || !m_procs[idx].isWow64) return false;
+        outPrev = m_procs[idx].wow64FsRedirDisabled;
+        m_procs[idx].wow64FsRedirDisabled = disabled;
+        return true;
+    }
+
+    /**
+     * @brief Handle SSN 0xF6 (NtWow64MemoryControl): <4 GiB VirtualAlloc/Free/Protect/Query
+     *        & runtime 32-bit SysWOW64 DLL loading on caller's private wow64Pdpt0Phys.
+     */
+    bool handleWow64MemoryControl(
+        ntfs_baremetal::BareMetalNtfsVolume& ntfs,
+        uint32_t pid,
+        micant::abi::MicaWow64MemReq& req
+    ) noexcept {
+        int idx = findSlotByPid(pid);
+        if (idx < 0 || !m_procs[idx].inUse || !m_procs[idx].isWow64 || m_procs[idx].wow64Pdpt0Phys == 0ULL) {
+            return false;
+        }
+        auto& slot = m_procs[idx];
+        uint64_t pdpt0 = slot.wow64Pdpt0Phys;
+        auto& wc = wow64_baremetal::BareMetalWow64Counters::get();
+
+        if (req.action == micant::abi::WOW64_MEM_PING_GATE) {
+            __atomic_fetch_add(&wc.heavensGateCalls, 1u, __ATOMIC_RELAXED);
+            return true;
+        }
+        if (req.action == micant::abi::WOW64_MEM_ALLOC) {
+            uint32_t alignedSz = (req.size + 4095u) & ~4095u;
+            if (alignedSz == 0u || alignedSz > 16u * 1024u * 1024u) return false;
+            uint32_t base = req.addr32 & ~4095u;
+            if (base == 0u) {
+                base = (slot.wow64VadNext + 0xFFFFu) & ~0xFFFFu;
+                if (base < micant::abi::WOW64_HEAP_BASE || base + alignedSz > micant::abi::WOW64_HEAP_LIMIT) return false;
+                slot.wow64VadNext = base + ((alignedSz + 0xFFFFu) & ~0xFFFFu);
+            }
+            if (base >= 0x7FFE0000u && base < 0x7FFF0000u) return false;
+            uint64_t pteFlags = mm_baremetal::BareMetalPaging::win32ProtectToUserPteFlags(
+                req.protect ? req.protect : mm_baremetal::PAGE_READWRITE);
+            size_t mapped = 0;
+            if (!wow64_baremetal::allocAndMapWow64Range(pdpt0, base, alignedSz, pteFlags, mapped)) return false;
+            __atomic_fetch_add(&wc.lowPagesMapped, static_cast<uint32_t>(mapped), __ATOMIC_RELAXED);
+
+            for (auto& r : slot.wow64Regions) {
+                if (!r.inUse) {
+                    r.inUse = true;
+                    r.baseVa = base;
+                    r.sizeBytes = alignedSz;
+                    r.allocProtect = req.protect ? req.protect : mm_baremetal::PAGE_READWRITE;
+                    r.curProtect = r.allocProtect;
+                    r.state = mm_baremetal::MEM_COMMIT;
+                    r.type  = 0x20000u; // MEM_PRIVATE
+                    break;
+                }
+            }
+            req.outBase32 = base;
+            req.outRegionSize = alignedSz;
+            return true;
+        }
+        if (req.action == micant::abi::WOW64_MEM_FREE) {
+            uint32_t base = req.addr32 & ~4095u;
+            uint32_t sz = (req.size + 4095u) & ~4095u;
+            for (auto& r : slot.wow64Regions) {
+                if (r.inUse && r.baseVa == base) {
+                    if (sz == 0u) sz = r.sizeBytes;
+                    r.inUse = false;
+                    break;
+                }
+            }
+            if (sz == 0u) return false;
+            uint64_t kusdPhys = micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().getKusdPhys();
+            uint32_t freed = 0u;
+            for (uint32_t off = 0u; off < sz; off += 4096u) {
+                if (mm_baremetal::BareMetalPaging::unmapAndFreeWow64LowPage(pdpt0, base + off, kusdPhys)) {
+                    freed++;
+                }
+            }
+            __atomic_fetch_add(&wc.lowPagesReclaimed, freed, __ATOMIC_RELAXED);
+            return true;
+        }
+        if (req.action == micant::abi::WOW64_MEM_PROTECT) {
+            uint32_t base = req.addr32 & ~4095u;
+            uint32_t sz = (req.size + 4095u) & ~4095u;
+            if (sz == 0u) sz = 4096u;
+            uint32_t oldProt = mm_baremetal::PAGE_READWRITE;
+            bool ok = true;
+            for (uint32_t off = 0u; off < sz; off += 4096u) {
+                uint32_t pOld = 0u;
+                if (!mm_baremetal::BareMetalPaging::protectWow64LowPage(pdpt0, base + off, req.protect, pOld)) {
+                    ok = false;
+                    break;
+                }
+                if (off == 0u) oldProt = pOld;
+            }
+            if (ok) {
+                req.outOldProtect = oldProt;
+                for (auto& r : slot.wow64Regions) {
+                    if (r.inUse && base >= r.baseVa && base < r.baseVa + r.sizeBytes) {
+                        r.curProtect = req.protect;
+                        break;
+                    }
+                }
+            }
+            return ok;
+        }
+        if (req.action == micant::abi::WOW64_MEM_QUERY) {
+            uint32_t va = req.addr32 & ~4095u;
+            for (const auto& r : slot.wow64Regions) {
+                if (r.inUse && va >= r.baseVa && va < r.baseVa + r.sizeBytes) {
+                    req.outBase32     = r.baseVa;
+                    req.outRegionSize = r.sizeBytes;
+                    req.outState      = r.state;
+                    req.outProtect    = r.curProtect;
+                    req.outType       = r.type;
+                    return true;
+                }
+            }
+            uint64_t pte = mm_baremetal::BareMetalPaging::getWow64LowPte(pdpt0, va);
+            if ((pte & mm_baremetal::PTE_PRESENT) != 0) {
+                bool w = (pte & mm_baremetal::PTE_WRITABLE) != 0;
+                bool x = (pte & mm_baremetal::PTE_NO_EXECUTE) == 0;
+                req.outBase32     = va;
+                req.outRegionSize = 4096u;
+                req.outState      = mm_baremetal::MEM_COMMIT;
+                req.outProtect    = x ? (w ? mm_baremetal::PAGE_EXECUTE_READWRITE : mm_baremetal::PAGE_EXECUTE_READ)
+                                      : (w ? mm_baremetal::PAGE_READWRITE : mm_baremetal::PAGE_READONLY);
+                req.outType       = (va < micant::abi::WOW64_HEAP_BASE || va >= micant::abi::WOW64_DLL_BASE) ? 0x1000000u /*MEM_IMAGE*/ : 0x20000u;
+                return true;
+            }
+            req.outBase32     = va;
+            req.outRegionSize = 4096u;
+            req.outState      = 0x10000u; // MEM_FREE
+            req.outProtect    = 0x01u;    // PAGE_NOACCESS
+            req.outType       = 0u;
+            return true;
+        }
+        if (req.action == micant::abi::WOW64_MEM_LOAD_DLL32) {
+            // Check PEB32 LdrTable first; if absent, load from C:\Windows\SysWOW64\ via API-Set v6!
+            micant::abi::MicaPeb32LdrTable tbl{};
+            if (!wow64_baremetal::readWow64Bytes(pdpt0, slot.wow64Peb32Va + micant::abi::PEB32_LDR_TABLE_OFF, &tbl, sizeof(tbl))) {
+                return false;
+            }
+            char target[64]{};
+            if (micant::abi::resolveApiSetHostAscii(req.dllName, target, sizeof(target))) {
+                pe_baremetal::BareMetalPeLoader::recordApiSetResolve();
+            } else {
+                size_t k = 0;
+                for (; req.dllName[k] && k + 1 < sizeof(target); ++k) target[k] = req.dllName[k];
+                target[k] = '\0';
+            }
+            for (uint32_t i = 0; i < tbl.count && i < micant::abi::WOW64_PEB32_LDR_MAX_MODS; ++i) {
+                if (wow64_baremetal::strEqCI(tbl.entries[i].name, target)) {
+                    req.outBase32 = tbl.entries[i].imageBase;
+                    return true;
+                }
+            }
+            static wow64_baremetal::BareMetalPe32Loader s_dynLdr;
+            s_dynLdr.initialize(pdpt0);
+            s_dynLdr.setNextDllVa(slot.wow64NextDllVa);
+            wow64_baremetal::LoadedPe32Module mod{};
+            if (!s_dynLdr.loadSysWow64Dll(ntfs, target, mod)) return false;
+            slot.wow64NextDllVa = s_dynLdr.getNextDllVa();
+            __atomic_fetch_add(&wc.lowPagesMapped, static_cast<uint32_t>(s_dynLdr.getPagesAllocated()), __ATOMIC_RELAXED);
+            if (tbl.count < micant::abi::WOW64_PEB32_LDR_MAX_MODS) {
+                auto& e = tbl.entries[tbl.count++];
+                e.imageBase    = mod.baseVa;
+                e.sizeOfImage  = mod.sizeOfImage;
+                e.entryPointVa = mod.entryPointVa;
+                e.flags        = 0u;
+                std::memcpy(e.name, mod.name, sizeof(e.name));
+                (void)wow64_baremetal::writeWow64Bytes(pdpt0, slot.wow64Peb32Va + micant::abi::PEB32_LDR_TABLE_OFF, &tbl, sizeof(tbl));
+            }
+            req.outBase32 = mod.baseVa;
+            return true;
+        }
+        return false;
+    }
+
+    /**
      * @brief Dynamically load or query a System32 DLL directly inside the active process's private CR3 arena.
      */
     const pe_baremetal::LoadedPeModule* loadOrFindDllForCurrentProcess(
@@ -1959,6 +2476,13 @@ public:
             if (hErr != 0) *reinterpret_cast<uint64_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_STDERR_OFFSET) = hErr;
         }
         writeCr3(savedCr3);
+        if (m_procs[slotIdx].isWow64 && m_procs[slotIdx].wow64Pdpt0Phys != 0ULL) {
+            uint64_t p0 = m_procs[slotIdx].wow64Pdpt0Phys;
+            uint32_t p32 = m_procs[slotIdx].wow64Peb32Va;
+            if (hIn  != 0) (void)wow64_baremetal::writeWow64U32(p0, p32 + micant::abi::PEB32_STD_IN_OFF,  static_cast<uint32_t>(hIn));
+            if (hOut != 0) (void)wow64_baremetal::writeWow64U32(p0, p32 + micant::abi::PEB32_STD_OUT_OFF, static_cast<uint32_t>(hOut));
+            if (hErr != 0) (void)wow64_baremetal::writeWow64U32(p0, p32 + micant::abi::PEB32_STD_ERR_OFF, static_cast<uint32_t>(hErr));
+        }
         return true;
     }
 
@@ -2039,6 +2563,7 @@ public:
                 }
                 uint64_t nextCr3 = nxt.cr3Phys;
                 uint64_t nextTeb = nxt.tebVa;
+                uint64_t nextFs  = nxt.isWow64 ? static_cast<uint64_t>(nxt.wow64Teb32Va) : 0ULL;
                 bool needDirectFx = (fxBuf == nullptr);
                 mm_baremetal::BareMetalVadTable::setActiveTable(&nxt.vadTable);
                 unlockSchedIrqRestore(f);
@@ -2047,7 +2572,7 @@ public:
                     restoreFxState(m_procs[nextIdx]);
                 }
                 writeCr3(nextCr3);
-                writeGsBase(nextTeb);
+                writeGsBase(nextTeb, nextFs);
                 return true;
             }
 
@@ -2189,7 +2714,7 @@ public:
             mm_baremetal::BareMetalVadTable::setActiveTable(&cur.vadTable);
             unlockSchedIrqRestore(f);
             writeCr3(cur.cr3Phys);
-            writeGsBase(cur.tebVa);
+            writeGsBase(cur.tebVa, cur.isWow64 ? static_cast<uint64_t>(cur.wow64Teb32Va) : 0ULL);
             return false;
         }
         unlockSchedIrqRestore(f);
@@ -2222,10 +2747,11 @@ public:
         recomputeReadySummaryLocked();
         uint64_t cr3 = m_procs[idx].cr3Phys;
         uint64_t teb = m_procs[idx].tebVa;
+        uint64_t fsB = m_procs[idx].isWow64 ? static_cast<uint64_t>(m_procs[idx].wow64Teb32Va) : 0ULL;
         mm_baremetal::BareMetalVadTable::setActiveTable(&m_procs[idx].vadTable);
         unlockSchedIrqRestore(f);
         writeCr3(cr3);
-        writeGsBase(teb);
+        writeGsBase(teb, fsB);
         return true;
     }
 
@@ -2466,11 +2992,12 @@ public:
         }
         uint64_t nextCr3 = nxt.cr3Phys;
         uint64_t nextTeb = nxt.tebVa;
+        uint64_t nextFs  = nxt.isWow64 ? static_cast<uint64_t>(nxt.wow64Teb32Va) : 0ULL;
         mm_baremetal::BareMetalVadTable::setActiveTable(&nxt.vadTable);
         unlockSchedIrqRestore(f);
 
         writeCr3(nextCr3);
-        writeGsBase(nextTeb);
+        writeGsBase(nextTeb, nextFs);
         return true;
     }
 
@@ -2542,9 +3069,10 @@ public:
         mm_baremetal::BareMetalVadTable::setActiveTable(&restored.vadTable);
         uint64_t cr3 = restored.cr3Phys;
         uint64_t teb = restored.tebVa;
+        uint64_t fsB = restored.isWow64 ? static_cast<uint64_t>(restored.wow64Teb32Va) : 0ULL;
         unlockSchedIrqRestore(f);
         writeCr3(cr3);
-        writeGsBase(teb);
+        writeGsBase(teb, fsB);
         return false;
     }
 
@@ -2649,12 +3177,13 @@ public:
             bool needDirectFx = (fxBuf == nullptr);
             uint64_t nextCr3 = nxt.cr3Phys;
             uint64_t nextTeb = nxt.tebVa;
+            uint64_t nextFs  = nxt.isWow64 ? static_cast<uint64_t>(nxt.wow64Teb32Va) : 0ULL;
             mm_baremetal::BareMetalVadTable::setActiveTable(&nxt.vadTable);
             unlockSchedIrqRestore(f);
 
             if (needDirectFx) restoreFxState(m_procs[nextIdx]);
             writeCr3(nextCr3);
-            writeGsBase(nextTeb);
+            writeGsBase(nextTeb, nextFs);
             return true;
         }
         bool apActive = hasAnyApProcessActiveOrReadyLocked();
@@ -2727,12 +3256,13 @@ public:
                     bool needDirectFx = (fxBuf == nullptr);
                     uint64_t nextCr3 = nxt.cr3Phys;
                     uint64_t nextTeb = nxt.tebVa;
+                    uint64_t nextFs  = nxt.isWow64 ? static_cast<uint64_t>(nxt.wow64Teb32Va) : 0ULL;
                     mm_baremetal::BareMetalVadTable::setActiveTable(&nxt.vadTable);
                     unlockSchedIrqRestore(f);
 
                     if (needDirectFx) restoreFxState(m_procs[wokenIdx]);
                     writeCr3(nextCr3);
-                    writeGsBase(nextTeb);
+                    writeGsBase(nextTeb, nextFs);
                     return true;
                 }
                 bool apStillActive = hasAnyApProcessActiveOrReadyLocked();
@@ -2826,12 +3356,13 @@ public:
             bool needDirectFx = (fxBuf == nullptr);
             uint64_t nextCr3 = nxt.cr3Phys;
             uint64_t nextTeb = nxt.tebVa;
+            uint64_t nextFs  = nxt.isWow64 ? static_cast<uint64_t>(nxt.wow64Teb32Va) : 0ULL;
             mm_baremetal::BareMetalVadTable::setActiveTable(&nxt.vadTable);
             unlockSchedIrqRestore(f);
 
             if (needDirectFx) restoreFxState(m_procs[nextIdx]);
             writeCr3(nextCr3);
-            writeGsBase(nextTeb);
+            writeGsBase(nextTeb, nextFs);
             return true;
         }
         unlockSchedIrqRestore(f);
@@ -2885,12 +3416,13 @@ public:
                     bool needDirectFx = (fxBuf == nullptr);
                     uint64_t nextCr3 = nxt.cr3Phys;
                     uint64_t nextTeb = nxt.tebVa;
+                    uint64_t nextFs  = nxt.isWow64 ? static_cast<uint64_t>(nxt.wow64Teb32Va) : 0ULL;
                     mm_baremetal::BareMetalVadTable::setActiveTable(&nxt.vadTable);
                     unlockSchedIrqRestore(f);
 
                     if (needDirectFx) restoreFxState(m_procs[wokenIdx]);
                     writeCr3(nextCr3);
-                    writeGsBase(nextTeb);
+                    writeGsBase(nextTeb, nextFs);
                     return true;
                 }
                 unlockSchedIrqRestore(f);
@@ -3017,7 +3549,14 @@ public:
         m_exitHistoryHead++;
 
         uint64_t dyingCr3 = target.cr3Phys;
+        uint64_t dyingWowPdpt0 = target.wow64Pdpt0Phys;
+        bool wasWow64 = target.isWow64;
         target.cr3Phys = 0;
+        target.wow64Pdpt0Phys = 0;
+        target.isWow64 = false;
+        if (wasWow64) {
+            __atomic_fetch_sub(&wow64_baremetal::BareMetalWow64Counters::get().procsActive, 1u, __ATOMIC_RELAXED);
+        }
         micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessShadow(
             static_cast<size_t>(&target - m_procs));
         micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessCfg(target.pid);
@@ -3038,6 +3577,9 @@ public:
         recomputeReadySummaryLocked();
         unlockSchedIrqRestore(f);
 
+        if (dyingWowPdpt0 != 0) {
+            reclaimWow64LowMemory(dyingWowPdpt0);
+        }
         if (dyingCr3 != 0) {
             m_totalPagesReclaimed += mm_baremetal::BareMetalPaging::destroyProcessPml4(dyingCr3);
         }
@@ -3080,7 +3622,14 @@ public:
         m_exitHistoryHead++;
 
         uint64_t dyingCr3 = cur.cr3Phys;
+        uint64_t dyingWowPdpt0 = cur.wow64Pdpt0Phys;
+        bool wasWow64 = cur.isWow64;
         cur.cr3Phys = 0;
+        cur.wow64Pdpt0Phys = 0;
+        cur.isWow64 = false;
+        if (wasWow64) {
+            __atomic_fetch_sub(&wow64_baremetal::BareMetalWow64Counters::get().procsActive, 1u, __ATOMIC_RELAXED);
+        }
         micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessShadow(m_currentIdx);
         micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().unbindProcessCfg(cur.pid);
         micant::km::pnp_po_flt::BareMetalPowerManager::get().releaseProcessExecutionState(cur.pid);
@@ -3123,13 +3672,17 @@ public:
             bool needDirectFx = (fxBuf == nullptr);
             uint64_t nextCr3 = nxt.cr3Phys;
             uint64_t nextTeb = nxt.tebVa;
+            uint64_t nextFs  = nxt.isWow64 ? static_cast<uint64_t>(nxt.wow64Teb32Va) : 0ULL;
             mm_baremetal::BareMetalVadTable::setActiveTable(&nxt.vadTable);
             unlockSchedIrqRestore(f);
 
             if (needDirectFx) restoreFxState(m_procs[nextIdx]);
             writeCr3(nextCr3);
-            writeGsBase(nextTeb);
+            writeGsBase(nextTeb, nextFs);
             // Safe to reclaim dyingCr3 AFTER hardware CR3 has switched to nxt.cr3Phys!
+            if (dyingWowPdpt0 != 0) {
+                reclaimWow64LowMemory(dyingWowPdpt0);
+            }
             if (dyingCr3 != 0) {
                 m_totalPagesReclaimed += mm_baremetal::BareMetalPaging::destroyProcessPml4(dyingCr3);
             }
@@ -3144,6 +3697,10 @@ public:
         mm_baremetal::BareMetalVadTable::setActiveTable(nullptr);
         if (m_kernelCr3Phys != 0) {
             writeCr3(m_kernelCr3Phys);
+        }
+        micant::cpu::writeFsBase(0ULL);
+        if (dyingWowPdpt0 != 0) {
+            reclaimWow64LowMemory(dyingWowPdpt0);
         }
         if (dyingCr3 != 0) {
             m_totalPagesReclaimed += mm_baremetal::BareMetalPaging::destroyProcessPml4(dyingCr3);

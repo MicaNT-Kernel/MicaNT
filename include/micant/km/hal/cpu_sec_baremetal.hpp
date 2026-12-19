@@ -75,6 +75,7 @@ private:
     bool     m_hasIbpb{false};
     uint64_t m_shadowPml4Entry0{0};
     uint64_t m_shadowPml4Entry496{0};
+    uint64_t m_kusdPte{0};
     uint64_t m_secretCanary{0x4D49434153454336ULL}; // 'MICASEC6' ^ hardware entropy
 
     KptiCr3Binding m_bindings[KPTI_MAX_PROCESS_SLOTS]{};
@@ -195,6 +196,7 @@ public:
         constexpr uint64_t kusdVa = micant::abi::MICA_KUSER_SHARED_DATA_VA;
         uint64_t kusdPte = BareMetalPaging::getRawPte(bootCr3Phys, kusdVa);
         if ((kusdPte & PTE_PRESENT) == 0) return false;
+        m_kusdPte = kusdPte;
 
         std::memset(s_kptiUserPdpt0, 0, sizeof(s_kptiUserPdpt0));
         std::memset(s_kptiUserPd0, 0, sizeof(s_kptiUserPd0));
@@ -274,15 +276,22 @@ public:
 
     /**
      * @brief Bind a process slot's private kernelCr3Phys to its zero-PFN shadow userCr3Phys.
+     *        When wow64Pdpt0Phys != 0, binds that process's private <4 GiB WoW64 PDPT0
+     *        into uPml4[0] (keeping kernelCr3's identity PML4[0] 100% untouched!).
      */
-    void bindProcessShadow(size_t slotIdx, uint64_t kernelCr3Phys) noexcept {
+    void bindProcessShadow(size_t slotIdx, uint64_t kernelCr3Phys, uint64_t wow64Pdpt0Phys = 0ULL) noexcept {
         if (!m_kptiActive || slotIdx >= KPTI_MAX_PROCESS_SLOTS || kernelCr3Phys == 0) return;
         kernelCr3Phys &= micant::km::mm_baremetal::PTE_PHYS_MASK;
 
         const auto* kPml4 = reinterpret_cast<const uint64_t*>(kernelCr3Phys);
         auto* uPml4 = s_kptiUserPml4[slotIdx];
         std::memset(uPml4, 0, 4096);
-        uPml4[0]   = m_shadowPml4Entry0;   // ONLY KUSER_SHARED_DATA @ 0x7FFE0000!
+        uPml4[0]   = (wow64Pdpt0Phys != 0ULL)
+                     ? ((wow64Pdpt0Phys & micant::km::mm_baremetal::PTE_PHYS_MASK) |
+                        micant::km::mm_baremetal::PTE_PRESENT |
+                        micant::km::mm_baremetal::PTE_WRITABLE |
+                        micant::km::mm_baremetal::PTE_USER)
+                     : m_shadowPml4Entry0; // Native x64: ONLY KUSER_SHARED_DATA @ 0x7FFE0000!
         uPml4[1]   = kPml4[1];             // Process private Ring-3 space (0x00000080'...)
         uPml4[496] = m_shadowPml4Entry496; // Minimal Ring-0 entry trampoline ONLY (PFN pool & secret page P=0!)
         // PML4[500] MMIO, PML4[501] .sys, PML4[502] UEFI RT, PML4[510] HAL all strictly 0 (P=0 NOT PRESENT)!
@@ -292,6 +301,9 @@ public:
         __atomic_store_n(&m_bindings[slotIdx].kernelCr3Phys, kernelCr3Phys, __ATOMIC_RELEASE);
     }
 
+    uint64_t getKusdPte() const noexcept { return m_kusdPte; }
+    uint64_t getKusdPhys() const noexcept { return m_kusdPte & micant::km::mm_baremetal::PTE_PHYS_MASK; }
+
     /**
      * @brief Unbind a terminated process slot's shadow User PML4 cleanly.
      */
@@ -299,6 +311,7 @@ public:
         if (slotIdx >= KPTI_MAX_PROCESS_SLOTS) return;
         __atomic_store_n(&m_bindings[slotIdx].kernelCr3Phys, 0ULL, __ATOMIC_RELEASE);
         __atomic_store_n(&m_bindings[slotIdx].userCr3Phys,   0ULL, __ATOMIC_RELEASE);
+        s_kptiUserPml4[slotIdx][0] = m_shadowPml4Entry0;
         s_kptiUserPml4[slotIdx][1] = 0ULL;
     }
 

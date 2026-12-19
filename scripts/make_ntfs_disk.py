@@ -512,6 +512,7 @@ def main():
     dir_micant_sys32 = next_mft; next_mft += 1
     dir_windows = next_mft; next_mft += 1
     dir_win_sys32 = next_mft; next_mft += 1
+    dir_win_syswow64 = next_mft; next_mft += 1
     dir_win_drivers = next_mft; next_mft += 1
     dir_win_config = next_mft; next_mft += 1
     dir_win_media = next_mft; next_mft += 1
@@ -545,16 +546,26 @@ def main():
     for fname in [
         "ntoskrnl.exe", "ntoskrnl.sig", "ntdll.dll", "kernel32.dll", "kernelbase.dll", "shlwapi.dll",
         "user32.dll", "gdi32.dll", "advapi32.dll", "ws2_32.dll", "winmm.dll", "ucrtbase.dll", "vcruntime140.dll",
-        "ole32.dll", "shell32.dll", "comctl32.dll", "bcrypt.dll", "crypt32.dll",
+        "ole32.dll", "shell32.dll", "comctl32.dll", "bcrypt.dll", "crypt32.dll", "wow64cpu.dll",
         "cmd.exe", "tasklist.exe", "taskkill.exe", "cksum.exe", "driverquery.exe", "sc.exe", "diskpart.exe", "prism3d.exe",
         "reg.exe", "ipconfig.exe", "ping.exe", "curl.exe", "nslookup.exe", "httpd.exe", "sndrec.exe", "xperf.exe", "certutil.exe",
         "win32_ntfs_probe.exe", "win32_proc_a.exe", "win32_proc_b.exe",
-        "win32_nt_suite.exe", "win32_section_test.exe", "win32_hal_sec_test.exe", "win32_mm_vmm_test.exe", "win32_ob_sync_test.exe", "win32_sched_irql_test.exe", "win32_ipc_pipe_alpc_test.exe", "win32_srm_security_test.exe", "win32_iocp_io_test.exe", "win32_seh_session_test.exe", "win32_job_apc_test.exe", "win32_smp_kprcb_test.exe", "win32_boot_hal_sec_test.exe", "win32_hal_full_test.exe", "win32_cpu_sec_full_test.exe", "win32_sched_smp_full_test.exe", "win32_mm_hmb_full_test.exe", "win32_ob_sync_full_test.exe", "win32_ob_scale_test.exe", "win32_mm_sched_scale_test.exe", "win32_boot_hal_sec_scale_test.exe", "win32_io_pnp_po_test.exe", "win32_cm_ldr_test.exe", "win32_cc_mm_test.exe", "win32_srm_lsa_test.exe", "win32_net_stack_test.exe", "win32_win32k_dwm_test.exe", "win32_storage_stack_test.exe", "win32_um_runtime_test.exe", "win32_audio_usb_test.exe", "win32_dbg_etw_test.exe", "win32_cng_ci_test.exe", "win32_unmod_scale_test.exe", "unmod_cxx23_app.exe", "unmod_c_app.exe", "win32_gui_app.exe", "win32_smp_threads.exe",
+        "win32_nt_suite.exe", "win32_section_test.exe", "win32_hal_sec_test.exe", "win32_mm_vmm_test.exe", "win32_ob_sync_test.exe", "win32_sched_irql_test.exe", "win32_ipc_pipe_alpc_test.exe", "win32_srm_security_test.exe", "win32_iocp_io_test.exe", "win32_seh_session_test.exe", "win32_job_apc_test.exe", "win32_smp_kprcb_test.exe", "win32_boot_hal_sec_test.exe", "win32_hal_full_test.exe", "win32_cpu_sec_full_test.exe", "win32_sched_smp_full_test.exe", "win32_mm_hmb_full_test.exe", "win32_ob_sync_full_test.exe", "win32_ob_scale_test.exe", "win32_mm_sched_scale_test.exe", "win32_boot_hal_sec_scale_test.exe", "win32_io_pnp_po_test.exe", "win32_cm_ldr_test.exe", "win32_cc_mm_test.exe", "win32_srm_lsa_test.exe", "win32_net_stack_test.exe", "win32_win32k_dwm_test.exe", "win32_storage_stack_test.exe", "win32_um_runtime_test.exe", "win32_audio_usb_test.exe", "win32_dbg_etw_test.exe", "win32_cng_ci_test.exe", "win32_unmod_scale_test.exe", "win32_wow64_test.exe", "unmod_cxx23_app.exe", "unmod_c_app.exe", "win32_gui_app.exe", "win32_smp_threads.exe",
         "smss.exe", "lsass.exe", "csrss.exe", "services.exe", "winlogon.exe", "explorer.exe", "taskmgr.exe", "notepad.exe",
     ]:
         fpath = sys32_dir / fname
         if fpath.exists():
             win_sys32_children.append(add_file(dir_win_sys32, fname, fpath.read_bytes()))
+
+    win_syswow64_children = []
+    syswow64_dir = sysroot / "Windows" / "SysWOW64"
+    for wname in [
+        "ntdll.dll", "kernel32.dll", "ucrtbase.dll",
+        "wow32_probe.exe", "unmod_wow32_c.exe", "unmod_wow32_cxx.exe",
+    ]:
+        wpath = syswow64_dir / wname
+        if wpath.exists():
+            win_syswow64_children.append(add_file(dir_win_syswow64, wname, wpath.read_bytes()))
 
     win_drivers_children = []
     drv_dir = sys32_dir / "drivers"
@@ -628,11 +639,13 @@ def main():
     mft_records[dir_windows] = build_dir_mft_record(
         dir_windows, 5, "Windows",
         [(dir_win_sys32, dir_windows, "System32", 0, 0, True),
+         (dir_win_syswow64, dir_windows, "SysWOW64", 0, 0, True),
          (dir_win_media, dir_windows, "Media", 0, 0, True),
          (dir_win_minidump, dir_windows, "Minidump", 0, 0, True)],
         alloc_clusters, write_cluster
     )
     mft_records[dir_win_sys32] = build_dir_mft_record(dir_win_sys32, dir_windows, "System32", win_sys32_children, alloc_clusters, write_cluster)
+    mft_records[dir_win_syswow64] = build_dir_mft_record(dir_win_syswow64, dir_windows, "SysWOW64", win_syswow64_children, alloc_clusters, write_cluster)
     mft_records[dir_win_drivers] = build_dir_mft_record(dir_win_drivers, dir_win_sys32, "drivers", win_drivers_children, alloc_clusters, write_cluster)
     mft_records[dir_win_config] = build_dir_mft_record(dir_win_config, dir_win_sys32, "config", win_config_children, alloc_clusters, write_cluster)
     mft_records[dir_win_media] = build_dir_mft_record(dir_win_media, dir_windows, "Media", win_media_children, alloc_clusters, write_cluster)

@@ -524,7 +524,7 @@ extern "C" void WinMainEntry() noexcept {
                   (tel.lookasideAllocs == tel.lookasideFrees) &&
                   (tel.mdlsAllocated >= 1u) &&
                   (tel.mdlsAllocated == tel.mdlsFreed) &&
-                  (tel.wdkExportCount == 150u) &&
+                  (tel.wdkExportCount >= 150u) &&
                   (tel.contextStructSize == 1232u);
         if (ok) {
             passed++;

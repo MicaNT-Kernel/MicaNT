@@ -105,6 +105,14 @@ static inline void cpuWrmsr(uint32_t msr, uint64_t val) noexcept {
 #endif
 }
 
+static inline void writeFsBase(uint64_t base) noexcept {
+    cpuWrmsr(0xC0000100u /* IA32_FS_BASE */, base);
+}
+
+static inline uint64_t readFsBase() noexcept {
+    return cpuRdmsr(0xC0000100u /* IA32_FS_BASE */);
+}
+
 #pragma pack(push, 1)
 
 // ============================================================================

@@ -126,6 +126,7 @@ def main():
     sysroot = repo_root / "build" / "sysroot"
     efi_dir = sysroot / "EFI" / "BOOT"
     system32 = sysroot / "Windows" / "System32"
+    syswow64 = sysroot / "Windows" / "SysWOW64"
     drivers_dir = system32 / "drivers"
     config_dir = system32 / "config"
     etc_dir = drivers_dir / "etc"
@@ -142,7 +143,7 @@ def main():
     print(f"{GRAY}Target Sysroot: {sysroot}{RESET}\n")
 
     # 1. Directory Structure
-    for d in [efi_dir, system32, drivers_dir, config_dir, etc_dir]:
+    for d in [efi_dir, system32, syswow64, drivers_dir, config_dir, etc_dir]:
         d.mkdir(parents=True, exist_ok=True)
 
     include_dir = str(repo_root / "include")
@@ -208,6 +209,7 @@ def main():
         ("tools/dlls/shlwapi.cpp", "shlwapi.dll"),
         ("tools/dlls/bcrypt.cpp", "bcrypt.dll"),
         ("tools/dlls/crypt32.cpp", "crypt32.dll"),
+        ("tools/dlls/wow64cpu.cpp", "wow64cpu.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -325,6 +327,11 @@ def main():
                     cmd.append(str(ntdll_implib))
                 crypt32_implib = repo_root / "build" / "libcrypt32.a"
                 cmd.append(f"-Wl,--out-implib,{crypt32_implib}")
+            elif name == "wow64cpu.dll":
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                cmd.append("-Wl,--image-base,0x78000000")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -727,6 +734,112 @@ def main():
         ]
         run_command(cmd_m64, "win32_unmod_scale_test.exe")
         print(f"      {GREEN}Compiled win32_unmod_scale_test.exe ({m64_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT){RESET}")
+
+    # Build Milestone 65 32-Bit x86 Hardware WoW64 SysWOW64 DLL Suite & 32-Bit PE32 Binaries
+    cxx_dir = Path(cxx).resolve().parent
+    i686_cxx = None
+    for cand in [
+        cxx_dir / ("i686-w64-mingw32-clang++.exe" if sys.platform == "win32" else "i686-w64-mingw32-clang++"),
+        shutil.which("i686-w64-mingw32-clang++"),
+    ]:
+        if cand and Path(cand).exists():
+            i686_cxx = str(cand)
+            break
+    i686_cc = None
+    for cand in [
+        cxx_dir / ("i686-w64-mingw32-clang.exe" if sys.platform == "win32" else "i686-w64-mingw32-clang"),
+        shutil.which("i686-w64-mingw32-clang"),
+    ]:
+        if cand and Path(cand).exists():
+            i686_cc = str(cand)
+            break
+
+    if i686_cxx:
+        print(f"{YELLOW}[5b/6] Compiling C:\\Windows\\SysWOW64 32-Bit PE32 DLLs & Unmodified 32-Bit Apps (Milestone 65)...{RESET}")
+        ntdll32_implib = repo_root / "build" / "libntdll32.a"
+        k32_32_implib  = repo_root / "build" / "libkernel32_32.a"
+
+        ntdll32_src = repo_root / "tools" / "dlls" / "wow64" / "ntdll32.cpp"
+        ntdll32_out = syswow64 / "ntdll.dll"
+        if ntdll32_src.exists():
+            run_command([
+                i686_cxx, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-ffreestanding",
+                "-fno-exceptions", "-fno-rtti", "-fno-stack-protector", "-mno-stack-arg-probe",
+                "-O2", "-shared", "-nostdlib", f"-I{include_dir}",
+                "-Wl,-e,_DllMain@12", "-Wl,--subsystem,native", "-Wl,--image-base,0x70000000",
+                "-Wl,--dynamicbase", f"-Wl,--out-implib,{ntdll32_implib}",
+                str(ntdll32_src), "-o", str(ntdll32_out)
+            ], "SysWOW64/ntdll.dll (32-bit PE32)")
+            print(f"      {GREEN}Compiled SysWOW64/ntdll.dll ({ntdll32_out.stat().st_size:,} bytes, 32-bit PE32 Heaven's Gate){RESET}")
+
+        k32_32_src = repo_root / "tools" / "dlls" / "wow64" / "kernel32_32.cpp"
+        k32_32_out = syswow64 / "kernel32.dll"
+        if k32_32_src.exists() and ntdll32_implib.exists():
+            run_command([
+                i686_cxx, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-ffreestanding",
+                "-fno-exceptions", "-fno-rtti", "-fno-stack-protector", "-mno-stack-arg-probe",
+                "-O2", "-shared", "-nostdlib", f"-I{include_dir}",
+                "-Wl,-e,_DllMain@12", "-Wl,--subsystem,native", "-Wl,--image-base,0x70100000",
+                "-Wl,--dynamicbase", "-Wl,--kill-at", f"-Wl,--out-implib,{k32_32_implib}",
+                str(k32_32_src), str(ntdll32_implib), "-o", str(k32_32_out)
+            ], "SysWOW64/kernel32.dll (32-bit PE32)")
+            print(f"      {GREEN}Compiled SysWOW64/kernel32.dll ({k32_32_out.stat().st_size:,} bytes, 32-bit PE32 undecorated stdcall){RESET}")
+
+        ucrt32_src = repo_root / "tools" / "dlls" / "wow64" / "ucrtbase32.cpp"
+        ucrt32_out = syswow64 / "ucrtbase.dll"
+        if ucrt32_src.exists() and k32_32_implib.exists():
+            run_command([
+                i686_cxx, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-ffreestanding",
+                "-fno-exceptions", "-fno-rtti", "-fno-stack-protector", "-mno-stack-arg-probe",
+                "-O2", "-shared", "-nostdlib", f"-I{include_dir}",
+                "-Wl,-e,_DllMain@12", "-Wl,--subsystem,native", "-Wl,--image-base,0x70200000",
+                "-Wl,--dynamicbase", "-Wl,--enable-stdcall-fixup",
+                str(ucrt32_src), str(k32_32_implib), "-o", str(ucrt32_out)
+            ], "SysWOW64/ucrtbase.dll (32-bit PE32)")
+            print(f"      {GREEN}Compiled SysWOW64/ucrtbase.dll ({ucrt32_out.stat().st_size:,} bytes, 32-bit PE32 UCRT){RESET}")
+
+        probe32_src = repo_root / "tools" / "wow64" / "wow32_probe.cpp"
+        probe32_out = syswow64 / "wow32_probe.exe"
+        if probe32_src.exists() and k32_32_implib.exists():
+            run_command([
+                i686_cxx, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-ffreestanding",
+                "-fno-exceptions", "-fno-rtti", "-fno-stack-protector", "-mno-stack-arg-probe",
+                "-O2", "-nostdlib", f"-I{include_dir}",
+                "-Wl,--subsystem,console", "-Wl,-e,__start", "-Wl,--image-base,0x00400000",
+                "-Wl,--dynamicbase", "-Wl,--enable-stdcall-fixup",
+                str(probe32_src), str(k32_32_implib), "-o", str(probe32_out)
+            ], "SysWOW64/wow32_probe.exe (32-bit PE32)")
+            print(f"      {GREEN}Compiled SysWOW64/wow32_probe.exe ({probe32_out.stat().st_size:,} bytes, 32-bit PE32 HW probe){RESET}")
+
+        unmod32_c_src = repo_root / "tools" / "wow64" / "unmod_wow32_c.c"
+        unmod32_c_out = syswow64 / "unmod_wow32_c.exe"
+        if unmod32_c_src.exists() and i686_cc:
+            run_command([
+                i686_cc, "-O2", "-Wl,-s", str(unmod32_c_src), "-o", str(unmod32_c_out)
+            ], "SysWOW64/unmod_wow32_c.exe (Unmodified Retail 32-bit C)")
+            print(f"      {GREEN}Compiled SysWOW64/unmod_wow32_c.exe ({unmod32_c_out.stat().st_size:,} bytes, UNMODIFIED RETAIL 32-BIT C){RESET}")
+
+        unmod32_cxx_src = repo_root / "tools" / "wow64" / "unmod_wow32_cxx.cpp"
+        unmod32_cxx_out = syswow64 / "unmod_wow32_cxx.exe"
+        if unmod32_cxx_src.exists():
+            run_command([
+                i686_cxx, "-std=c++23", "-O2", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+                str(unmod32_cxx_src), "-o", str(unmod32_cxx_out)
+            ], "SysWOW64/unmod_wow32_cxx.exe (Unmodified Retail 32-bit C++23 STL+EH)")
+            print(f"      {GREEN}Compiled SysWOW64/unmod_wow32_cxx.exe ({unmod32_cxx_out.stat().st_size:,} bytes, UNMODIFIED RETAIL 32-BIT C++23 STL+EH){RESET}")
+
+    m65_src = repo_root / "tools" / "win32_wow64_test.cpp"
+    if kernel32_implib.exists() and m65_src.exists():
+        m65_out = system32 / "win32_wow64_test.exe"
+        cmd_m65 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,WinMainEntry", "-Wl,--dynamicbase",
+            "-nostdlib", str(m65_src), str(kernel32_implib), "-o", str(m65_out)
+        ]
+        run_command(cmd_m65, "win32_wow64_test.exe")
+        print(f"      {GREEN}Compiled win32_wow64_test.exe ({m65_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

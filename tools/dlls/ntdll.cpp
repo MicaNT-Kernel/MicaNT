@@ -44,6 +44,7 @@
 #include "micant/shared/abi/win32k_dwm.hpp"
 #include "micant/shared/abi/storage_stack.hpp"
 #include "micant/shared/abi/apiset.hpp"
+#include "micant/shared/abi/wow64.hpp"
 #include "micant/shared/abi/cng_ci.hpp"
 #include "micant/shared/abi/audio_usb.hpp"
 #include "micant/shared/abi/dbg_etw.hpp"
@@ -4315,6 +4316,33 @@ __declspec(dllexport) uint64_t NtQueryScalingCompatTelemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaScalingCompatTelemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0xF4, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 65: Hardware WoW64 Native Syscalls (SSNs 0xF5, 0xF6, 0xF7)
+// ============================================================================
+__declspec(dllexport) uint64_t NtQueryWow64Telemetry(
+    micant::abi::MicaWow64Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaWow64Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xF5, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtWow64MemoryControl(
+    micant::abi::MicaWow64MemReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaWow64MemReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xF6, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtWow64FsRedirControl(
+    uint32_t action,
+    uint64_t newVal,
+    uint64_t* outPrev
+) noexcept {
+    return NtSyscall3(0xF7, action, newVal, reinterpret_cast<uint64_t>(outPrev));
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

@@ -33,6 +33,7 @@
 #include "micant/km/drivers/usb/xhci_baremetal.hpp"
 #include "micant/km/executive/dbg_etw_baremetal.hpp"
 #include "micant/km/executive/cng_ci_baremetal.hpp"
+#include "micant/km/executive/wow64_baremetal.hpp"
 #include "micant/km/executive/win32k_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
@@ -110,6 +111,7 @@ public:
     using CmRegCbSinkFn         = int32_t (*)(micant::abi::MicaCmRegistryCallbackFn fn, uint32_t altitude, void* ctx, uint64_t* outCookie) noexcept;
     using CmUnregCbSinkFn       = int32_t (*)(uint64_t cookie) noexcept;
     using CurrentPidSinkFn      = uint32_t (*)() noexcept;
+    using IsWow64CallerSinkFn   = uint8_t (*)() noexcept;
     using SysThreadCreateSinkFn = int32_t (*)(void** outHandle, micant::abi::MicaSysThreadRoutineFn routine, void* ctx) noexcept;
     using SysThreadTermSinkFn   = int32_t (*)(int32_t exitStatus) noexcept;
 
@@ -182,6 +184,7 @@ private:
     CmRegCbSinkFn                 m_cmRegCbSink{nullptr};
     CmUnregCbSinkFn               m_cmUnregCbSink{nullptr};
     CurrentPidSinkFn              m_curPidSink{nullptr};
+    IsWow64CallerSinkFn           m_isWow64Sink{nullptr};
     SysThreadCreateSinkFn         m_sysThreadCreateSink{nullptr};
     SysThreadTermSinkFn           m_sysThreadTermSink{nullptr};
     volatile uint32_t             m_lookasideAllocs{0};
@@ -1826,6 +1829,131 @@ private:
         __atomic_fetch_add(&get().m_mdlsFreed, 1u, __ATOMIC_RELAXED);
     }
 
+    // --- Milestone 65: 158-Export WDK (IoIs32bitProcess, IoWorkItem, KeTimer) ---
+
+    static uint8_t kIoIs32bitProcess(void* /*irp*/) noexcept {
+        auto& self = get();
+        uint8_t is32 = self.m_isWow64Sink ? self.m_isWow64Sink() : 0u;
+        auto& wc = wow64_baremetal::BareMetalWow64Counters::get();
+        if (is32 != 0u) __atomic_fetch_add(&wc.ioIs32bitTrue, 1u, __ATOMIC_RELAXED);
+        else            __atomic_fetch_add(&wc.ioIs32bitFalse, 1u, __ATOMIC_RELAXED);
+        return is32;
+    }
+
+    static micant::abi::MicaIoWorkItem* kIoAllocateWorkItem(micant::abi::MicaDeviceObject* deviceObject) noexcept {
+        if (!deviceObject) return nullptr;
+        auto* wi = static_cast<micant::abi::MicaIoWorkItem*>(
+            mm_baremetal::BareMetalHmbKernelPool::get().allocate(sizeof(micant::abi::MicaIoWorkItem), 0x496B7257u /*'WrkI'*/)
+        );
+        if (!wi) return nullptr;
+        std::memset(wi, 0, sizeof(*wi));
+        wi->magic           = 0x57524B49u; // 'WRKI'
+        wi->state           = 0u;
+        wi->deviceObjectPtr = reinterpret_cast<uint64_t>(deviceObject);
+        return wi;
+    }
+
+    static void kIoFreeWorkItem(micant::abi::MicaIoWorkItem* workItem) noexcept {
+        if (!workItem || workItem->magic != 0x57524B49u) return;
+        workItem->magic = 0u;
+        mm_baremetal::BareMetalHmbKernelPool::get().free(workItem);
+    }
+
+    static void workItemTrampoline(void* rawWi) noexcept {
+        auto* wi = static_cast<micant::abi::MicaIoWorkItem*>(rawWi);
+        auto& wc = wow64_baremetal::BareMetalWow64Counters::get();
+        if (wi && wi->magic == 0x57524B49u) {
+            __atomic_store_n(&wi->state, 2u, __ATOMIC_RELEASE);
+            wi->executedApicId = kKeGetCurrentProcessorNumber();
+            auto fn  = reinterpret_cast<micant::abi::MicaIoWorkItemRoutineFn>(wi->routinePtr);
+            auto dev = reinterpret_cast<micant::abi::MicaDeviceObject*>(wi->deviceObjectPtr);
+            auto ctx = reinterpret_cast<void*>(wi->contextPtr);
+            if (fn) fn(dev, ctx);
+            __atomic_store_n(&wi->state, 3u, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&wc.ioWorkItemsCompleted, 1u, __ATOMIC_RELAXED);
+            __atomic_fetch_sub(&wc.ioWorkItemsActive, 1u, __ATOMIC_RELAXED);
+        }
+        (void)kPsTerminateSystemThread(0);
+    }
+
+    static void kIoQueueWorkItem(
+        micant::abi::MicaIoWorkItem* workItem,
+        micant::abi::MicaIoWorkItemRoutineFn workerRoutine,
+        uint32_t queueType,
+        void* context
+    ) noexcept {
+        if (!workItem || workItem->magic != 0x57524B49u || !workerRoutine) return;
+        auto& wc = wow64_baremetal::BareMetalWow64Counters::get();
+        workItem->routinePtr = reinterpret_cast<uint64_t>(workerRoutine);
+        workItem->contextPtr = reinterpret_cast<uint64_t>(context);
+        workItem->queueType  = queueType;
+        __atomic_store_n(&workItem->state, 1u, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&wc.ioWorkItemsQueued, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&wc.ioWorkItemsActive, 1u, __ATOMIC_RELAXED);
+        void* hTh = nullptr;
+        if (kPsCreateSystemThread(&hTh, 0x1FFFFFu, nullptr, nullptr, nullptr, &workItemTrampoline, workItem) != 0) {
+            workItem->executedApicId = kKeGetCurrentProcessorNumber();
+            workerRoutine(reinterpret_cast<micant::abi::MicaDeviceObject*>(workItem->deviceObjectPtr), context);
+            __atomic_store_n(&workItem->state, 3u, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&wc.ioWorkItemsCompleted, 1u, __ATOMIC_RELAXED);
+            __atomic_fetch_sub(&wc.ioWorkItemsActive, 1u, __ATOMIC_RELAXED);
+        }
+    }
+
+    static void kKeInitializeTimer(micant::abi::MicaKTimer* timer) noexcept {
+        if (!timer) return;
+        std::memset(timer, 0, sizeof(*timer));
+        timer->magic = 0x4B544D52u; // 'KTMR'
+    }
+
+    static uint8_t kKeSetTimer(
+        micant::abi::MicaKTimer* timer,
+        int64_t dueTime100ns,
+        void* dpcRoutine,
+        void* dpcContext
+    ) noexcept {
+        if (!timer || timer->magic != 0x4B544D52u) return 0u;
+        uint8_t wasArmed = static_cast<uint8_t>(timer->armed != 0u ? 1u : 0u);
+        uint64_t freq = 0ULL;
+        uint64_t now  = kKeQueryPerformanceCounter(&freq);
+        uint64_t rel100ns = (dueTime100ns < 0) ? static_cast<uint64_t>(-dueTime100ns) : static_cast<uint64_t>(dueTime100ns);
+        uint64_t deltaTicks = (freq > 0ULL) ? ((rel100ns * (freq / 1000000ULL)) / 10ULL) : (rel100ns * 10ULL);
+        timer->dueTimeHpetTicks = now + deltaTicks;
+        timer->dpcRoutinePtr    = reinterpret_cast<uint64_t>(dpcRoutine);
+        timer->dpcContextPtr    = reinterpret_cast<uint64_t>(dpcContext);
+        timer->signaled         = 0u;
+        timer->armed            = 1u;
+        __atomic_fetch_add(&wow64_baremetal::BareMetalWow64Counters::get().kTimersArmed, 1u, __ATOMIC_RELAXED);
+        return wasArmed;
+    }
+
+    static uint8_t kKeCancelTimer(micant::abi::MicaKTimer* timer) noexcept {
+        if (!timer || timer->magic != 0x4B544D52u) return 0u;
+        uint8_t wasArmed = static_cast<uint8_t>(timer->armed != 0u ? 1u : 0u);
+        timer->armed = 0u;
+        if (wasArmed) {
+            __atomic_fetch_add(&wow64_baremetal::BareMetalWow64Counters::get().kTimersCancelled, 1u, __ATOMIC_RELAXED);
+        }
+        return wasArmed;
+    }
+
+    static uint8_t kKeReadStateTimer(micant::abi::MicaKTimer* timer) noexcept {
+        if (!timer || timer->magic != 0x4B544D52u) return 0u;
+        if (timer->armed != 0u && timer->signaled == 0u) {
+            uint64_t now = kKeQueryPerformanceCounter(nullptr);
+            if (now >= timer->dueTimeHpetTicks) {
+                timer->signaled = 1u;
+                timer->armed    = 0u;
+                __atomic_fetch_add(&wow64_baremetal::BareMetalWow64Counters::get().kTimersExpired, 1u, __ATOMIC_RELAXED);
+                if (timer->dpcRoutinePtr != 0ULL) {
+                    auto fn = reinterpret_cast<void (*)(void*, void*, void*) noexcept>(timer->dpcRoutinePtr);
+                    fn(reinterpret_cast<void*>(timer->dpcContextPtr), nullptr, nullptr);
+                }
+            }
+        }
+        return static_cast<uint8_t>(timer->signaled != 0u ? 1u : 0u);
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -1978,6 +2106,14 @@ private:
         if (equalExact(funcName, "ExFreeToNPagedLookasideList"))       return reinterpret_cast<uint64_t>(&kExFreeToNPagedLookasideList);
         if (equalExact(funcName, "IoAllocateMdl"))                  return reinterpret_cast<uint64_t>(&kIoAllocateMdl);
         if (equalExact(funcName, "IoFreeMdl"))                      return reinterpret_cast<uint64_t>(&kIoFreeMdl);
+        if (equalExact(funcName, "IoIs32bitProcess"))               return reinterpret_cast<uint64_t>(&kIoIs32bitProcess);
+        if (equalExact(funcName, "IoAllocateWorkItem"))             return reinterpret_cast<uint64_t>(&kIoAllocateWorkItem);
+        if (equalExact(funcName, "IoFreeWorkItem"))                 return reinterpret_cast<uint64_t>(&kIoFreeWorkItem);
+        if (equalExact(funcName, "IoQueueWorkItem"))                return reinterpret_cast<uint64_t>(&kIoQueueWorkItem);
+        if (equalExact(funcName, "KeInitializeTimer"))              return reinterpret_cast<uint64_t>(&kKeInitializeTimer);
+        if (equalExact(funcName, "KeSetTimer"))                     return reinterpret_cast<uint64_t>(&kKeSetTimer);
+        if (equalExact(funcName, "KeCancelTimer"))                  return reinterpret_cast<uint64_t>(&kKeCancelTimer);
+        if (equalExact(funcName, "KeReadStateTimer"))               return reinterpret_cast<uint64_t>(&kKeReadStateTimer);
         return 0;
     }
 
@@ -2165,6 +2301,10 @@ public:
 
     void setCurrentPidSink(CurrentPidSinkFn curPid) noexcept {
         m_curPidSink = curPid;
+    }
+
+    void setIsWow64CallerSink(IsWow64CallerSinkFn isWow64) noexcept {
+        m_isWow64Sink = isWow64;
     }
 
     void setSysThreadSinks(SysThreadCreateSinkFn createSink, SysThreadTermSinkFn termSink) noexcept {

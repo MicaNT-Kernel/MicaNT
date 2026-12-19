@@ -31,6 +31,7 @@
 #include "micant/shared/abi/audio_usb.hpp"
 #include "micant/shared/abi/dbg_etw.hpp"
 #include "micant/shared/abi/apiset.hpp"
+#include "micant/shared/abi/wow64.hpp"
 
 extern "C" {
 
@@ -307,6 +308,8 @@ __declspec(dllimport) void*    RtlSetUnhandledExceptionFilter(void* newFilter) n
 __declspec(dllimport) int32_t  RtlCallUnhandledExceptionFilter(micant::abi::MicaExceptionPointers* ep) noexcept;
 __declspec(dllimport) uint32_t LdrResolveApiSetNameMica(const char* contractName, char* outHostDll, uint32_t outCap) noexcept;
 __declspec(dllimport) uint64_t NtQueryScalingCompatTelemetry(micant::abi::MicaScalingCompatTelemetry* outTel, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtQueryWow64Telemetry(micant::abi::MicaWow64Telemetry* outTel, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtWow64FsRedirControl(uint32_t action, uint64_t newVal, uint64_t* outPrev) noexcept;
 
 struct Win32StartupInfoW {
     uint32_t cb;
@@ -5251,6 +5254,85 @@ __declspec(dllexport) int32_t ResolveApiSetNameMica(const char* contractName, ch
 __declspec(dllexport) int32_t QueryScalingCompatTelemetryMica(micant::abi::MicaScalingCompatTelemetry* outTel) noexcept {
     if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
     uint64_t st = NtQueryScalingCompatTelemetry(outTel, sizeof(micant::abi::MicaScalingCompatTelemetry));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// ============================================================================
+// Milestone 65: Authentic Windows NT WoW64 Win32 APIs (0 Direct Syscalls!)
+// ============================================================================
+__declspec(dllexport) int32_t IsWow64Process(void* hProcess, int32_t* wow64Process) noexcept {
+    if (!wow64Process) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t peb32 = 0ULL;
+    uint64_t st = NtQueryInformationProcess(hProcess, micant::abi::MICA_PROCESS_WOW64_INFORMATION, &peb32, sizeof(peb32), nullptr);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    *wow64Process = (peb32 != 0ULL) ? 1 : 0;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t IsWow64Process2(void* hProcess, uint16_t* processMachine, uint16_t* nativeMachine) noexcept {
+    if (!processMachine) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t peb32 = 0ULL;
+    uint64_t st = NtQueryInformationProcess(hProcess, micant::abi::MICA_PROCESS_WOW64_INFORMATION, &peb32, sizeof(peb32), nullptr);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    *processMachine = (peb32 != 0ULL) ? micant::abi::MICA_IMAGE_FILE_MACHINE_I386 : micant::abi::MICA_IMAGE_FILE_MACHINE_UNKNOWN;
+    if (nativeMachine) *nativeMachine = micant::abi::MICA_IMAGE_FILE_MACHINE_AMD64;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t Wow64DisableWow64FsRedirection(void** oldValue) noexcept {
+    if (!oldValue) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t prev = 0ULL;
+    uint64_t st = NtWow64FsRedirControl(1u, 0ULL, &prev);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    *oldValue = reinterpret_cast<void*>(static_cast<uintptr_t>(prev));
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t Wow64RevertWow64FsRedirection(void* oldValue) noexcept {
+    uint64_t st = NtWow64FsRedirControl(2u, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(oldValue)), nullptr);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) uint32_t GetSystemWow64DirectoryA(char* lpBuffer, uint32_t uSize) noexcept {
+    static constexpr char kDir[] = "C:\\Windows\\SysWOW64";
+    constexpr uint32_t kLen = 19u;
+    if (!lpBuffer || uSize <= kLen) return kLen + 1u;
+    for (uint32_t i = 0; i <= kLen; ++i) lpBuffer[i] = kDir[i];
+    return kLen;
+}
+
+__declspec(dllexport) uint32_t GetSystemWow64DirectoryW(wchar_t* lpBuffer, uint32_t uSize) noexcept {
+    static constexpr wchar_t kDir[] = L"C:\\Windows\\SysWOW64";
+    constexpr uint32_t kLen = 19u;
+    if (!lpBuffer || uSize <= kLen) return kLen + 1u;
+    for (uint32_t i = 0; i <= kLen; ++i) lpBuffer[i] = kDir[i];
+    return kLen;
+}
+
+__declspec(dllexport) void GetNativeSystemInfo(void* lpSystemInfo) noexcept {
+    if (!lpSystemInfo) return;
+    auto* p = static_cast<uint8_t*>(lpSystemInfo);
+    for (size_t i = 0; i < 48u; ++i) p[i] = 0u;
+    *reinterpret_cast<uint16_t*>(p + 0)  = 9u;     // PROCESSOR_ARCHITECTURE_AMD64
+    *reinterpret_cast<uint32_t*>(p + 4)  = 4096u;  // dwPageSize
+    *reinterpret_cast<uint64_t*>(p + 8)  = 0x10000ULL;
+    *reinterpret_cast<uint64_t*>(p + 16) = 0x00007FFFFFFEFFFFULL;
+    *reinterpret_cast<uint64_t*>(p + 24) = 0x0FULL; // 4 active cores
+    *reinterpret_cast<uint32_t*>(p + 32) = 4u;      // dwNumberOfProcessors
+    *reinterpret_cast<uint32_t*>(p + 36) = 8664u;   // PROCESSOR_AMD_X8664
+    *reinterpret_cast<uint32_t*>(p + 40) = 65536u;  // dwAllocationGranularity
+}
+
+__declspec(dllexport) int32_t QueryWow64TelemetryMica(micant::abi::MicaWow64Telemetry* outTel) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryWow64Telemetry(outTel, sizeof(micant::abi::MicaWow64Telemetry));
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;

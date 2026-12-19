@@ -1331,8 +1331,12 @@ static bool KiRunCr3ProcessOnAp(micant::km::smp_baremetal::KpcrBareMetal64& kpcr
         __atomic_store_n(&kpcr.prcb.reschedulePending, 0u, __ATOMIC_RELAXED);
         __atomic_fetch_add(&kpcr.prcb.processDispatches, 1ULL, __ATOMIC_RELAXED);
 
+        uint64_t apFsBase = 0ULL;
+        if (const auto* apSlot = mp.getSlot(slotIdx)) {
+            if (apSlot->isWow64) apFsBase = static_cast<uint64_t>(apSlot->wow64Teb32Va);
+        }
         hwSmp.armApLapicTimer(kpcr, 100u);
-        hwSmp.executeCr3FrameOnAp(kpcr, procCr3, tebVa, &tf, fxState, fxValid);
+        hwSmp.executeCr3FrameOnAp(kpcr, procCr3, tebVa, &tf, fxState, fxValid, apFsBase);
         hwSmp.disarmApLapicTimer(kpcr);
 
         __atomic_store_n(&kpcr.prcb.activeProcessSlot, micant::km::smp_baremetal::INVALID_PROC_SLOT, __ATOMIC_RELEASE);
@@ -1880,10 +1884,16 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
          ssn == 0xCF || ssn == 0xD0 || ssn == 0xD1 ||
          ssn == 0xD2 || ssn == 0xD3 || ssn == 0xD4 ||
          ssn == 0xD5 || ssn == 0xD6 || ssn == 0xD7 || ssn == 0xD8 ||
-         ssn == 0xF1 || ssn == 0xF2 || ssn == 0xF3 || ssn == 0xF4);
+         ssn == 0xF1 || ssn == 0xF2 || ssn == 0xF3 || ssn == 0xF4 ||
+         ssn == 0xF5 || ssn == 0xF6 || ssn == 0xF7);
     {
         auto& mpAcc = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
-        if (mpAcc.isActive()) mpAcc.noteCurrentProcessSyscall(mpAcc.getCurrentIndex());
+        if (mpAcc.isActive()) {
+            mpAcc.noteCurrentProcessSyscall(mpAcc.getCurrentIndex());
+            if (const auto* curW = mpAcc.getCurrentProcess(); curW && curW->isWow64) {
+                __atomic_fetch_add(&micant::km::wow64_baremetal::BareMetalWow64Counters::get().heavensGateCalls, 1u, __ATOMIC_RELAXED);
+            }
+        }
     }
     if (!isBareMetalSmapSsn) {
         micant::km::smap::SmapUserAccessGuard pmUac;
@@ -6099,9 +6109,56 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         tel.lookasideFrees      = sysLdr.getLookasideFrees();
         tel.mdlsAllocated       = sysLdr.getMdlsAllocated();
         tel.mdlsFreed           = sysLdr.getMdlsFreed();
-        tel.wdkExportCount      = 150u;
+        tel.wdkExportCount      = 158u;
         tel.contextStructSize   = static_cast<uint32_t>(sizeof(micant::abi::MicaContext64));
         if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
+    if (ssn == 0xF5) { // NtQueryWow64Telemetry (arg1 = MicaWow64Telemetry*, arg2 = len, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaWow64Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaWow64Telemetry tel{};
+        micant::km::wow64_baremetal::BareMetalWow64Counters::get().snapshot(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
+    if (ssn == 0xF6) { // NtWow64MemoryControl (arg1 = MicaWow64MemReq*, arg2 = len, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaWow64MemReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaWow64MemReq kReq{};
+        if (!micant::km::smap::copyFromUser(&kReq, arg1, sizeof(kReq))) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
+        uint32_t curPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        bool ok = mp.handleWow64MemoryControl(ntfs, curPid, kReq);
+        if (!micant::km::smap::copyToUser(arg1, &kReq, sizeof(kReq))) return 0xC0000005ULL;
+        return ok ? 0ULL : 0xC0000001ULL;
+    }
+
+    if (ssn == 0xF7) { // NtWow64FsRedirControl (arg1 = action, arg2 = newVal, arg3 = uint64_t* outPrev, SMAP Locked!)
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t curPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t action = static_cast<uint32_t>(arg1);
+        uint64_t prevVal = 0ULL;
+        if (action == 0u) {
+            prevVal = mp.getWow64FsRedirDisabled(curPid) ? 1ULL : 0ULL;
+        } else if (action == 1u || action == 2u) {
+            bool prev = false;
+            bool nextDisabled = (action == 1u) ? true : (arg2 != 0ULL);
+            if (!mp.setWow64FsRedirDisabled(curPid, nextDisabled, prev)) {
+                return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            }
+            prevVal = prev ? 1ULL : 0ULL;
+        } else {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        if (arg3 != 0ULL && !micant::km::smap::copyToUser(arg3, &prevVal, sizeof(prevVal))) {
+            return 0xC0000005ULL;
+        }
         return 0ULL;
     }
 
@@ -6123,6 +6180,18 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 ++len;
             }
             asciiPath[len] = '\0';
+
+            // Milestone 65: Authentic Windows NT WoW64 File System Redirector (System32 -> SysWOW64, Sysnative -> System32)
+            {
+                auto& mpRedir = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                if (const auto* curRedir = mpRedir.getCurrentProcess(); curRedir && curRedir->isWow64) {
+                    char redirBuf[128]{};
+                    if (micant::km::wow64_baremetal::applyWow64FsRedirectionAscii(
+                            asciiPath, true, curRedir->wow64FsRedirDisabled, redirBuf, sizeof(redirBuf))) {
+                        std::memcpy(asciiPath, redirBuf, sizeof(asciiPath));
+                    }
+                }
+            }
 
             // Milestone 37: Intercept \\.\pipe\<name> & \Device\NamedPipe\<name> for NPFS Named Pipe Client Open!
             if (micant::km::ipc_baremetal::BareMetalPipeManager::isNamedPipePath(asciiPath)) {
@@ -6297,6 +6366,13 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
             auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
             uint32_t parentPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4;
+            if (const auto* curP = mp.getCurrentProcess(); curP && curP->isWow64) {
+                char redirBuf[128]{};
+                if (micant::km::wow64_baremetal::applyWow64FsRedirectionAscii(
+                        asciiPath, true, curP->wow64FsRedirDisabled, redirBuf, sizeof(redirBuf))) {
+                    std::memcpy(asciiPath, redirBuf, sizeof(asciiPath));
+                }
+            }
 
             // Milestone 37 & 38: Pre-read MicaStartupStdio (STARTF_USESTDHANDLES + CreateProcessAsUserW hPrimaryToken)!
             micant::abi::MicaStartupStdio startupInfo{};
@@ -6525,6 +6601,16 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             }
             asciiPath[len] = '\0';
             bool isDirRemove = (arg2 != 0);
+            {
+                auto& mpRedir = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                if (const auto* curRedir = mpRedir.getCurrentProcess(); curRedir && curRedir->isWow64) {
+                    char redirBuf[128]{};
+                    if (micant::km::wow64_baremetal::applyWow64FsRedirectionAscii(
+                            asciiPath, true, curRedir->wow64FsRedirDisabled, redirBuf, sizeof(redirBuf))) {
+                        std::memcpy(asciiPath, redirBuf, sizeof(asciiPath));
+                    }
+                }
+            }
             // Milestone 38 (Se): Enforce Kernel SeAccessCheck(DELETE) on protected System32 / C:\MicaNT\ paths!
             {
                 auto ciContains = [](const char* hay, const char* needle) noexcept -> bool {
@@ -6782,6 +6868,15 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 }
                 uint32_t sid = mp.getProcessSessionId(targetPid);
                 *reinterpret_cast<uint32_t*>(arg3) = sid;
+                return 0;
+            }
+            if (arg2 == micant::abi::MICA_PROCESS_WOW64_INFORMATION) {
+                const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg3);
+                if (!vad || arg3 == 0 || arg3 + sizeof(uint64_t) > vad->endVa) {
+                    return 0xC0000005ULL;
+                }
+                uint64_t peb32Va = mp.getProcessPeb32Va(targetPid);
+                *reinterpret_cast<uint64_t*>(arg3) = peb32Va;
                 return 0;
             }
             if (arg2 == micant::abi::MICA_PROCESS_INFO_GROUP_AFFINITY) {
@@ -14092,6 +14187,11 @@ extern "C" micant::NtStatus KiSystemStartup(
             sysLdr.setCurrentPidSink([]() noexcept -> uint32_t {
                 auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
                 return mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+            });
+            sysLdr.setIsWow64CallerSink([]() noexcept -> uint8_t {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                const auto* cur = mp.getCurrentProcess();
+                return (cur && cur->isWow64) ? 1u : 0u;
             });
             sysLdr.setSysThreadSinks(
                 [](void** outHandle, micant::abi::MicaSysThreadRoutineFn routine, void* ctx) noexcept -> int32_t {

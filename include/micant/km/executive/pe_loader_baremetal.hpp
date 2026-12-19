@@ -308,6 +308,7 @@ public:
 
     [[nodiscard]] static uint32_t getForwardedExportsResolved() noexcept { return __atomic_load_n(&s_forwardedExportsResolved, __ATOMIC_RELAXED); }
     [[nodiscard]] static uint32_t getOrdinalImportsResolved() noexcept { return __atomic_load_n(&s_ordinalImportsResolved, __ATOMIC_RELAXED); }
+    static void recordApiSetResolve() noexcept { __atomic_fetch_add(&s_apiSetResolvesTotal, 1u, __ATOMIC_RELAXED); }
     [[nodiscard]] static uint32_t getTlsModulesDetected() noexcept { return __atomic_load_n(&s_tlsModulesDetected, __ATOMIC_RELAXED); }
     [[nodiscard]] static uint32_t getDynamicLoadsTotal() noexcept { return __atomic_load_n(&s_dynamicLoadsTotal, __ATOMIC_RELAXED); }
     [[nodiscard]] static uint32_t getDynamicUnloadsTotal() noexcept { return __atomic_load_n(&s_dynamicUnloadsTotal, __ATOMIC_RELAXED); }
