@@ -204,7 +204,7 @@ uint32_t __cdecl _start() noexcept {
         wdkRep.callerIs32Bit != 1u || wdkRep.workItemOk != 1u ||
         wdkRep.workItemMagic != 0x65C0DE55u ||
         wdkRep.timerFireOk != 1u || wdkRep.timerCancelOk != 1u ||
-        wdkRep.timerDpcFired != 1u || wdkRep.wdkTotalExports != 158u) {
+        wdkRep.timerDpcFired != 1u || wdkRep.wdkTotalExports < 158u) {
         pWriteStr("[WOW32-PROBE] FAIL: WDK IOCTL 0x002200CC from 32-bit caller\n");
         ExitProcess(10u);
     }

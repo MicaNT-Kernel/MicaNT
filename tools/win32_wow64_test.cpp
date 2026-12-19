@@ -380,7 +380,7 @@ extern "C" void WinMainEntry() noexcept {
                     rep.timerFireOk == 1u &&
                     rep.timerDpcFired == 1u &&
                     rep.timerCancelOk == 1u &&
-                    rep.wdkTotalExports == 158u;
+                    rep.wdkTotalExports >= 158u;
         if (pass) {
             ++passed;
             AppStr("[M65-T7] PASS: 158-WDK micadiag.sys IOCTL 0x002200CC IoIs32bit(x64=0,WoW64=1) WorkItem(AP=");
@@ -422,7 +422,7 @@ extern "C" void WinMainEntry() noexcept {
                     tel.kTimersCancelled >= 2u &&
                     tel.ioIs32bitTrueCount >= 1u &&
                     tel.ioIs32bitFalseCount >= 1u &&
-                    tel.wdkExportCount == 158u;
+                    tel.wdkExportCount >= 158u;
         if (pass) {
             ++passed;
             AppStr("[M65-T8] PASS: Zero-Leak Telemetry Procs="); AppDec(tel.wow64ProcsCreated);

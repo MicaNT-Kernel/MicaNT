@@ -58,6 +58,8 @@ __declspec(dllimport) void*    CreateThread(
     void* lpThreadAttributes, size_t dwStackSize, uint32_t (*lpStartAddress)(void*),
     void* lpParameter, uint32_t dwCreationFlags, uint32_t* lpThreadId
 ) noexcept;
+__declspec(dllimport) uint32_t GetCurrentThreadId() noexcept;
+__declspec(dllimport) void     ExitThread(uint32_t dwExitCode) noexcept;
 
 bool DllMain(void*, unsigned long, void*) noexcept {
     return true;
@@ -93,6 +95,7 @@ struct MicaCrtFile {
     size_t   bufCap;
     size_t   bufPos;
     size_t   bufLen;
+    int      ungetChar;
 };
 
 static constexpr uint32_t UCRT_FILE_MAGIC = 0x46494C45u; // "FILE"
@@ -103,9 +106,11 @@ using AtExitFn = void (*)();
 static AtExitFn          s_atExitFuncs[UCRT_MAX_ATEXIT]{};
 static uint32_t          s_atExitCount = 0u;
 static volatile uint32_t s_ucrtLock    = 0u;
+static volatile uint32_t s_fileLockTid = 0u;
+static uint32_t          s_fileLockCnt = 0u;
 
 static MicaCrtFile  s_stdFiles[3]{};
-static bool         s_stdInit = false;
+static volatile uint32_t s_stdInit = 0u;
 static MicaCrtFile* s_openFiles[UCRT_MAX_OPEN_FILES]{};
 
 static inline void ucrtLockAcquire() noexcept {
@@ -120,12 +125,45 @@ static inline void ucrtLockRelease() noexcept {
     __atomic_store_n(&s_ucrtLock, 0u, __ATOMIC_RELEASE);
 }
 
+static inline void ucrtFileLockAcquire() noexcept {
+    uint32_t tid = GetCurrentThreadId();
+    if (tid == 0u) tid = 1u;
+    if (__atomic_load_n(&s_fileLockTid, __ATOMIC_RELAXED) == tid) {
+        s_fileLockCnt++;
+        return;
+    }
+    uint32_t expected = 0u;
+    while (!__atomic_compare_exchange_n(&s_fileLockTid, &expected, tid, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        expected = 0u;
+#if defined(__x86_64__)
+        __asm__ __volatile__("pause");
+#endif
+    }
+    s_fileLockCnt = 1u;
+}
+
+static inline void ucrtFileLockRelease() noexcept {
+    uint32_t tid = GetCurrentThreadId();
+    if (tid == 0u) tid = 1u;
+    if (__atomic_load_n(&s_fileLockTid, __ATOMIC_RELAXED) != tid) return;
+    if (s_fileLockCnt > 1u) {
+        s_fileLockCnt--;
+        return;
+    }
+    s_fileLockCnt = 0u;
+    __atomic_store_n(&s_fileLockTid, 0u, __ATOMIC_RELEASE);
+}
+
 static void ucrtEnsureStdFiles() noexcept {
-    if (s_stdInit) return;
-    s_stdFiles[0] = MicaCrtFile{UCRT_FILE_MAGIC, FFLAG_READ  | FFLAG_STD, GetStdHandle(0xFFFFFFF6u), nullptr, 0u, 0u, 0u};
-    s_stdFiles[1] = MicaCrtFile{UCRT_FILE_MAGIC, FFLAG_WRITE | FFLAG_STD, GetStdHandle(0xFFFFFFF5u), nullptr, 0u, 0u, 0u};
-    s_stdFiles[2] = MicaCrtFile{UCRT_FILE_MAGIC, FFLAG_WRITE | FFLAG_STD, GetStdHandle(0xFFFFFFF4u), nullptr, 0u, 0u, 0u};
-    s_stdInit = true;
+    if (__atomic_load_n(&s_stdInit, __ATOMIC_ACQUIRE) != 0u) return;
+    ucrtLockAcquire();
+    if (__atomic_load_n(&s_stdInit, __ATOMIC_RELAXED) == 0u) {
+        s_stdFiles[0] = MicaCrtFile{UCRT_FILE_MAGIC, FFLAG_READ  | FFLAG_STD, GetStdHandle(0xFFFFFFF6u), nullptr, 0u, 0u, 0u, -1};
+        s_stdFiles[1] = MicaCrtFile{UCRT_FILE_MAGIC, FFLAG_WRITE | FFLAG_STD, GetStdHandle(0xFFFFFFF5u), nullptr, 0u, 0u, 0u, -1};
+        s_stdFiles[2] = MicaCrtFile{UCRT_FILE_MAGIC, FFLAG_WRITE | FFLAG_STD, GetStdHandle(0xFFFFFFF4u), nullptr, 0u, 0u, 0u, -1};
+        __atomic_store_n(&s_stdInit, 1u, __ATOMIC_RELEASE);
+    }
+    ucrtLockRelease();
 }
 
 static inline bool ucrtIsSpace(int c) noexcept {
@@ -740,13 +778,14 @@ __declspec(dllexport) void* fopen(const char* filename, const char* mode) noexce
         return nullptr;
     }
 
-    f->magic  = UCRT_FILE_MAGIC;
-    f->flags  = fflags;
-    f->hFile  = hFile;
-    f->buf    = b;
-    f->bufCap = UCRT_IOBUF_SIZE;
-    f->bufPos = 0u;
-    f->bufLen = 0u;
+    f->magic     = UCRT_FILE_MAGIC;
+    f->flags     = fflags;
+    f->hFile     = hFile;
+    f->buf       = b;
+    f->bufCap    = UCRT_IOBUF_SIZE;
+    f->bufPos    = 0u;
+    f->bufLen    = 0u;
+    f->ungetChar = -1;
 
     ucrtLockAcquire();
     for (size_t s = 0u; s < UCRT_MAX_OPEN_FILES; ++s) {
@@ -797,6 +836,7 @@ __declspec(dllexport) size_t fwrite(const void* ptr, size_t size, size_t nmemb, 
     if ((f->flags & FFLAG_WRITE) == 0u) { f->flags |= FFLAG_ERR; return 0u; }
     if (nmemb > SIZE_MAX / size) { f->flags |= FFLAG_ERR; return 0u; }
 
+    ucrtFileLockAcquire();
     size_t total = size * nmemb;
     const auto* src = static_cast<const uint8_t*>(ptr);
 
@@ -818,7 +858,7 @@ __declspec(dllexport) size_t fwrite(const void* ptr, size_t size, size_t nmemb, 
 
     // Unbuffered direct write for std handles or chunks larger than buffer
     if (!f->buf || total >= f->bufCap) {
-        if (ucrtFlushInternal(f) != 0) return 0u;
+        if (ucrtFlushInternal(f) != 0) { ucrtFileLockRelease(); return 0u; }
         size_t done = 0u;
         while (done < total) {
             uint32_t wrote = 0u;
@@ -829,6 +869,7 @@ __declspec(dllexport) size_t fwrite(const void* ptr, size_t size, size_t nmemb, 
             }
             done += wrote;
         }
+        ucrtFileLockRelease();
         return done / size;
     }
 
@@ -845,6 +886,7 @@ __declspec(dllexport) size_t fwrite(const void* ptr, size_t size, size_t nmemb, 
             f->flags |= FFLAG_WBUF;
         }
     }
+    ucrtFileLockRelease();
     return done / size;
 }
 
@@ -947,6 +989,16 @@ __declspec(dllexport) long ftell(void* stream) noexcept {
 }
 
 __declspec(dllexport) int fgetc(void* stream) noexcept {
+    auto* f = static_cast<MicaCrtFile*>(stream);
+    if (!f || f->magic != UCRT_FILE_MAGIC) return -1;
+    ucrtFileLockAcquire();
+    if (f->ungetChar >= 0) {
+        int ch = f->ungetChar;
+        f->ungetChar = -1;
+        ucrtFileLockRelease();
+        return ch;
+    }
+    ucrtFileLockRelease();
     unsigned char ch = 0u;
     if (fread(&ch, 1u, 1u, stream) != 1u) return -1;
     return static_cast<int>(ch);
@@ -1071,7 +1123,19 @@ __declspec(dllexport) int atexit(AtExitFn func) noexcept {
     return 0;
 }
 
+using TlsExeAtexitCbFn = void (*)(void*, uint32_t, void*);
+static TlsExeAtexitCbFn s_tlsExeAtexitCb = nullptr;
+
+__declspec(dllexport) void _register_thread_local_exe_atexit_callback(TlsExeAtexitCbFn cb) noexcept {
+    s_tlsExeAtexitCb = cb;
+}
+
 __declspec(dllexport) void exit(int code) noexcept {
+    if (s_tlsExeAtexitCb) {
+        TlsExeAtexitCbFn cb = s_tlsExeAtexitCb;
+        s_tlsExeAtexitCb = nullptr;
+        cb(nullptr, 0u /*DLL_PROCESS_DETACH*/, nullptr);
+    }
     // Run registered atexit handlers in strict LIFO order
     while (true) {
         ucrtLockAcquire();
@@ -1315,8 +1379,8 @@ __declspec(dllexport) int _fileno(void* stream) noexcept {
 }
 
 __declspec(dllexport) int _setmode(int /*fd*/, int mode) noexcept { return mode; }
-__declspec(dllexport) void _lock_file(void* /*stream*/) noexcept { ucrtLockAcquire(); }
-__declspec(dllexport) void _unlock_file(void* /*stream*/) noexcept { ucrtLockRelease(); }
+__declspec(dllexport) void _lock_file(void* /*stream*/) noexcept { ucrtFileLockAcquire(); }
+__declspec(dllexport) void _unlock_file(void* /*stream*/) noexcept { ucrtFileLockRelease(); }
 
 __declspec(dllexport) int fputwc(wchar_t wc, void* stream) noexcept {
     return fputc(static_cast<int>(wc & 0xFFu), stream);
@@ -1558,5 +1622,401 @@ __declspec(dllexport) double sqrt(double x) noexcept {
 }
 
 __declspec(dllexport) double fabs(double x) noexcept { return (x < 0.0) ? -x : x; }
+
+// ============================================================================
+// Milestone 66: Complete Retail Multi-Threaded C++23 <iostream>/<locale>/
+//               <ctype>/<time>/<stdio> UCRT Exports (44 Functions!)
+// ============================================================================
+
+__declspec(dllexport) void _endthreadex(unsigned retval) noexcept {
+    ExitThread(retval);
+}
+
+static constexpr uint16_t UCRT_CT_UPPER   = 0x0001u;
+static constexpr uint16_t UCRT_CT_LOWER   = 0x0002u;
+static constexpr uint16_t UCRT_CT_DIGIT   = 0x0004u;
+static constexpr uint16_t UCRT_CT_SPACE   = 0x0008u;
+static constexpr uint16_t UCRT_CT_PUNCT   = 0x0010u;
+static constexpr uint16_t UCRT_CT_CONTROL = 0x0020u;
+static constexpr uint16_t UCRT_CT_BLANK   = 0x0040u;
+static constexpr uint16_t UCRT_CT_HEX     = 0x0080u;
+static constexpr uint16_t UCRT_CT_ALPHA   = 0x0100u | UCRT_CT_UPPER | UCRT_CT_LOWER;
+
+static uint16_t ucrtComputeCtypeBits(uint32_t c) noexcept {
+    if (c >= 128u) return 0u;
+    uint16_t bits = 0u;
+    if (c <= 0x1Fu || c == 0x7Fu) bits |= UCRT_CT_CONTROL;
+    if (c == ' ') bits |= UCRT_CT_SPACE | UCRT_CT_BLANK;
+    else if (c >= 0x09u && c <= 0x0Du) bits |= UCRT_CT_SPACE;
+    if (c >= '0' && c <= '9') bits |= UCRT_CT_DIGIT | UCRT_CT_HEX;
+    if (c >= 'A' && c <= 'Z') { bits |= UCRT_CT_UPPER; if (c <= 'F') bits |= UCRT_CT_HEX; }
+    if (c >= 'a' && c <= 'z') { bits |= UCRT_CT_LOWER; if (c <= 'f') bits |= UCRT_CT_HEX; }
+    if ((c >= 0x21u && c <= 0x2Fu) || (c >= 0x3Au && c <= 0x40u) ||
+        (c >= 0x5Bu && c <= 0x60u) || (c >= 0x7Bu && c <= 0x7Eu)) {
+        bits |= UCRT_CT_PUNCT;
+    }
+    return bits;
+}
+
+static uint16_t          s_pctypeTable[257]{};
+static volatile uint32_t s_pctypeInit = 0u;
+
+__declspec(dllexport) const unsigned short* __pctype_func() noexcept {
+    if (__atomic_load_n(&s_pctypeInit, __ATOMIC_ACQUIRE) == 0u) {
+        ucrtLockAcquire();
+        if (__atomic_load_n(&s_pctypeInit, __ATOMIC_RELAXED) == 0u) {
+            s_pctypeTable[0] = 0u; // index -1 (EOF)
+            for (uint32_t i = 0u; i < 256u; ++i) {
+                s_pctypeTable[i + 1u] = ucrtComputeCtypeBits(i);
+            }
+            __atomic_store_n(&s_pctypeInit, 1u, __ATOMIC_RELEASE);
+        }
+        ucrtLockRelease();
+    }
+    return &s_pctypeTable[1];
+}
+
+struct UcrtLocaleStub {
+    uint32_t magic;
+    uint32_t category;
+};
+static UcrtLocaleStub s_cLocaleObj{0x4C4F434Cu, 0u};
+static char s_cLocaleName[] = "C";
+
+__declspec(dllexport) void* _create_locale(int category, const char* locale) noexcept {
+    if (locale && locale[0] != '\0' && !(locale[0] == 'C' && locale[1] == '\0') &&
+        strcmp(locale, "POSIX") != 0 && strcmp(locale, "en_US.UTF-8") != 0 && strcmp(locale, ".UTF-8") != 0) {
+        return nullptr;
+    }
+    auto* loc = static_cast<UcrtLocaleStub*>(malloc(sizeof(UcrtLocaleStub)));
+    if (!loc) return &s_cLocaleObj;
+    loc->magic    = 0x4C4F434Cu;
+    loc->category = static_cast<uint32_t>(category);
+    return loc;
+}
+
+__declspec(dllexport) void _free_locale(void* loc) noexcept {
+    if (!loc || loc == &s_cLocaleObj) return;
+    free(loc);
+}
+
+__declspec(dllexport) char* setlocale(int /*category*/, const char* locale) noexcept {
+    if (!locale || locale[0] == '\0' || (locale[0] == 'C' && locale[1] == '\0') || strcmp(locale, "POSIX") == 0) {
+        return s_cLocaleName;
+    }
+    return nullptr;
+}
+
+__declspec(dllexport) int isdigit(int c) noexcept {
+    return (c >= '0' && c <= '9') ? 1 : 0;
+}
+
+__declspec(dllexport) int isspace(int c) noexcept {
+    return ucrtIsSpace(c) ? 1 : 0;
+}
+
+__declspec(dllexport) int isxdigit(int c) noexcept {
+    return ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) ? 1 : 0;
+}
+
+__declspec(dllexport) int tolower(int c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c;
+}
+
+__declspec(dllexport) int toupper(int c) noexcept {
+    return (c >= 'a' && c <= 'z') ? (c - 'a' + 'A') : c;
+}
+
+__declspec(dllexport) int _tolower_l(int c, void* /*loc*/) noexcept { return tolower(c); }
+__declspec(dllexport) int _toupper_l(int c, void* /*loc*/) noexcept { return toupper(c); }
+__declspec(dllexport) uint16_t _towlower_l(uint16_t c, void* /*loc*/) noexcept {
+    return (c >= L'A' && c <= L'Z') ? static_cast<uint16_t>(c - L'A' + L'a') : c;
+}
+__declspec(dllexport) uint16_t _towupper_l(uint16_t c, void* /*loc*/) noexcept {
+    return (c >= L'a' && c <= L'z') ? static_cast<uint16_t>(c - L'a' + L'A') : c;
+}
+
+__declspec(dllexport) int _iswalpha_l(uint16_t c, void* /*loc*/) noexcept {
+    return ((ucrtComputeCtypeBits(c) & (UCRT_CT_UPPER | UCRT_CT_LOWER)) != 0u) ? 1 : 0;
+}
+__declspec(dllexport) int _iswcntrl_l(uint16_t c, void* /*loc*/) noexcept {
+    return ((ucrtComputeCtypeBits(c) & UCRT_CT_CONTROL) != 0u) ? 1 : 0;
+}
+__declspec(dllexport) int _iswdigit_l(uint16_t c, void* /*loc*/) noexcept {
+    return ((ucrtComputeCtypeBits(c) & UCRT_CT_DIGIT) != 0u) ? 1 : 0;
+}
+__declspec(dllexport) int _iswlower_l(uint16_t c, void* /*loc*/) noexcept {
+    return ((ucrtComputeCtypeBits(c) & UCRT_CT_LOWER) != 0u) ? 1 : 0;
+}
+__declspec(dllexport) int _iswprint_l(uint16_t c, void* /*loc*/) noexcept {
+    return ((ucrtComputeCtypeBits(c) & (UCRT_CT_BLANK | UCRT_CT_PUNCT | UCRT_CT_ALPHA | UCRT_CT_DIGIT)) != 0u) ? 1 : 0;
+}
+__declspec(dllexport) int _iswpunct_l(uint16_t c, void* /*loc*/) noexcept {
+    return ((ucrtComputeCtypeBits(c) & UCRT_CT_PUNCT) != 0u) ? 1 : 0;
+}
+__declspec(dllexport) int _iswspace_l(uint16_t c, void* /*loc*/) noexcept {
+    return ((ucrtComputeCtypeBits(c) & UCRT_CT_SPACE) != 0u) ? 1 : 0;
+}
+__declspec(dllexport) int _iswupper_l(uint16_t c, void* /*loc*/) noexcept {
+    return ((ucrtComputeCtypeBits(c) & UCRT_CT_UPPER) != 0u) ? 1 : 0;
+}
+__declspec(dllexport) int _iswxdigit_l(uint16_t c, void* /*loc*/) noexcept {
+    return ((ucrtComputeCtypeBits(c) & UCRT_CT_HEX) != 0u) ? 1 : 0;
+}
+
+__declspec(dllexport) int _strcoll_l(const char* a, const char* b, void* /*loc*/) noexcept {
+    return strcmp(a ? a : "", b ? b : "");
+}
+
+__declspec(dllexport) size_t _strxfrm_l(char* dst, const char* src, size_t maxCount, void* /*loc*/) noexcept {
+    if (!src) return 0u;
+    size_t len = strlen(src);
+    if (dst && maxCount > 0u) {
+        size_t copy = (len < maxCount - 1u) ? len : (maxCount - 1u);
+        memcpy(dst, src, copy);
+        dst[copy] = '\0';
+    }
+    return len;
+}
+
+__declspec(dllexport) int _wcscoll_l(const wchar_t* a, const wchar_t* b, void* /*loc*/) noexcept {
+    return wcscmp(a ? a : L"", b ? b : L"");
+}
+
+__declspec(dllexport) size_t _wcsxfrm_l(wchar_t* dst, const wchar_t* src, size_t maxCount, void* /*loc*/) noexcept {
+    if (!src) return 0u;
+    size_t len = wcslen(src);
+    if (dst && maxCount > 0u) {
+        size_t copy = (len < maxCount - 1u) ? len : (maxCount - 1u);
+        for (size_t i = 0u; i < copy; ++i) dst[i] = src[i];
+        dst[copy] = L'\0';
+    }
+    return len;
+}
+
+__declspec(dllexport) char* _strdup(const char* s) noexcept {
+    if (!s) return nullptr;
+    size_t len = strlen(s);
+    auto* copy = static_cast<char*>(malloc(len + 1u));
+    if (!copy) return nullptr;
+    memcpy(copy, s, len + 1u);
+    return copy;
+}
+
+__declspec(dllexport) double _strtod_l(const char* nptr, char** endptr, void* /*loc*/) noexcept {
+    return strtod(nptr, endptr);
+}
+
+__declspec(dllexport) int _mbtowc_l(wchar_t* pwc, const char* s, size_t n, void* /*loc*/) noexcept {
+    if (!s) return 0;
+    if (n == 0u) return -1;
+    unsigned char ch = static_cast<unsigned char>(s[0]);
+    if (pwc) *pwc = static_cast<wchar_t>(ch);
+    return (ch == 0u) ? 0 : 1;
+}
+
+__declspec(dllexport) size_t mbsrtowcs(wchar_t* dst, const char** psrc, size_t len, void* /*ps*/) noexcept {
+    if (!psrc || !*psrc) return 0u;
+    const char* s = *psrc;
+    size_t count = 0u;
+    if (!dst) {
+        while (s[count] != '\0') ++count;
+        return count;
+    }
+    while (count < len) {
+        unsigned char ch = static_cast<unsigned char>(s[count]);
+        dst[count] = static_cast<wchar_t>(ch);
+        if (ch == 0u) {
+            *psrc = nullptr;
+            return count;
+        }
+        ++count;
+    }
+    *psrc = s + count;
+    return count;
+}
+
+__declspec(dllexport) int wcrtomb_s(size_t* pRetval, char* dst, size_t sizeInBytes, wchar_t wc, void* /*ps*/) noexcept {
+    if (!dst || sizeInBytes == 0u) {
+        if (pRetval) *pRetval = 1u;
+        return 0;
+    }
+    dst[0] = static_cast<char>(wc & 0xFFu);
+    if (pRetval) *pRetval = 1u;
+    return 0;
+}
+
+__declspec(dllexport) size_t mbrlen(const char* s, size_t n, void* /*ps*/) noexcept {
+    if (!s) return 0u;
+    if (n == 0u) return static_cast<size_t>(-2);
+    return (s[0] == '\0') ? 0u : 1u;
+}
+
+__declspec(dllexport) int _fseeki64(void* stream, int64_t offset, int origin) noexcept {
+    auto* f = static_cast<MicaCrtFile*>(stream);
+    if (!f || f->magic != UCRT_FILE_MAGIC || origin < 0 || origin > 2) {
+        *_errno() = UCRT_EINVAL;
+        return -1;
+    }
+    ucrtFileLockAcquire();
+    f->ungetChar = -1;
+    if ((f->flags & FFLAG_WBUF) != 0u) {
+        if (ucrtFlushInternal(f) != 0) { ucrtFileLockRelease(); return -1; }
+    }
+    int64_t adjOffset = offset;
+    if ((f->flags & FFLAG_RBUF) != 0u) {
+        if (origin == 1 /*SEEK_CUR*/ && f->bufLen > f->bufPos) {
+            adjOffset -= static_cast<int64_t>(f->bufLen - f->bufPos);
+        }
+        f->bufPos = 0u;
+        f->bufLen = 0u;
+        f->flags &= ~FFLAG_RBUF;
+    }
+    int64_t newPos = 0;
+    if (!SetFilePointerEx(f->hFile, adjOffset, &newPos, static_cast<uint32_t>(origin))) {
+        f->flags |= FFLAG_ERR;
+        ucrtFileLockRelease();
+        return -1;
+    }
+    f->flags &= ~FFLAG_EOF;
+    ucrtFileLockRelease();
+    return 0;
+}
+
+__declspec(dllexport) int64_t _ftelli64(void* stream) noexcept {
+    auto* f = static_cast<MicaCrtFile*>(stream);
+    if (!f || f->magic != UCRT_FILE_MAGIC) {
+        *_errno() = UCRT_EBADF;
+        return -1LL;
+    }
+    ucrtFileLockAcquire();
+    int64_t curPos = 0;
+    if (!SetFilePointerEx(f->hFile, 0, &curPos, 1u /*FILE_CURRENT*/)) {
+        f->flags |= FFLAG_ERR;
+        ucrtFileLockRelease();
+        return -1LL;
+    }
+    if ((f->flags & FFLAG_WBUF) != 0u) curPos += static_cast<int64_t>(f->bufPos);
+    if ((f->flags & FFLAG_RBUF) != 0u && f->bufLen > f->bufPos) {
+        curPos -= static_cast<int64_t>(f->bufLen - f->bufPos);
+    }
+    if (f->ungetChar >= 0 && curPos > 0) curPos -= 1LL;
+    ucrtFileLockRelease();
+    return curPos;
+}
+
+__declspec(dllexport) void* _wfopen(const wchar_t* filename, const wchar_t* mode) noexcept {
+    if (!filename || !mode) { *_errno() = UCRT_EINVAL; return nullptr; }
+    char narrowPath[260]{};
+    char narrowMode[16]{};
+    ucrtNarrowCopy(narrowPath, sizeof(narrowPath), filename);
+    ucrtNarrowCopy(narrowMode, sizeof(narrowMode), mode);
+    return fopen(narrowPath, narrowMode);
+}
+
+__declspec(dllexport) int getc(void* stream) noexcept {
+    return fgetc(stream);
+}
+
+__declspec(dllexport) uint16_t fgetwc(void* stream) noexcept {
+    int ch = fgetc(stream);
+    return (ch < 0) ? static_cast<uint16_t>(0xFFFFu) : static_cast<uint16_t>(ch & 0xFF);
+}
+
+__declspec(dllexport) void setbuf(void* stream, char* buf) noexcept {
+    auto* f = static_cast<MicaCrtFile*>(stream);
+    if (!f || f->magic != UCRT_FILE_MAGIC) return;
+    if (!buf && (f->flags & FFLAG_STD) == 0u) {
+        ucrtFileLockAcquire();
+        (void)ucrtFlushInternal(f);
+        if (f->buf) { free(f->buf); f->buf = nullptr; f->bufCap = 0u; f->bufPos = 0u; f->bufLen = 0u; }
+        ucrtFileLockRelease();
+    }
+}
+
+__declspec(dllexport) int ungetc(int c, void* stream) noexcept {
+    auto* f = static_cast<MicaCrtFile*>(stream);
+    if (!f || f->magic != UCRT_FILE_MAGIC || c < 0) return -1;
+    ucrtFileLockAcquire();
+    f->ungetChar = (c & 0xFF);
+    f->flags &= ~FFLAG_EOF;
+    ucrtFileLockRelease();
+    return c & 0xFF;
+}
+
+__declspec(dllexport) uint16_t ungetwc(uint16_t c, void* stream) noexcept {
+    if (c == 0xFFFFu) return 0xFFFFu;
+    int rc = ungetc(static_cast<int>(c & 0xFFu), stream);
+    return (rc < 0) ? static_cast<uint16_t>(0xFFFFu) : c;
+}
+
+static int s_ucrtSysNerr = 43;
+__declspec(dllexport) int* __sys_nerr() noexcept { return &s_ucrtSysNerr; }
+
+__declspec(dllexport) int strerror_s(char* buf, size_t sizeInBytes, int errnum) noexcept {
+    if (!buf || sizeInBytes == 0u) return UCRT_EINVAL;
+    const char* msg = strerror(errnum);
+    size_t len = strlen(msg);
+    size_t copy = (len < sizeInBytes - 1u) ? len : (sizeInBytes - 1u);
+    memcpy(buf, msg, copy);
+    buf[copy] = '\0';
+    return 0;
+}
+
+struct UcrtTm {
+    int tm_sec;
+    int tm_min;
+    int tm_hour;
+    int tm_mday;
+    int tm_mon;
+    int tm_year;
+    int tm_wday;
+    int tm_yday;
+    int tm_isdst;
+};
+
+static size_t ucrtAppend2Digits(char* dst, size_t pos, size_t maxSz, int val) noexcept {
+    if (val < 0) val = 0;
+    if (pos + 2u >= maxSz) return pos;
+    dst[pos++] = static_cast<char>('0' + ((val / 10) % 10));
+    dst[pos++] = static_cast<char>('0' + (val % 10));
+    return pos;
+}
+
+static size_t ucrtAppend4Digits(char* dst, size_t pos, size_t maxSz, int val) noexcept {
+    if (val < 0) val = 0;
+    if (pos + 4u >= maxSz) return pos;
+    dst[pos++] = static_cast<char>('0' + ((val / 1000) % 10));
+    dst[pos++] = static_cast<char>('0' + ((val / 100) % 10));
+    dst[pos++] = static_cast<char>('0' + ((val / 10) % 10));
+    dst[pos++] = static_cast<char>('0' + (val % 10));
+    return pos;
+}
+
+__declspec(dllexport) size_t _strftime_l(
+    char* buf, size_t maxSize, const char* fmt, const UcrtTm* tm, void* /*loc*/
+) noexcept {
+    if (!buf || maxSize == 0u || !fmt || !tm) return 0u;
+    size_t pos = 0u;
+    for (size_t i = 0u; fmt[i] != '\0' && pos + 1u < maxSize; ++i) {
+        if (fmt[i] != '%' || fmt[i + 1u] == '\0') {
+            buf[pos++] = fmt[i];
+            continue;
+        }
+        char sp = fmt[++i];
+        switch (sp) {
+            case 'Y': pos = ucrtAppend4Digits(buf, pos, maxSize, tm->tm_year + 1900); break;
+            case 'm': pos = ucrtAppend2Digits(buf, pos, maxSize, tm->tm_mon + 1); break;
+            case 'd': pos = ucrtAppend2Digits(buf, pos, maxSize, tm->tm_mday); break;
+            case 'H': pos = ucrtAppend2Digits(buf, pos, maxSize, tm->tm_hour); break;
+            case 'M': pos = ucrtAppend2Digits(buf, pos, maxSize, tm->tm_min); break;
+            case 'S': pos = ucrtAppend2Digits(buf, pos, maxSize, tm->tm_sec); break;
+            case '%': buf[pos++] = '%'; break;
+            default:  buf[pos++] = sp; break;
+        }
+    }
+    buf[pos] = '\0';
+    return pos;
+}
 
 } // extern "C"

@@ -79,6 +79,7 @@
 #include "micant/shared/abi/sched_smp.hpp"
 #include "micant/shared/abi/cm_ldr.hpp"
 #include "micant/shared/abi/cc.hpp"
+#include "micant/shared/abi/threadpool.hpp"
 #include "micant/km/hal/ioapic_rtc_baremetal.hpp"
 #include "micant/km/hal/hal_pci_dma_baremetal.hpp"
 #include "micant/km/hal/hal_clock_irq_baremetal.hpp"
@@ -1851,6 +1852,30 @@ static bool HalpBounceBspIfPinnedToAp(
     return false;
 }
 
+// Milestone 66: Cross-Core Process VAD Lock & Multi-Core Threading Telemetry Counters
+static micant::km::smp_baremetal::TicketSpinLock s_procVmLock{};
+static volatile uint32_t s_apVmAllocs{0};
+static volatile uint32_t s_apVmFrees{0};
+static volatile uint32_t s_apPipeWrites{0};
+static volatile uint32_t s_apNestedThreadCreates{0};
+
+static void HalpFillMtThreadTelemetry(micant::abi::MicaMtThreadTelemetry& tel) noexcept {
+    auto& smp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+    std::memset(&tel, 0, sizeof(tel));
+    tel.magic                  = micant::abi::MICA_MT_TELEMETRY_MAGIC;
+    tel.maxSmpThreadSlots      = micant::abi::MICA_MAX_SMP_THREAD_SLOTS;
+    tel.totalThreadsDispatched = smp.getTotalApR3ThreadsDispatched();
+    tel.totalThreadsQueued     = smp.getTotalThreadsQueued();
+    tel.totalThreadsCompleted  = smp.getTotalApR3ThreadsCompleted();
+    tel.activeThreadsNow       = smp.getActiveThreadCount();
+    tel.perThreadTlsClones     = smp.getTotalPerThreadTlsClones();
+    tel.apVmAllocs             = __atomic_load_n(&s_apVmAllocs, __ATOMIC_ACQUIRE);
+    tel.apVmFrees              = __atomic_load_n(&s_apVmFrees, __ATOMIC_ACQUIRE);
+    tel.apPipeWrites           = __atomic_load_n(&s_apPipeWrites, __ATOMIC_ACQUIRE);
+    tel.apNestedThreadCreates  = __atomic_load_n(&s_apNestedThreadCreates, __ATOMIC_ACQUIRE);
+    tel.wdkExportCount         = 166u;
+}
+
 // Fast Syscall Dispatcher (RAX=ssn -> RCX, RDX=arg1, R8=arg2, R9=arg3)
 extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint64_t arg3) {
     s_ring3Telemetry.syscallDispatchCount++;
@@ -1885,7 +1910,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
          ssn == 0xD2 || ssn == 0xD3 || ssn == 0xD4 ||
          ssn == 0xD5 || ssn == 0xD6 || ssn == 0xD7 || ssn == 0xD8 ||
          ssn == 0xF1 || ssn == 0xF2 || ssn == 0xF3 || ssn == 0xF4 ||
-         ssn == 0xF5 || ssn == 0xF6 || ssn == 0xF7);
+         ssn == 0xF5 || ssn == 0xF6 || ssn == 0xF7 || ssn == 0xF8);
     {
         auto& mpAcc = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
         if (mpAcc.isActive()) {
@@ -6109,7 +6134,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         tel.lookasideFrees      = sysLdr.getLookasideFrees();
         tel.mdlsAllocated       = sysLdr.getMdlsAllocated();
         tel.mdlsFreed           = sysLdr.getMdlsFreed();
-        tel.wdkExportCount      = 158u;
+        tel.wdkExportCount      = 166u;
         tel.contextStructSize   = static_cast<uint32_t>(sizeof(micant::abi::MicaContext64));
         if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
         return 0ULL;
@@ -6159,6 +6184,16 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         if (arg3 != 0ULL && !micant::km::smap::copyToUser(arg3, &prevVal, sizeof(prevVal))) {
             return 0xC0000005ULL;
         }
+        return 0ULL;
+    }
+
+    if (ssn == 0xF8) { // NtQueryMtThreadTelemetry (Milestone 66: Multi-Core SMP Threading & 166-Export WDK, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaMtThreadTelemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaMtThreadTelemetry tel{};
+        HalpFillMtThreadTelemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
         return 0ULL;
     }
 
@@ -6946,7 +6981,9 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 outH,
                 outTid,
                 outApic,
-                createSuspended
+                createSuspended,
+                cur->exeTlsTemplateVa,
+                cur->exeTlsTemplateSize
             );
             if (!ok) {
                 UartSerial::print("  -> NtCreateThreadEx (0x59): No idle AP core available -> STATUS_UNSUCCESSFUL\r\n");
@@ -7628,7 +7665,9 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 }
             }
             auto& mm = micant::km::mm_baremetal::BareMetalMemoryManager::get();
+            s_procVmLock.lock();
             micant::NtStatus st = mm.allocateVirtualMemory(baseVa, regionSize, allocType, prot);
+            s_procVmLock.unlock();
             if (!NT_SUCCESS(st) && jobChargedBytes > 0u) {
                 micant::km::job_apc_baremetal::BareMetalJobManager::get().releaseMemory(jobAllocPid, jobChargedBytes);
             }
@@ -7674,7 +7713,9 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 }
             }
             auto& mm = micant::km::mm_baremetal::BareMetalMemoryManager::get();
+            s_procVmLock.lock();
             micant::NtStatus st = mm.freeVirtualMemory(baseVa, regionSize, freeType);
+            s_procVmLock.unlock();
             if (NT_SUCCESS(st) && jobCreditBytes > 0u) {
                 auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
                 uint32_t pid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 0u;
@@ -10591,12 +10632,12 @@ static bool ApProbeUserRange(
 ) noexcept {
     if (userVa == 0 || len == 0) return false;
     if (th) {
-        if (th->userStackTop >= 0x10000ULL) {
+        if (th->userStackTop >= 0x20000ULL) {
             uint64_t stEnd  = th->userStackTop + 8ULL;
-            uint64_t stBase = stEnd - 0x10000ULL;
+            uint64_t stBase = stEnd - 0x20000ULL;
             if (userVa >= stBase && userVa < stEnd && len <= (stEnd - userVa)) return true;
         }
-        if (th->tebVa != 0 && userVa >= th->tebVa && userVa < th->tebVa + 4096ULL && len <= (th->tebVa + 4096ULL - userVa)) {
+        if (th->tebVa != 0 && userVa >= th->tebVa && userVa < th->tebVa + 0x3000ULL && len <= (th->tebVa + 0x3000ULL - userVa)) {
             return true;
         }
     }
@@ -10989,6 +11030,172 @@ static uint64_t KiApSyscallDispatchImpl(
         frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         return 0;
     }
+    if (ssn == 0xF8) { // NtQueryMtThreadTelemetry from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaMtThreadTelemetry)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaMtThreadTelemetry tel{};
+        HalpFillMtThreadTelemetry(tel);
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if ((ssn == 0x18 || ssn == 0x55) && !isCr3Proc) { // Milestone 66: SMP-Safe NtAllocateVirtualMemory on AP Cores 1..3!
+        auto* ownerMut = mp.findProcessByPidMut(apPid);
+        if (!ownerMut || ownerMut->cr3Phys == 0) { frame->rax = 0ULL; return 0; }
+        uint64_t baseVa    = arg1;
+        size_t regionSize  = static_cast<size_t>(arg2 ? arg2 : 4096ULL);
+        uint32_t allocType = static_cast<uint32_t>(arg3 & 0xFFFFFFFFULL);
+        uint32_t prot      = static_cast<uint32_t>((arg3 >> 32) & 0xFFFFFFFFULL);
+        if (allocType == 0) allocType = micant::km::mm_baremetal::MEM_COMMIT | micant::km::mm_baremetal::MEM_RESERVE;
+        if (prot == 0)      prot      = micant::km::mm_baremetal::PAGE_READWRITE;
+        if ((ownerMut->mitigationFlags & micant::abi::MICA_MITFLAG_DYNAMIC_CODE_PROHIBIT) != 0u &&
+            HalpIsAcgBlockedProtect(prot)) {
+            micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().recordAcgViolationBlocked();
+            frame->rax = static_cast<uint64_t>(micant::abi::MICA_STATUS_DYNAMIC_CODE_BLOCKED);
+            return 0;
+        }
+        s_procVmLock.lock();
+        micant::NtStatus st = ownerMut->vadTable.allocateVirtualMemory(ownerMut->cr3Phys, baseVa, regionSize, allocType, prot);
+        s_procVmLock.unlock();
+        if (NT_SUCCESS(st)) {
+            __atomic_fetch_add(&s_apVmAllocs, 1u, __ATOMIC_RELAXED);
+            frame->rax = baseVa;
+        } else {
+            frame->rax = 0ULL;
+        }
+        return 0;
+    }
+    if ((ssn == 0x1B || ssn == 0x1E) && !isCr3Proc) { // Milestone 66: SMP-Safe NtFreeVirtualMemory on AP Cores 1..3!
+        auto* ownerMut = mp.findProcessByPidMut(apPid);
+        if (!ownerMut || ownerMut->cr3Phys == 0) { frame->rax = 0xC0000001ULL; return 0; }
+        uint64_t baseVa   = arg1;
+        size_t regionSize = static_cast<size_t>(arg2);
+        uint32_t freeType = arg3 ? static_cast<uint32_t>(arg3) : micant::km::mm_baremetal::MEM_RELEASE;
+        s_procVmLock.lock();
+        micant::NtStatus st = ownerMut->vadTable.freeVirtualMemory(ownerMut->cr3Phys, baseVa, regionSize, freeType);
+        s_procVmLock.unlock();
+        if (NT_SUCCESS(st)) {
+            __atomic_fetch_add(&s_apVmFrees, 1u, __ATOMIC_RELAXED);
+        }
+        frame->rax = static_cast<uint64_t>(st);
+        return 0;
+    }
+    if (ssn == 0x59 && !isCr3Proc) { // Milestone 66: Nested NtCreateThreadEx Directly from AP Cores 1..3!
+        struct NtCreateThreadParamsAp {
+            uint64_t startAddress;
+            uint64_t parameter;
+            uint64_t exitThunkAddress;
+            uint32_t preferredCore;
+            uint32_t outThreadId;
+            uint64_t outThreadHandle;
+        };
+        NtCreateThreadParamsAp req{};
+        if (!ownerProc || !ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) {
+            frame->rax = 0xC0000005ULL;
+            return 0;
+        }
+        uint64_t outH = 0;
+        uint32_t outTid = 0;
+        uint32_t outApic = 0;
+        bool createSuspended = (req.preferredCore & 0x80000000u) != 0;
+        uint32_t prefCore    = req.preferredCore & 0x7FFFFFFFu;
+        bool ok = hwSmp.dispatchRing3ThreadToAp(
+            ownerProc->pid,
+            ownerProc->cr3Phys,
+            ownerProc->pebVa,
+            req.startAddress,
+            req.parameter,
+            req.exitThunkAddress,
+            prefCore,
+            outH,
+            outTid,
+            outApic,
+            createSuspended,
+            ownerProc->exeTlsTemplateVa,
+            ownerProc->exeTlsTemplateSize
+        );
+        if (!ok) {
+            frame->rax = 0xC0000001ULL;
+            return 0;
+        }
+        req.outThreadHandle = outH;
+        req.outThreadId     = outTid;
+        if (!ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req))) {
+            frame->rax = 0xC0000005ULL;
+            return 0;
+        }
+        __atomic_fetch_add(&s_apNestedThreadCreates, 1u, __ATOMIC_RELAXED);
+        frame->rax = 0ULL;
+        return 0;
+    }
+    if (ssn == 0x5C && !isCr3Proc) { // Milestone 66: NtQueryInformationThread from AP Cores 1..3!
+        bool isSelf = (arg1 == static_cast<uint64_t>(-2LL));
+        if (arg2 == micant::abi::MICA_THREAD_INFO_BASIC) {
+            micant::abi::MicaThreadBasicInfo bi{};
+            if (isSelf && th) {
+                bi.threadId         = th->threadId;
+                bi.ownerPid         = th->ownerPid;
+                bi.basePriority     = th->basePriority;
+                bi.dynamicPriority  = th->dynamicPriority;
+                bi.affinityMask     = th->affinityMask;
+                bi.suspendCount     = __atomic_load_n(&th->suspendCount, __ATOMIC_ACQUIRE);
+                bi.executedOnApicId = kpcr->hardwareApicId;
+                bi.exitCode         = micant::km::smp_baremetal::SMP_STILL_ACTIVE;
+                bi.state            = __atomic_load_n(&th->state, __ATOMIC_ACQUIRE);
+            } else if (!hwSmp.queryThreadBasicInfo(arg1, bi)) {
+                frame->rax = 0xC0000008ULL;
+                return 0;
+            }
+            frame->rax = ApCopyToUser(th, ownerProc, arg3, &bi, sizeof(bi)) ? 0ULL : 0xC0000005ULL;
+            return 0;
+        }
+        if (arg2 == micant::abi::MICA_THREAD_INFO_PRIORITY) {
+            int32_t prio = 0;
+            if (isSelf && th) {
+                prio = th->basePriority;
+            } else if (!hwSmp.getThreadPriorityHandle(arg1, prio)) {
+                frame->rax = 0xC0000008ULL;
+                return 0;
+            }
+            frame->rax = ApCopyToUser(th, ownerProc, arg3, &prio, sizeof(prio)) ? 0ULL : 0xC0000005ULL;
+            return 0;
+        }
+        uint32_t code = 0;
+        if (!hwSmp.queryThreadExitCode(arg1, code)) {
+            frame->rax = 0xC0000008ULL;
+            return 0;
+        }
+        frame->rax = ApCopyToUser(th, ownerProc, arg3, &code, sizeof(code)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0x61 && !isCr3Proc) { // NtSuspendThread from AP Core
+        uint32_t prevCnt = 0;
+        if (!hwSmp.suspendThreadHandle(arg1, prevCnt)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_HANDLE;
+            return 0;
+        }
+        if (arg2 != 0 && !ApCopyToUser(th, ownerProc, arg2, &prevCnt, sizeof(prevCnt))) {
+            frame->rax = 0xC0000005ULL;
+            return 0;
+        }
+        frame->rax = 0ULL;
+        return 0;
+    }
+    if (ssn == 0x62 && !isCr3Proc) { // NtResumeThread from AP Core
+        uint32_t prevCnt = 0;
+        uint32_t apic = 0xFFFFFFFFu;
+        if (!hwSmp.resumeThreadHandle(arg1, prevCnt, apic)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_HANDLE;
+            return 0;
+        }
+        if (arg2 != 0 && !ApCopyToUser(th, ownerProc, arg2, &prevCnt, sizeof(prevCnt))) {
+            frame->rax = 0xC0000005ULL;
+            return 0;
+        }
+        frame->rax = 0ULL;
+        return 0;
+    }
     if (ssn == 0x5B && !isCr3Proc) { // NtTerminateThread (abandon any owned Mutexes + clean APCs + exit cleanly back to AP HLT loop!)
         if (th && th->threadId != 0) {
             micant::km::job_apc_baremetal::BareMetalApcManager::get().cleanupThreadApcs(th->threadId);
@@ -11102,6 +11309,12 @@ static uint64_t KiApSyscallDispatchImpl(
     }
     if (ssn == 0x04 || ssn == 0x5D) { // NtWaitForSingleObject / NtWaitForMultipleObjects on AP Core
         auto& disp = micant::km::ob_sync::BareMetalDispatcherManager::get();
+        if (ssn == 0x04 && !isCr3Proc &&
+            (arg1 & 0xFF000000ULL) == micant::km::smp_baremetal::SMP_THREAD_HANDLE_TAG) {
+            // Milestone 66: AP Worker Thread Waiting on a Child Thread Handle (Nested CreateThread Join!)
+            frame->rax = hwSmp.waitForThreadHandle(arg1) ? 0ULL : micant::abi::MICA_STATUS_INVALID_HANDLE;
+            return 0;
+        }
         if (ssn == 0x04 && isCr3Proc && !disp.isObHandle(arg1)) {
             // Waiting on a Process PID handle or AP thread handle -> bounce cleanly to BSP!
             return bounceCr3ProcToBsp();
@@ -11424,6 +11637,10 @@ static uint64_t KiApSyscallDispatchImpl(
     if (ssn == 0x0F) { // NtClose from AP Core
         auto& disp = micant::km::ob_sync::BareMetalDispatcherManager::get();
         auto& iocp = micant::km::io_baremetal::BareMetalIoCompletionManager::get();
+        if (!isCr3Proc && (arg1 & 0xFF000000ULL) == micant::km::smp_baremetal::SMP_THREAD_HANDLE_TAG) {
+            frame->rax = hwSmp.closeThreadHandle(arg1) ? 0ULL : micant::abi::MICA_STATUS_INVALID_HANDLE;
+            return 0;
+        }
         if (iocp.isIocpHandle(arg1)) { frame->rax = iocp.closeIocpHandle(apPid, arg1); return 0; }
         if (disp.isObHandle(arg1))   { frame->rax = disp.closeHandle(apPid, arg1); return 0; }
         if (isCr3Proc) {
@@ -11445,12 +11662,47 @@ static uint64_t KiApSyscallDispatchImpl(
         frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
         return 0;
     }
-    if (ssn == 0x25) { // NtWriteFile (local UART stdout for console handles; bounce files/pipes to BSP!)
+    if (ssn == 0x25) { // NtWriteFile (NPFS pipe + local UART stdout on APs; bounce disk files for CR3 procs to BSP!)
         if (isCr3Proc && arg3 != 0ULL && arg3 != 0x14ULL && arg3 != 0x18ULL) {
             return bounceCr3ProcToBsp();
         }
-        size_t len = (arg2 < 256) ? static_cast<size_t>(arg2) : 256;
-        char localCopy[256];
+        if (!isCr3Proc && micant::km::ipc_baremetal::BareMetalPipeManager::isPipeHandle(arg3)) {
+            uint32_t totalLen = static_cast<uint32_t>(arg2);
+            if (totalLen > 4096u) totalLen = 4096u;
+            if (arg1 == 0 && totalLen > 0u) {
+                frame->rax = 0xFFFFFFFF00000000ULL | 0xC0000005ULL;
+                return 0;
+            }
+            uint64_t totalWritten = 0;
+            uint8_t kBuf[512];
+            auto& pipeMgr = micant::km::ipc_baremetal::BareMetalPipeManager::get();
+            while (totalWritten < totalLen) {
+                uint32_t chunk = totalLen - static_cast<uint32_t>(totalWritten);
+                if (chunk > sizeof(kBuf)) chunk = static_cast<uint32_t>(sizeof(kBuf));
+                if (!ApCopyFromUser(th, ownerProc, kBuf, arg1 + totalWritten, chunk)) {
+                    frame->rax = 0xFFFFFFFF00000000ULL | 0xC0000005ULL;
+                    return 0;
+                }
+                uint32_t st = 0;
+                uint64_t nw = pipeMgr.writePipe(apPid, arg3, kBuf, chunk, st);
+                if (nw == micant::abi::MICA_IPC_WOULD_BLOCK) {
+                    frame->rax = (totalWritten > 0) ? totalWritten : micant::abi::MICA_IPC_WOULD_BLOCK;
+                    return 0;
+                }
+                if (st != 0) {
+                    frame->rax = (totalWritten > 0) ? totalWritten : (0xFFFFFFFF00000000ULL | static_cast<uint64_t>(st));
+                    return 0;
+                }
+                totalWritten += nw;
+                if (nw < chunk) break;
+            }
+            __atomic_fetch_add(&s_apPipeWrites, 1u, __ATOMIC_RELAXED);
+            mp.wakeWaitersForIpc();
+            frame->rax = totalWritten;
+            return 0;
+        }
+        size_t len = (arg2 < 512) ? static_cast<size_t>(arg2) : 512;
+        char localCopy[512];
         if (arg1 != 0 && len > 0 && ApCopyFromUser(th, ownerProc, localCopy, arg1, len)) {
             s_apUartLock.lock();
             UartSerial::print("[AP Core ");
@@ -11462,7 +11714,7 @@ static uint64_t KiApSyscallDispatchImpl(
             }
             UartSerial::print("\r\n");
             s_apUartLock.unlock();
-            frame->rax = arg2;
+            frame->rax = len;
         } else {
             frame->rax = 0xC0000005ULL; // STATUS_ACCESS_VIOLATION on kernel/invalid pointer!
         }
@@ -14193,6 +14445,17 @@ extern "C" micant::NtStatus KiSystemStartup(
                 const auto* cur = mp.getCurrentProcess();
                 return (cur && cur->isWow64) ? 1u : 0u;
             });
+            sysLdr.setCurrentThreadAndProcSinks(
+                []() noexcept -> uint32_t {
+                    auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                    const auto* cur = mp.getCurrentProcess();
+                    return cur ? cur->tid : 4u;
+                },
+                []() noexcept -> void* {
+                    auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                    return reinterpret_cast<void*>(const_cast<micant::km::ps_baremetal::Cr3ProcessSlot*>(mp.getCurrentProcess()));
+                }
+            );
             sysLdr.setSysThreadSinks(
                 [](void** outHandle, micant::abi::MicaSysThreadRoutineFn routine, void* ctx) noexcept -> int32_t {
                     return micant::km::smp_baremetal::BareMetalSmpEngine::get().createKernelSystemThread(outHandle, routine, ctx);

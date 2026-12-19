@@ -48,6 +48,7 @@
 #include "micant/shared/abi/cng_ci.hpp"
 #include "micant/shared/abi/audio_usb.hpp"
 #include "micant/shared/abi/dbg_etw.hpp"
+#include "micant/shared/abi/threadpool.hpp"
 
 extern "C" {
 
@@ -4343,6 +4344,17 @@ __declspec(dllexport) uint64_t NtWow64FsRedirControl(
     uint64_t* outPrev
 ) noexcept {
     return NtSyscall3(0xF7, action, newVal, reinterpret_cast<uint64_t>(outPrev));
+}
+
+// ============================================================================
+// Milestone 66: Multi-Core SMP Threading & 166-Export WDK Telemetry (SSN 0xF8)
+// ============================================================================
+__declspec(dllexport) uint64_t NtQueryMtThreadTelemetry(
+    micant::abi::MicaMtThreadTelemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaMtThreadTelemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xF8, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

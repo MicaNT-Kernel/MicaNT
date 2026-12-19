@@ -841,6 +841,31 @@ def main():
         run_command(cmd_m65, "win32_wow64_test.exe")
         print(f"      {GREEN}Compiled win32_wow64_test.exe ({m65_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT){RESET}")
 
+    # Milestone 66: Unmodified Retail Multi-Threaded C++23 (<iostream>, std::thread, mutex/CV, thread_local, std::async/future)
+    unmod_mt_src = repo_root / "tools" / "unmod_mt_cxx23.cpp"
+    if unmod_mt_src.exists():
+        unmod_mt_out = system32 / "unmod_mt_cxx23.exe"
+        cmd_umt = [
+            cxx, "-std=c++23", "-O2", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_mt_src), "-o", str(unmod_mt_out)
+        ]
+        run_command(cmd_umt, "unmod_mt_cxx23.exe (Unmodified Retail MT C++23)")
+        print(f"      {GREEN}Compiled unmod_mt_cxx23.exe ({unmod_mt_out.stat().st_size:,} bytes, UNMODIFIED RETAIL MT C++23 <iostream>+std::thread+future){RESET}")
+
+    m66_src = repo_root / "tools" / "win32_mt_threadpool_test.cpp"
+    if kernel32_implib.exists() and m66_src.exists():
+        m66_out = system32 / "win32_mt_threadpool_test.exe"
+        cmd_m66 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,WinMainEntry", "-Wl,--dynamicbase",
+            "-Wl,-u,_tls_used",
+            "-nostdlib", str(m66_src), str(kernel32_implib), "-o", str(m66_out)
+        ]
+        run_command(cmd_m66, "win32_mt_threadpool_test.exe")
+        print(f"      {GREEN}Compiled win32_mt_threadpool_test.exe ({m66_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT + PE32+ .tls){RESET}")
+
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
         shutil.copy2(cmd_exe, micant_efi_dir / "app.exe")

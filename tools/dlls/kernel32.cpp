@@ -32,6 +32,7 @@
 #include "micant/shared/abi/dbg_etw.hpp"
 #include "micant/shared/abi/apiset.hpp"
 #include "micant/shared/abi/wow64.hpp"
+#include "micant/shared/abi/threadpool.hpp"
 
 extern "C" {
 
@@ -310,6 +311,11 @@ __declspec(dllimport) uint32_t LdrResolveApiSetNameMica(const char* contractName
 __declspec(dllimport) uint64_t NtQueryScalingCompatTelemetry(micant::abi::MicaScalingCompatTelemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryWow64Telemetry(micant::abi::MicaWow64Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtWow64FsRedirControl(uint32_t action, uint64_t newVal, uint64_t* outPrev) noexcept;
+__declspec(dllimport) uint64_t NtQueryMtThreadTelemetry(micant::abi::MicaMtThreadTelemetry* outTel, uint32_t outLen) noexcept;
+
+static void K32InvokeStaticTlsCallbacks(uint32_t reason) noexcept;
+static void K32RunThreadExitHooks() noexcept;
+__declspec(dllexport) void ShutdownThreadpoolMica() noexcept;
 
 struct Win32StartupInfoW {
     uint32_t cb;
@@ -418,6 +424,7 @@ __declspec(dllexport) void* GetCurrentThread() noexcept {
 }
 
 __declspec(dllexport) void ExitProcess(uint32_t uExitCode) noexcept {
+    ShutdownThreadpoolMica();
     NtTerminateProcess(GetCurrentProcess(), uExitCode);
     while (true) {}
 }
@@ -517,12 +524,15 @@ __declspec(dllexport) int32_t GetExitCodeProcess(void* hProcess, uint32_t* lpExi
 }
 
 __declspec(dllexport) void ExitThread(uint32_t dwExitCode) noexcept {
+    K32RunThreadExitHooks();
     NtTerminateThread(GetCurrentThread(), dwExitCode);
     while (true) {}
 }
 
 // Authentic Windows NT BaseThreadInitThunk equivalent (runs in Ring 3 on the target hardware core!)
+// Milestone 66: Invokes PE32+ static TLS callbacks (DLL_THREAD_ATTACH / DLL_THREAD_DETACH) + FLS cleanup!
 static void BaseThreadStartThunk(void* lpParameter, uint32_t (*lpStartAddress)(void*)) noexcept {
+    K32InvokeStaticTlsCallbacks(micant::abi::MICA_DLL_THREAD_ATTACH);
     uint32_t exitCode = lpStartAddress ? lpStartAddress(lpParameter) : 0u;
     ExitThread(exitCode);
 }
@@ -4217,7 +4227,8 @@ struct K32ThreadFlsFallback {
 };
 
 static K32Fiber             s_k32Fibers[K32_MAX_FIBERS]{};
-static K32ThreadFlsFallback s_k32ThreadFls[16]{};
+static constexpr uint32_t   K32_MAX_THREAD_FLS = 32u;
+static K32ThreadFlsFallback s_k32ThreadFls[K32_MAX_THREAD_FLS]{};
 static volatile uint32_t    s_k32FiberLock = 0u;
 static volatile uint64_t    s_k32FlsBitmap = 0ULL;
 static K32FlsCallbackFn     s_k32FlsCallbacks[K32_FLS_MAX_SLOTS]{};
@@ -4255,14 +4266,14 @@ static inline void K32SetTebFiberState(K32Fiber* f, bool isFiberThread) noexcept
 
 static K32ThreadFlsFallback* K32FindOrCreateThreadFls(uint32_t tid, bool create) noexcept {
     K32SpinAcquire(&s_k32FiberLock);
-    for (uint32_t i = 0u; i < 16u; ++i) {
+    for (uint32_t i = 0u; i < K32_MAX_THREAD_FLS; ++i) {
         if (s_k32ThreadFls[i].inUse && s_k32ThreadFls[i].tid == tid) {
             K32SpinRelease(&s_k32FiberLock);
             return &s_k32ThreadFls[i];
         }
     }
     if (create) {
-        for (uint32_t i = 0u; i < 16u; ++i) {
+        for (uint32_t i = 0u; i < K32_MAX_THREAD_FLS; ++i) {
             if (!s_k32ThreadFls[i].inUse) {
                 s_k32ThreadFls[i].inUse = 1u;
                 s_k32ThreadFls[i].tid   = tid;
@@ -4274,6 +4285,59 @@ static K32ThreadFlsFallback* K32FindOrCreateThreadFls(uint32_t tid, bool create)
     }
     K32SpinRelease(&s_k32FiberLock);
     return nullptr;
+}
+
+static void K32CleanupThreadFlsForCurrentThread() noexcept {
+    uint32_t tid = GetCurrentThreadId();
+    void* vals[K32_FLS_MAX_SLOTS]{};
+    bool found = false;
+    K32SpinAcquire(&s_k32FiberLock);
+    for (uint32_t i = 0u; i < K32_MAX_THREAD_FLS; ++i) {
+        if (s_k32ThreadFls[i].inUse && s_k32ThreadFls[i].tid == tid) {
+            for (uint32_t s = 0u; s < K32_FLS_MAX_SLOTS; ++s) {
+                vals[s] = s_k32ThreadFls[i].flsSlots[s];
+                s_k32ThreadFls[i].flsSlots[s] = nullptr;
+            }
+            s_k32ThreadFls[i].inUse = 0u;
+            s_k32ThreadFls[i].tid   = 0u;
+            found = true;
+            break;
+        }
+    }
+    K32SpinRelease(&s_k32FiberLock);
+    if (!found) return;
+    uint64_t mask = __atomic_load_n(&s_k32FlsBitmap, __ATOMIC_ACQUIRE);
+    for (uint32_t s = 0u; s < K32_FLS_MAX_SLOTS; ++s) {
+        if (((mask >> s) & 1ULL) != 0ULL && vals[s] != nullptr) {
+            K32FlsCallbackFn cb = s_k32FlsCallbacks[s];
+            if (cb) cb(vals[s]);
+        }
+    }
+}
+
+static void K32InvokeStaticTlsCallbacks(uint32_t reason) noexcept {
+    using K32TlsCbFn = void (*)(void*, uint32_t, void*) noexcept;
+    uint64_t teb = K32ReadSelfTeb();
+    if (teb < 0x10000ULL) return;
+    uint64_t peb = *reinterpret_cast<const uint64_t*>(teb + 0x60);
+    if (peb < 0x10000ULL) return;
+    const auto* tbl = reinterpret_cast<const micant::abi::MicaPebLdrTable*>(peb + micant::abi::MICA_PEB_LDR_TABLE_OFFSET);
+    if (tbl->magic != micant::abi::MICA_PEB_LDR_MAGIC || tbl->count == 0u || tbl->reserved == 0ULL) return;
+    uint64_t exeBase = tbl->entries[0].imageBase;
+    const auto* cbs = reinterpret_cast<const K32TlsCbFn*>(tbl->reserved);
+    for (uint32_t k = 0u; k < 16u && cbs[k] != nullptr; ++k) {
+        cbs[k](reinterpret_cast<void*>(exeBase), reason, nullptr);
+    }
+}
+
+static void K32RunThreadExitHooks() noexcept {
+    uint64_t teb = K32ReadSelfTeb();
+    if (teb >= 0x10000ULL) {
+        auto* onceFlag = reinterpret_cast<volatile uint32_t*>(teb + 0x78);
+        if (__atomic_exchange_n(onceFlag, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    }
+    K32InvokeStaticTlsCallbacks(micant::abi::MICA_DLL_THREAD_DETACH);
+    K32CleanupThreadFlsForCurrentThread();
 }
 
 static void K32RunFlsDestructorsForFiber(K32Fiber* fiber) noexcept {
@@ -5333,6 +5397,474 @@ __declspec(dllexport) void GetNativeSystemInfo(void* lpSystemInfo) noexcept {
 __declspec(dllexport) int32_t QueryWow64TelemetryMica(micant::abi::MicaWow64Telemetry* outTel) noexcept {
     if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
     uint64_t st = NtQueryWow64Telemetry(outTel, sizeof(micant::abi::MicaWow64Telemetry));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// ============================================================================
+// Milestone 66: FormatMessageA/W + Authentic Windows Vista/10/11 Thread Pool
+//               (TP_WORK & TP_TIMER, 0 Direct Syscalls, Multi-Core AP Workers!)
+// ============================================================================
+
+static const char* K32LookupErrorText(uint32_t msgId, char* fallbackBuf, size_t fallbackCap) noexcept {
+    switch (msgId) {
+        case 0u:    return "The operation completed successfully.";
+        case 1u:    return "Incorrect function.";
+        case 2u:    return "The system cannot find the file specified.";
+        case 3u:    return "The system cannot find the path specified.";
+        case 5u:    return "Access is denied.";
+        case 6u:    return "The handle is invalid.";
+        case 8u:    return "Not enough memory resources are available.";
+        case 87u:   return "The parameter is incorrect.";
+        case 122u:  return "The data area passed to a system call is too small.";
+        case 258u:  return "The wait operation timed out.";
+        case 997u:  return "Overlapped I/O operation is in progress.";
+        default: break;
+    }
+    static constexpr char kPfx[] = "Win32 error ";
+    size_t pos = 0u;
+    for (size_t i = 0u; kPfx[i] && pos + 1u < fallbackCap; ++i) fallbackBuf[pos++] = kPfx[i];
+    char rev[16]{};
+    size_t n = 0u;
+    uint32_t v = msgId;
+    do { rev[n++] = static_cast<char>('0' + (v % 10u)); v /= 10u; } while (v > 0u && n < sizeof(rev));
+    while (n > 0u && pos + 1u < fallbackCap) fallbackBuf[pos++] = rev[--n];
+    fallbackBuf[pos] = '\0';
+    return fallbackBuf;
+}
+
+__declspec(dllexport) uint32_t FormatMessageA(
+    uint32_t dwFlags,
+    const void* /*lpSource*/,
+    uint32_t dwMessageId,
+    uint32_t /*dwLanguageId*/,
+    char* lpBuffer,
+    uint32_t nSize,
+    void* /*arguments*/
+) noexcept {
+    if (!lpBuffer) { K32SetLastErrorRaw(87u); return 0u; }
+    char tmp[48]{};
+    const char* msg = K32LookupErrorText(dwMessageId, tmp, sizeof(tmp));
+    uint32_t len = 0u;
+    while (msg[len]) ++len;
+    if ((dwFlags & 0x00000100u /*FORMAT_MESSAGE_ALLOCATE_BUFFER*/) != 0u) {
+        size_t allocSz = (len + 1u > nSize) ? static_cast<size_t>(len + 1u) : static_cast<size_t>(nSize);
+        auto* dst = static_cast<char*>(LocalAlloc(0x0040u /*LPTR*/, allocSz));
+        if (!dst) { K32SetLastErrorRaw(8u); return 0u; }
+        for (uint32_t i = 0u; i <= len; ++i) dst[i] = msg[i];
+        *reinterpret_cast<char**>(lpBuffer) = dst;
+        K32SetLastErrorRaw(0u);
+        return len;
+    }
+    if (nSize == 0u) { K32SetLastErrorRaw(122u); return 0u; }
+    uint32_t copyLen = (len < nSize - 1u) ? len : (nSize - 1u);
+    for (uint32_t i = 0u; i < copyLen; ++i) lpBuffer[i] = msg[i];
+    lpBuffer[copyLen] = '\0';
+    K32SetLastErrorRaw(0u);
+    return copyLen;
+}
+
+__declspec(dllexport) uint32_t FormatMessageW(
+    uint32_t dwFlags,
+    const void* /*lpSource*/,
+    uint32_t dwMessageId,
+    uint32_t /*dwLanguageId*/,
+    wchar_t* lpBuffer,
+    uint32_t nSize,
+    void* /*arguments*/
+) noexcept {
+    if (!lpBuffer) { K32SetLastErrorRaw(87u); return 0u; }
+    char tmp[48]{};
+    const char* msg = K32LookupErrorText(dwMessageId, tmp, sizeof(tmp));
+    uint32_t len = 0u;
+    while (msg[len]) ++len;
+    if ((dwFlags & 0x00000100u /*FORMAT_MESSAGE_ALLOCATE_BUFFER*/) != 0u) {
+        size_t allocChars = (len + 1u > nSize) ? static_cast<size_t>(len + 1u) : static_cast<size_t>(nSize);
+        auto* dst = static_cast<wchar_t*>(LocalAlloc(0x0040u /*LPTR*/, allocChars * sizeof(wchar_t)));
+        if (!dst) { K32SetLastErrorRaw(8u); return 0u; }
+        for (uint32_t i = 0u; i <= len; ++i) dst[i] = static_cast<wchar_t>(static_cast<unsigned char>(msg[i]));
+        *reinterpret_cast<wchar_t**>(lpBuffer) = dst;
+        K32SetLastErrorRaw(0u);
+        return len;
+    }
+    if (nSize == 0u) { K32SetLastErrorRaw(122u); return 0u; }
+    uint32_t copyLen = (len < nSize - 1u) ? len : (nSize - 1u);
+    for (uint32_t i = 0u; i < copyLen; ++i) lpBuffer[i] = static_cast<wchar_t>(static_cast<unsigned char>(msg[i]));
+    lpBuffer[copyLen] = L'\0';
+    K32SetLastErrorRaw(0u);
+    return copyLen;
+}
+
+using K32TpWorkCallbackFn   = void (*)(void* instance, void* context, void* work);
+using K32TpSimpleCallbackFn = void (*)(void* instance, void* context);
+using K32TpTimerCallbackFn  = void (*)(void* instance, void* context, void* timer);
+
+static constexpr uint32_t K32_TP_WORK_MAGIC  = 0x5450574Bu; // 'TPWK'
+static constexpr uint32_t K32_TP_TIMER_MAGIC = 0x5450544Du; // 'TPTM'
+static constexpr uint32_t K32_TP_MAX_WORKERS = 3u;
+static constexpr uint32_t K32_TP_QUEUE_CAP   = 64u;
+static constexpr uint32_t K32_TP_MAX_TIMERS  = 16u;
+
+struct K32TpWork {
+    uint32_t            magic;
+    uint32_t            pendingCount;
+    uint32_t            runningCount;
+    uint32_t            closed;
+    K32TpWorkCallbackFn callback;
+    void*               context;
+};
+
+struct K32TpTimer {
+    uint32_t             magic;
+    uint32_t             armed;
+    uint32_t             runningCount;
+    uint32_t             periodMs;
+    uint64_t             dueMs;
+    K32TpTimerCallbackFn callback;
+    void*                context;
+};
+
+struct K32TpQueueItem {
+    uint32_t              isSimple;
+    uint32_t              cancelled;
+    K32TpWork*            work;
+    K32TpWorkCallbackFn   workCb;
+    K32TpSimpleCallbackFn simpleCb;
+    void*                 context;
+};
+
+static micant::abi::MicaSrwLock           s_tpLock{0ULL};
+static micant::abi::MicaConditionVariable s_tpWorkCv{0ULL};
+static micant::abi::MicaConditionVariable s_tpDoneCv{0ULL};
+static K32TpQueueItem s_tpQueue[K32_TP_QUEUE_CAP]{};
+static uint32_t       s_tpHead = 0u;
+static uint32_t       s_tpTail = 0u;
+static uint32_t       s_tpCount = 0u;
+static K32TpTimer*    s_tpTimers[K32_TP_MAX_TIMERS]{};
+static void*          s_tpWorkerHandles[K32_TP_MAX_WORKERS]{};
+static uint32_t       s_tpWorkerCount = 0u;
+static uint32_t       s_tpStarted = 0u;
+static uint32_t       s_tpShutdown = 0u;
+
+static uint64_t K32TpNowMs() noexcept {
+    uint64_t cnt = 0ULL, freq = 0ULL;
+    (void)NtQueryPerformanceCounter(&cnt, &freq);
+    if (freq == 0ULL) return 0ULL;
+    return (cnt * 1000ULL) / freq;
+}
+
+static uint32_t K32TpWorkerProc(void* /*param*/) noexcept {
+    AcquireSRWLockExclusive(&s_tpLock);
+    while (true) {
+        // 1. Check armed TP_TIMER objects first
+        uint64_t nowMs = K32TpNowMs();
+        K32TpTimer* dueTimer = nullptr;
+        uint64_t minWaitMs = 0xFFFFFFFFULL;
+        for (uint32_t i = 0u; i < K32_TP_MAX_TIMERS; ++i) {
+            K32TpTimer* t = s_tpTimers[i];
+            if (!t || t->magic != K32_TP_TIMER_MAGIC || t->armed == 0u) continue;
+            if (t->dueMs <= nowMs) {
+                dueTimer = t;
+                break;
+            }
+            uint64_t rem = t->dueMs - nowMs;
+            if (rem < minWaitMs) minWaitMs = rem;
+        }
+        if (dueTimer) {
+            if (dueTimer->periodMs > 0u) {
+                dueTimer->dueMs = nowMs + static_cast<uint64_t>(dueTimer->periodMs);
+            } else {
+                dueTimer->armed = 0u;
+            }
+            dueTimer->runningCount++;
+            K32TpTimerCallbackFn cb = dueTimer->callback;
+            void* ctx = dueTimer->context;
+            ReleaseSRWLockExclusive(&s_tpLock);
+            if (cb) cb(nullptr, ctx, dueTimer);
+            AcquireSRWLockExclusive(&s_tpLock);
+            if (dueTimer->runningCount > 0u) dueTimer->runningCount--;
+            WakeAllConditionVariable(&s_tpDoneCv);
+            continue;
+        }
+
+        // 2. Pop next queued TP_WORK / Simple callback
+        if (s_tpCount > 0u) {
+            K32TpQueueItem item = s_tpQueue[s_tpHead];
+            s_tpHead = (s_tpHead + 1u) % K32_TP_QUEUE_CAP;
+            s_tpCount--;
+            if (item.cancelled) {
+                continue;
+            }
+            if (!item.isSimple && item.work) {
+                if (item.work->pendingCount > 0u) item.work->pendingCount--;
+                item.work->runningCount++;
+            }
+            ReleaseSRWLockExclusive(&s_tpLock);
+            if (item.isSimple) {
+                if (item.simpleCb) item.simpleCb(nullptr, item.context);
+            } else {
+                if (item.workCb) item.workCb(nullptr, item.context, item.work);
+            }
+            AcquireSRWLockExclusive(&s_tpLock);
+            if (!item.isSimple && item.work) {
+                if (item.work->runningCount > 0u) item.work->runningCount--;
+                WakeAllConditionVariable(&s_tpDoneCv);
+            }
+            continue;
+        }
+
+        // 3. Exit cleanly if pool shutdown requested and queue drained
+        if (s_tpShutdown != 0u) {
+            break;
+        }
+
+        uint32_t sleepMs = 0xFFFFFFFFu;
+        if (minWaitMs != 0xFFFFFFFFULL) {
+            sleepMs = (minWaitMs > 10ULL) ? 10u : static_cast<uint32_t>(minWaitMs ? minWaitMs : 1ULL);
+        }
+        (void)SleepConditionVariableSRW(&s_tpWorkCv, &s_tpLock, sleepMs, 0u);
+    }
+    ReleaseSRWLockExclusive(&s_tpLock);
+    return 0u;
+}
+
+static void K32TpEnsureStartedLocked() noexcept {
+    if (s_tpStarted != 0u) return;
+    s_tpShutdown = 0u;
+    s_tpStarted = 1u;
+    s_tpWorkerCount = 0u;
+    // Release lock while calling CreateThread so newly started workers can acquire s_tpLock immediately
+    ReleaseSRWLockExclusive(&s_tpLock);
+    void* handles[K32_TP_MAX_WORKERS]{};
+    uint32_t spawned = 0u;
+    for (uint32_t i = 0u; i < K32_TP_MAX_WORKERS; ++i) {
+        uint32_t tid = 0u;
+        void* h = CreateThread(nullptr, 0u, &K32TpWorkerProc, nullptr, 0u, &tid);
+        if (h) handles[spawned++] = h;
+    }
+    AcquireSRWLockExclusive(&s_tpLock);
+    for (uint32_t i = 0u; i < spawned; ++i) s_tpWorkerHandles[i] = handles[i];
+    s_tpWorkerCount = spawned;
+}
+
+__declspec(dllexport) void ShutdownThreadpoolMica() noexcept {
+    AcquireSRWLockExclusive(&s_tpLock);
+    if (s_tpStarted == 0u) {
+        ReleaseSRWLockExclusive(&s_tpLock);
+        return;
+    }
+    s_tpShutdown = 1u;
+    void* handles[K32_TP_MAX_WORKERS]{};
+    uint32_t count = s_tpWorkerCount;
+    for (uint32_t i = 0u; i < count; ++i) {
+        handles[i] = s_tpWorkerHandles[i];
+        s_tpWorkerHandles[i] = nullptr;
+    }
+    s_tpWorkerCount = 0u;
+    WakeAllConditionVariable(&s_tpWorkCv);
+    ReleaseSRWLockExclusive(&s_tpLock);
+
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (handles[i]) {
+            (void)WaitForSingleObject(handles[i], 5000u);
+            (void)CloseHandle(handles[i]);
+        }
+    }
+
+    AcquireSRWLockExclusive(&s_tpLock);
+    s_tpStarted = 0u;
+    s_tpShutdown = 0u;
+    s_tpHead = s_tpTail = s_tpCount = 0u;
+    ReleaseSRWLockExclusive(&s_tpLock);
+}
+
+__declspec(dllexport) void* CreateThreadpoolWork(
+    K32TpWorkCallbackFn pfnwk,
+    void* pv,
+    void* /*pcbe*/
+) noexcept {
+    if (!pfnwk) { K32SetLastErrorRaw(87u); return nullptr; }
+    auto* w = static_cast<K32TpWork*>(RtlAllocateHeap(RtlGetProcessHeapMica(), 0x08u, sizeof(K32TpWork)));
+    if (!w) { K32SetLastErrorRaw(8u); return nullptr; }
+    w->magic    = K32_TP_WORK_MAGIC;
+    w->callback = pfnwk;
+    w->context  = pv;
+    K32SetLastErrorRaw(0u);
+    return w;
+}
+
+__declspec(dllexport) void SubmitThreadpoolWork(void* pwk) noexcept {
+    auto* w = static_cast<K32TpWork*>(pwk);
+    if (!w || w->magic != K32_TP_WORK_MAGIC) return;
+    AcquireSRWLockExclusive(&s_tpLock);
+    K32TpEnsureStartedLocked();
+    while (s_tpCount >= K32_TP_QUEUE_CAP) {
+        (void)SleepConditionVariableSRW(&s_tpDoneCv, &s_tpLock, 5u, 0u);
+    }
+    K32TpQueueItem& slot = s_tpQueue[s_tpTail];
+    slot.isSimple  = 0u;
+    slot.cancelled = 0u;
+    slot.work      = w;
+    slot.workCb    = w->callback;
+    slot.simpleCb  = nullptr;
+    slot.context   = w->context;
+    s_tpTail = (s_tpTail + 1u) % K32_TP_QUEUE_CAP;
+    s_tpCount++;
+    w->pendingCount++;
+    WakeConditionVariable(&s_tpWorkCv);
+    ReleaseSRWLockExclusive(&s_tpLock);
+}
+
+__declspec(dllexport) void WaitForThreadpoolWorkCallbacks(void* pwk, int32_t fCancelPendingCallbacks) noexcept {
+    auto* w = static_cast<K32TpWork*>(pwk);
+    if (!w || w->magic != K32_TP_WORK_MAGIC) return;
+    AcquireSRWLockExclusive(&s_tpLock);
+    if (fCancelPendingCallbacks != 0) {
+        for (uint32_t n = 0u; n < s_tpCount; ++n) {
+            uint32_t idx = (s_tpHead + n) % K32_TP_QUEUE_CAP;
+            if (!s_tpQueue[idx].cancelled && s_tpQueue[idx].work == w) {
+                s_tpQueue[idx].cancelled = 1u;
+                if (w->pendingCount > 0u) w->pendingCount--;
+            }
+        }
+    }
+    while (w->pendingCount > 0u || w->runningCount > 0u) {
+        (void)SleepConditionVariableSRW(&s_tpDoneCv, &s_tpLock, 10u, 0u);
+    }
+    ReleaseSRWLockExclusive(&s_tpLock);
+}
+
+__declspec(dllexport) void CloseThreadpoolWork(void* pwk) noexcept {
+    auto* w = static_cast<K32TpWork*>(pwk);
+    if (!w || w->magic != K32_TP_WORK_MAGIC) return;
+    WaitForThreadpoolWorkCallbacks(w, 0);
+    w->magic = 0u;
+    (void)RtlFreeHeap(RtlGetProcessHeapMica(), 0u, w);
+}
+
+__declspec(dllexport) int32_t TrySubmitThreadpoolCallback(
+    K32TpSimpleCallbackFn pfns,
+    void* pv,
+    void* /*pcbe*/
+) noexcept {
+    if (!pfns) { K32SetLastErrorRaw(87u); return 0; }
+    AcquireSRWLockExclusive(&s_tpLock);
+    K32TpEnsureStartedLocked();
+    if (s_tpCount >= K32_TP_QUEUE_CAP) {
+        ReleaseSRWLockExclusive(&s_tpLock);
+        K32SetLastErrorRaw(8u);
+        return 0;
+    }
+    K32TpQueueItem& slot = s_tpQueue[s_tpTail];
+    slot.isSimple  = 1u;
+    slot.cancelled = 0u;
+    slot.work      = nullptr;
+    slot.workCb    = nullptr;
+    slot.simpleCb  = pfns;
+    slot.context   = pv;
+    s_tpTail = (s_tpTail + 1u) % K32_TP_QUEUE_CAP;
+    s_tpCount++;
+    WakeConditionVariable(&s_tpWorkCv);
+    ReleaseSRWLockExclusive(&s_tpLock);
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) void* CreateThreadpoolTimer(
+    K32TpTimerCallbackFn pfnti,
+    void* pv,
+    void* /*pcbe*/
+) noexcept {
+    if (!pfnti) { K32SetLastErrorRaw(87u); return nullptr; }
+    auto* t = static_cast<K32TpTimer*>(RtlAllocateHeap(RtlGetProcessHeapMica(), 0x08u, sizeof(K32TpTimer)));
+    if (!t) { K32SetLastErrorRaw(8u); return nullptr; }
+    t->magic    = K32_TP_TIMER_MAGIC;
+    t->callback = pfnti;
+    t->context  = pv;
+    AcquireSRWLockExclusive(&s_tpLock);
+    bool placed = false;
+    for (uint32_t i = 0u; i < K32_TP_MAX_TIMERS; ++i) {
+        if (!s_tpTimers[i]) { s_tpTimers[i] = t; placed = true; break; }
+    }
+    ReleaseSRWLockExclusive(&s_tpLock);
+    if (!placed) {
+        (void)RtlFreeHeap(RtlGetProcessHeapMica(), 0u, t);
+        K32SetLastErrorRaw(8u);
+        return nullptr;
+    }
+    K32SetLastErrorRaw(0u);
+    return t;
+}
+
+__declspec(dllexport) void SetThreadpoolTimer(
+    void* pti,
+    const int64_t* pftDueTime,
+    uint32_t msPeriod,
+    uint32_t /*msWindowLength*/
+) noexcept {
+    auto* t = static_cast<K32TpTimer*>(pti);
+    if (!t || t->magic != K32_TP_TIMER_MAGIC) return;
+    AcquireSRWLockExclusive(&s_tpLock);
+    if (!pftDueTime) {
+        t->armed = 0u;
+        t->periodMs = 0u;
+        ReleaseSRWLockExclusive(&s_tpLock);
+        return;
+    }
+    K32TpEnsureStartedLocked();
+    int64_t ft = *pftDueTime;
+    uint64_t delayMs = 0ULL;
+    if (ft < 0) {
+        delayMs = static_cast<uint64_t>(-ft) / 10000ULL;
+    } else if (ft > 0 && ft < 10000000LL) {
+        delayMs = static_cast<uint64_t>(ft);
+    }
+    t->dueMs    = K32TpNowMs() + delayMs;
+    t->periodMs = msPeriod;
+    t->armed    = 1u;
+    WakeAllConditionVariable(&s_tpWorkCv);
+    ReleaseSRWLockExclusive(&s_tpLock);
+}
+
+__declspec(dllexport) int32_t IsThreadpoolTimerSet(void* pti) noexcept {
+    auto* t = static_cast<K32TpTimer*>(pti);
+    if (!t || t->magic != K32_TP_TIMER_MAGIC) return 0;
+    AcquireSRWLockExclusive(&s_tpLock);
+    int32_t armed = (t->armed != 0u) ? 1 : 0;
+    ReleaseSRWLockExclusive(&s_tpLock);
+    return armed;
+}
+
+__declspec(dllexport) void WaitForThreadpoolTimerCallbacks(void* pti, int32_t fCancelPendingCallbacks) noexcept {
+    auto* t = static_cast<K32TpTimer*>(pti);
+    if (!t || t->magic != K32_TP_TIMER_MAGIC) return;
+    AcquireSRWLockExclusive(&s_tpLock);
+    if (fCancelPendingCallbacks != 0) {
+        t->armed = 0u;
+    }
+    while (t->runningCount > 0u) {
+        (void)SleepConditionVariableSRW(&s_tpDoneCv, &s_tpLock, 10u, 0u);
+    }
+    ReleaseSRWLockExclusive(&s_tpLock);
+}
+
+__declspec(dllexport) void CloseThreadpoolTimer(void* pti) noexcept {
+    auto* t = static_cast<K32TpTimer*>(pti);
+    if (!t || t->magic != K32_TP_TIMER_MAGIC) return;
+    WaitForThreadpoolTimerCallbacks(t, 1);
+    AcquireSRWLockExclusive(&s_tpLock);
+    for (uint32_t i = 0u; i < K32_TP_MAX_TIMERS; ++i) {
+        if (s_tpTimers[i] == t) { s_tpTimers[i] = nullptr; break; }
+    }
+    ReleaseSRWLockExclusive(&s_tpLock);
+    t->magic = 0u;
+    (void)RtlFreeHeap(RtlGetProcessHeapMica(), 0u, t);
+}
+
+__declspec(dllexport) int32_t QueryMtThreadTelemetryMica(micant::abi::MicaMtThreadTelemetry* outTel) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryMtThreadTelemetry(outTel, sizeof(micant::abi::MicaMtThreadTelemetry));
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;

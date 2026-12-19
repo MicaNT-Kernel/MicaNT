@@ -40,7 +40,11 @@
 namespace micant::km::smp_baremetal {
 
 inline constexpr size_t   MAX_HW_CORES             = 16;
-inline constexpr size_t   MAX_SMP_THREADS          = 16;
+inline constexpr size_t   MAX_SMP_THREADS          = 32;
+inline constexpr uint64_t SMP_WORKER_STACK_BASE    = 0x00000080'20000000ULL; // 32 slots x 128 KiB = 4 MiB
+inline constexpr uint64_t SMP_WORKER_STACK_STRIDE  = 0x00000000'00020000ULL; // 128 KiB per worker stack
+inline constexpr uint64_t SMP_WORKER_TEB_BASE      = 0x00000080'20800000ULL; // 32 slots x 16 KiB (4K TEB + 8K TLS)
+inline constexpr uint64_t SMP_WORKER_TEB_STRIDE    = 0x00000000'00004000ULL; // 16 KiB stride per worker
 inline constexpr size_t   MAX_SYS_THREADS          = 8;
 inline constexpr uint64_t SYS_THREAD_HANDLE_TAG    = 0x44000000ULL;
 inline constexpr uint64_t AP_TRAMPOLINE_PHYS       = 0x00008000ULL;
@@ -163,11 +167,12 @@ alignas(4096) static uint8_t s_apIst3Stacks[MAX_HW_CORES][8192]{};
 // ============================================================================
 
 enum class SmpThreadState : uint32_t {
-    Free       = 0,
-    Dispatched = 1,
-    Running    = 2,
-    Terminated = 3,
-    Suspended  = 4
+    Free        = 0,
+    Dispatched  = 1,
+    Running     = 2,
+    Terminated  = 3,
+    Suspended   = 4,
+    ReadyQueued = 5
 };
 
 struct alignas(64) SmpThreadSlot {
@@ -328,7 +333,9 @@ private:
 
     // Global Ring-3 multi-core telemetry & Milestone 42 Per-CPU KPRCB runner hook
     volatile uint32_t m_totalApR3ThreadsDispatched{0};
+    volatile uint32_t m_totalApR3ThreadsQueued{0};
     volatile uint32_t m_totalApR3ThreadsCompleted{0};
+    volatile uint32_t m_totalPerThreadTlsClones{0};
     volatile uint64_t m_totalThreadsSuspended{0};
     volatile uint64_t m_totalThreadsResumed{0};
     volatile uint64_t m_totalRescheduleIpisSent{0};
@@ -1381,7 +1388,9 @@ public:
         uint64_t& outThreadHandle,
         uint32_t& outThreadId,
         uint32_t& outTargetApicId,
-        bool createSuspended = false
+        bool createSuspended = false,
+        uint64_t tlsTemplateVa = 0ULL,
+        uint32_t tlsTemplateSize = 0u
     ) noexcept {
         outThreadHandle = 0;
         outThreadId = 0;
@@ -1390,7 +1399,8 @@ public:
 
         m_threadAllocLock.lock();
 
-        // 1. Choose an idle online AP core (deferred until ResumeThread if CREATE_SUSPENDED!)
+        // 1. Choose an idle online AP core if available; if all AP cores are currently busy,
+        //    we gracefully queue the thread in ReadyQueued so APs drain it automatically!
         uint32_t chosenCore = 0;
         if (!createSuspended) {
             if (preferredCoreIdx >= 1 && preferredCoreIdx < m_madtCoreCount) {
@@ -1410,16 +1420,13 @@ public:
                     if (__atomic_load_n(&cand.onlineFlag, __ATOMIC_ACQUIRE) != 0 &&
                         __atomic_load_n(&cand.r3Armed, __ATOMIC_ACQUIRE) != 0 &&
                         __atomic_load_n(&cand.activeThreadSlot, __ATOMIC_ACQUIRE) == INVALID_THREAD_SLOT &&
-                        __atomic_load_n(&cand.pendingThreadSlot, __ATOMIC_ACQUIRE) == INVALID_THREAD_SLOT) {
+                        __atomic_load_n(&cand.pendingThreadSlot, __ATOMIC_ACQUIRE) == INVALID_THREAD_SLOT &&
+                        __atomic_load_n(&cand.prcb.activeProcessSlot, __ATOMIC_ACQUIRE) == INVALID_PROC_SLOT) {
                         chosenCore = idx;
                         m_rrNextApIdx = 1 + (idx % (m_madtCoreCount - 1));
                         break;
                     }
                 }
-            }
-            if (chosenCore == 0) {
-                m_threadAllocLock.unlock();
-                return false;
             }
         }
 
@@ -1446,42 +1453,83 @@ public:
             return false;
         }
 
-        // 3. Map a fresh 64 KB Ring-3 stack + 4 KB private TEB inside parent process's private CR3!
-        //    Layout inside PML4[1] (completely disjoint from main thread stack 0x200000 & PEB/TEB0 0x300000):
-        //      Stack: 0x00000080'00200000 + slotIdx * 0x10000 (64 KB = 16 pages)
-        //      TEB:   0x00000080'00310000 + slotIdx * 0x1000  (4 KB = 1 page)
-        uint64_t stackBaseVa = 0x00000080'00200000ULL + (static_cast<uint64_t>(slotIdx) * 0x10000ULL);
-        uint64_t stackTopVa  = stackBaseVa + 0x10000ULL - 8ULL; // Win64 ABI: RSP % 16 == 8
-        uint64_t tebVa       = 0x00000080'00310000ULL + (static_cast<uint64_t>(slotIdx) * 0x1000ULL);
+        // 3. Map a fresh 128 KB Ring-3 stack + 4 KB private TEB + 8 KB per-thread Static .tls block
+        //    inside parent process's private CR3 (0x80'20000000 worker arena, disjoint from main/heap/DLLs!):
+        uint64_t stackBaseVa = SMP_WORKER_STACK_BASE + (static_cast<uint64_t>(slotIdx) * SMP_WORKER_STACK_STRIDE);
+        uint64_t stackTopVa  = stackBaseVa + SMP_WORKER_STACK_STRIDE - 8ULL; // Win64 ABI: RSP % 16 == 8
+        uint64_t tebVa       = SMP_WORKER_TEB_BASE + (static_cast<uint64_t>(slotIdx) * SMP_WORKER_TEB_STRIDE);
+        uint64_t tlsDataVa   = tebVa + 0x1000ULL; // 8 KiB (2 pages) per-thread static .tls block!
 
         auto& pfn = micant::km::mm_baremetal::BareMetalPfnAllocator::get();
         uint64_t flags = micant::km::mm_baremetal::PTE_PRESENT |
                          micant::km::mm_baremetal::PTE_WRITABLE |
                          micant::km::mm_baremetal::PTE_USER |
                          micant::km::mm_baremetal::PTE_NO_EXECUTE;
-        for (uint64_t p = 0; p < 16; ++p) {
+        for (uint64_t p = 0; p < 32; ++p) {
             uint64_t phys = pfn.allocatePage();
             if (!phys) {
+                for (uint64_t u = 0; u < p; ++u) {
+                    micant::km::mm_baremetal::BareMetalPaging::unmapVirtualPage(procCr3Phys, stackBaseVa + u * 4096ULL, true);
+                }
                 m_threadAllocLock.unlock();
                 return false;
             }
             micant::km::mm_baremetal::BareMetalPaging::mapVirtualPage(procCr3Phys, stackBaseVa + p * 4096ULL, phys, flags);
         }
-        uint64_t tebPhys = pfn.allocatePage();
-        if (!tebPhys) {
+        uint64_t tebPhys  = pfn.allocatePage();
+        uint64_t tlsPhys0 = pfn.allocatePage();
+        uint64_t tlsPhys1 = pfn.allocatePage();
+        if (!tebPhys || !tlsPhys0 || !tlsPhys1) {
+            for (uint64_t u = 0; u < 32; ++u) {
+                micant::km::mm_baremetal::BareMetalPaging::unmapVirtualPage(procCr3Phys, stackBaseVa + u * 4096ULL, true);
+            }
+            if (tebPhys)  pfn.freePage(tebPhys);
+            if (tlsPhys0) pfn.freePage(tlsPhys0);
+            if (tlsPhys1) pfn.freePage(tlsPhys1);
             m_threadAllocLock.unlock();
             return false;
         }
         micant::km::mm_baremetal::BareMetalPaging::mapVirtualPage(procCr3Phys, tebVa, tebPhys, flags);
+        micant::km::mm_baremetal::BareMetalPaging::mapVirtualPage(procCr3Phys, tlsDataVa, tlsPhys0, flags);
+        micant::km::mm_baremetal::BareMetalPaging::mapVirtualPage(procCr3Phys, tlsDataVa + 4096ULL, tlsPhys1, flags);
 
-        // Populate canonical Windows x64 TEB fields via physical address (identity-mapped in Ring 0!)
+        // Populate canonical Windows x64 TEB + per-thread Static .tls (TEB+0x58) via physical addresses!
         uint32_t tid = m_nextThreadId++;
-        auto* tebMem = reinterpret_cast<uint8_t*>(tebPhys);
+        auto* tebMem  = reinterpret_cast<uint8_t*>(tebPhys);
+        auto* tlsMem0 = reinterpret_cast<uint8_t*>(tlsPhys0);
+        auto* tlsMem1 = reinterpret_cast<uint8_t*>(tlsPhys1);
         std::memset(tebMem, 0, 4096);
-        *reinterpret_cast<uint64_t*>(tebMem + 0x30) = tebVa;     // NtTib.Self
-        *reinterpret_cast<uint32_t*>(tebMem + 0x40) = ownerPid;  // ClientId.UniqueProcess
-        *reinterpret_cast<uint32_t*>(tebMem + 0x48) = tid;       // ClientId.UniqueThread
-        *reinterpret_cast<uint64_t*>(tebMem + 0x60) = pebVa;     // ProcessEnvironmentBlock
+        std::memset(tlsMem0, 0, 4096);
+        std::memset(tlsMem1, 0, 4096);
+
+        *reinterpret_cast<uint64_t*>(tebMem + 0x08) = stackTopVa;  // NtTib.StackBase
+        *reinterpret_cast<uint64_t*>(tebMem + 0x10) = stackBaseVa; // NtTib.StackLimit
+        *reinterpret_cast<uint64_t*>(tebMem + 0x30) = tebVa;       // NtTib.Self
+        *reinterpret_cast<uint32_t*>(tebMem + 0x40) = ownerPid;    // ClientId.UniqueProcess
+        *reinterpret_cast<uint32_t*>(tebMem + 0x48) = tid;         // ClientId.UniqueThread
+        *reinterpret_cast<uint64_t*>(tebMem + 0x58) = tebVa + 0x80ULL; // ThreadLocalStoragePointer!
+        *reinterpret_cast<uint64_t*>(tebMem + 0x60) = pebVa;       // ProcessEnvironmentBlock
+        *reinterpret_cast<uint64_t*>(tebMem + 0x80) = tlsDataVa;   // Module 0 static .tls pointer
+
+        if (tlsTemplateVa != 0ULL && tlsTemplateSize > 0u) {
+            uint32_t copyLen = (tlsTemplateSize <= 8192u) ? tlsTemplateSize : 8192u;
+            uint32_t copied = 0u;
+            while (copied < copyLen) {
+                uint64_t srcVa   = tlsTemplateVa + copied;
+                uint64_t srcPhys = micant::km::mm_baremetal::BareMetalPaging::getPhysicalAddress(procCr3Phys, srcVa);
+                uint32_t pageRem = 4096u - static_cast<uint32_t>(srcVa & 0xFFFULL);
+                uint32_t dstRem  = (copied < 4096u) ? (4096u - copied) : (8192u - copied);
+                uint32_t chunk   = copyLen - copied;
+                if (chunk > pageRem) chunk = pageRem;
+                if (chunk > dstRem)  chunk = dstRem;
+                if (srcPhys != 0ULL) {
+                    uint8_t* dstPtr = (copied < 4096u) ? (tlsMem0 + copied) : (tlsMem1 + (copied - 4096u));
+                    std::memcpy(dstPtr, reinterpret_cast<const uint8_t*>(srcPhys), chunk);
+                }
+                copied += chunk;
+            }
+            __atomic_fetch_add(&m_totalPerThreadTlsClones, 1u, __ATOMIC_RELAXED);
+        }
 
         auto& th = m_threads[slotIdx];
         th.ownerPid = ownerPid;
@@ -1510,11 +1558,12 @@ public:
         outThreadHandle = SMP_THREAD_HANDLE_TAG | static_cast<uint64_t>(slotIdx);
         outThreadId = tid;
 
+        bool queuedForAp = false;
         if (createSuspended) {
             __atomic_store_n(&th.state, static_cast<uint32_t>(SmpThreadState::Suspended), __ATOMIC_RELEASE);
             __atomic_fetch_add(&m_totalThreadsSuspended, 1ULL, __ATOMIC_RELAXED);
             outTargetApicId = 0xFFFFFFFFu;
-        } else {
+        } else if (chosenCore != 0u) {
             __atomic_store_n(&th.state, static_cast<uint32_t>(SmpThreadState::Dispatched), __ATOMIC_RELEASE);
             auto& targetAp = m_kpcrs[chosenCore];
             __atomic_store_n(&targetAp.pendingThreadSlot, static_cast<uint64_t>(slotIdx), __ATOMIC_RELEASE);
@@ -1522,10 +1571,46 @@ public:
             outTargetApicId = targetAp.hardwareApicId;
             // Fire real hardware Vector 0x3E IPI to wake targetAp out of HLT into Ring 3!
             sendIpiRaw(targetAp.hardwareApicId, 0x00004000u | VECTOR_SMP_IPI);
+        } else {
+            // All AP cores busy: enter ReadyQueued and nudge APs so the first free AP drains it!
+            __atomic_store_n(&th.state, static_cast<uint32_t>(SmpThreadState::ReadyQueued), __ATOMIC_RELEASE);
+            __atomic_fetch_add(&m_totalApR3ThreadsQueued, 1u, __ATOMIC_ACQ_REL);
+            __atomic_fetch_add(&m_totalApR3ThreadsDispatched, 1u, __ATOMIC_ACQ_REL);
+            outTargetApicId = 0xFFFFFFFEu;
+            queuedForAp = true;
         }
 
         m_threadAllocLock.unlock();
+        if (queuedForAp) {
+            for (uint32_t idx = 1; idx < m_madtCoreCount; ++idx) {
+                if (__atomic_load_n(&m_kpcrs[idx].onlineFlag, __ATOMIC_ACQUIRE) != 0) {
+                    sendIpiRaw(m_kpcrs[idx].hardwareApicId, 0x00004000u | VECTOR_SMP_IPI);
+                }
+            }
+        }
         return true;
+    }
+
+    uint64_t claimNextQueuedThreadForAp(uint32_t logicalCoreIdx) noexcept {
+        if (logicalCoreIdx == 0 || logicalCoreIdx >= m_madtCoreCount) return INVALID_THREAD_SLOT;
+        m_threadAllocLock.lock();
+        uint64_t coreBit = (1ULL << logicalCoreIdx);
+        uint64_t chosenSlot = INVALID_THREAD_SLOT;
+        // Prefer exact idealCoreIdx match first, then any affinity-compatible ReadyQueued thread
+        for (size_t pass = 0; pass < 2 && chosenSlot == INVALID_THREAD_SLOT; ++pass) {
+            for (size_t i = 1; i < MAX_SMP_THREADS; ++i) {
+                auto& th = m_threads[i];
+                if (__atomic_load_n(&th.state, __ATOMIC_ACQUIRE) != static_cast<uint32_t>(SmpThreadState::ReadyQueued)) continue;
+                if ((th.affinityMask & coreBit) == 0ULL && (th.affinityMask & ~1ULL) != 0ULL) continue;
+                if (pass == 0 && th.idealCoreIdx != logicalCoreIdx) continue;
+                th.targetCoreIdx = logicalCoreIdx;
+                __atomic_store_n(&th.state, static_cast<uint32_t>(SmpThreadState::Dispatched), __ATOMIC_RELEASE);
+                chosenSlot = static_cast<uint64_t>(i);
+                break;
+            }
+        }
+        m_threadAllocLock.unlock();
+        return chosenSlot;
     }
 
     bool suspendThreadHandle(uint64_t hThread, uint32_t& outPrevCount) noexcept {
@@ -1612,9 +1697,17 @@ public:
                 }
             }
             if (chosenCore == 0) {
-                __atomic_store_n(&th.suspendCount, prev, __ATOMIC_RELEASE);
+                __atomic_store_n(&th.state, static_cast<uint32_t>(SmpThreadState::ReadyQueued), __ATOMIC_RELEASE);
+                __atomic_fetch_add(&m_totalApR3ThreadsQueued, 1u, __ATOMIC_ACQ_REL);
+                __atomic_fetch_add(&m_totalApR3ThreadsDispatched, 1u, __ATOMIC_ACQ_REL);
+                outDispatchedApic = 0xFFFFFFFEu;
                 m_threadAllocLock.unlock();
-                return false;
+                for (uint32_t idx = 1; idx < m_madtCoreCount; ++idx) {
+                    if (__atomic_load_n(&m_kpcrs[idx].onlineFlag, __ATOMIC_ACQUIRE) != 0) {
+                        sendIpiRaw(m_kpcrs[idx].hardwareApicId, 0x00004000u | VECTOR_SMP_IPI);
+                    }
+                }
+                return true;
             }
             th.targetCoreIdx = chosenCore;
             __atomic_store_n(&th.state, static_cast<uint32_t>(SmpThreadState::Dispatched), __ATOMIC_RELEASE);
@@ -1699,13 +1792,28 @@ public:
 
     [[nodiscard]] uint64_t getTotalThreadsSuspended() const noexcept { return __atomic_load_n(&m_totalThreadsSuspended, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint64_t getTotalThreadsResumed() const noexcept { return __atomic_load_n(&m_totalThreadsResumed, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getTotalThreadsQueued() const noexcept { return __atomic_load_n(&m_totalApR3ThreadsQueued, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getTotalPerThreadTlsClones() const noexcept { return __atomic_load_n(&m_totalPerThreadTlsClones, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getActiveThreadCount() const noexcept {
+        uint32_t cnt = 0u;
+        for (size_t i = 1; i < MAX_SMP_THREADS; ++i) {
+            uint32_t st = __atomic_load_n(&m_threads[i].state, __ATOMIC_ACQUIRE);
+            if (st == static_cast<uint32_t>(SmpThreadState::Dispatched) ||
+                st == static_cast<uint32_t>(SmpThreadState::Running) ||
+                st == static_cast<uint32_t>(SmpThreadState::ReadyQueued)) {
+                ++cnt;
+            }
+        }
+        return cnt;
+    }
 
     [[nodiscard]] bool hasActiveThreadsForProcess(uint32_t ownerPid) const noexcept {
         for (size_t i = 1; i < MAX_SMP_THREADS; ++i) {
             if (m_threads[i].ownerPid == ownerPid) {
                 uint32_t st = __atomic_load_n(&m_threads[i].state, __ATOMIC_ACQUIRE);
                 if (st == static_cast<uint32_t>(SmpThreadState::Dispatched) ||
-                    st == static_cast<uint32_t>(SmpThreadState::Running)) {
+                    st == static_cast<uint32_t>(SmpThreadState::Running) ||
+                    st == static_cast<uint32_t>(SmpThreadState::ReadyQueued)) {
                     return true;
                 }
             }
@@ -1735,12 +1843,14 @@ public:
         if (slotIdx == 0 || slotIdx >= MAX_SMP_THREADS) return;
         auto& th = m_threads[slotIdx];
         if (!th.pagesMapped || th.cr3Phys == 0) return;
-        uint64_t stackBaseVa = 0x00000080'00200000ULL + (static_cast<uint64_t>(slotIdx) * 0x10000ULL);
-        uint64_t tebVa       = 0x00000080'00310000ULL + (static_cast<uint64_t>(slotIdx) * 0x1000ULL);
-        for (uint64_t p = 0; p < 16; ++p) {
+        uint64_t stackBaseVa = SMP_WORKER_STACK_BASE + (static_cast<uint64_t>(slotIdx) * SMP_WORKER_STACK_STRIDE);
+        uint64_t tebVa       = SMP_WORKER_TEB_BASE + (static_cast<uint64_t>(slotIdx) * SMP_WORKER_TEB_STRIDE);
+        for (uint64_t p = 0; p < 32; ++p) {
             micant::km::mm_baremetal::BareMetalPaging::unmapVirtualPage(th.cr3Phys, stackBaseVa + p * 4096ULL, true);
         }
         micant::km::mm_baremetal::BareMetalPaging::unmapVirtualPage(th.cr3Phys, tebVa, true);
+        micant::km::mm_baremetal::BareMetalPaging::unmapVirtualPage(th.cr3Phys, tebVa + 0x1000ULL, true);
+        micant::km::mm_baremetal::BareMetalPaging::unmapVirtualPage(th.cr3Phys, tebVa + 0x2000ULL, true);
         th.pagesMapped = 0;
         th.cr3Phys = 0;
     }
@@ -1750,7 +1860,8 @@ public:
             if (m_threads[i].ownerPid == ownerPid) {
                 uint32_t st = __atomic_load_n(&m_threads[i].state, __ATOMIC_ACQUIRE);
                 if (st == static_cast<uint32_t>(SmpThreadState::Dispatched) ||
-                    st == static_cast<uint32_t>(SmpThreadState::Running)) {
+                    st == static_cast<uint32_t>(SmpThreadState::Running) ||
+                    st == static_cast<uint32_t>(SmpThreadState::ReadyQueued)) {
                     waitForThreadHandle(SMP_THREAD_HANDLE_TAG | i);
                 }
                 // Parent CR3 destroyProcessPml4() reclaims all PML4[1] pages right after this call
@@ -1879,6 +1990,11 @@ public:
             if (pendingSlot != INVALID_THREAD_SLOT) {
                 __atomic_store_n(&kpcr.pendingThreadSlot, INVALID_THREAD_SLOT, __ATOMIC_RELAXED);
                 executeRing3ThreadOnAp(kpcr, pendingSlot);
+                continue;
+            }
+            uint64_t queuedSlot = claimNextQueuedThreadForAp(static_cast<uint32_t>(logicalCoreIdx));
+            if (queuedSlot != INVALID_THREAD_SLOT) {
+                executeRing3ThreadOnAp(kpcr, queuedSlot);
                 continue;
             }
             if (tryExecutePendingSystemThreadOnAp(kpcr)) {

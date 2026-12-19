@@ -111,6 +111,8 @@ public:
     using CmRegCbSinkFn         = int32_t (*)(micant::abi::MicaCmRegistryCallbackFn fn, uint32_t altitude, void* ctx, uint64_t* outCookie) noexcept;
     using CmUnregCbSinkFn       = int32_t (*)(uint64_t cookie) noexcept;
     using CurrentPidSinkFn      = uint32_t (*)() noexcept;
+    using CurrentTidSinkFn      = uint32_t (*)() noexcept;
+    using CurrentProcSinkFn     = void* (*)() noexcept;
     using IsWow64CallerSinkFn   = uint8_t (*)() noexcept;
     using SysThreadCreateSinkFn = int32_t (*)(void** outHandle, micant::abi::MicaSysThreadRoutineFn routine, void* ctx) noexcept;
     using SysThreadTermSinkFn   = int32_t (*)(int32_t exitStatus) noexcept;
@@ -184,6 +186,8 @@ private:
     CmRegCbSinkFn                 m_cmRegCbSink{nullptr};
     CmUnregCbSinkFn               m_cmUnregCbSink{nullptr};
     CurrentPidSinkFn              m_curPidSink{nullptr};
+    CurrentTidSinkFn              m_curTidSink{nullptr};
+    CurrentProcSinkFn             m_curProcSink{nullptr};
     IsWow64CallerSinkFn           m_isWow64Sink{nullptr};
     SysThreadCreateSinkFn         m_sysThreadCreateSink{nullptr};
     SysThreadTermSinkFn           m_sysThreadTermSink{nullptr};
@@ -1954,6 +1958,95 @@ private:
         return static_cast<uint8_t>(timer->signaled != 0u ? 1u : 0u);
     }
 
+    // --- Milestone 66: 166-Export WDK (KeInitializeSpinLock/KeInitializeDpc/IoGetCurrentProcess/PsGetCurrentPid/Tid/RtlUnicode/RtlEqualMemory) ---
+    static void kKeInitializeSpinLock(uint64_t* spinLock) noexcept {
+        if (spinLock) __atomic_store_n(spinLock, 0ULL, __ATOMIC_RELEASE);
+    }
+
+    static void kKeInitializeDpc(
+        micant::abi::MicaKDpc* dpc,
+        void* deferredRoutine,
+        void* deferredContext
+    ) noexcept {
+        if (!dpc) return;
+        std::memset(dpc, 0, sizeof(*dpc));
+        dpc->magic           = 0x4B445043u; // 'KDPC'
+        dpc->targetCore      = 0xFFFFFFFFu;
+        dpc->deferredRoutine = reinterpret_cast<uint64_t>(deferredRoutine);
+        dpc->deferredContext = reinterpret_cast<uint64_t>(deferredContext);
+    }
+
+    static void* kIoGetCurrentProcess() noexcept {
+        auto& self = get();
+        if (self.m_curProcSink) return self.m_curProcSink();
+        return reinterpret_cast<void*>(static_cast<uintptr_t>(4u));
+    }
+
+    static void* kPsGetCurrentProcessId() noexcept {
+        auto& self = get();
+        uint32_t pid = self.m_curPidSink ? self.m_curPidSink() : 4u;
+        return reinterpret_cast<void*>(static_cast<uintptr_t>(pid));
+    }
+
+    static void* kPsGetCurrentThreadId() noexcept {
+        auto& self = get();
+        uint32_t tid = self.m_curTidSink ? self.m_curTidSink() : 4u;
+        return reinterpret_cast<void*>(static_cast<uintptr_t>(tid));
+    }
+
+    static void kRtlInitUnicodeString(
+        micant::abi::MicaDdkUnicodeString* dest,
+        const uint16_t* sourceString
+    ) noexcept {
+        if (!dest) return;
+        if (!sourceString) {
+            dest->length = 0u;
+            dest->maximumLength = 0u;
+            dest->buffer = nullptr;
+            return;
+        }
+        size_t chars = 0u;
+        while (sourceString[chars] != 0u && chars < 32766u) ++chars;
+        dest->length        = static_cast<uint16_t>(chars * 2u);
+        dest->maximumLength = static_cast<uint16_t>((chars + 1u) * 2u);
+        dest->buffer        = const_cast<uint16_t*>(sourceString);
+    }
+
+    static int32_t kRtlCompareUnicodeString(
+        const micant::abi::MicaDdkUnicodeString* s1,
+        const micant::abi::MicaDdkUnicodeString* s2,
+        uint8_t caseInSensitive
+    ) noexcept {
+        if (!s1 || !s2) return (s1 == s2) ? 0 : (s1 ? 1 : -1);
+        size_t n1 = s1->length / 2u;
+        size_t n2 = s2->length / 2u;
+        size_t n  = (n1 < n2) ? n1 : n2;
+        auto fold = [&](uint16_t ch) -> uint16_t {
+            if (caseInSensitive && ch >= static_cast<uint16_t>('A') && ch <= static_cast<uint16_t>('Z')) {
+                return static_cast<uint16_t>(ch + 32u);
+            }
+            return ch;
+        };
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t c1 = s1->buffer ? fold(s1->buffer[i]) : 0u;
+            uint16_t c2 = s2->buffer ? fold(s2->buffer[i]) : 0u;
+            if (c1 != c2) return (c1 < c2) ? -1 : 1;
+        }
+        if (n1 != n2) return (n1 < n2) ? -1 : 1;
+        return 0;
+    }
+
+    static uint8_t kRtlEqualMemory(const void* src1, const void* src2, size_t length) noexcept {
+        if (length == 0u) return 1u;
+        if (!src1 || !src2) return 0u;
+        const auto* a = static_cast<const uint8_t*>(src1);
+        const auto* b = static_cast<const uint8_t*>(src2);
+        for (size_t i = 0; i < length; ++i) {
+            if (a[i] != b[i]) return 0u;
+        }
+        return 1u;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -2114,6 +2207,14 @@ private:
         if (equalExact(funcName, "KeSetTimer"))                     return reinterpret_cast<uint64_t>(&kKeSetTimer);
         if (equalExact(funcName, "KeCancelTimer"))                  return reinterpret_cast<uint64_t>(&kKeCancelTimer);
         if (equalExact(funcName, "KeReadStateTimer"))               return reinterpret_cast<uint64_t>(&kKeReadStateTimer);
+        if (equalExact(funcName, "KeInitializeSpinLock"))           return reinterpret_cast<uint64_t>(&kKeInitializeSpinLock);
+        if (equalExact(funcName, "KeInitializeDpc"))                return reinterpret_cast<uint64_t>(&kKeInitializeDpc);
+        if (equalExact(funcName, "IoGetCurrentProcess"))            return reinterpret_cast<uint64_t>(&kIoGetCurrentProcess);
+        if (equalExact(funcName, "PsGetCurrentProcessId"))          return reinterpret_cast<uint64_t>(&kPsGetCurrentProcessId);
+        if (equalExact(funcName, "PsGetCurrentThreadId"))           return reinterpret_cast<uint64_t>(&kPsGetCurrentThreadId);
+        if (equalExact(funcName, "RtlInitUnicodeString"))           return reinterpret_cast<uint64_t>(&kRtlInitUnicodeString);
+        if (equalExact(funcName, "RtlCompareUnicodeString"))        return reinterpret_cast<uint64_t>(&kRtlCompareUnicodeString);
+        if (equalExact(funcName, "RtlEqualMemory"))                 return reinterpret_cast<uint64_t>(&kRtlEqualMemory);
         return 0;
     }
 
@@ -2310,6 +2411,11 @@ public:
     void setSysThreadSinks(SysThreadCreateSinkFn createSink, SysThreadTermSinkFn termSink) noexcept {
         m_sysThreadCreateSink = createSink;
         m_sysThreadTermSink   = termSink;
+    }
+
+    void setCurrentThreadAndProcSinks(CurrentTidSinkFn tidSink, CurrentProcSinkFn procSink) noexcept {
+        m_curTidSink  = tidSink;
+        m_curProcSink = procSink;
     }
 
     [[nodiscard]] uint32_t getLookasideAllocs() const noexcept { return __atomic_load_n(&m_lookasideAllocs, __ATOMIC_ACQUIRE); }

@@ -184,6 +184,8 @@ struct Cr3ProcessSlot {
     uint32_t     exePdataRva{0};
     uint32_t     exePdataSize{0};
     uint64_t     exeTlsCallbacksVa{0};
+    uint64_t     exeTlsTemplateVa{0};
+    uint32_t     exeTlsTemplateSize{0};
     uint32_t     dllCount{0};
     uint32_t     dllImportsBound{0};
 
@@ -867,6 +869,10 @@ public:
         return (m_currentIdx < MAX_PROCS && m_procs[m_currentIdx].inUse) ? &m_procs[m_currentIdx] : nullptr;
     }
     [[nodiscard]] const Cr3ProcessSlot* findProcessByPid(uint32_t pid) const noexcept {
+        int idx = findSlotByPid(pid);
+        return (idx >= 0) ? &m_procs[idx] : nullptr;
+    }
+    [[nodiscard]] Cr3ProcessSlot* findProcessByPidMut(uint32_t pid) noexcept {
         int idx = findSlotByPid(pid);
         return (idx >= 0) ? &m_procs[idx] : nullptr;
     }
@@ -1733,6 +1739,8 @@ public:
                     if (rawTlsLen > 1920u) rawTlsLen = 1920u;
                     std::memcpy(reinterpret_cast<void*>(tlsDataVa),
                                 reinterpret_cast<const void*>(exeMod.tlsStartVa), rawTlsLen);
+                    slot.exeTlsTemplateVa   = exeMod.tlsStartVa;
+                    slot.exeTlsTemplateSize = static_cast<uint32_t>(exeMod.tlsEndVa - exeMod.tlsStartVa);
                 }
                 *reinterpret_cast<uint64_t*>(PROC_VA_TEB + micant::abi::MICA_TEB_TLS_PTR_OFFSET) = tlsArrVa;
 
