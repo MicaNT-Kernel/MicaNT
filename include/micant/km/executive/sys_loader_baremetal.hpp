@@ -2145,6 +2145,82 @@ private:
         micant::km::fs_notify::BareMetalFsNotifyEngine::timeToTimeFields(*time100ns, *timeFields);
     }
 
+    // Milestone 68: 6 New WDK Exports (174 -> 180): WSK + NDIS 6 NBL Pool
+    static int32_t kWskRegister(const micant::abi::MicaWskClientNpi* clientNpi, micant::abi::MicaWskRegistration* reg) noexcept {
+        if (!clientNpi || !reg) return static_cast<int32_t>(0xC000000Du);
+        std::memset(reg, 0, sizeof(*reg));
+        reg->magic            = micant::abi::MICA_WSK_REG_MAGIC;
+        reg->slotId           = 1u;
+        reg->active           = 1u;
+        reg->providerCaptured = 0u;
+        reg->clientContext    = clientNpi->clientContext;
+        micant::km::net_stack::BareMetalNdisAfdEngine::get().noteWskRegister();
+        return 0;
+    }
+
+    static void kWskDeregister(micant::abi::MicaWskRegistration* reg) noexcept {
+        if (!reg || reg->magic != micant::abi::MICA_WSK_REG_MAGIC || reg->active == 0u) return;
+        reg->active           = 0u;
+        reg->providerCaptured = 0u;
+        reg->magic            = 0u;
+        micant::km::net_stack::BareMetalNdisAfdEngine::get().noteWskDeregister();
+    }
+
+    static int32_t kWskCaptureProviderNPI(
+        micant::abi::MicaWskRegistration* reg,
+        uint32_t /*waitTimeoutMs*/,
+        micant::abi::MicaWskProviderNpi* outProviderNpi
+    ) noexcept {
+        if (!reg || reg->magic != micant::abi::MICA_WSK_REG_MAGIC || reg->active == 0u || !outProviderNpi) {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        std::memset(outProviderNpi, 0, sizeof(*outProviderNpi));
+        outProviderNpi->magic         = micant::abi::MICA_WSK_PROVIDER_MAGIC;
+        outProviderNpi->version       = 0x0100u; // WSK 1.0
+        outProviderNpi->clientHandle  = reg;
+        outProviderNpi->dispatchFlags = 0x0Fu;   // TCP | UDP | IPv4 | IPv6
+        reg->providerCaptured         = 1u;
+        return 0;
+    }
+
+    static void kWskReleaseProviderNPI(micant::abi::MicaWskRegistration* reg) noexcept {
+        if (!reg || reg->magic != micant::abi::MICA_WSK_REG_MAGIC) return;
+        reg->providerCaptured = 0u;
+    }
+
+    static int32_t kNdisAllocateNetBufferAndNetBufferList(
+        void* poolHandle,
+        uint32_t contextSize,
+        uint32_t dataCapacity,
+        micant::abi::MicaWdkNetBufferList** outNbl
+    ) noexcept {
+        if (!outNbl) return static_cast<int32_t>(0xC000000Du);
+        *outNbl = nullptr;
+        uint32_t cap = (dataCapacity == 0u) ? 256u : ((dataCapacity > 4096u) ? 4096u : dataCapacity);
+        uint32_t ctxPad = (contextSize + 7u) & ~7u;
+        size_t totalSz = sizeof(micant::abi::MicaWdkNetBufferList) + ctxPad + cap;
+        auto* raw = static_cast<uint8_t*>(kExAllocatePoolWithTag(0u, totalSz, 0x364C424Eu /*'NBL6'*/));
+        if (!raw) return static_cast<int32_t>(0xC000009Au);
+        std::memset(raw, 0, totalSz);
+        auto* nbl = reinterpret_cast<micant::abi::MicaWdkNetBufferList*>(raw);
+        nbl->magic        = micant::abi::MICA_NDIS_NBL_MAGIC;
+        nbl->dataCapacity = cap;
+        nbl->dataLength   = 0u;
+        nbl->flags        = 0u;
+        nbl->poolHandle   = poolHandle;
+        nbl->dataPtr      = raw + sizeof(micant::abi::MicaWdkNetBufferList) + ctxPad;
+        micant::km::net_stack::BareMetalNdisAfdEngine::get().noteNblAlloc();
+        *outNbl = nbl;
+        return 0;
+    }
+
+    static void kNdisFreeNetBufferList(micant::abi::MicaWdkNetBufferList* nbl) noexcept {
+        if (!nbl || nbl->magic != micant::abi::MICA_NDIS_NBL_MAGIC) return;
+        nbl->magic = 0u;
+        micant::km::net_stack::BareMetalNdisAfdEngine::get().noteNblFree();
+        kExFreePool(nbl);
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -2321,6 +2397,12 @@ private:
         if (equalExact(funcName, "ZwClose"))                        return reinterpret_cast<uint64_t>(&kZwClose);
         if (equalExact(funcName, "KeQuerySystemTimePrecise"))       return reinterpret_cast<uint64_t>(&kKeQuerySystemTimePrecise);
         if (equalExact(funcName, "RtlTimeToTimeFields"))            return reinterpret_cast<uint64_t>(&kRtlTimeToTimeFields);
+        if (equalExact(funcName, "WskRegister"))                    return reinterpret_cast<uint64_t>(&kWskRegister);
+        if (equalExact(funcName, "WskDeregister"))                  return reinterpret_cast<uint64_t>(&kWskDeregister);
+        if (equalExact(funcName, "WskCaptureProviderNPI"))          return reinterpret_cast<uint64_t>(&kWskCaptureProviderNPI);
+        if (equalExact(funcName, "WskReleaseProviderNPI"))          return reinterpret_cast<uint64_t>(&kWskReleaseProviderNPI);
+        if (equalExact(funcName, "NdisAllocateNetBufferAndNetBufferList")) return reinterpret_cast<uint64_t>(&kNdisAllocateNetBufferAndNetBufferList);
+        if (equalExact(funcName, "NdisFreeNetBufferList"))          return reinterpret_cast<uint64_t>(&kNdisFreeNetBufferList);
         return 0;
     }
 

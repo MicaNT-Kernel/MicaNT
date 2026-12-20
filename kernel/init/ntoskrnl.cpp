@@ -81,6 +81,7 @@
 #include "micant/shared/abi/cc.hpp"
 #include "micant/shared/abi/threadpool.hpp"
 #include "micant/shared/abi/fs_notify.hpp"
+#include "micant/shared/abi/net_ext.hpp"
 #include "micant/km/executive/fs_notify_baremetal.hpp"
 #include "micant/km/hal/ioapic_rtc_baremetal.hpp"
 #include "micant/km/hal/hal_pci_dma_baremetal.hpp"
@@ -1967,7 +1968,7 @@ static void HalpFillMtThreadTelemetry(micant::abi::MicaMtThreadTelemetry& tel) n
     tel.apVmFrees              = __atomic_load_n(&s_apVmFrees, __ATOMIC_ACQUIRE);
     tel.apPipeWrites           = __atomic_load_n(&s_apPipeWrites, __ATOMIC_ACQUIRE);
     tel.apNestedThreadCreates  = __atomic_load_n(&s_apNestedThreadCreates, __ATOMIC_ACQUIRE);
-    tel.wdkExportCount         = 174u;
+    tel.wdkExportCount         = 180u;
 }
 
 // Fast Syscall Dispatcher (RAX=ssn -> RCX, RDX=arg1, R8=arg2, R9=arg3)
@@ -2005,7 +2006,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
          ssn == 0xD5 || ssn == 0xD6 || ssn == 0xD7 || ssn == 0xD8 ||
          ssn == 0xF1 || ssn == 0xF2 || ssn == 0xF3 || ssn == 0xF4 ||
          ssn == 0xF5 || ssn == 0xF6 || ssn == 0xF7 || ssn == 0xF8 ||
-         ssn == 0xF9 || ssn == 0xFA || ssn == 0xFB);
+         ssn == 0xF9 || ssn == 0xFA || ssn == 0xFB || ssn == 0xFC);
     {
         auto& mpAcc = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
         if (mpAcc.isActive()) {
@@ -4765,7 +4766,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         auto& net = micant::km::net_stack::BareMetalNdisAfdEngine::get();
         if (arg1 == micant::abi::MICA_NET_Q_TELEMETRY) {
             if (arg2 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
-            auto tel = net.getTelemetry(130u);
+            auto tel = net.getTelemetry(180u);
             return micant::km::smap::copyToUser(arg2, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         }
         if (arg2 == 0ULL || arg3 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
@@ -6554,6 +6555,16 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         }
         micant::abi::MicaFs67Telemetry tel{};
         micant::km::fs_notify::BareMetalFsNotifyEngine::get().fillTelemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
+    if (ssn == 0xFC) { // NtQueryNet68Telemetry (Milestone 68, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaNet68Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaNet68Telemetry tel{};
+        micant::km::net_stack::BareMetalNdisAfdEngine::get().getNet68Telemetry(180u, tel);
         if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
         return 0ULL;
     }
@@ -11630,6 +11641,102 @@ static uint64_t KiApSyscallDispatchImpl(
         frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         return 0;
     }
+    if (ssn == 0xFC) { // Milestone 68: NtQueryNet68Telemetry from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaNet68Telemetry)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaNet68Telemetry tel{};
+        micant::km::net_stack::BareMetalNdisAfdEngine::get().getNet68Telemetry(180u, tel);
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0xE1 && !isCr3Proc) { // Milestone 68: Multi-Core AP NtAfdSocketOpMica (IPv4 + IPv6 ::1 + WSAEventSelect!)
+        if (arg1 == 0ULL) { frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER; return 0; }
+        micant::abi::MicaAfdOpReq req{};
+        if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }
+        auto& afd = micant::km::net_stack::BareMetalNdisAfdEngine::get();
+        afd.noteApNetSyscall();
+        uint8_t ioBuf[2048]{};
+        void* kBuf = nullptr;
+        uint32_t kCap = 0u;
+        const bool isSendOp = (req.op == micant::abi::MICA_AFD_OP_SEND || req.op == micant::abi::MICA_AFD_OP_SENDTO);
+        const bool isRecvOp = (req.op == micant::abi::MICA_AFD_OP_RECV || req.op == micant::abi::MICA_AFD_OP_RECVFROM);
+        if (isSendOp) {
+            uint32_t cpLen = (req.bufLen <= sizeof(ioBuf)) ? req.bufLen : static_cast<uint32_t>(sizeof(ioBuf));
+            if (cpLen > 0u) {
+                if (req.bufVa == 0ULL || !ApCopyFromUser(th, ownerProc, ioBuf, req.bufVa, cpLen)) {
+                    req.outWsaError = micant::abi::MICA_WSAEFAULT;
+                    (void)ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req));
+                    frame->rax = 0xC0000005ULL;
+                    return 0;
+                }
+            }
+            kBuf = ioBuf; kCap = cpLen;
+        } else if (isRecvOp) {
+            uint32_t cpLen = (req.bufLen <= sizeof(ioBuf)) ? req.bufLen : static_cast<uint32_t>(sizeof(ioBuf));
+            if (cpLen == 0u || req.bufVa == 0ULL) {
+                req.outWsaError = micant::abi::MICA_WSAEFAULT;
+                (void)ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req));
+                frame->rax = 0xC0000005ULL;
+                return 0;
+            }
+            kBuf = ioBuf; kCap = cpLen;
+        }
+        uint32_t st = afd.socketOp(apPid, req, kBuf, kCap);
+        if (isRecvOp && st == 0u && req.outBytes > 0) {
+            if (!ApCopyToUser(th, ownerProc, req.bufVa, ioBuf, static_cast<size_t>(req.outBytes))) {
+                frame->rax = 0xC0000005ULL;
+                return 0;
+            }
+        }
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? static_cast<uint64_t>(st) : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0xE2 && !isCr3Proc) { // Milestone 68: Multi-Core AP NtAfdPollMica (WSAPoll/select on AP Cores 1..3!)
+        if (arg1 == 0ULL) { frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER; return 0; }
+        micant::abi::MicaAfdPollReq req{};
+        if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }
+        if (req.fdCount == 0u || req.fdCount > 16u || req.fdsVa == 0ULL) {
+            req.outWsaError = micant::abi::MICA_WSAEINVAL;
+            (void)ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req));
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaWsaPollFd fds[16]{};
+        const size_t fdsBytes = static_cast<size_t>(req.fdCount) * sizeof(micant::abi::MicaWsaPollFd);
+        if (!ApCopyFromUser(th, ownerProc, fds, req.fdsVa, fdsBytes)) { frame->rax = 0xC0000005ULL; return 0; }
+        auto& afd = micant::km::net_stack::BareMetalNdisAfdEngine::get();
+        afd.noteApNetSyscall();
+        req.outReadyCount = afd.pollSockets(apPid, fds, req.fdCount);
+        req.outWsaError   = micant::abi::MICA_WSA_OK;
+        if (!ApCopyToUser(th, ownerProc, req.fdsVa, fds, fdsBytes)) { frame->rax = 0xC0000005ULL; return 0; }
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0xE3 && !isCr3Proc) { // Milestone 68: Multi-Core AP NtNetQueryStackTablesMica
+        auto& net = micant::km::net_stack::BareMetalNdisAfdEngine::get();
+        net.noteApNetSyscall();
+        if (arg1 == micant::abi::MICA_NET_Q_TELEMETRY) {
+            if (arg2 == 0ULL) { frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER; return 0; }
+            auto tel = net.getTelemetry(180u);
+            frame->rax = ApCopyToUser(th, ownerProc, arg2, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+            return 0;
+        }
+        if (arg2 == 0ULL || arg3 == 0ULL) { frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER; return 0; }
+        uint32_t maxCnt = 0u;
+        if (!ApCopyFromUser(th, ownerProc, &maxCnt, arg3, sizeof(maxCnt))) { frame->rax = 0xC0000005ULL; return 0; }
+        if (arg1 == micant::abi::MICA_NET_Q_ADAPTERS) {
+            if (maxCnt > 4u) maxCnt = 4u;
+            micant::abi::MicaNdisAdapterInfo tmp[4]{};
+            uint32_t cnt = net.queryAdapters(tmp, maxCnt);
+            if (cnt > 0u && !ApCopyToUser(th, ownerProc, arg2, tmp, cnt * sizeof(tmp[0]))) { frame->rax = 0xC0000005ULL; return 0; }
+            frame->rax = ApCopyToUser(th, ownerProc, arg3, &cnt, sizeof(cnt)) ? 0ULL : 0xC0000005ULL;
+            return 0;
+        }
+        frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        return 0;
+    }
     if ((ssn == 0x18 || ssn == 0x55) && !isCr3Proc) { // Milestone 66: SMP-Safe NtAllocateVirtualMemory on AP Cores 1..3!
         auto* ownerMut = mp.findProcessByPidMut(apPid);
         if (!ownerMut || ownerMut->cr3Phys == 0) { frame->rax = 0ULL; return 0; }
@@ -12233,6 +12340,15 @@ static uint64_t KiApSyscallDispatchImpl(
         }
         if (iocp.isIocpHandle(arg1)) { frame->rax = iocp.closeIocpHandle(apPid, arg1); return 0; }
         if (disp.isObHandle(arg1))   { frame->rax = disp.closeHandle(apPid, arg1); return 0; }
+        if (micant::km::net_stack::BareMetalNdisAfdEngine::isAfdHandle(arg1)) {
+            micant::abi::MicaAfdOpReq creq{};
+            creq.op           = micant::abi::MICA_AFD_OP_CLOSE;
+            creq.socketHandle = arg1;
+            auto& afd = micant::km::net_stack::BareMetalNdisAfdEngine::get();
+            afd.noteApNetSyscall();
+            frame->rax = afd.socketOp(apPid, creq, nullptr, 0u);
+            return 0;
+        }
         if (isCr3Proc) {
             // File, Section, Job, Token, or Pipe handle -> bounce cleanly to BSP!
             return bounceCr3ProcToBsp();
@@ -15044,6 +15160,22 @@ extern "C" micant::NtStatus KiSystemStartup(
                 []() noexcept -> void* {
                     auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
                     return reinterpret_cast<void*>(const_cast<micant::km::ps_baremetal::Cr3ProcessSlot*>(mp.getCurrentProcess()));
+                }
+            );
+            // Milestone 68: Wire AFD WSAEventSelect -> Ring-0 Ob Dispatcher Event signal sink!
+            micant::km::net_stack::BareMetalNdisAfdEngine::get().setEventSignalSink(
+                [](uint32_t ownerPid, uint64_t eventHandle, bool resetOnly) noexcept {
+                    auto& disp = micant::km::ob_sync::BareMetalDispatcherManager::get();
+                    if (!disp.isObHandle(eventHandle)) return;
+                    int32_t prev = 0;
+                    if (resetOnly) {
+                        (void)disp.resetEvent(ownerPid, eventHandle, prev);
+                    } else {
+                        uint32_t objIdx = ~0u;
+                        if (disp.setEvent(ownerPid, eventHandle, prev, objIdx) == 0u) {
+                            micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().wakeWaitersForDispatcherObjects(HalpQueryMonotonicMs());
+                        }
+                    }
                 }
             );
             // Milestone 67: Wire authentic Ring-0 ZwCreateFile/ZwReadFile/ZwWriteFile/ZwClose + Live FileTime WDK sinks!

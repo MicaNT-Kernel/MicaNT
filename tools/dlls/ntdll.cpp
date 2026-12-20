@@ -50,6 +50,7 @@
 #include "micant/shared/abi/dbg_etw.hpp"
 #include "micant/shared/abi/threadpool.hpp"
 #include "micant/shared/abi/fs_notify.hpp"
+#include "micant/shared/abi/net_ext.hpp"
 
 extern "C" {
 
@@ -4384,6 +4385,15 @@ __declspec(dllexport) uint64_t NtQueryFs67Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaFs67Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0xFB, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// Milestone 68: Multi-Core Network Ecosystem Telemetry (SSN 0xFC)
+__declspec(dllexport) uint64_t NtQueryNet68Telemetry(
+    micant::abi::MicaNet68Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaNet68Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xFC, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

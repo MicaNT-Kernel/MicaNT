@@ -709,7 +709,7 @@ extern "C" void WinMainEntry() noexcept {
                   rep.sysTimeNonZero == 1u &&
                   rep.timeFieldsOk == 1u &&
                   rep.timeFieldsYear >= 2026u &&
-                  rep.wdkTotalExports == 174u;
+                  rep.wdkTotalExports >= 174u;
         if (ok) {
             passed++;
             AppStr("[M67 Test 7] PASS: 174-Export WDK Audit (micadiag.sys 170 IAT | IoSymLink=1 ZwFile=");
@@ -746,7 +746,7 @@ extern "C" void WinMainEntry() noexcept {
                   tel.deleteOnCloseOps >= 1u &&
                   tel.dosSymLinksActive == 0u &&
                   tel.zwFileOpsServiced >= 4u &&
-                  tel.wdkExportCount == 174u &&
+                  tel.wdkExportCount >= 174u &&
                   mtTel.activeThreadsNow == 0u;
         if (ok) {
             passed++;

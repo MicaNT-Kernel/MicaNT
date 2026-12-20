@@ -199,6 +199,8 @@ def main():
         ("tools/dlls/user32.cpp", "user32.dll"),
         ("tools/dlls/advapi32.cpp", "advapi32.dll"),
         ("tools/dlls/ws2_32.cpp", "ws2_32.dll"),
+        ("tools/dlls/iphlpapi.cpp", "iphlpapi.dll"),
+        ("tools/dlls/winhttp.cpp", "winhttp.dll"),
         ("tools/dlls/winmm.cpp", "winmm.dll"),
         ("tools/dlls/ucrtbase.cpp", "ucrtbase.dll"),
         ("tools/dlls/vcruntime140.cpp", "vcruntime140.dll"),
@@ -264,6 +266,23 @@ def main():
                     cmd.append(str(ntdll_implib))
                 ws2_implib = repo_root / "build" / "libws2_32.a"
                 cmd.append(f"-Wl,--out-implib,{ws2_implib}")
+            elif name == "iphlpapi.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                iphlp_implib = repo_root / "build" / "libiphlpapi.a"
+                cmd.append(f"-Wl,--out-implib,{iphlp_implib}")
+            elif name == "winhttp.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                ws2_implib = repo_root / "build" / "libws2_32.a"
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                if ws2_implib.exists():
+                    cmd.append(str(ws2_implib))
+                winhttp_implib = repo_root / "build" / "libwinhttp.a"
+                cmd.append(f"-Wl,--out-implib,{winhttp_implib}")
             elif name == "winmm.dll":
                 ntdll_implib = repo_root / "build" / "libntdll.a"
                 k32_implib = repo_root / "build" / "libkernel32.a"
@@ -889,6 +908,35 @@ def main():
         ]
         run_command(cmd_m67, "win32_fs_tp_test.exe")
         print(f"      {GREEN}Compiled win32_fs_tp_test.exe ({m67_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT){RESET}")
+
+    # Milestone 68: Unmodified Retail Multi-Threaded C++23 Winsock2 Network Binary + M68 8-Test Suite
+    unmod_net_src = repo_root / "tools" / "unmod_net_cxx23.cpp"
+    if unmod_net_src.exists():
+        unmod_net_out = system32 / "unmod_net_cxx23.exe"
+        cmd_unet = [
+            cxx, "-std=c++23", "-O2", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_net_src), "-lws2_32", "-o", str(unmod_net_out)
+        ]
+        run_command(cmd_unet, "unmod_net_cxx23.exe (Unmodified Retail MT C++23 Winsock2)")
+        print(f"      {GREEN}Compiled unmod_net_cxx23.exe ({unmod_net_out.stat().st_size:,} bytes, UNMODIFIED RETAIL MT C++23 Winsock2 IPv4+IPv6){RESET}")
+
+    iphlp_implib   = repo_root / "build" / "libiphlpapi.a"
+    winhttp_implib = repo_root / "build" / "libwinhttp.a"
+    m68_src = repo_root / "tools" / "win32_net68_test.cpp"
+    if (kernel32_implib.exists() and ws2_implib.exists() and iphlp_implib.exists()
+            and winhttp_implib.exists() and m68_src.exists()):
+        m68_out = system32 / "win32_net68_test.exe"
+        cmd_m68 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,WinMainEntry", "-Wl,--dynamicbase",
+            "-nostdlib", str(m68_src),
+            str(kernel32_implib), str(ws2_implib), str(iphlp_implib), str(winhttp_implib),
+            "-o", str(m68_out)
+        ]
+        run_command(cmd_m68, "win32_net68_test.exe")
+        print(f"      {GREEN}Compiled win32_net68_test.exe ({m68_out.stat().st_size:,} bytes, dynamic KERNEL32+WS2_32+IPHLPAPI+WINHTTP IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
