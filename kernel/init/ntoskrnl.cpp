@@ -84,6 +84,7 @@
 #include "micant/shared/abi/net_ext.hpp"
 #include "micant/shared/abi/sysinfo_ext.hpp"
 #include "micant/km/executive/fs_notify_baremetal.hpp"
+#include "micant/km/executive/scm_baremetal.hpp"
 #include "micant/km/hal/ioapic_rtc_baremetal.hpp"
 #include "micant/km/hal/hal_pci_dma_baremetal.hpp"
 #include "micant/km/hal/hal_clock_irq_baremetal.hpp"
@@ -1351,6 +1352,7 @@ static bool HalpTerminateNonCurrentProcessFull(uint32_t targetPid, uint32_t exit
     micant::km::storage_stack::BareMetalStorageStack::get().cleanupProcessAliases(targetPid);
     micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get().cleanupProcessStreams(targetPid);
     micant::km::cng_ci::BareMetalCngCiEngine::get().cleanupProcess(targetPid);
+    micant::km::scm_baremetal::BareMetalScmEngine::get().cleanupProcess(targetPid);
     {
         uint32_t orphans[16]{};
         size_t orphanCnt = 0;
@@ -1969,7 +1971,7 @@ static void HalpFillMtThreadTelemetry(micant::abi::MicaMtThreadTelemetry& tel) n
     tel.apVmFrees              = __atomic_load_n(&s_apVmFrees, __ATOMIC_ACQUIRE);
     tel.apPipeWrites           = __atomic_load_n(&s_apPipeWrites, __ATOMIC_ACQUIRE);
     tel.apNestedThreadCreates  = __atomic_load_n(&s_apNestedThreadCreates, __ATOMIC_ACQUIRE);
-    tel.wdkExportCount         = 186u;
+    tel.wdkExportCount         = 192u;
 }
 
 // Milestone 69: System Telemetry, Toolhelp32, PSAPI & 186-Export WDK Counters & Helpers
@@ -2044,7 +2046,7 @@ static void HalpFillSysInfoHandleSnap(micant::abi::MicaSystemHandleSnapshot& out
     auto iot  = micant::km::io_baremetal::BareMetalIoCompletionManager::get().getTelemetry();
     micant::abi::MicaJobApcTelemetry jat{};
     micant::km::job_apc_baremetal::BareMetalJobManager::get().fillTelemetry(jat);
-    auto nett = micant::km::net_stack::BareMetalNdisAfdEngine::get().getTelemetry(186u);
+    auto nett = micant::km::net_stack::BareMetalNdisAfdEngine::get().getTelemetry(192u);
 
     auto& mp  = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
     auto& smp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
@@ -2246,7 +2248,7 @@ static void HalpFillSysInfo69Telemetry(micant::abi::MicaSysInfo69Telemetry& tel)
     tel.procModuleQueries     = __atomic_load_n(&s_sysInfo69Cnt.procModuleQueries, __ATOMIC_ACQUIRE);
     tel.procImageNameQueries  = __atomic_load_n(&s_sysInfo69Cnt.procImageNameQueries, __ATOMIC_ACQUIRE);
     tel.wdkProcInfoCalls      = micant::km::sys_loader::BareMetalSysDriverLoader::get().getWdkProcInfoCalls();
-    tel.wdkExportCount        = 186u;
+    tel.wdkExportCount        = 192u;
 }
 
 // Fast Syscall Dispatcher (RAX=ssn -> RCX, RDX=arg1, R8=arg2, R9=arg3)
@@ -2284,7 +2286,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
          ssn == 0xD5 || ssn == 0xD6 || ssn == 0xD7 || ssn == 0xD8 ||
          ssn == 0xF1 || ssn == 0xF2 || ssn == 0xF3 || ssn == 0xF4 ||
          ssn == 0xF5 || ssn == 0xF6 || ssn == 0xF7 || ssn == 0xF8 ||
-         ssn == 0xF9 || ssn == 0xFA || ssn == 0xFB || ssn == 0xFC || ssn == 0xFD);
+         ssn == 0xF9 || ssn == 0xFA || ssn == 0xFB || ssn == 0xFC || ssn == 0xFD || ssn == 0xFE || ssn == 0xFF);
     {
         auto& mpAcc = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
         if (mpAcc.isActive()) {
@@ -5044,7 +5046,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         auto& net = micant::km::net_stack::BareMetalNdisAfdEngine::get();
         if (arg1 == micant::abi::MICA_NET_Q_TELEMETRY) {
             if (arg2 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
-            auto tel = net.getTelemetry(186u);
+            auto tel = net.getTelemetry(192u);
             return micant::km::smap::copyToUser(arg2, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         }
         if (arg2 == 0ULL || arg3 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
@@ -6842,7 +6844,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             return micant::abi::MICA_STATUS_INVALID_PARAMETER;
         }
         micant::abi::MicaNet68Telemetry tel{};
-        micant::km::net_stack::BareMetalNdisAfdEngine::get().getNet68Telemetry(186u, tel);
+        micant::km::net_stack::BareMetalNdisAfdEngine::get().getNet68Telemetry(192u, tel);
         if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
         return 0ULL;
     }
@@ -6853,6 +6855,48 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         }
         micant::abi::MicaSysInfo69Telemetry tel{};
         HalpFillSysInfo69Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
+    if (ssn == 0xFE) { // NtScmOpMica (Milestone 70, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaScmOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaScmOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        uint32_t callerPid = 4u;
+        if (const auto* cp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().getCurrentProcess()) {
+            callerPid = cp->pid;
+        }
+        micant::abi::MicaScmServiceRecord kEnum[32]{};
+        uint32_t enumCap = 0u;
+        if (req.op == micant::abi::MICA_SCM_OP_ENUM_SERVICES_EX && req.userBufVa != 0ULL &&
+            req.userBufBytes >= sizeof(micant::abi::MicaScmServiceRecord)) {
+            enumCap = req.userBufBytes / static_cast<uint32_t>(sizeof(micant::abi::MicaScmServiceRecord));
+            if (enumCap > 32u) enumCap = 32u;
+        }
+        uint32_t st = micant::km::scm_baremetal::BareMetalScmEngine::get().executeOp(
+            callerPid, req, (enumCap > 0u) ? kEnum : nullptr, enumCap);
+        if (st == 0u && enumCap > 0u && req.outCount > 0u) {
+            uint32_t copyN = (req.outCount < enumCap) ? req.outCount : enumCap;
+            if (!micant::km::smap::copyToUser(req.userBufVa, kEnum, copyN * sizeof(micant::abi::MicaScmServiceRecord))) {
+                return 0xC0000005ULL;
+            }
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0xFF) { // NtQueryDiag70Telemetry (Milestone 70, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaDiag70Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        auto& sl = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+        micant::abi::MicaDiag70Telemetry tel{};
+        micant::km::scm_baremetal::BareMetalScmEngine::get().fillTelemetry(
+            sl.getBugCheckCallbacksRegistered(), sl.getBugCheckCallbacksActive(),
+            sl.getWdkDiagCalls(), 192u, tel);
         if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
         return 0ULL;
     }
@@ -9898,6 +9942,7 @@ static uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFram
             micant::km::storage_stack::BareMetalStorageStack::get().cleanupProcessAliases(dyingPid);
             micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get().cleanupProcessStreams(dyingPid);
             micant::km::cng_ci::BareMetalCngCiEngine::get().cleanupProcess(dyingPid);
+            micant::km::scm_baremetal::BareMetalScmEngine::get().cleanupProcess(dyingPid);
             {
                 uint32_t orphans[16]{};
                 size_t orphanCnt = 0;
@@ -9991,6 +10036,7 @@ static uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFram
                 micant::km::storage_stack::BareMetalStorageStack::get().cleanupProcessAliases(dyingPid);
                 micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get().cleanupProcessStreams(dyingPid);
             micant::km::cng_ci::BareMetalCngCiEngine::get().cleanupProcess(dyingPid);
+            micant::km::scm_baremetal::BareMetalScmEngine::get().cleanupProcess(dyingPid);
                 {
                     uint32_t orphans[16]{};
                     size_t orphanCnt = 0;
@@ -10992,6 +11038,7 @@ static uint64_t KiDispatchHardwareExceptionImpl(
                 micant::km::storage_stack::BareMetalStorageStack::get().cleanupProcessAliases(dyingPid);
                 micant::km::hdaudio_baremetal::BareMetalHdAudioEngine::get().cleanupProcessStreams(dyingPid);
             micant::km::cng_ci::BareMetalCngCiEngine::get().cleanupProcess(dyingPid);
+            micant::km::scm_baremetal::BareMetalScmEngine::get().cleanupProcess(dyingPid);
                 {
                     uint32_t orphans[16]{};
                     size_t orphanCnt = 0;
@@ -12057,7 +12104,7 @@ static uint64_t KiApSyscallDispatchImpl(
             return 0;
         }
         micant::abi::MicaNet68Telemetry tel{};
-        micant::km::net_stack::BareMetalNdisAfdEngine::get().getNet68Telemetry(186u, tel);
+        micant::km::net_stack::BareMetalNdisAfdEngine::get().getNet68Telemetry(192u, tel);
         frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         return 0;
     }
@@ -12068,6 +12115,45 @@ static uint64_t KiApSyscallDispatchImpl(
         }
         micant::abi::MicaSysInfo69Telemetry tel{};
         HalpFillSysInfo69Telemetry(tel);
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0xFE) { // Milestone 70: NtScmOpMica from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaScmOpReq)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaScmOpReq req{};
+        if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }
+        micant::abi::MicaScmServiceRecord kEnum[32]{};
+        uint32_t enumCap = 0u;
+        if (req.op == micant::abi::MICA_SCM_OP_ENUM_SERVICES_EX && req.userBufVa != 0ULL &&
+            req.userBufBytes >= sizeof(micant::abi::MicaScmServiceRecord)) {
+            enumCap = req.userBufBytes / static_cast<uint32_t>(sizeof(micant::abi::MicaScmServiceRecord));
+            if (enumCap > 32u) enumCap = 32u;
+        }
+        uint32_t st = micant::km::scm_baremetal::BareMetalScmEngine::get().executeOp(
+            apPid, req, (enumCap > 0u) ? kEnum : nullptr, enumCap);
+        if (st == 0u && enumCap > 0u && req.outCount > 0u) {
+            uint32_t copyN = (req.outCount < enumCap) ? req.outCount : enumCap;
+            if (!ApCopyToUser(th, ownerProc, req.userBufVa, kEnum, copyN * sizeof(micant::abi::MicaScmServiceRecord))) {
+                frame->rax = 0xC0000005ULL;
+                return 0;
+            }
+        }
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? static_cast<uint64_t>(st) : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0xFF) { // Milestone 70: NtQueryDiag70Telemetry from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaDiag70Telemetry)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        auto& sl = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+        micant::abi::MicaDiag70Telemetry tel{};
+        micant::km::scm_baremetal::BareMetalScmEngine::get().fillTelemetry(
+            sl.getBugCheckCallbacksRegistered(), sl.getBugCheckCallbacksActive(),
+            sl.getWdkDiagCalls(), 192u, tel);
         frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         return 0;
     }
@@ -12139,7 +12225,7 @@ static uint64_t KiApSyscallDispatchImpl(
         net.noteApNetSyscall();
         if (arg1 == micant::abi::MICA_NET_Q_TELEMETRY) {
             if (arg2 == 0ULL) { frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER; return 0; }
-            auto tel = net.getTelemetry(186u);
+            auto tel = net.getTelemetry(192u);
             frame->rax = ApCopyToUser(th, ownerProc, arg2, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
             return 0;
         }
@@ -15691,6 +15777,38 @@ extern "C" micant::NtStatus KiSystemStartup(
                         }
                     }
                     return static_cast<int32_t>(0xC000000Du);
+                }
+            );
+            // Milestone 70: Initialize SCM Engine & Wire ZwQuerySystemInformation WDK Sink!
+            micant::km::scm_baremetal::BareMetalScmEngine::get().initialize();
+            sysLdr.setDiag70Sinks(
+                [](uint32_t infoClass, void* buf, uint32_t len, uint32_t* retLen) noexcept -> int32_t {
+                    if (!buf) return static_cast<int32_t>(0xC000000Du);
+                    if (infoClass == micant::abi::MICA_SYSINFO_BASIC) {
+                        if (len < sizeof(micant::abi::MicaSystemBasicInfo)) return static_cast<int32_t>(0xC0000004u);
+                        micant::abi::MicaSystemBasicInfo bi{};
+                        HalpFillSysInfoBasic(bi);
+                        std::memcpy(buf, &bi, sizeof(bi));
+                        if (retLen) *retLen = sizeof(bi);
+                        return 0;
+                    }
+                    if (infoClass == micant::abi::MICA_SYSINFO_TIMEOFDAY) {
+                        if (len < sizeof(micant::abi::MicaSystemTimeOfDayInfo)) return static_cast<int32_t>(0xC0000004u);
+                        micant::abi::MicaSystemTimeOfDayInfo tod{};
+                        HalpFillSysInfoTimeOfDay(tod);
+                        std::memcpy(buf, &tod, sizeof(tod));
+                        if (retLen) *retLen = sizeof(tod);
+                        return 0;
+                    }
+                    if (infoClass == micant::abi::MICA_SYSINFO_PERF_COUNTERS) {
+                        if (len < sizeof(micant::abi::MicaPerformanceInfo)) return static_cast<int32_t>(0xC0000004u);
+                        micant::abi::MicaPerformanceInfo pi{};
+                        HalpFillPerformanceInfo(pi);
+                        std::memcpy(buf, &pi, sizeof(pi));
+                        if (retLen) *retLen = sizeof(pi);
+                        return 0;
+                    }
+                    return static_cast<int32_t>(0xC0000003u);
                 }
             );
             sysLdr.setSysThreadSinks(

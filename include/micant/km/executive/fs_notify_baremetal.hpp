@@ -737,7 +737,7 @@ public:
         out.deleteOnCloseOps    = __atomic_load_n(&m_deleteOnCloseOps, __ATOMIC_ACQUIRE);
         out.dosSymLinksActive   = activeDos;
         out.zwFileOpsServiced   = __atomic_load_n(&m_zwFileOpsServiced, __ATOMIC_ACQUIRE);
-        out.wdkExportCount      = 186u;
+        out.wdkExportCount      = 192u;
     }
 
     /**

@@ -125,6 +125,7 @@ public:
     using PsGetProcIdSinkFn     = uint64_t (*)(void* process) noexcept;
     using PsGetProcNameSinkFn   = const char* (*)(void* process) noexcept;
     using PsLookupProcSinkFn    = int32_t (*)(uint64_t pid, void** outProcess) noexcept;
+    using ZwQuerySysInfoSinkFn  = int32_t (*)(uint32_t infoClass, void* buf, uint32_t len, uint32_t* retLen) noexcept;
 
 private:
     struct ContigAllocEntry {
@@ -208,6 +209,11 @@ private:
     PsGetProcIdSinkFn             m_psGetProcIdSink{nullptr};
     PsGetProcNameSinkFn           m_psGetProcNameSink{nullptr};
     PsLookupProcSinkFn            m_psLookupProcSink{nullptr};
+    ZwQuerySysInfoSinkFn          m_zwQuerySysInfoSink{nullptr};
+    micant::abi::MicaBugCheckCallbackRecord* m_bugCheckCallbacks[8]{};
+    volatile uint32_t             m_bugCheckRegTotal{0};
+    volatile uint32_t             m_bugCheckActive{0};
+    volatile uint32_t             m_wdkDiagCalls{0};
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
     volatile uint32_t             m_lookasideAllocs{0};
@@ -2303,6 +2309,138 @@ private:
         return 0;
     }
 
+    // Milestone 70: 6 New Authentic NT WDK Exports (186 -> 192):
+    // KeRegisterBugCheckCallback, KeDeregisterBugCheckCallback,
+    // RtlCaptureStackBackTrace, ZwQuerySystemInformation,
+    // ExGetPreviousMode, MmIsAddressValid
+    static uint8_t kKeRegisterBugCheckCallback(
+        micant::abi::MicaBugCheckCallbackRecord* callbackRecord,
+        micant::abi::MicaBugCheckCallbackFn callbackRoutine,
+        void* buffer,
+        uint32_t length,
+        const char* component
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkDiagCalls, 1u, __ATOMIC_RELAXED);
+        if (!callbackRecord || !callbackRoutine || callbackRecord->state != 0u) return 0u;
+        for (size_t i = 0; i < 8; ++i) {
+            if (self.m_bugCheckCallbacks[i] == nullptr) {
+                callbackRecord->magic           = 0x42434342u; // 'BCCB'
+                callbackRecord->state           = 1u;
+                callbackRecord->callbackRoutine = callbackRoutine;
+                callbackRecord->buffer          = buffer;
+                callbackRecord->length          = length;
+                callbackRecord->component       = component;
+                callbackRecord->checksum        = reinterpret_cast<uint64_t>(callbackRoutine) ^
+                                                  reinterpret_cast<uint64_t>(buffer) ^
+                                                  static_cast<uint64_t>(length);
+                self.m_bugCheckCallbacks[i] = callbackRecord;
+                __atomic_add_fetch(&self.m_bugCheckRegTotal, 1u, __ATOMIC_ACQ_REL);
+                __atomic_add_fetch(&self.m_bugCheckActive, 1u, __ATOMIC_ACQ_REL);
+                return 1u;
+            }
+        }
+        return 0u;
+    }
+
+    static uint8_t kKeDeregisterBugCheckCallback(
+        micant::abi::MicaBugCheckCallbackRecord* callbackRecord
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkDiagCalls, 1u, __ATOMIC_RELAXED);
+        if (!callbackRecord || callbackRecord->magic != 0x42434342u || callbackRecord->state != 1u) return 0u;
+        for (size_t i = 0; i < 8; ++i) {
+            if (self.m_bugCheckCallbacks[i] == callbackRecord) {
+                self.m_bugCheckCallbacks[i] = nullptr;
+                callbackRecord->magic = 0u;
+                callbackRecord->state = 0u;
+                uint32_t cur = __atomic_load_n(&self.m_bugCheckActive, __ATOMIC_ACQUIRE);
+                while (cur > 0u) {
+                    if (__atomic_compare_exchange_n(&self.m_bugCheckActive, &cur, cur - 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
+                }
+                return 1u;
+            }
+        }
+        return 0u;
+    }
+
+    static uint16_t kRtlCaptureStackBackTrace(
+        uint32_t framesToSkip,
+        uint32_t framesToCapture,
+        void** backTrace,
+        uint32_t* backTraceHash
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkDiagCalls, 1u, __ATOMIC_RELAXED);
+        if (!backTrace || framesToCapture == 0u) {
+            if (backTraceHash) *backTraceHash = 0u;
+            return 0u;
+        }
+        uint32_t captured = 0u;
+        uint32_t skipped  = 0u;
+        uint32_t hash     = 0x811C9DC5u;
+        auto pushAddr = [&](void* rip) noexcept {
+            if (!rip || captured >= framesToCapture) return;
+            if (skipped < framesToSkip) { ++skipped; return; }
+            backTrace[captured++] = rip;
+            uint64_t v = reinterpret_cast<uint64_t>(rip);
+            hash ^= static_cast<uint32_t>(v ^ (v >> 32));
+            hash *= 0x01000193u;
+        };
+
+        void* ret0 = __builtin_return_address(0);
+        pushAddr(ret0);
+
+#if defined(__x86_64__)
+        uint64_t rbp = 0ULL, rsp = 0ULL;
+        __asm__ __volatile__("mov %%rbp, %0; mov %%rsp, %1" : "=r"(rbp), "=r"(rsp));
+        for (uint32_t step = 0u; step < 16u && captured < framesToCapture; ++step) {
+            if (rbp < rsp || rbp > rsp + 0x10000ULL || (rbp & 7ULL) != 0ULL) break;
+            if (kMmGetPhysicalAddress(reinterpret_cast<const void*>(rbp)) == 0ULL) break;
+            uint64_t nextRbp = *reinterpret_cast<const uint64_t*>(rbp);
+            uint64_t retRip  = *reinterpret_cast<const uint64_t*>(rbp + 8ULL);
+            if (retRip < 0x10000ULL) break;
+            if (reinterpret_cast<void*>(retRip) != ret0) {
+                pushAddr(reinterpret_cast<void*>(retRip));
+            }
+            if (nextRbp <= rbp) break;
+            rbp = nextRbp;
+        }
+#endif
+        if (backTraceHash) *backTraceHash = (captured > 0u) ? (hash ? hash : 1u) : 0u;
+        return static_cast<uint16_t>(captured);
+    }
+
+    static int32_t kZwQuerySystemInformation(
+        uint32_t infoClass,
+        void* systemInformation,
+        uint32_t systemInformationLength,
+        uint32_t* returnLength
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkDiagCalls, 1u, __ATOMIC_RELAXED);
+        if (!self.m_zwQuerySysInfoSink) return static_cast<int32_t>(0xC0000002u);
+        return self.m_zwQuerySysInfoSink(infoClass, systemInformation, systemInformationLength, returnLength);
+    }
+
+    static uint8_t kExGetPreviousMode() noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkDiagCalls, 1u, __ATOMIC_RELAXED);
+        uint32_t pid = self.m_curPidSink ? self.m_curPidSink() : 4u;
+        return (pid > 4u) ? 1u /*UserMode*/ : 0u /*KernelMode*/;
+    }
+
+    static uint8_t kMmIsAddressValid(void* virtualAddress) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkDiagCalls, 1u, __ATOMIC_RELAXED);
+        uint64_t va = reinterpret_cast<uint64_t>(virtualAddress);
+        if (va == 0ULL) return 0u;
+        // Canonical x86-64 address check (bits 47..63 must all be 0 or all be 1)
+        uint64_t hi = va >> 47;
+        if (hi != 0ULL && hi != 0x1FFFFULL) return 0u;
+        return (kMmGetPhysicalAddress(virtualAddress) != 0ULL) ? 1u : 0u;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -2491,6 +2629,12 @@ private:
         if (equalExact(funcName, "PsLookupProcessByProcessId"))     return reinterpret_cast<uint64_t>(&kPsLookupProcessByProcessId);
         if (equalExact(funcName, "ObDereferenceObject"))            return reinterpret_cast<uint64_t>(&kObDereferenceObject);
         if (equalExact(funcName, "RtlGetVersion"))                  return reinterpret_cast<uint64_t>(&kRtlGetVersion);
+        if (equalExact(funcName, "KeRegisterBugCheckCallback"))     return reinterpret_cast<uint64_t>(&kKeRegisterBugCheckCallback);
+        if (equalExact(funcName, "KeDeregisterBugCheckCallback"))   return reinterpret_cast<uint64_t>(&kKeDeregisterBugCheckCallback);
+        if (equalExact(funcName, "RtlCaptureStackBackTrace"))       return reinterpret_cast<uint64_t>(&kRtlCaptureStackBackTrace);
+        if (equalExact(funcName, "ZwQuerySystemInformation"))       return reinterpret_cast<uint64_t>(&kZwQuerySystemInformation);
+        if (equalExact(funcName, "ExGetPreviousMode"))              return reinterpret_cast<uint64_t>(&kExGetPreviousMode);
+        if (equalExact(funcName, "MmIsAddressValid"))               return reinterpret_cast<uint64_t>(&kMmIsAddressValid);
         return 0;
     }
 
@@ -2717,6 +2861,14 @@ public:
         m_psGetProcNameSink = getProcName;
         m_psLookupProcSink  = lookupProc;
     }
+
+    void setDiag70Sinks(ZwQuerySysInfoSinkFn zwQuerySysInfo) noexcept {
+        m_zwQuerySysInfoSink = zwQuerySysInfo;
+    }
+
+    [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getBugCheckCallbacksActive() const noexcept     { return __atomic_load_n(&m_bugCheckActive, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkDiagCalls() const noexcept                { return __atomic_load_n(&m_wdkDiagCalls, __ATOMIC_ACQUIRE); }
 
     [[nodiscard]] uint32_t getWdkProcInfoCalls() const noexcept { return __atomic_load_n(&m_wdkProcInfoCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getObRefCountActive() const noexcept { return __atomic_load_n(&m_obRefCountActive, __ATOMIC_ACQUIRE); }

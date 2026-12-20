@@ -16,6 +16,7 @@
 #include "micant/shared/abi/cm_ldr.hpp"
 #include "micant/shared/abi/lsa_audit.hpp"
 #include "micant/shared/abi/dbg_etw.hpp"
+#include "micant/shared/abi/scm_diag.hpp"
 
 extern "C" {
 
@@ -102,6 +103,7 @@ __declspec(dllimport) uint64_t NtImpersonateTokenMica(micant::abi::MicaImpersona
 __declspec(dllimport) uint64_t NtQuerySecurityAuditLogMica(uint32_t op, void* outBuf, uint32_t* inMaxOutCount) noexcept;
 __declspec(dllimport) uint64_t NtLogonSessionOpMica(micant::abi::MicaLogonSessionOpReq* req) noexcept;
 __declspec(dllimport) uint64_t NtEtwOpMica(micant::abi::MicaEtwOpReq* req) noexcept;
+__declspec(dllimport) uint64_t NtScmOpMica(micant::abi::MicaScmOpReq* req, uint32_t reqLen) noexcept;
 
 static constexpr uint32_t WIN_ERROR_SUCCESS             = 0u;
 static constexpr uint32_t WIN_ERROR_FILE_NOT_FOUND      = 2u;
@@ -167,7 +169,6 @@ bool DllMain(void*, unsigned long, void*) noexcept {
     return true;
 }
 
-static uint64_t s_scmHandleCounter = 0x5000;
 
 // ============================================================================
 // 1. Live Binary Registry Hive APIs (Routed via ntdll.dll -> Ring 0 Cm)
@@ -1084,40 +1085,440 @@ __declspec(dllexport) int32_t RegGetKeySecurityMica(
 }
 
 // ============================================================================
-// 3. Service Control Manager APIs
+// 3. Milestone 70: Authentic Ring-0-Backed Windows NT Service Control Manager
+//    (SCM) APIs — ZERO direct syscalls (IAT -> ntdll.dll!NtScmOpMica SSN 0xFE!)
 // ============================================================================
 
-__declspec(dllexport) void* OpenSCManagerW(const wchar_t*, const wchar_t*, uint32_t) noexcept {
-    return reinterpret_cast<void*>(++s_scmHandleCounter);
-}
-__declspec(dllexport) void* OpenSCManagerA(const char*, const char*, uint32_t) noexcept {
-    return reinterpret_cast<void*>(++s_scmHandleCounter);
-}
-__declspec(dllexport) void* OpenServiceW(void*, const wchar_t*, uint32_t) noexcept {
-    return reinterpret_cast<void*>(++s_scmHandleCounter);
-}
-__declspec(dllexport) void* OpenServiceA(void*, const char*, uint32_t) noexcept {
-    return reinterpret_cast<void*>(++s_scmHandleCounter);
-}
-__declspec(dllexport) bool StartServiceW(void*, uint32_t, const wchar_t**) noexcept { return true; }
-__declspec(dllexport) bool CloseServiceHandle(void*) noexcept { return true; }
-
-#pragma pack(push, 1)
-struct ServiceStatus {
-    uint32_t dwServiceType{0x00000010};
-    uint32_t dwCurrentState{0x00000004};
-    uint32_t dwControlsAccepted{0x00000001};
-    uint32_t dwWin32ExitCode{0};
-    uint32_t dwServiceSpecificExitCode{0};
-    uint32_t dwCheckPoint{0};
-    uint32_t dwWaitHint{0};
+struct Win32ServiceStatus {
+    uint32_t dwServiceType;
+    uint32_t dwCurrentState;
+    uint32_t dwControlsAccepted;
+    uint32_t dwWin32ExitCode;
+    uint32_t dwServiceSpecificExitCode;
+    uint32_t dwCheckPoint;
+    uint32_t dwWaitHint;
 };
-#pragma pack(pop)
+static_assert(sizeof(Win32ServiceStatus) == 28);
 
-__declspec(dllexport) bool QueryServiceStatus(void*, ServiceStatus* lpServiceStatus) noexcept {
-    if (!lpServiceStatus) return false;
-    *lpServiceStatus = ServiceStatus{};
-    return true;
+struct Win32EnumServiceStatusProcessW {
+    wchar_t* lpServiceName;
+    wchar_t* lpDisplayName;
+    micant::abi::MicaServiceStatusProcess ServiceStatusProcess;
+    uint32_t pad0;
+};
+static_assert(sizeof(Win32EnumServiceStatusProcessW) == 56);
+
+struct Win32QueryServiceConfigW {
+    uint32_t dwServiceType;
+    uint32_t dwStartType;
+    uint32_t dwErrorControl;
+    uint32_t pad0;
+    wchar_t* lpBinaryPathName;
+    wchar_t* lpLoadOrderGroup;
+    uint32_t dwTagId;
+    uint32_t pad1;
+    wchar_t* lpDependencies;
+    wchar_t* lpServiceStartName;
+    wchar_t* lpDisplayName;
+};
+static_assert(sizeof(Win32QueryServiceConfigW) == 64);
+
+static void advScmCopyWToA(char* dst, size_t cap, const wchar_t* src) noexcept {
+    if (!dst || cap == 0u) return;
+    size_t i = 0u;
+    if (src) {
+        while (src[i] && i + 1u < cap) { dst[i] = static_cast<char>(src[i] & 0x7Fu); ++i; }
+    }
+    dst[i] = '\0';
+}
+
+static void advScmCopyAToA(char* dst, size_t cap, const char* src) noexcept {
+    if (!dst || cap == 0u) return;
+    size_t i = 0u;
+    if (src) {
+        while (src[i] && i + 1u < cap) { dst[i] = src[i]; ++i; }
+    }
+    dst[i] = '\0';
+}
+
+static size_t advScmLenA(const char* s) noexcept {
+    if (!s) return 0u;
+    size_t n = 0u;
+    while (s[n]) ++n;
+    return n;
+}
+
+static void advScmCopyStatus28(const micant::abi::MicaServiceStatusProcess& src, Win32ServiceStatus& dst) noexcept {
+    dst.dwServiceType             = src.dwServiceType;
+    dst.dwCurrentState            = src.dwCurrentState;
+    dst.dwControlsAccepted        = src.dwControlsAccepted;
+    dst.dwWin32ExitCode           = src.dwWin32ExitCode;
+    dst.dwServiceSpecificExitCode = src.dwServiceSpecificExitCode;
+    dst.dwCheckPoint              = src.dwCheckPoint;
+    dst.dwWaitHint                = src.dwWaitHint;
+}
+
+__declspec(dllexport) void* OpenSCManagerW(const wchar_t* /*lpMachineName*/, const wchar_t* /*lpDatabaseName*/, uint32_t dwDesiredAccess) noexcept {
+    micant::abi::MicaScmOpReq req{};
+    req.op     = micant::abi::MICA_SCM_OP_OPEN_MANAGER;
+    req.param0 = dwDesiredAccess;
+    uint64_t st = NtScmOpMica(&req, sizeof(req));
+    if (!NtOk(st) || req.outHandle == 0ULL) {
+        AdvSetLastError(req.outWin32Error ? req.outWin32Error : AdvNtStatusToWin32(st));
+        return nullptr;
+    }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return reinterpret_cast<void*>(req.outHandle);
+}
+
+__declspec(dllexport) void* OpenSCManagerA(const char* /*lpMachineName*/, const char* /*lpDatabaseName*/, uint32_t dwDesiredAccess) noexcept {
+    return OpenSCManagerW(nullptr, nullptr, dwDesiredAccess);
+}
+
+__declspec(dllexport) int32_t CloseServiceHandle(void* hSCObject) noexcept {
+    if (!hSCObject) { AdvSetLastError(WIN_ERROR_INVALID_HANDLE); return 0; }
+    micant::abi::MicaScmOpReq req{};
+    req.op     = micant::abi::MICA_SCM_OP_CLOSE_HANDLE;
+    req.handle = reinterpret_cast<uint64_t>(hSCObject);
+    uint64_t st = NtScmOpMica(&req, sizeof(req));
+    if (!NtOk(st)) {
+        AdvSetLastError(req.outWin32Error ? req.outWin32Error : AdvNtStatusToWin32(st));
+        return 0;
+    }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) void* CreateServiceW(
+    void* hSCManager, const wchar_t* lpServiceName, const wchar_t* lpDisplayName,
+    uint32_t dwDesiredAccess, uint32_t dwServiceType, uint32_t dwStartType,
+    uint32_t dwErrorControl, const wchar_t* lpBinaryPathName,
+    const wchar_t* /*lpLoadOrderGroup*/, uint32_t* /*lpdwTagId*/,
+    const wchar_t* /*lpDependencies*/, const wchar_t* /*lpServiceStartName*/,
+    const wchar_t* /*lpPassword*/
+) noexcept {
+    if (!hSCManager || !lpServiceName || !lpServiceName[0]) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return nullptr; }
+    micant::abi::MicaScmOpReq req{};
+    req.op     = micant::abi::MICA_SCM_OP_CREATE_SERVICE;
+    req.handle = reinterpret_cast<uint64_t>(hSCManager);
+    req.param0 = dwDesiredAccess;
+    req.param1 = dwServiceType;
+    req.param2 = dwStartType;
+    req.param3 = dwErrorControl;
+    advScmCopyWToA(req.serviceName, sizeof(req.serviceName), lpServiceName);
+    advScmCopyWToA(req.displayName, sizeof(req.displayName), lpDisplayName ? lpDisplayName : lpServiceName);
+    advScmCopyWToA(req.binaryPath,  sizeof(req.binaryPath),  lpBinaryPathName);
+    uint64_t st = NtScmOpMica(&req, sizeof(req));
+    if (!NtOk(st) || req.outHandle == 0ULL) {
+        AdvSetLastError(req.outWin32Error ? req.outWin32Error : AdvNtStatusToWin32(st));
+        return nullptr;
+    }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return reinterpret_cast<void*>(req.outHandle);
+}
+
+__declspec(dllexport) void* CreateServiceA(
+    void* hSCManager, const char* lpServiceName, const char* lpDisplayName,
+    uint32_t dwDesiredAccess, uint32_t dwServiceType, uint32_t dwStartType,
+    uint32_t dwErrorControl, const char* lpBinaryPathName,
+    const char* /*lpLoadOrderGroup*/, uint32_t* /*lpdwTagId*/,
+    const char* /*lpDependencies*/, const char* /*lpServiceStartName*/,
+    const char* /*lpPassword*/
+) noexcept {
+    if (!hSCManager || !lpServiceName || !lpServiceName[0]) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return nullptr; }
+    micant::abi::MicaScmOpReq req{};
+    req.op     = micant::abi::MICA_SCM_OP_CREATE_SERVICE;
+    req.handle = reinterpret_cast<uint64_t>(hSCManager);
+    req.param0 = dwDesiredAccess;
+    req.param1 = dwServiceType;
+    req.param2 = dwStartType;
+    req.param3 = dwErrorControl;
+    advScmCopyAToA(req.serviceName, sizeof(req.serviceName), lpServiceName);
+    advScmCopyAToA(req.displayName, sizeof(req.displayName), lpDisplayName ? lpDisplayName : lpServiceName);
+    advScmCopyAToA(req.binaryPath,  sizeof(req.binaryPath),  lpBinaryPathName);
+    uint64_t st = NtScmOpMica(&req, sizeof(req));
+    if (!NtOk(st) || req.outHandle == 0ULL) {
+        AdvSetLastError(req.outWin32Error ? req.outWin32Error : AdvNtStatusToWin32(st));
+        return nullptr;
+    }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return reinterpret_cast<void*>(req.outHandle);
+}
+
+__declspec(dllexport) void* OpenServiceW(void* hSCManager, const wchar_t* lpServiceName, uint32_t dwDesiredAccess) noexcept {
+    if (!hSCManager || !lpServiceName) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return nullptr; }
+    micant::abi::MicaScmOpReq req{};
+    req.op     = micant::abi::MICA_SCM_OP_OPEN_SERVICE;
+    req.handle = reinterpret_cast<uint64_t>(hSCManager);
+    req.param0 = dwDesiredAccess;
+    advScmCopyWToA(req.serviceName, sizeof(req.serviceName), lpServiceName);
+    uint64_t st = NtScmOpMica(&req, sizeof(req));
+    if (!NtOk(st) || req.outHandle == 0ULL) {
+        AdvSetLastError(req.outWin32Error ? req.outWin32Error : AdvNtStatusToWin32(st));
+        return nullptr;
+    }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return reinterpret_cast<void*>(req.outHandle);
+}
+
+__declspec(dllexport) void* OpenServiceA(void* hSCManager, const char* lpServiceName, uint32_t dwDesiredAccess) noexcept {
+    if (!hSCManager || !lpServiceName) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return nullptr; }
+    micant::abi::MicaScmOpReq req{};
+    req.op     = micant::abi::MICA_SCM_OP_OPEN_SERVICE;
+    req.handle = reinterpret_cast<uint64_t>(hSCManager);
+    req.param0 = dwDesiredAccess;
+    advScmCopyAToA(req.serviceName, sizeof(req.serviceName), lpServiceName);
+    uint64_t st = NtScmOpMica(&req, sizeof(req));
+    if (!NtOk(st) || req.outHandle == 0ULL) {
+        AdvSetLastError(req.outWin32Error ? req.outWin32Error : AdvNtStatusToWin32(st));
+        return nullptr;
+    }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return reinterpret_cast<void*>(req.outHandle);
+}
+
+__declspec(dllexport) int32_t DeleteService(void* hService) noexcept {
+    if (!hService) { AdvSetLastError(WIN_ERROR_INVALID_HANDLE); return 0; }
+    micant::abi::MicaScmOpReq req{};
+    req.op     = micant::abi::MICA_SCM_OP_DELETE_SERVICE;
+    req.handle = reinterpret_cast<uint64_t>(hService);
+    uint64_t st = NtScmOpMica(&req, sizeof(req));
+    if (!NtOk(st)) {
+        AdvSetLastError(req.outWin32Error ? req.outWin32Error : AdvNtStatusToWin32(st));
+        return 0;
+    }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t StartServiceW(void* hService, uint32_t /*dwNumServiceArgs*/, const wchar_t** /*lpServiceArgVectors*/) noexcept {
+    if (!hService) { AdvSetLastError(WIN_ERROR_INVALID_HANDLE); return 0; }
+    micant::abi::MicaScmOpReq req{};
+    req.op     = micant::abi::MICA_SCM_OP_START_SERVICE;
+    req.handle = reinterpret_cast<uint64_t>(hService);
+    uint64_t st = NtScmOpMica(&req, sizeof(req));
+    if (!NtOk(st)) {
+        AdvSetLastError(req.outWin32Error ? req.outWin32Error : AdvNtStatusToWin32(st));
+        return 0;
+    }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t StartServiceA(void* hService, uint32_t dwNumServiceArgs, const char** /*lpServiceArgVectors*/) noexcept {
+    return StartServiceW(hService, dwNumServiceArgs, nullptr);
+}
+
+__declspec(dllexport) int32_t ControlService(void* hService, uint32_t dwControl, Win32ServiceStatus* lpServiceStatus) noexcept {
+    if (!hService || !lpServiceStatus) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return 0; }
+    micant::abi::MicaScmOpReq req{};
+    req.op     = micant::abi::MICA_SCM_OP_CONTROL_SERVICE;
+    req.handle = reinterpret_cast<uint64_t>(hService);
+    req.param0 = dwControl;
+    uint64_t st = NtScmOpMica(&req, sizeof(req));
+    if (!NtOk(st)) {
+        AdvSetLastError(req.outWin32Error ? req.outWin32Error : AdvNtStatusToWin32(st));
+        return 0;
+    }
+    advScmCopyStatus28(req.status, *lpServiceStatus);
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryServiceStatus(void* hService, Win32ServiceStatus* lpServiceStatus) noexcept {
+    if (!hService || !lpServiceStatus) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return 0; }
+    micant::abi::MicaScmOpReq req{};
+    req.op     = micant::abi::MICA_SCM_OP_QUERY_STATUS;
+    req.handle = reinterpret_cast<uint64_t>(hService);
+    uint64_t st = NtScmOpMica(&req, sizeof(req));
+    if (!NtOk(st)) {
+        AdvSetLastError(req.outWin32Error ? req.outWin32Error : AdvNtStatusToWin32(st));
+        return 0;
+    }
+    advScmCopyStatus28(req.status, *lpServiceStatus);
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryServiceStatusEx(
+    void* hService, uint32_t InfoLevel, uint8_t* lpBuffer, uint32_t cbBufSize, uint32_t* pcbBytesNeeded
+) noexcept {
+    if (InfoLevel != 0u || !pcbBytesNeeded) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return 0; }
+    *pcbBytesNeeded = sizeof(micant::abi::MicaServiceStatusProcess);
+    if (!lpBuffer || cbBufSize < sizeof(micant::abi::MicaServiceStatusProcess)) {
+        AdvSetLastError(WIN_ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    micant::abi::MicaScmOpReq req{};
+    req.op     = micant::abi::MICA_SCM_OP_QUERY_STATUS;
+    req.handle = reinterpret_cast<uint64_t>(hService);
+    uint64_t st = NtScmOpMica(&req, sizeof(req));
+    if (!NtOk(st)) {
+        AdvSetLastError(req.outWin32Error ? req.outWin32Error : AdvNtStatusToWin32(st));
+        return 0;
+    }
+    const auto* src = reinterpret_cast<const uint8_t*>(&req.status);
+    for (size_t i = 0u; i < sizeof(req.status); ++i) lpBuffer[i] = src[i];
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryServiceConfigW(
+    void* hService, Win32QueryServiceConfigW* lpServiceConfig, uint32_t cbBufSize, uint32_t* pcbBytesNeeded
+) noexcept {
+    if (!hService || !pcbBytesNeeded) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return 0; }
+    micant::abi::MicaScmOpReq req{};
+    req.op     = micant::abi::MICA_SCM_OP_QUERY_CONFIG;
+    req.handle = reinterpret_cast<uint64_t>(hService);
+    uint64_t st = NtScmOpMica(&req, sizeof(req));
+    if (!NtOk(st)) {
+        AdvSetLastError(req.outWin32Error ? req.outWin32Error : AdvNtStatusToWin32(st));
+        return 0;
+    }
+    size_t binLen  = advScmLenA(req.binaryPath);
+    size_t dispLen = advScmLenA(req.displayName);
+    uint32_t needed = static_cast<uint32_t>(sizeof(Win32QueryServiceConfigW) + (binLen + 1u + dispLen + 1u + 12u) * 2u);
+    *pcbBytesNeeded = needed;
+    if (!lpServiceConfig || cbBufSize < needed) {
+        AdvSetLastError(WIN_ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    auto* raw = reinterpret_cast<uint8_t*>(lpServiceConfig);
+    for (uint32_t i = 0u; i < needed; ++i) raw[i] = 0u;
+    auto* strPtr = reinterpret_cast<wchar_t*>(raw + sizeof(Win32QueryServiceConfigW));
+    wchar_t* binW = strPtr;
+    for (size_t i = 0u; i <= binLen; ++i) binW[i] = static_cast<wchar_t>(static_cast<uint8_t>(req.binaryPath[i]));
+    strPtr += binLen + 1u;
+    wchar_t* dispW = strPtr;
+    for (size_t i = 0u; i <= dispLen; ++i) dispW[i] = static_cast<wchar_t>(static_cast<uint8_t>(req.displayName[i]));
+    strPtr += dispLen + 1u;
+    wchar_t* emptyW = strPtr;
+    emptyW[0] = L'\0';
+
+    lpServiceConfig->dwServiceType      = req.param1;
+    lpServiceConfig->dwStartType        = req.param2;
+    lpServiceConfig->dwErrorControl     = req.param3;
+    lpServiceConfig->lpBinaryPathName   = binW;
+    lpServiceConfig->lpLoadOrderGroup   = emptyW;
+    lpServiceConfig->dwTagId            = 0u;
+    lpServiceConfig->lpDependencies     = emptyW;
+    lpServiceConfig->lpServiceStartName = emptyW;
+    lpServiceConfig->lpDisplayName      = dispW;
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t ChangeServiceConfigW(
+    void* hService, uint32_t dwServiceType, uint32_t dwStartType, uint32_t dwErrorControl,
+    const wchar_t* lpBinaryPathName, const wchar_t* /*lpLoadOrderGroup*/, uint32_t* /*lpdwTagId*/,
+    const wchar_t* /*lpDependencies*/, const wchar_t* /*lpServiceStartName*/,
+    const wchar_t* /*lpPassword*/, const wchar_t* lpDisplayName
+) noexcept {
+    if (!hService) { AdvSetLastError(WIN_ERROR_INVALID_HANDLE); return 0; }
+    micant::abi::MicaScmOpReq req{};
+    req.op     = micant::abi::MICA_SCM_OP_CHANGE_CONFIG;
+    req.handle = reinterpret_cast<uint64_t>(hService);
+    req.param1 = dwServiceType;
+    req.param2 = dwStartType;
+    req.param3 = dwErrorControl;
+    if (lpDisplayName) advScmCopyWToA(req.displayName, sizeof(req.displayName), lpDisplayName);
+    if (lpBinaryPathName) advScmCopyWToA(req.binaryPath, sizeof(req.binaryPath), lpBinaryPathName);
+    uint64_t st = NtScmOpMica(&req, sizeof(req));
+    if (!NtOk(st)) {
+        AdvSetLastError(req.outWin32Error ? req.outWin32Error : AdvNtStatusToWin32(st));
+        return 0;
+    }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t EnumServicesStatusExW(
+    void* hSCManager, uint32_t InfoLevel, uint32_t dwServiceType, uint32_t dwServiceState,
+    uint8_t* lpServices, uint32_t cbBufSize, uint32_t* pcbBytesNeeded,
+    uint32_t* lpServicesReturned, uint32_t* lpResumeHandle, const wchar_t* /*pszGroupName*/
+) noexcept {
+    if (!hSCManager || InfoLevel != 0u || !pcbBytesNeeded || !lpServicesReturned) {
+        AdvSetLastError(WIN_ERROR_INVALID_PARAM);
+        return 0;
+    }
+    *lpServicesReturned = 0u;
+    if (lpResumeHandle) *lpResumeHandle = 0u;
+
+    static micant::abi::MicaScmServiceRecord s_recs[32]{};
+    micant::abi::MicaScmOpReq req{};
+    req.op           = micant::abi::MICA_SCM_OP_ENUM_SERVICES_EX;
+    req.handle       = reinterpret_cast<uint64_t>(hSCManager);
+    req.param0       = dwServiceType;
+    req.param1       = dwServiceState;
+    req.userBufVa    = reinterpret_cast<uint64_t>(s_recs);
+    req.userBufBytes = sizeof(s_recs);
+    uint64_t st = NtScmOpMica(&req, sizeof(req));
+    if (!NtOk(st)) {
+        AdvSetLastError(req.outWin32Error ? req.outWin32Error : AdvNtStatusToWin32(st));
+        return 0;
+    }
+    uint32_t count = (req.outCount <= 32u) ? req.outCount : 32u;
+    uint32_t strBytes = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        strBytes += static_cast<uint32_t>((advScmLenA(s_recs[i].serviceName) + 1u + advScmLenA(s_recs[i].displayName) + 1u) * 2u);
+    }
+    uint32_t needed = count * static_cast<uint32_t>(sizeof(Win32EnumServiceStatusProcessW)) + strBytes;
+    if (!lpServices || cbBufSize < needed) {
+        *pcbBytesNeeded = needed;
+        AdvSetLastError(234u); // ERROR_MORE_DATA
+        return 0;
+    }
+    auto* arr = reinterpret_cast<Win32EnumServiceStatusProcessW*>(lpServices);
+    auto* strOut = reinterpret_cast<wchar_t*>(lpServices + count * sizeof(Win32EnumServiceStatusProcessW));
+    for (uint32_t i = 0u; i < count; ++i) {
+        arr[i].lpServiceName = strOut;
+        size_t sn = advScmLenA(s_recs[i].serviceName);
+        for (size_t k = 0u; k <= sn; ++k) strOut[k] = static_cast<wchar_t>(static_cast<uint8_t>(s_recs[i].serviceName[k]));
+        strOut += sn + 1u;
+
+        arr[i].lpDisplayName = strOut;
+        size_t dn = advScmLenA(s_recs[i].displayName);
+        for (size_t k = 0u; k <= dn; ++k) strOut[k] = static_cast<wchar_t>(static_cast<uint8_t>(s_recs[i].displayName[k]));
+        strOut += dn + 1u;
+
+        arr[i].ServiceStatusProcess = s_recs[i].status;
+        arr[i].pad0 = 0u;
+    }
+    *pcbBytesNeeded     = 0u;
+    *lpServicesReturned = count;
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) void* RegisterServiceCtrlHandlerExW(
+    const wchar_t* lpServiceName, void* /*lpHandlerProc*/, void* /*lpContext*/
+) noexcept {
+    void* hScm = OpenSCManagerW(nullptr, nullptr, 0x000F003Fu);
+    if (!hScm) return nullptr;
+    void* hSvc = OpenServiceW(hScm, lpServiceName, 0x000F01FFu);
+    (void)CloseServiceHandle(hScm);
+    return hSvc;
+}
+
+__declspec(dllexport) int32_t SetServiceStatus(void* hServiceStatus, const Win32ServiceStatus* lpServiceStatus) noexcept {
+    if (!hServiceStatus || !lpServiceStatus) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return 0; }
+    micant::abi::MicaScmOpReq req{};
+    req.op                               = micant::abi::MICA_SCM_OP_SET_STATUS;
+    req.handle                           = reinterpret_cast<uint64_t>(hServiceStatus);
+    req.status.dwServiceType             = lpServiceStatus->dwServiceType;
+    req.status.dwCurrentState            = lpServiceStatus->dwCurrentState;
+    req.status.dwControlsAccepted        = lpServiceStatus->dwControlsAccepted;
+    req.status.dwWin32ExitCode           = lpServiceStatus->dwWin32ExitCode;
+    req.status.dwServiceSpecificExitCode = lpServiceStatus->dwServiceSpecificExitCode;
+    req.status.dwCheckPoint              = lpServiceStatus->dwCheckPoint;
+    req.status.dwWaitHint                = lpServiceStatus->dwWaitHint;
+    uint64_t st = NtScmOpMica(&req, sizeof(req));
+    if (!NtOk(st)) {
+        AdvSetLastError(req.outWin32Error ? req.outWin32Error : AdvNtStatusToWin32(st));
+        return 0;
+    }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
 }
 
 // ============================================================================

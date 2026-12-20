@@ -214,6 +214,7 @@ def main():
         ("tools/dlls/wow64cpu.cpp", "wow64cpu.dll"),
         ("tools/dlls/psapi.cpp", "psapi.dll"),
         ("tools/dlls/version.cpp", "version.dll"),
+        ("tools/dlls/dbghelp.cpp", "dbghelp.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -367,6 +368,13 @@ def main():
                     cmd.append(str(k32_implib))
                 ver_implib = repo_root / "build" / "libversion.a"
                 cmd.append(f"-Wl,--out-implib,{ver_implib}")
+            elif name == "dbghelp.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                dbghelp_implib = repo_root / "build" / "libdbghelp.a"
+                cmd.append(f"-Wl,--out-implib,{dbghelp_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -985,6 +993,34 @@ def main():
         ]
         run_command(cmd_m69, "win32_sysinfo69_test.exe")
         print(f"      {GREEN}Compiled win32_sysinfo69_test.exe ({m69_out.stat().st_size:,} bytes, dynamic NTDLL+KERNEL32+ADVAPI32+PSAPI+VERSION IAT){RESET}")
+
+    # Milestone 70: Unmodified Retail C++23 Diagnostics/SCM/Console Binary + M70 8-Test Suite
+    unmod_dg_src = repo_root / "tools" / "unmod_diag_cxx23.cpp"
+    if unmod_dg_src.exists():
+        unmod_dg_out = system32 / "unmod_diag_cxx23.exe"
+        cmd_udg = [
+            cxx, "-std=c++23", "-O2", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_dg_src), "-ldbghelp", "-ladvapi32", "-o", str(unmod_dg_out)
+        ]
+        run_command(cmd_udg, "unmod_diag_cxx23.exe (Unmodified Retail C++23 DbgHelp+SCM+Console)")
+        print(f"      {GREEN}Compiled unmod_diag_cxx23.exe ({unmod_dg_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 DbgHelp+SCM+Console){RESET}")
+
+    dbghelp_implib = repo_root / "build" / "libdbghelp.a"
+    m70_src = repo_root / "tools" / "win32_diag70_test.cpp"
+    if (kernel32_implib.exists() and advapi_implib.exists()
+            and dbghelp_implib.exists() and m70_src.exists()):
+        m70_out = system32 / "win32_diag70_test.exe"
+        cmd_m70 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,WinMainEntry", "-Wl,--dynamicbase",
+            "-nostdlib", str(m70_src),
+            str(kernel32_implib), str(advapi_implib), str(dbghelp_implib),
+            "-o", str(m70_out)
+        ]
+        run_command(cmd_m70, "win32_diag70_test.exe")
+        print(f"      {GREEN}Compiled win32_diag70_test.exe ({m70_out.stat().st_size:,} bytes, dynamic KERNEL32+ADVAPI32+DBGHELP IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

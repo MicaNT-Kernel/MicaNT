@@ -35,6 +35,7 @@
 #include "micant/shared/abi/threadpool.hpp"
 #include "micant/shared/abi/fs_notify.hpp"
 #include "micant/shared/abi/sysinfo_ext.hpp"
+#include "micant/shared/abi/scm_diag.hpp"
 
 extern "C" {
 
@@ -325,6 +326,7 @@ __declspec(dllimport) uint64_t NtNotifyChangeDirectoryFile(micant::abi::MicaDirN
 __declspec(dllimport) uint64_t NtFsMetaControl(micant::abi::MicaFsMetaReq* req, uint32_t reqLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryFs67Telemetry(micant::abi::MicaFs67Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQuerySysInfo69Telemetry(micant::abi::MicaSysInfo69Telemetry* outTel, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtQueryDiag70Telemetry(micant::abi::MicaDiag70Telemetry* outTel, uint32_t outLen) noexcept;
 
 static bool K32TryCloseToolhelpSnapshot(void* hObject) noexcept;
 
@@ -7619,6 +7621,373 @@ __declspec(dllexport) uint32_t K32GetMappedFileNameW(void* hProcess, void* lpv, 
 __declspec(dllexport) int32_t QuerySysInfo69TelemetryMica(micant::abi::MicaSysInfo69Telemetry* outTel) noexcept {
     if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
     uint64_t st = NtQuerySysInfo69Telemetry(outTel, sizeof(micant::abi::MicaSysInfo69Telemetry));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// ============================================================================
+// Milestone 70: Live .pdata RtlCaptureStackBackTrace, Authentic Win32 Console
+//               Screen Buffer / Input Event Ring / Ctrl+C Handler Stack, &
+//               Diag70 Telemetry (0 Direct Syscalls!)
+// ============================================================================
+
+static __attribute__((always_inline)) uint16_t K32CaptureStackBackTraceImpl(
+    uint32_t FramesToSkip,
+    uint32_t FramesToCapture,
+    void** BackTrace,
+    uint32_t* BackTraceHash
+) noexcept {
+    if (!BackTrace || FramesToCapture == 0u) {
+        if (BackTraceHash) *BackTraceHash = 0u;
+        return 0u;
+    }
+    micant::abi::MicaContext64 ctx{};
+    RtlCaptureContext(&ctx);
+
+    // Read current thread TEB stack bounds [stackLimit, stackBase) via GS:[0x08/0x10]
+    uint64_t stackBase  = 0ULL;
+    uint64_t stackLimit = 0ULL;
+#if defined(__x86_64__)
+    __asm__ __volatile__("mov %%gs:0x08, %0" : "=r"(stackBase));
+    __asm__ __volatile__("mov %%gs:0x10, %0" : "=r"(stackLimit));
+#endif
+    if (stackBase <= stackLimit || stackBase - stackLimit > 0x01000000ULL) {
+        stackLimit = (ctx.rsp > 0x20000ULL) ? (ctx.rsp - 0x1000ULL) : 0x1000ULL;
+        stackBase  = ctx.rsp + 0x40000ULL;
+    }
+
+    uint32_t captured = 0u;
+    uint32_t skipped  = 0u;
+    uint32_t hash     = 0x811C9DC5u;
+    uint32_t maxSteps = FramesToSkip + FramesToCapture + 4u;
+    if (maxSteps > 64u) maxSteps = 64u;
+
+    // Step 0 unwinds out of RtlCaptureStackBackTrace / CaptureStackBackTrace itself into caller!
+    for (uint32_t step = 0u; step < maxSteps && captured < FramesToCapture; ++step) {
+        uint64_t imgBase = 0ULL;
+        const auto* fn = RtlLookupFunctionEntry(ctx.rip, &imgBase, nullptr);
+        if (fn != nullptr) {
+            void* hData = nullptr;
+            uint64_t estFrame = 0ULL;
+            (void)RtlVirtualUnwind(0u, imgBase, ctx.rip, fn, &ctx, &hData, &estFrame, nullptr);
+        } else {
+            if (ctx.rsp < stackLimit || ctx.rsp + 8ULL > stackBase || (ctx.rsp & 7ULL) != 0ULL) break;
+            ctx.rip = *reinterpret_cast<const uint64_t*>(ctx.rsp);
+            ctx.rsp += 8ULL;
+        }
+        if (ctx.rip < 0x10000ULL || ctx.rip >= 0x0000800000000000ULL) break;
+        if (skipped < FramesToSkip) {
+            ++skipped;
+            continue;
+        }
+        BackTrace[captured++] = reinterpret_cast<void*>(ctx.rip);
+        hash ^= static_cast<uint32_t>(ctx.rip ^ (ctx.rip >> 32));
+        hash *= 0x01000193u;
+    }
+    if (BackTraceHash) *BackTraceHash = (captured > 0u) ? (hash ? hash : 1u) : 0u;
+    return static_cast<uint16_t>(captured);
+}
+
+__declspec(dllexport) uint16_t RtlCaptureStackBackTrace(
+    uint32_t FramesToSkip,
+    uint32_t FramesToCapture,
+    void** BackTrace,
+    uint32_t* BackTraceHash
+) noexcept {
+    return K32CaptureStackBackTraceImpl(FramesToSkip, FramesToCapture, BackTrace, BackTraceHash);
+}
+
+__declspec(dllexport) uint16_t CaptureStackBackTrace(
+    uint32_t FramesToSkip,
+    uint32_t FramesToCapture,
+    void** BackTrace,
+    uint32_t* BackTraceHash
+) noexcept {
+    return K32CaptureStackBackTraceImpl(FramesToSkip, FramesToCapture, BackTrace, BackTraceHash);
+}
+
+// --- Authentic Win32 Console Subsystem (Exact Win64 ABI Structs!) ---
+struct Win32Coord { int16_t X; int16_t Y; };
+struct Win32SmallRect { int16_t Left; int16_t Top; int16_t Right; int16_t Bottom; };
+struct Win32ConsoleScreenBufferInfo {
+    Win32Coord     dwSize;
+    Win32Coord     dwCursorPosition;
+    uint16_t       wAttributes;
+    Win32SmallRect srWindow;
+    Win32Coord     dwMaximumWindowSize;
+};
+static_assert(sizeof(Win32ConsoleScreenBufferInfo) == 22);
+
+struct Win32ConsoleCursorInfo {
+    uint32_t dwSize;
+    int32_t  bVisible;
+};
+static_assert(sizeof(Win32ConsoleCursorInfo) == 8);
+
+struct Win32KeyEventRecord {
+    int32_t  bKeyDown;
+    uint16_t wRepeatCount;
+    uint16_t wVirtualKeyCode;
+    uint16_t wVirtualScanCode;
+    uint16_t uChar;
+    uint32_t dwControlKeyState;
+};
+static_assert(sizeof(Win32KeyEventRecord) == 16);
+
+struct Win32InputRecord {
+    uint16_t EventType;
+    uint16_t pad0;
+    uint8_t  Event[16];
+};
+static_assert(sizeof(Win32InputRecord) == 20);
+
+using Win32CtrlHandlerFn = int32_t (*)(uint32_t dwCtrlType);
+
+static uint32_t s_conInMode   = 0x0007u; // ENABLE_PROCESSED_INPUT | LINE_INPUT | ECHO_INPUT
+static uint32_t s_conOutMode  = 0x0003u; // ENABLE_PROCESSED_OUTPUT | WRAP_AT_EOL_OUTPUT
+static uint16_t s_conAttr     = 0x0007u; // Light Gray on Black
+static Win32Coord s_conSize   = { 120, 30 };
+static Win32Coord s_conCursor = { 0, 0 };
+static Win32ConsoleCursorInfo s_conCursorInfo = { 25u, 1 };
+static uint32_t s_conInputCp  = 65001u;
+static uint32_t s_conOutputCp = 65001u;
+static wchar_t  s_conTitle[128] = L"MicaNT Console";
+static Win32InputRecord s_conInputRing[32]{};
+static uint32_t s_conInHead  = 0u;
+static uint32_t s_conInTail  = 0u;
+static uint32_t s_conInCount = 0u;
+static Win32CtrlHandlerFn s_conCtrlHandlers[16]{};
+static uint32_t s_conCtrlCount = 0u;
+
+static bool K32IsStdInputHandle(void* h) noexcept {
+    uint64_t hv = reinterpret_cast<uint64_t>(h);
+    return (hv == 0xFFFFFFF6ULL || hv == 0xFFFFFFFFFFFFFFF6ULL || hv == 1ULL);
+}
+
+__declspec(dllexport) int32_t GetConsoleMode(void* hConsoleHandle, uint32_t* lpMode) noexcept {
+    if (!lpMode) { K32SetLastErrorRaw(87u); return 0; }
+    *lpMode = K32IsStdInputHandle(hConsoleHandle) ? s_conInMode : s_conOutMode;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t SetConsoleMode(void* hConsoleHandle, uint32_t dwMode) noexcept {
+    if (K32IsStdInputHandle(hConsoleHandle)) s_conInMode = dwMode;
+    else s_conOutMode = dwMode;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetConsoleScreenBufferInfo(
+    void* /*hConsoleOutput*/, Win32ConsoleScreenBufferInfo* lpInfo
+) noexcept {
+    if (!lpInfo) { K32SetLastErrorRaw(87u); return 0; }
+    lpInfo->dwSize              = s_conSize;
+    lpInfo->dwCursorPosition    = s_conCursor;
+    lpInfo->wAttributes         = s_conAttr;
+    lpInfo->srWindow            = { 0, 0, static_cast<int16_t>(s_conSize.X - 1), static_cast<int16_t>(s_conSize.Y - 1) };
+    lpInfo->dwMaximumWindowSize = s_conSize;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t SetConsoleTextAttribute(void* /*hConsoleOutput*/, uint16_t wAttributes) noexcept {
+    s_conAttr = wAttributes;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t SetConsoleCursorPosition(void* /*hConsoleOutput*/, Win32Coord dwCursorPosition) noexcept {
+    if (dwCursorPosition.X < 0 || dwCursorPosition.Y < 0 ||
+        dwCursorPosition.X >= s_conSize.X || dwCursorPosition.Y >= s_conSize.Y) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    s_conCursor = dwCursorPosition;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetConsoleCursorInfo(void* /*hConsoleOutput*/, Win32ConsoleCursorInfo* lpInfo) noexcept {
+    if (!lpInfo) { K32SetLastErrorRaw(87u); return 0; }
+    *lpInfo = s_conCursorInfo;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t SetConsoleCursorInfo(void* /*hConsoleOutput*/, const Win32ConsoleCursorInfo* lpInfo) noexcept {
+    if (!lpInfo || lpInfo->dwSize == 0u || lpInfo->dwSize > 100u) { K32SetLastErrorRaw(87u); return 0; }
+    s_conCursorInfo = *lpInfo;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) uint32_t GetConsoleTitleW(wchar_t* lpConsoleTitle, uint32_t nSize) noexcept {
+    if (!lpConsoleTitle || nSize == 0u) return 0u;
+    uint32_t i = 0u;
+    while (s_conTitle[i] && i + 1u < nSize) { lpConsoleTitle[i] = s_conTitle[i]; ++i; }
+    lpConsoleTitle[i] = L'\0';
+    K32SetLastErrorRaw(0u);
+    return i;
+}
+
+__declspec(dllexport) uint32_t GetConsoleTitleA(char* lpConsoleTitle, uint32_t nSize) noexcept {
+    if (!lpConsoleTitle || nSize == 0u) return 0u;
+    uint32_t i = 0u;
+    while (s_conTitle[i] && i + 1u < nSize) { lpConsoleTitle[i] = static_cast<char>(s_conTitle[i] & 0x7Fu); ++i; }
+    lpConsoleTitle[i] = '\0';
+    K32SetLastErrorRaw(0u);
+    return i;
+}
+
+__declspec(dllexport) int32_t SetConsoleTitleW(const wchar_t* lpConsoleTitle) noexcept {
+    if (!lpConsoleTitle) { K32SetLastErrorRaw(87u); return 0; }
+    uint32_t i = 0u;
+    while (lpConsoleTitle[i] && i + 1u < 128u) { s_conTitle[i] = lpConsoleTitle[i]; ++i; }
+    s_conTitle[i] = L'\0';
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t SetConsoleTitleA(const char* lpConsoleTitle) noexcept {
+    if (!lpConsoleTitle) { K32SetLastErrorRaw(87u); return 0; }
+    uint32_t i = 0u;
+    while (lpConsoleTitle[i] && i + 1u < 128u) { s_conTitle[i] = static_cast<wchar_t>(static_cast<uint8_t>(lpConsoleTitle[i])); ++i; }
+    s_conTitle[i] = L'\0';
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t WriteConsoleA(
+    void* hConsoleOutput, const void* lpBuffer, uint32_t nNumberOfCharsToWrite,
+    uint32_t* lpNumberOfCharsWritten, void* /*lpReserved*/
+) noexcept {
+    if (!lpBuffer && nNumberOfCharsToWrite > 0u) { K32SetLastErrorRaw(87u); return 0; }
+    uint32_t written = 0u;
+    int32_t ok = WriteFile(hConsoleOutput, lpBuffer, nNumberOfCharsToWrite, &written, nullptr);
+    if (lpNumberOfCharsWritten) *lpNumberOfCharsWritten = written;
+    return ok;
+}
+
+__declspec(dllexport) int32_t WriteConsoleW(
+    void* hConsoleOutput, const void* lpBuffer, uint32_t nNumberOfCharsToWrite,
+    uint32_t* lpNumberOfCharsWritten, void* /*lpReserved*/
+) noexcept {
+    if (!lpBuffer && nNumberOfCharsToWrite > 0u) { K32SetLastErrorRaw(87u); return 0; }
+    const auto* ws = static_cast<const wchar_t*>(lpBuffer);
+    char tmp[512]{};
+    uint32_t done = 0u;
+    while (done < nNumberOfCharsToWrite) {
+        uint32_t chunk = nNumberOfCharsToWrite - done;
+        if (chunk > sizeof(tmp)) chunk = sizeof(tmp);
+        for (uint32_t i = 0u; i < chunk; ++i) tmp[i] = static_cast<char>(ws[done + i] & 0x7Fu);
+        uint32_t nw = 0u;
+        if (!WriteFile(hConsoleOutput, tmp, chunk, &nw, nullptr)) {
+            if (lpNumberOfCharsWritten) *lpNumberOfCharsWritten = done;
+            return 0;
+        }
+        done += chunk;
+    }
+    if (lpNumberOfCharsWritten) *lpNumberOfCharsWritten = done;
+    return 1;
+}
+
+__declspec(dllexport) int32_t WriteConsoleInputW(
+    void* /*hConsoleInput*/, const Win32InputRecord* lpBuffer, uint32_t nLength, uint32_t* lpNumberOfEventsWritten
+) noexcept {
+    if (!lpBuffer && nLength > 0u) { K32SetLastErrorRaw(87u); return 0; }
+    uint32_t written = 0u;
+    for (uint32_t i = 0u; i < nLength && s_conInCount < 32u; ++i) {
+        s_conInputRing[s_conInTail] = lpBuffer[i];
+        s_conInTail = (s_conInTail + 1u) % 32u;
+        ++s_conInCount;
+        ++written;
+    }
+    if (lpNumberOfEventsWritten) *lpNumberOfEventsWritten = written;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t PeekConsoleInputW(
+    void* /*hConsoleInput*/, Win32InputRecord* lpBuffer, uint32_t nLength, uint32_t* lpNumberOfEventsRead
+) noexcept {
+    if (!lpBuffer && nLength > 0u) { K32SetLastErrorRaw(87u); return 0; }
+    uint32_t cnt = (s_conInCount < nLength) ? s_conInCount : nLength;
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        lpBuffer[i] = s_conInputRing[(s_conInHead + i) % 32u];
+    }
+    if (lpNumberOfEventsRead) *lpNumberOfEventsRead = cnt;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t ReadConsoleInputW(
+    void* /*hConsoleInput*/, Win32InputRecord* lpBuffer, uint32_t nLength, uint32_t* lpNumberOfEventsRead
+) noexcept {
+    if (!lpBuffer && nLength > 0u) { K32SetLastErrorRaw(87u); return 0; }
+    uint32_t cnt = (s_conInCount < nLength) ? s_conInCount : nLength;
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        lpBuffer[i] = s_conInputRing[s_conInHead];
+        s_conInHead = (s_conInHead + 1u) % 32u;
+        --s_conInCount;
+    }
+    if (lpNumberOfEventsRead) *lpNumberOfEventsRead = cnt;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetNumberOfConsoleInputEvents(void* /*hConsoleInput*/, uint32_t* lpcNumberOfEvents) noexcept {
+    if (!lpcNumberOfEvents) { K32SetLastErrorRaw(87u); return 0; }
+    *lpcNumberOfEvents = s_conInCount;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t FlushConsoleInputBuffer(void* /*hConsoleInput*/) noexcept {
+    s_conInHead = s_conInTail = s_conInCount = 0u;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t SetConsoleCtrlHandler(Win32CtrlHandlerFn HandlerRoutine, int32_t Add) noexcept {
+    if (!HandlerRoutine) { K32SetLastErrorRaw(0u); return 1; }
+    if (Add != 0) {
+        if (s_conCtrlCount >= 16u) { K32SetLastErrorRaw(8u); return 0; }
+        s_conCtrlHandlers[s_conCtrlCount++] = HandlerRoutine;
+    } else {
+        for (uint32_t i = s_conCtrlCount; i > 0u; --i) {
+            if (s_conCtrlHandlers[i - 1u] == HandlerRoutine) {
+                for (uint32_t j = i - 1u; j + 1u < s_conCtrlCount; ++j) {
+                    s_conCtrlHandlers[j] = s_conCtrlHandlers[j + 1u];
+                }
+                s_conCtrlHandlers[--s_conCtrlCount] = nullptr;
+                break;
+            }
+        }
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GenerateConsoleCtrlEvent(uint32_t dwCtrlEvent, uint32_t /*dwProcessGroupId*/) noexcept {
+    for (uint32_t i = s_conCtrlCount; i > 0u; --i) {
+        if (s_conCtrlHandlers[i - 1u] && s_conCtrlHandlers[i - 1u](dwCtrlEvent) != 0) {
+            break;
+        }
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) uint32_t GetConsoleCP() noexcept { return s_conInputCp; }
+__declspec(dllexport) uint32_t GetConsoleOutputCP() noexcept { return s_conOutputCp; }
+__declspec(dllexport) int32_t  SetConsoleCP(uint32_t wCodePageID) noexcept { s_conInputCp = wCodePageID; return 1; }
+__declspec(dllexport) int32_t  SetConsoleOutputCP(uint32_t wCodePageID) noexcept { s_conOutputCp = wCodePageID; return 1; }
+
+__declspec(dllexport) int32_t QueryDiag70TelemetryMica(micant::abi::MicaDiag70Telemetry* outTel) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryDiag70Telemetry(outTel, sizeof(micant::abi::MicaDiag70Telemetry));
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;

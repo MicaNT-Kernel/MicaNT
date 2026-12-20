@@ -52,6 +52,7 @@
 #include "micant/shared/abi/fs_notify.hpp"
 #include "micant/shared/abi/net_ext.hpp"
 #include "micant/shared/abi/sysinfo_ext.hpp"
+#include "micant/shared/abi/scm_diag.hpp"
 
 extern "C" {
 
@@ -4404,6 +4405,23 @@ __declspec(dllexport) uint64_t NtQuerySysInfo69Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaSysInfo69Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0xFD, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// Milestone 70: Authentic Ring-0 Service Control Manager (SSN 0xFE) & Diag70 Telemetry (SSN 0xFF)
+__declspec(dllexport) uint64_t NtScmOpMica(
+    micant::abi::MicaScmOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaScmOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xFE, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryDiag70Telemetry(
+    micant::abi::MicaDiag70Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaDiag70Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xFF, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).
