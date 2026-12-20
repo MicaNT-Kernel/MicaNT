@@ -32,9 +32,12 @@ void* memset(void* dst, int c, size_t n) noexcept {
 
 struct Win32FindDataW {
     uint32_t dwFileAttributes;
-    uint64_t ftCreationTime;
-    uint64_t ftLastAccessTime;
-    uint64_t ftLastWriteTime;
+    uint32_t ftCreationTimeLow;
+    uint32_t ftCreationTimeHigh;
+    uint32_t ftLastAccessTimeLow;
+    uint32_t ftLastAccessTimeHigh;
+    uint32_t ftLastWriteTimeLow;
+    uint32_t ftLastWriteTimeHigh;
     uint32_t nFileSizeHigh;
     uint32_t nFileSizeLow;
     uint32_t dwReserved0;
@@ -42,6 +45,7 @@ struct Win32FindDataW {
     wchar_t  cFileName[260];
     wchar_t  cAlternateFileName[14];
 };
+static_assert(sizeof(Win32FindDataW) == 592);
 
 __declspec(dllimport) void*       GetStdHandle(uint32_t nStdHandle) noexcept;
 __declspec(dllimport) int32_t     WriteFile(void* hFile, const void* buf, uint32_t len, uint32_t* written, void* ov) noexcept;

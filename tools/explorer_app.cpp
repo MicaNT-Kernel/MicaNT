@@ -51,10 +51,14 @@ struct ProcessInformation {
 };
 
 struct Win32FindDataW {
-    uint32_t dwFileAttributes; uint64_t ftCreationTime; uint64_t ftLastAccessTime; uint64_t ftLastWriteTime;
+    uint32_t dwFileAttributes;
+    uint32_t ftCreationTimeLow; uint32_t ftCreationTimeHigh;
+    uint32_t ftLastAccessTimeLow; uint32_t ftLastAccessTimeHigh;
+    uint32_t ftLastWriteTimeLow; uint32_t ftLastWriteTimeHigh;
     uint32_t nFileSizeHigh; uint32_t nFileSizeLow; uint32_t dwReserved0; uint32_t dwReserved1;
     wchar_t cFileName[260]; wchar_t cAlternateFileName[14];
 };
+static_assert(sizeof(Win32FindDataW) == 592);
 
 // kernel32.dll
 __declspec(dllimport) void*    GetStdHandle(uint32_t nStdHandle);

@@ -96,6 +96,7 @@ struct MicaCrtFile {
     size_t   bufPos;
     size_t   bufLen;
     int      ungetChar;
+    int      ownedFd;
 };
 
 static constexpr uint32_t UCRT_FILE_MAGIC = 0x46494C45u; // "FILE"
@@ -158,9 +159,9 @@ static void ucrtEnsureStdFiles() noexcept {
     if (__atomic_load_n(&s_stdInit, __ATOMIC_ACQUIRE) != 0u) return;
     ucrtLockAcquire();
     if (__atomic_load_n(&s_stdInit, __ATOMIC_RELAXED) == 0u) {
-        s_stdFiles[0] = MicaCrtFile{UCRT_FILE_MAGIC, FFLAG_READ  | FFLAG_STD, GetStdHandle(0xFFFFFFF6u), nullptr, 0u, 0u, 0u, -1};
-        s_stdFiles[1] = MicaCrtFile{UCRT_FILE_MAGIC, FFLAG_WRITE | FFLAG_STD, GetStdHandle(0xFFFFFFF5u), nullptr, 0u, 0u, 0u, -1};
-        s_stdFiles[2] = MicaCrtFile{UCRT_FILE_MAGIC, FFLAG_WRITE | FFLAG_STD, GetStdHandle(0xFFFFFFF4u), nullptr, 0u, 0u, 0u, -1};
+        s_stdFiles[0] = MicaCrtFile{UCRT_FILE_MAGIC, FFLAG_READ  | FFLAG_STD, GetStdHandle(0xFFFFFFF6u), nullptr, 0u, 0u, 0u, -1, 0};
+        s_stdFiles[1] = MicaCrtFile{UCRT_FILE_MAGIC, FFLAG_WRITE | FFLAG_STD, GetStdHandle(0xFFFFFFF5u), nullptr, 0u, 0u, 0u, -1, 1};
+        s_stdFiles[2] = MicaCrtFile{UCRT_FILE_MAGIC, FFLAG_WRITE | FFLAG_STD, GetStdHandle(0xFFFFFFF4u), nullptr, 0u, 0u, 0u, -1, 2};
         __atomic_store_n(&s_stdInit, 1u, __ATOMIC_RELEASE);
     }
     ucrtLockRelease();
@@ -786,6 +787,7 @@ __declspec(dllexport) void* fopen(const char* filename, const char* mode) noexce
     f->bufPos    = 0u;
     f->bufLen    = 0u;
     f->ungetChar = -1;
+    f->ownedFd   = -1;
 
     ucrtLockAcquire();
     for (size_t s = 0u; s < UCRT_MAX_OPEN_FILES; ++s) {
@@ -806,6 +808,25 @@ __declspec(dllexport) int fflush(void* stream) noexcept {
     return ucrtFlushInternal(static_cast<MicaCrtFile*>(stream));
 }
 
+static constexpr size_t UCRT_MAX_FDS = 32u;
+struct UcrtFdEntry {
+    bool     inUse;
+    uint32_t flags;
+    void*    hFile;
+};
+static UcrtFdEntry s_ucrtFds[UCRT_MAX_FDS]{};
+
+static void ucrtReleaseFdSlotOnly(int fd) noexcept {
+    if (fd < 3) return;
+    size_t idx = static_cast<size_t>(fd - 3);
+    if (idx >= UCRT_MAX_FDS) return;
+    ucrtLockAcquire();
+    s_ucrtFds[idx].inUse = false;
+    s_ucrtFds[idx].hFile = nullptr;
+    s_ucrtFds[idx].flags = 0u;
+    ucrtLockRelease();
+}
+
 __declspec(dllexport) int fclose(void* stream) noexcept {
     auto* f = static_cast<MicaCrtFile*>(stream);
     if (!f || f->magic != UCRT_FILE_MAGIC) {
@@ -821,6 +842,9 @@ __declspec(dllexport) int fclose(void* stream) noexcept {
     }
     ucrtLockRelease();
 
+    if (f->ownedFd >= 3) {
+        ucrtReleaseFdSlotOnly(f->ownedFd);
+    }
     if (f->hFile && f->hFile != reinterpret_cast<void*>(-1)) {
         if (!CloseHandle(f->hFile)) rc = -1;
     }
@@ -2017,6 +2041,157 @@ __declspec(dllexport) size_t _strftime_l(
     }
     buf[pos] = '\0';
     return pos;
+}
+
+// ============================================================================
+// Milestone 67: POSIX CRT File Descriptors (_wopen/_open/_close/_get_osfhandle/
+//               _fdopen) & wcsncmp for Unmodified Retail C++23 <filesystem>/<fstream>!
+// ============================================================================
+
+__declspec(dllexport) int wcsncmp(const wchar_t* a, const wchar_t* b, size_t n) noexcept {
+    for (size_t i = 0u; i < n; ++i) {
+        wchar_t ca = a ? a[i] : L'\0';
+        wchar_t cb = b ? b[i] : L'\0';
+        if (ca != cb) return (ca < cb) ? -1 : 1;
+        if (ca == L'\0') return 0;
+    }
+    return 0;
+}
+
+__declspec(dllexport) int _wopen(const wchar_t* filename, int oflag, ...) noexcept {
+    if (!filename || !filename[0]) { *_errno() = UCRT_EINVAL; return -1; }
+    int accMode = oflag & 0x0003; // 0=_O_RDONLY, 1=_O_WRONLY, 2=_O_RDWR
+    uint32_t access = 0u;
+    uint32_t fflags = 0u;
+    if (accMode == 0) { access = 0x80000000u; fflags = FFLAG_READ; }
+    else if (accMode == 1) { access = 0x40000000u; fflags = FFLAG_WRITE; }
+    else { access = 0xC0000000u; fflags = FFLAG_READ | FFLAG_WRITE; }
+    if ((oflag & 0x0008 /*_O_APPEND*/) != 0) fflags |= FFLAG_APPEND;
+
+    bool hasCreat = (oflag & 0x0100 /*_O_CREAT*/) != 0;
+    bool hasTrunc = (oflag & 0x0200 /*_O_TRUNC*/) != 0;
+    bool hasExcl  = (oflag & 0x0400 /*_O_EXCL*/)  != 0;
+    uint32_t disp = 3u; // OPEN_EXISTING
+    if (hasCreat && hasExcl) disp = 1u;       // CREATE_NEW
+    else if (hasCreat && hasTrunc) disp = 2u; // CREATE_ALWAYS
+    else if (hasCreat) disp = 4u;             // OPEN_ALWAYS
+    else if (hasTrunc) disp = 5u;             // TRUNCATE_EXISTING
+
+    void* hFile = CreateFileW(filename, access, 3u, nullptr, disp, 0x80u, nullptr);
+    if (!hFile || hFile == reinterpret_cast<void*>(-1)) {
+        *_errno() = UCRT_ENOENT;
+        return -1;
+    }
+    if ((fflags & FFLAG_APPEND) != 0u) {
+        int64_t endPos = 0;
+        (void)SetFilePointerEx(hFile, 0, &endPos, 2u /*FILE_END*/);
+    }
+
+    ucrtLockAcquire();
+    int outFd = -1;
+    for (size_t i = 0u; i < UCRT_MAX_FDS; ++i) {
+        if (!s_ucrtFds[i].inUse) {
+            s_ucrtFds[i].inUse = true;
+            s_ucrtFds[i].flags = fflags;
+            s_ucrtFds[i].hFile = hFile;
+            outFd = static_cast<int>(i + 3u);
+            break;
+        }
+    }
+    ucrtLockRelease();
+    if (outFd < 0) {
+        CloseHandle(hFile);
+        *_errno() = UCRT_ENOMEM;
+    }
+    return outFd;
+}
+
+__declspec(dllexport) int _open(const char* filename, int oflag, ...) noexcept {
+    if (!filename) { *_errno() = UCRT_EINVAL; return -1; }
+    wchar_t wpath[260]{};
+    size_t i = 0u;
+    while (filename[i] && i + 1u < 260u) { wpath[i] = static_cast<wchar_t>(static_cast<unsigned char>(filename[i])); ++i; }
+    wpath[i] = L'\0';
+    return _wopen(wpath, oflag);
+}
+
+__declspec(dllexport) intptr_t _get_osfhandle(int fd) noexcept {
+    ucrtEnsureStdFiles();
+    if (fd >= 0 && fd < 3) return reinterpret_cast<intptr_t>(s_stdFiles[fd].hFile);
+    if (fd < 3 || static_cast<size_t>(fd - 3) >= UCRT_MAX_FDS) { *_errno() = UCRT_EBADF; return -1; }
+    ucrtLockAcquire();
+    auto& e = s_ucrtFds[static_cast<size_t>(fd - 3)];
+    intptr_t h = e.inUse ? reinterpret_cast<intptr_t>(e.hFile) : -1;
+    ucrtLockRelease();
+    if (h == -1) *_errno() = UCRT_EBADF;
+    return h;
+}
+
+__declspec(dllexport) int _close(int fd) noexcept {
+    if (fd < 3 || static_cast<size_t>(fd - 3) >= UCRT_MAX_FDS) { *_errno() = UCRT_EBADF; return -1; }
+    ucrtLockAcquire();
+    auto& e = s_ucrtFds[static_cast<size_t>(fd - 3)];
+    if (!e.inUse) {
+        ucrtLockRelease();
+        *_errno() = UCRT_EBADF;
+        return -1;
+    }
+    void* h = e.hFile;
+    e.inUse = false;
+    e.hFile = nullptr;
+    e.flags = 0u;
+    ucrtLockRelease();
+    if (h && h != reinterpret_cast<void*>(-1)) {
+        return CloseHandle(h) ? 0 : -1;
+    }
+    return 0;
+}
+
+__declspec(dllexport) void* _fdopen(int fd, const char* mode) noexcept {
+    if (!mode || !mode[0]) { *_errno() = UCRT_EINVAL; return nullptr; }
+    ucrtEnsureStdFiles();
+    if (fd >= 0 && fd < 3) return &s_stdFiles[fd];
+    if (fd < 3 || static_cast<size_t>(fd - 3) >= UCRT_MAX_FDS) { *_errno() = UCRT_EBADF; return nullptr; }
+    ucrtLockAcquire();
+    auto& e = s_ucrtFds[static_cast<size_t>(fd - 3)];
+    if (!e.inUse || !e.hFile) {
+        ucrtLockRelease();
+        *_errno() = UCRT_EBADF;
+        return nullptr;
+    }
+    void* hFile = e.hFile;
+    uint32_t fflags = e.flags;
+    ucrtLockRelease();
+
+    bool plus = (strchr(mode, '+') != nullptr);
+    if (mode[0] == 'r') fflags = FFLAG_READ | (plus ? FFLAG_WRITE : 0u);
+    else if (mode[0] == 'w') fflags = FFLAG_WRITE | (plus ? FFLAG_READ : 0u);
+    else if (mode[0] == 'a') fflags = FFLAG_WRITE | FFLAG_APPEND | (plus ? FFLAG_READ : 0u);
+
+    auto* f = static_cast<MicaCrtFile*>(calloc(1u, sizeof(MicaCrtFile)));
+    auto* b = static_cast<uint8_t*>(malloc(UCRT_IOBUF_SIZE));
+    if (!f || !b) {
+        if (b) free(b);
+        if (f) free(f);
+        *_errno() = UCRT_ENOMEM;
+        return nullptr;
+    }
+    f->magic     = UCRT_FILE_MAGIC;
+    f->flags     = fflags;
+    f->hFile     = hFile;
+    f->buf       = b;
+    f->bufCap    = UCRT_IOBUF_SIZE;
+    f->bufPos    = 0u;
+    f->bufLen    = 0u;
+    f->ungetChar = -1;
+    f->ownedFd   = fd;
+
+    ucrtLockAcquire();
+    for (size_t s = 0u; s < UCRT_MAX_OPEN_FILES; ++s) {
+        if (!s_openFiles[s]) { s_openFiles[s] = f; break; }
+    }
+    ucrtLockRelease();
+    return f;
 }
 
 } // extern "C"

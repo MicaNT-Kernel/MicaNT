@@ -49,6 +49,7 @@
 #include "micant/shared/abi/audio_usb.hpp"
 #include "micant/shared/abi/dbg_etw.hpp"
 #include "micant/shared/abi/threadpool.hpp"
+#include "micant/shared/abi/fs_notify.hpp"
 
 extern "C" {
 
@@ -4355,6 +4356,34 @@ __declspec(dllexport) uint64_t NtQueryMtThreadTelemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaMtThreadTelemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0xF8, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 67: Directory Change Notification (0xF9), FS Metadata/Links (0xFA),
+//               & FS67 Telemetry (0xFB)
+// ============================================================================
+__declspec(dllexport) uint64_t NtNotifyChangeDirectoryFile(
+    micant::abi::MicaDirNotifyReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaDirNotifyReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xF9, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtFsMetaControl(
+    micant::abi::MicaFsMetaReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaFsMetaReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xFA, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryFs67Telemetry(
+    micant::abi::MicaFs67Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaFs67Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xFB, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

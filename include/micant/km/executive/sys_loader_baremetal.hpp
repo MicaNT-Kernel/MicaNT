@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstring>
 #include "micant/shared/abi/ddk.hpp"
+#include "micant/km/executive/fs_notify_baremetal.hpp"
 #include "micant/km/executive/mm_baremetal.hpp"
 #include "micant/km/executive/cc_baremetal.hpp"
 #include "micant/km/executive/srm_baremetal.hpp"
@@ -116,6 +117,11 @@ public:
     using IsWow64CallerSinkFn   = uint8_t (*)() noexcept;
     using SysThreadCreateSinkFn = int32_t (*)(void** outHandle, micant::abi::MicaSysThreadRoutineFn routine, void* ctx) noexcept;
     using SysThreadTermSinkFn   = int32_t (*)(int32_t exitStatus) noexcept;
+    using ZwCreateFileSinkFn    = int32_t (*)(void** outHandle, uint32_t desiredAccess, const char* pathAscii, uint32_t disp, uint32_t attrs) noexcept;
+    using ZwReadFileSinkFn      = int32_t (*)(void* handle, void* buf, uint32_t len, uint32_t* outRead) noexcept;
+    using ZwWriteFileSinkFn     = int32_t (*)(void* handle, const void* buf, uint32_t len, uint32_t* outWritten) noexcept;
+    using ZwCloseSinkFn         = int32_t (*)(void* handle) noexcept;
+    using SysTimeFileTimeSinkFn = uint64_t (*)() noexcept;
 
 private:
     struct ContigAllocEntry {
@@ -191,6 +197,11 @@ private:
     IsWow64CallerSinkFn           m_isWow64Sink{nullptr};
     SysThreadCreateSinkFn         m_sysThreadCreateSink{nullptr};
     SysThreadTermSinkFn           m_sysThreadTermSink{nullptr};
+    ZwCreateFileSinkFn            m_zwCreateFileSink{nullptr};
+    ZwReadFileSinkFn              m_zwReadFileSink{nullptr};
+    ZwWriteFileSinkFn             m_zwWriteFileSink{nullptr};
+    ZwCloseSinkFn                 m_zwCloseSink{nullptr};
+    SysTimeFileTimeSinkFn         m_sysTimeFileTimeSink{nullptr};
     volatile uint32_t             m_lookasideAllocs{0};
     volatile uint32_t             m_lookasideFrees{0};
     volatile uint32_t             m_mdlsAllocated{0};
@@ -2047,6 +2058,93 @@ private:
         return 1u;
     }
 
+    // Milestone 67: 8 New Authentic NT WDK Exports (174 Total!)
+    static void unicodeToAsciiBuf(const micant::abi::MicaDdkUnicodeString* us, char* dst, size_t cap) noexcept {
+        if (!dst || cap == 0u) return;
+        size_t pos = 0u;
+        if (us && us->buffer) {
+            size_t chars = us->length / 2u;
+            for (size_t i = 0u; i < chars && pos + 1u < cap; ++i) {
+                uint16_t ch = us->buffer[i];
+                if (ch == 0u) break;
+                dst[pos++] = (ch < 128u) ? static_cast<char>(ch) : '?';
+            }
+        }
+        dst[pos] = '\0';
+    }
+
+    static int32_t kIoCreateSymbolicLink(
+        const micant::abi::MicaDdkUnicodeString* symLinkName,
+        const micant::abi::MicaDdkUnicodeString* deviceName
+    ) noexcept {
+        if (!symLinkName || !deviceName) return static_cast<int32_t>(0xC000000Du);
+        char sym[96]{}, dev[96]{};
+        unicodeToAsciiBuf(symLinkName, sym, sizeof(sym));
+        unicodeToAsciiBuf(deviceName, dev, sizeof(dev));
+        return micant::km::fs_notify::BareMetalFsNotifyEngine::get().createDosSymLink(sym, dev);
+    }
+
+    static int32_t kIoDeleteSymbolicLink(const micant::abi::MicaDdkUnicodeString* symLinkName) noexcept {
+        if (!symLinkName) return static_cast<int32_t>(0xC000000Du);
+        char sym[96]{};
+        unicodeToAsciiBuf(symLinkName, sym, sizeof(sym));
+        return micant::km::fs_notify::BareMetalFsNotifyEngine::get().deleteDosSymLink(sym);
+    }
+
+    static int32_t kZwCreateFile(
+        void** fileHandle,
+        uint32_t desiredAccess,
+        const char* pathAscii,
+        uint32_t createDisposition,
+        uint32_t fileAttributes
+    ) noexcept {
+        auto& self = get();
+        if (!self.m_zwCreateFileSink || !fileHandle || !pathAscii) return static_cast<int32_t>(0xC000000Du);
+        int32_t st = self.m_zwCreateFileSink(fileHandle, desiredAccess, pathAscii, createDisposition, fileAttributes);
+        if (st == 0) micant::km::fs_notify::BareMetalFsNotifyEngine::get().noteZwFileOp();
+        return st;
+    }
+
+    static int32_t kZwReadFile(void* fileHandle, void* buffer, uint32_t length, uint32_t* outBytesRead) noexcept {
+        auto& self = get();
+        if (!self.m_zwReadFileSink) return static_cast<int32_t>(0xC000000Du);
+        int32_t st = self.m_zwReadFileSink(fileHandle, buffer, length, outBytesRead);
+        if (st == 0) micant::km::fs_notify::BareMetalFsNotifyEngine::get().noteZwFileOp();
+        return st;
+    }
+
+    static int32_t kZwWriteFile(void* fileHandle, const void* buffer, uint32_t length, uint32_t* outBytesWritten) noexcept {
+        auto& self = get();
+        if (!self.m_zwWriteFileSink) return static_cast<int32_t>(0xC000000Du);
+        int32_t st = self.m_zwWriteFileSink(fileHandle, buffer, length, outBytesWritten);
+        if (st == 0) micant::km::fs_notify::BareMetalFsNotifyEngine::get().noteZwFileOp();
+        return st;
+    }
+
+    static int32_t kZwClose(void* handle) noexcept {
+        auto& self = get();
+        if (!self.m_zwCloseSink) return static_cast<int32_t>(0xC000000Du);
+        int32_t st = self.m_zwCloseSink(handle);
+        if (st == 0) micant::km::fs_notify::BareMetalFsNotifyEngine::get().noteZwFileOp();
+        return st;
+    }
+
+    static void kKeQuerySystemTimePrecise(uint64_t* currentTime) noexcept {
+        if (!currentTime) return;
+        auto& self = get();
+        if (self.m_sysTimeFileTimeSink) {
+            *currentTime = self.m_sysTimeFileTimeSink();
+        } else {
+            // Canonical 2026-12-19 00:00:00 UTC fallback (100-ns FILETIME since 1601-01-01)
+            *currentTime = 134421120000000000ULL;
+        }
+    }
+
+    static void kRtlTimeToTimeFields(const uint64_t* time100ns, micant::abi::MicaTimeFields* timeFields) noexcept {
+        if (!time100ns || !timeFields) return;
+        micant::km::fs_notify::BareMetalFsNotifyEngine::timeToTimeFields(*time100ns, *timeFields);
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -2215,6 +2313,14 @@ private:
         if (equalExact(funcName, "RtlInitUnicodeString"))           return reinterpret_cast<uint64_t>(&kRtlInitUnicodeString);
         if (equalExact(funcName, "RtlCompareUnicodeString"))        return reinterpret_cast<uint64_t>(&kRtlCompareUnicodeString);
         if (equalExact(funcName, "RtlEqualMemory"))                 return reinterpret_cast<uint64_t>(&kRtlEqualMemory);
+        if (equalExact(funcName, "IoCreateSymbolicLink"))           return reinterpret_cast<uint64_t>(&kIoCreateSymbolicLink);
+        if (equalExact(funcName, "IoDeleteSymbolicLink"))           return reinterpret_cast<uint64_t>(&kIoDeleteSymbolicLink);
+        if (equalExact(funcName, "ZwCreateFile"))                   return reinterpret_cast<uint64_t>(&kZwCreateFile);
+        if (equalExact(funcName, "ZwReadFile"))                     return reinterpret_cast<uint64_t>(&kZwReadFile);
+        if (equalExact(funcName, "ZwWriteFile"))                    return reinterpret_cast<uint64_t>(&kZwWriteFile);
+        if (equalExact(funcName, "ZwClose"))                        return reinterpret_cast<uint64_t>(&kZwClose);
+        if (equalExact(funcName, "KeQuerySystemTimePrecise"))       return reinterpret_cast<uint64_t>(&kKeQuerySystemTimePrecise);
+        if (equalExact(funcName, "RtlTimeToTimeFields"))            return reinterpret_cast<uint64_t>(&kRtlTimeToTimeFields);
         return 0;
     }
 
@@ -2416,6 +2522,20 @@ public:
     void setCurrentThreadAndProcSinks(CurrentTidSinkFn tidSink, CurrentProcSinkFn procSink) noexcept {
         m_curTidSink  = tidSink;
         m_curProcSink = procSink;
+    }
+
+    void setFs67Sinks(
+        ZwCreateFileSinkFn zwCreate,
+        ZwReadFileSinkFn zwRead,
+        ZwWriteFileSinkFn zwWrite,
+        ZwCloseSinkFn zwClose,
+        SysTimeFileTimeSinkFn sysTimeFt
+    ) noexcept {
+        m_zwCreateFileSink    = zwCreate;
+        m_zwReadFileSink      = zwRead;
+        m_zwWriteFileSink     = zwWrite;
+        m_zwCloseSink         = zwClose;
+        m_sysTimeFileTimeSink = sysTimeFt;
     }
 
     [[nodiscard]] uint32_t getLookasideAllocs() const noexcept { return __atomic_load_n(&m_lookasideAllocs, __ATOMIC_ACQUIRE); }

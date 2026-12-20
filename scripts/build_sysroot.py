@@ -866,6 +866,30 @@ def main():
         run_command(cmd_m66, "win32_mt_threadpool_test.exe")
         print(f"      {GREEN}Compiled win32_mt_threadpool_test.exe ({m66_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT + PE32+ .tls){RESET}")
 
+    # Milestone 67: Unmodified Retail C++23 <filesystem> + <fstream> + <regex> + <chrono> (C:\ NTFS 3.1 + E:\ LSW 180 Ext4)
+    unmod_fs_src = repo_root / "tools" / "unmod_fs_cxx23.cpp"
+    if unmod_fs_src.exists():
+        unmod_fs_out = system32 / "unmod_fs_cxx23.exe"
+        cmd_ufs = [
+            cxx, "-std=c++23", "-O2", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_fs_src), "-o", str(unmod_fs_out)
+        ]
+        run_command(cmd_ufs, "unmod_fs_cxx23.exe (Unmodified Retail C++23 <filesystem>)")
+        print(f"      {GREEN}Compiled unmod_fs_cxx23.exe ({unmod_fs_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 <filesystem>+<fstream>+<regex>+<chrono>){RESET}")
+
+    m67_src = repo_root / "tools" / "win32_fs_tp_test.cpp"
+    if kernel32_implib.exists() and m67_src.exists():
+        m67_out = system32 / "win32_fs_tp_test.exe"
+        cmd_m67 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,WinMainEntry", "-Wl,--dynamicbase",
+            "-nostdlib", str(m67_src), str(kernel32_implib), "-o", str(m67_out)
+        ]
+        run_command(cmd_m67, "win32_fs_tp_test.exe")
+        print(f"      {GREEN}Compiled win32_fs_tp_test.exe ({m67_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT){RESET}")
+
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
         shutil.copy2(cmd_exe, micant_efi_dir / "app.exe")

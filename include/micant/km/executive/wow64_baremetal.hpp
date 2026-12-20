@@ -73,7 +73,7 @@ struct BareMetalWow64Counters {
         out.kTimersCancelled       = __atomic_load_n(&kTimersCancelled, __ATOMIC_RELAXED);
         out.ioIs32bitTrueCount     = __atomic_load_n(&ioIs32bitTrue, __ATOMIC_RELAXED);
         out.ioIs32bitFalseCount    = __atomic_load_n(&ioIs32bitFalse, __ATOMIC_RELAXED);
-        out.wdkExportCount         = 166u;
+        out.wdkExportCount         = 174u;
     }
 };
 

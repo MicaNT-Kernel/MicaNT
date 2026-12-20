@@ -33,6 +33,7 @@
 #include "micant/shared/abi/apiset.hpp"
 #include "micant/shared/abi/wow64.hpp"
 #include "micant/shared/abi/threadpool.hpp"
+#include "micant/shared/abi/fs_notify.hpp"
 
 extern "C" {
 
@@ -67,18 +68,25 @@ struct NtDirEntryInfo {
     uint16_t fileName[128];
 };
 
-struct Win32FindDataW {
-    uint32_t dwFileAttributes;
-    uint64_t ftCreationTime;
-    uint64_t ftLastAccessTime;
-    uint64_t ftLastWriteTime;
-    uint32_t nFileSizeHigh;
-    uint32_t nFileSizeLow;
-    uint32_t dwReserved0;
-    uint32_t dwReserved1;
-    wchar_t  cFileName[260];
-    wchar_t  cAlternateFileName[14];
+struct K32FileTime {
+    uint32_t dwLowDateTime;
+    uint32_t dwHighDateTime;
 };
+static_assert(sizeof(K32FileTime) == 8 && alignof(K32FileTime) == 4);
+
+struct Win32FindDataW {
+    uint32_t    dwFileAttributes;
+    K32FileTime ftCreationTime;
+    K32FileTime ftLastAccessTime;
+    K32FileTime ftLastWriteTime;
+    uint32_t    nFileSizeHigh;
+    uint32_t    nFileSizeLow;
+    uint32_t    dwReserved0;
+    uint32_t    dwReserved1;
+    wchar_t     cFileName[260];
+    wchar_t     cAlternateFileName[14];
+};
+static_assert(sizeof(Win32FindDataW) == 592 && offsetof(Win32FindDataW, cFileName) == 44);
 
 __declspec(dllimport) void     RtlInitUnicodeString(UnicodeString* dest, const wchar_t* source) noexcept;
 __declspec(dllimport) uint64_t NtTerminateProcess(void* processHandle, uint64_t exitStatus) noexcept;
@@ -312,9 +320,14 @@ __declspec(dllimport) uint64_t NtQueryScalingCompatTelemetry(micant::abi::MicaSc
 __declspec(dllimport) uint64_t NtQueryWow64Telemetry(micant::abi::MicaWow64Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtWow64FsRedirControl(uint32_t action, uint64_t newVal, uint64_t* outPrev) noexcept;
 __declspec(dllimport) uint64_t NtQueryMtThreadTelemetry(micant::abi::MicaMtThreadTelemetry* outTel, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtNotifyChangeDirectoryFile(micant::abi::MicaDirNotifyReq* req, uint32_t reqLen) noexcept;
+__declspec(dllimport) uint64_t NtFsMetaControl(micant::abi::MicaFsMetaReq* req, uint32_t reqLen) noexcept;
+__declspec(dllimport) uint64_t NtQueryFs67Telemetry(micant::abi::MicaFs67Telemetry* outTel, uint32_t outLen) noexcept;
 
 static void K32InvokeStaticTlsCallbacks(uint32_t reason) noexcept;
 static void K32RunThreadExitHooks() noexcept;
+static const wchar_t* K32ResolveRelPathW(const wchar_t* inPath, wchar_t* outBuf, size_t outCap) noexcept;
+__declspec(dllexport) uint32_t GetFileAttributesW(const wchar_t* lpFileName) noexcept;
 __declspec(dllexport) void ShutdownThreadpoolMica() noexcept;
 
 struct Win32StartupInfoW {
@@ -407,6 +420,9 @@ static inline uint32_t K32NtStatusToWin32(uint64_t status) noexcept {
         case micant::abi::MICA_STATUS_COMMITMENT_LIMIT:         return 1455u; // ERROR_COMMITMENT_LIMIT
         case micant::abi::MICA_STATUS_DYNAMIC_CODE_BLOCKED:     return micant::abi::MICA_ERROR_DYNAMIC_CODE_BLOCKED; // 1655u
         case micant::abi::MICA_STATUS_CONTROL_FLOW_VIOLATION:   return micant::abi::MICA_ERROR_CONTROL_FLOW_VIOLATION; // 1282u
+        case 0x80000006u:                                       return 18u;   // STATUS_NO_MORE_FILES -> ERROR_NO_MORE_FILES
+        case 0xC0000101u:                                       return 145u;  // STATUS_DIRECTORY_NOT_EMPTY -> ERROR_DIR_NOT_EMPTY
+        case 0xC0000275u:                                       return 4390u; // STATUS_NOT_A_REPARSE_POINT -> ERROR_NOT_A_REPARSE_POINT
         default:                                                return 31u;   // ERROR_GEN_FAILURE
     }
 }
@@ -925,10 +941,13 @@ __declspec(dllexport) void* CreateFileW(
     uint32_t dwFlagsAndAttributes,
     void* /*hTemplateFile*/
 ) noexcept {
-    if (!lpFileName) return reinterpret_cast<void*>(-1);
+    if (!lpFileName) { K32SetLastErrorRaw(87u); return reinterpret_cast<void*>(-1); }
+
+    wchar_t resolvedPath[260]{};
+    const wchar_t* effPath = K32ResolveRelPathW(lpFileName, resolvedPath, 260u);
 
     UnicodeString uPath{0, 0, nullptr};
-    RtlInitUnicodeString(&uPath, lpFileName);
+    RtlInitUnicodeString(&uPath, effPath);
 
     ObjectAttributes oa{};
     oa.length = sizeof(ObjectAttributes);
@@ -1078,9 +1097,17 @@ __declspec(dllexport) int32_t CreateDirectoryW(
     const wchar_t* lpPathName,
     void* /*lpSecurityAttributes*/
 ) noexcept {
-    if (!lpPathName) return 0;
+    if (!lpPathName) { K32SetLastErrorRaw(87u); return 0; }
+    wchar_t resolvedPath[260]{};
+    const wchar_t* effPath = K32ResolveRelPathW(lpPathName, resolvedPath, 260u);
+
+    if (GetFileAttributesW(effPath) != micant::abi::MICA_INVALID_FILE_ATTRIBUTES) {
+        K32SetLastErrorRaw(183u); // ERROR_ALREADY_EXISTS
+        return 0;
+    }
+
     UnicodeString uPath{0, 0, nullptr};
-    RtlInitUnicodeString(&uPath, lpPathName);
+    RtlInitUnicodeString(&uPath, effPath);
 
     ObjectAttributes oa{};
     oa.length = sizeof(ObjectAttributes);
@@ -1095,8 +1122,12 @@ __declspec(dllexport) int32_t CreateDirectoryW(
         &hDir, 0x00100001u, &oa, &iosb, nullptr, 0x00000010u,
         3u, 2u, 0x00000001u, nullptr, 0
     );
-    if (!NtSucceeded(st) || hDir == nullptr) return 0;
+    if (!NtSucceeded(st) || hDir == nullptr) {
+        K32SetLastErrorRaw(NtSucceeded(st) ? 3u : K32NtStatusToWin32(st));
+        return 0;
+    }
     NtClose(hDir);
+    K32SetLastErrorRaw(0u);
     return 1;
 }
 
@@ -1113,9 +1144,11 @@ __declspec(dllexport) int32_t CreateDirectoryA(const char* lpPathName, void* lpS
 }
 
 __declspec(dllexport) int32_t DeleteFileW(const wchar_t* lpFileName) noexcept {
-    if (!lpFileName) return 0;
+    if (!lpFileName) { K32SetLastErrorRaw(87u); return 0; }
+    wchar_t resolvedPath[260]{};
+    const wchar_t* effPath = K32ResolveRelPathW(lpFileName, resolvedPath, 260u);
     UnicodeString uPath{0, 0, nullptr};
-    RtlInitUnicodeString(&uPath, lpFileName);
+    RtlInitUnicodeString(&uPath, effPath);
 
     ObjectAttributes oa{};
     oa.length = sizeof(ObjectAttributes);
@@ -1142,14 +1175,19 @@ __declspec(dllexport) int32_t DeleteFileA(const char* lpFileName) noexcept {
 }
 
 __declspec(dllexport) int32_t RemoveDirectoryW(const wchar_t* lpPathName) noexcept {
-    if (!lpPathName) return 0;
+    if (!lpPathName) { K32SetLastErrorRaw(87u); return 0; }
+    wchar_t resolvedPath[260]{};
+    const wchar_t* effPath = K32ResolveRelPathW(lpPathName, resolvedPath, 260u);
     UnicodeString uPath{0, 0, nullptr};
-    RtlInitUnicodeString(&uPath, lpPathName);
+    RtlInitUnicodeString(&uPath, effPath);
     ObjectAttributes oa{};
     oa.length = sizeof(ObjectAttributes);
     oa.objectName = &uPath;
     oa.attributes = 0x00000040u;
-    return NtSucceeded(NtRemoveDirectoryFile(&oa)) ? 1 : 0;
+    uint64_t st = NtRemoveDirectoryFile(&oa);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
 }
 
 __declspec(dllexport) int32_t RemoveDirectoryA(const char* lpPathName) noexcept {
@@ -1171,10 +1209,13 @@ __declspec(dllexport) int32_t CopyFileW(
 ) noexcept;
 
 __declspec(dllexport) int32_t MoveFileW(const wchar_t* lpExistingFileName, const wchar_t* lpNewFileName) noexcept {
-    if (!lpExistingFileName || !lpNewFileName) return 0;
+    if (!lpExistingFileName || !lpNewFileName) { K32SetLastErrorRaw(87u); return 0; }
+    wchar_t rSrc[260]{}, rDst[260]{};
+    const wchar_t* effSrc = K32ResolveRelPathW(lpExistingFileName, rSrc, 260u);
+    const wchar_t* effDst = K32ResolveRelPathW(lpNewFileName, rDst, 260u);
     UnicodeString uSrc{0, 0, nullptr}, uDst{0, 0, nullptr};
-    RtlInitUnicodeString(&uSrc, lpExistingFileName);
-    RtlInitUnicodeString(&uDst, lpNewFileName);
+    RtlInitUnicodeString(&uSrc, effSrc);
+    RtlInitUnicodeString(&uDst, effDst);
     ObjectAttributes srcOa{}, dstOa{};
     srcOa.length = sizeof(ObjectAttributes);
     srcOa.objectName = &uSrc;
@@ -1183,16 +1224,18 @@ __declspec(dllexport) int32_t MoveFileW(const wchar_t* lpExistingFileName, const
     dstOa.objectName = &uDst;
     dstOa.attributes = 0x00000040u;
     uint64_t st = NtRenameFile(&srcOa, &dstOa);
-    if (NtSucceeded(st)) return 1;
+    if (NtSucceeded(st)) { K32SetLastErrorRaw(0u); return 1; }
     // Win32 authentic cross-volume move fallback (e.g. C:\ NTFS 3.1 <-> E:\ Ext4): CopyFileW + DeleteFileW!
     if (st == 0xC00000BBULL) {
-        if (!CopyFileW(lpExistingFileName, lpNewFileName, 1)) return 0;
-        if (!DeleteFileW(lpExistingFileName)) {
-            DeleteFileW(lpNewFileName);
+        if (!CopyFileW(effSrc, effDst, 1)) return 0;
+        if (!DeleteFileW(effSrc)) {
+            DeleteFileW(effDst);
             return 0;
         }
+        K32SetLastErrorRaw(0u);
         return 1;
     }
+    K32SetLastErrorRaw(K32NtStatusToWin32(st));
     return 0;
 }
 
@@ -1269,11 +1312,21 @@ __declspec(dllexport) int32_t CopyFileA(
     return CopyFileW(wSrc, wDst, bFailIfExists);
 }
 
+static constexpr uint64_t K32_SINGLE_FIND_HANDLE = 0x5F000001ULL;
+
+static inline K32FileTime K32U64ToFileTime(uint64_t ft) noexcept {
+    return K32FileTime{static_cast<uint32_t>(ft & 0xFFFFFFFFULL), static_cast<uint32_t>(ft >> 32)};
+}
+
+static inline uint64_t K32FileTimeToU64(const K32FileTime& ft) noexcept {
+    return static_cast<uint64_t>(ft.dwLowDateTime) | (static_cast<uint64_t>(ft.dwHighDateTime) << 32);
+}
+
 static void populateFindData(Win32FindDataW* dst, const NtDirEntryInfo& src) noexcept {
     dst->dwFileAttributes = src.fileAttributes;
-    dst->ftCreationTime = 0;
-    dst->ftLastAccessTime = 0;
-    dst->ftLastWriteTime = 0;
+    dst->ftCreationTime   = K32FileTime{0u, 0u};
+    dst->ftLastAccessTime = K32FileTime{0u, 0u};
+    dst->ftLastWriteTime  = K32FileTime{0u, 0u};
     dst->nFileSizeHigh = static_cast<uint32_t>(src.fileSize >> 32);
     dst->nFileSizeLow  = static_cast<uint32_t>(src.fileSize & 0xFFFFFFFFu);
     dst->dwReserved0 = 0;
@@ -1287,37 +1340,102 @@ static void populateFindData(Win32FindDataW* dst, const NtDirEntryInfo& src) noe
 }
 
 __declspec(dllexport) int32_t FindNextFileW(void* hFindFile, Win32FindDataW* lpFindFileData) noexcept {
-    if (!lpFindFileData || hFindFile == reinterpret_cast<void*>(-1) || hFindFile == nullptr) return 0;
+    if (!lpFindFileData || hFindFile == reinterpret_cast<void*>(-1) || hFindFile == nullptr) {
+        K32SetLastErrorRaw(6u);
+        return 0;
+    }
+    if (reinterpret_cast<uint64_t>(hFindFile) == K32_SINGLE_FIND_HANDLE) {
+        K32SetLastErrorRaw(18u); // ERROR_NO_MORE_FILES
+        return 0;
+    }
     NtDirEntryInfo info{};
     IoStatusBlock iosb{0, 0};
     uint64_t st = NtQueryDirectoryFile(hFindFile, &iosb, &info, sizeof(info));
-    if (!NtSucceeded(st)) return 0;
+    if (!NtSucceeded(st)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(st)); // 0x80000006 -> ERROR_NO_MORE_FILES (18)
+        return 0;
+    }
     populateFindData(lpFindFileData, info);
+    K32SetLastErrorRaw(0u);
     return 1;
 }
 
 __declspec(dllexport) void* FindFirstFileW(const wchar_t* lpFileName, Win32FindDataW* lpFindFileData) noexcept {
-    if (!lpFileName || !lpFindFileData) return reinterpret_cast<void*>(-1);
+    if (!lpFileName || !lpFindFileData) { K32SetLastErrorRaw(87u); return reinterpret_cast<void*>(-1); }
 
-    // Strip trailing wildcard ("\*", "\*.*", or "*") to resolve parent NTFS directory path
-    wchar_t dirBuf[256];
-    size_t len = 0;
-    while (lpFileName[len] && len + 1 < 256) {
-        dirBuf[len] = lpFileName[len];
+    wchar_t resolvedPath[260]{};
+    const wchar_t* effPath = K32ResolveRelPathW(lpFileName, resolvedPath, 260u);
+
+    // Strip leading \\?\ or \??\ prefix for wildcard & root detection
+    const wchar_t* scan = effPath;
+    if (scan[0] == L'\\' && (scan[1] == L'\\' || scan[1] == L'?') && scan[2] == L'?' && scan[3] == L'\\') {
+        scan += 4;
+    }
+
+    bool hasWildcard = false;
+    for (size_t i = 0; scan[i]; ++i) {
+        if (scan[i] == L'*' || scan[i] == L'?') { hasWildcard = true; break; }
+    }
+
+    if (!hasWildcard) {
+        // Authentic Win32 single-path lookup (used heavily by libstdc++ std::filesystem::status/symlink_status)
+        micant::abi::MicaFsMetaReq req{};
+        req.op    = micant::abi::MICA_FS_OP_QUERY_BY_PATH;
+        req.flags = 0u; // Do not follow symlink so FILE_ATTRIBUTE_REPARSE_POINT & dwReserved0 are preserved
+        size_t p = 0u;
+        while (scan[p] && p + 1u < sizeof(req.path)) {
+            req.path[p] = (scan[p] < 128) ? static_cast<char>(scan[p]) : '?';
+            ++p;
+        }
+        req.path[p] = '\0';
+        uint64_t st = NtFsMetaControl(&req, sizeof(req));
+        if (!NtSucceeded(st)) {
+            K32SetLastErrorRaw(2u); // ERROR_FILE_NOT_FOUND
+            return reinterpret_cast<void*>(-1);
+        }
+        lpFindFileData->dwFileAttributes = req.attributes;
+        lpFindFileData->ftCreationTime   = K32U64ToFileTime(req.creationTime);
+        lpFindFileData->ftLastAccessTime = K32U64ToFileTime(req.lastAccessTime);
+        lpFindFileData->ftLastWriteTime  = K32U64ToFileTime(req.lastWriteTime);
+        lpFindFileData->nFileSizeHigh    = static_cast<uint32_t>(req.fileSize >> 32);
+        lpFindFileData->nFileSizeLow     = static_cast<uint32_t>(req.fileSize & 0xFFFFFFFFu);
+        lpFindFileData->dwReserved0      = req.reparseTag;
+        lpFindFileData->dwReserved1      = 0u;
+        // Extract basename into cFileName
+        size_t total = 0u;
+        while (scan[total]) ++total;
+        while (total > 0u && (scan[total - 1u] == L'\\' || scan[total - 1u] == L'/')) --total;
+        size_t baseStart = total;
+        while (baseStart > 0u && scan[baseStart - 1u] != L'\\' && scan[baseStart - 1u] != L'/') --baseStart;
+        size_t dstIdx = 0u;
+        for (size_t i = baseStart; i < total && dstIdx + 1u < 260u; ++i) {
+            lpFindFileData->cFileName[dstIdx++] = scan[i];
+        }
+        lpFindFileData->cFileName[dstIdx] = L'\0';
+        lpFindFileData->cAlternateFileName[0] = L'\0';
+        K32SetLastErrorRaw(0u);
+        return reinterpret_cast<void*>(K32_SINGLE_FIND_HANDLE);
+    }
+
+    // Strip trailing wildcard ("\*", "\*.*", or "*") to resolve parent NTFS/Ext4 directory path
+    wchar_t dirBuf[260]{};
+    size_t len = 0u;
+    while (scan[len] && len + 1u < 260u) {
+        dirBuf[len] = (scan[len] == L'/') ? L'\\' : scan[len];
         ++len;
     }
     dirBuf[len] = L'\0';
 
-    while (len > 0 && (dirBuf[len - 1] == L'*' || dirBuf[len - 1] == L'.' || dirBuf[len - 1] == L'?')) {
+    while (len > 0u && (dirBuf[len - 1u] == L'*' || dirBuf[len - 1u] == L'.' || dirBuf[len - 1u] == L'?')) {
         dirBuf[--len] = L'\0';
     }
-    if (len > 1 && (dirBuf[len - 1] == L'\\' || dirBuf[len - 1] == L'/')) {
-        // Keep root "\" or "C:\" intact
-        if (!(len == 3 && dirBuf[1] == L':')) {
+    if (len > 1u && dirBuf[len - 1u] == L'\\') {
+        // Keep root "\" or "C:\" / "E:\" intact
+        if (!(len == 3u && dirBuf[1] == L':')) {
             dirBuf[--len] = L'\0';
         }
     }
-    if (len == 0) {
+    if (len == 0u) {
         dirBuf[0] = L'\\';
         dirBuf[1] = L'\0';
     }
@@ -1328,12 +1446,18 @@ __declspec(dllexport) void* FindFirstFileW(const wchar_t* lpFileName, Win32FindD
     }
     if (!FindNextFileW(hDir, lpFindFileData)) {
         CloseHandle(hDir);
+        K32SetLastErrorRaw(2u); // ERROR_FILE_NOT_FOUND (empty directory)
         return reinterpret_cast<void*>(-1);
     }
+    K32SetLastErrorRaw(0u);
     return hDir;
 }
 
 __declspec(dllexport) int32_t FindClose(void* hFindFile) noexcept {
+    if (reinterpret_cast<uint64_t>(hFindFile) == K32_SINGLE_FIND_HANDLE) {
+        K32SetLastErrorRaw(0u);
+        return 1;
+    }
     return CloseHandle(hFindFile);
 }
 
@@ -5499,12 +5623,18 @@ __declspec(dllexport) uint32_t FormatMessageW(
 using K32TpWorkCallbackFn   = void (*)(void* instance, void* context, void* work);
 using K32TpSimpleCallbackFn = void (*)(void* instance, void* context);
 using K32TpTimerCallbackFn  = void (*)(void* instance, void* context, void* timer);
+using K32TpWaitCallbackFn   = void (*)(void* instance, void* context, void* wait, uint32_t waitResult);
+using K32TpIoCallbackFn     = void (*)(void* instance, void* context, void* overlapped, uint32_t ioResult, uint64_t numberOfBytesTransferred, void* io);
 
 static constexpr uint32_t K32_TP_WORK_MAGIC  = 0x5450574Bu; // 'TPWK'
 static constexpr uint32_t K32_TP_TIMER_MAGIC = 0x5450544Du; // 'TPTM'
+static constexpr uint32_t K32_TP_WAIT_MAGIC  = 0x54505754u; // 'TPWT'
+static constexpr uint32_t K32_TP_IO_MAGIC    = 0x5450494Fu; // 'TPIO'
 static constexpr uint32_t K32_TP_MAX_WORKERS = 3u;
 static constexpr uint32_t K32_TP_QUEUE_CAP   = 64u;
 static constexpr uint32_t K32_TP_MAX_TIMERS  = 16u;
+static constexpr uint32_t K32_TP_MAX_WAITS   = 16u;
+static constexpr uint32_t K32_TP_MAX_IOS     = 16u;
 
 struct K32TpWork {
     uint32_t            magic;
@@ -5525,6 +5655,27 @@ struct K32TpTimer {
     void*                context;
 };
 
+struct K32TpWait {
+    uint32_t            magic;
+    uint32_t            armed;
+    uint32_t            runningCount;
+    uint32_t            hasTimeout;
+    uint64_t            dueMs;
+    void*               handle;
+    K32TpWaitCallbackFn callback;
+    void*               context;
+};
+
+struct K32TpIo {
+    uint32_t          magic;
+    uint32_t          pendingIoCount;
+    uint32_t          runningCount;
+    uint32_t          pad0;
+    void*             fileHandle;
+    K32TpIoCallbackFn callback;
+    void*             context;
+};
+
 struct K32TpQueueItem {
     uint32_t              isSimple;
     uint32_t              cancelled;
@@ -5542,6 +5693,9 @@ static uint32_t       s_tpHead = 0u;
 static uint32_t       s_tpTail = 0u;
 static uint32_t       s_tpCount = 0u;
 static K32TpTimer*    s_tpTimers[K32_TP_MAX_TIMERS]{};
+static K32TpWait*     s_tpWaits[K32_TP_MAX_WAITS]{};
+static K32TpIo*       s_tpIos[K32_TP_MAX_IOS]{};
+static void*          s_tpIocp = nullptr;
 static void*          s_tpWorkerHandles[K32_TP_MAX_WORKERS]{};
 static uint32_t       s_tpWorkerCount = 0u;
 static uint32_t       s_tpStarted = 0u;
@@ -5557,7 +5711,7 @@ static uint64_t K32TpNowMs() noexcept {
 static uint32_t K32TpWorkerProc(void* /*param*/) noexcept {
     AcquireSRWLockExclusive(&s_tpLock);
     while (true) {
-        // 1. Check armed TP_TIMER objects first
+        // 1. Check armed TP_TIMER objects
         uint64_t nowMs = K32TpNowMs();
         K32TpTimer* dueTimer = nullptr;
         uint64_t minWaitMs = 0xFFFFFFFFULL;
@@ -5588,7 +5742,82 @@ static uint32_t K32TpWorkerProc(void* /*param*/) noexcept {
             continue;
         }
 
-        // 2. Pop next queued TP_WORK / Simple callback
+        // 2. Milestone 67: Check armed TP_WAIT objects (Ring-0 Event/Mutant/Semaphore/Timer + Timeout)
+        bool hasActiveWaitOrIo = false;
+        K32TpWait* readyWait = nullptr;
+        uint32_t readyWaitResult = 0u;
+        for (uint32_t i = 0u; i < K32_TP_MAX_WAITS; ++i) {
+            K32TpWait* w = s_tpWaits[i];
+            if (!w || w->magic != K32_TP_WAIT_MAGIC || w->armed == 0u || !w->handle) continue;
+            uint32_t wr = WaitForSingleObject(w->handle, 0u);
+            if (wr == 0u || wr == 0x80u) {
+                readyWait = w;
+                readyWaitResult = wr;
+                break;
+            }
+            if (w->hasTimeout != 0u && nowMs >= w->dueMs) {
+                readyWait = w;
+                readyWaitResult = 0x00000102u; // WAIT_TIMEOUT
+                break;
+            }
+            hasActiveWaitOrIo = true;
+        }
+        if (readyWait) {
+            readyWait->armed = 0u;
+            readyWait->runningCount++;
+            K32TpWaitCallbackFn cb = readyWait->callback;
+            void* ctx = readyWait->context;
+            ReleaseSRWLockExclusive(&s_tpLock);
+            if (cb) cb(nullptr, ctx, readyWait, readyWaitResult);
+            AcquireSRWLockExclusive(&s_tpLock);
+            if (readyWait->runningCount > 0u) readyWait->runningCount--;
+            WakeAllConditionVariable(&s_tpDoneCv);
+            continue;
+        }
+
+        // 3. Milestone 67: Poll shared Ring-0 IOCP for TP_IO overlapped completions
+        if (s_tpIocp != nullptr) {
+            bool anyPendingIo = false;
+            for (uint32_t i = 0u; i < K32_TP_MAX_IOS; ++i) {
+                if (s_tpIos[i] && s_tpIos[i]->magic == K32_TP_IO_MAGIC && s_tpIos[i]->pendingIoCount > 0u) {
+                    anyPendingIo = true;
+                    break;
+                }
+            }
+            if (anyPendingIo) {
+                uint32_t bytesXfer = 0u;
+                uint64_t compKey = 0ULL;
+                micant::abi::MicaOverlapped* ov = nullptr;
+                int32_t ok = GetQueuedCompletionStatus(s_tpIocp, &bytesXfer, &compKey, &ov, 0u);
+                if (ok || ov != nullptr) {
+                    uint32_t ioRes = ok ? 0u : GetLastError();
+                    K32TpIo* matchedIo = nullptr;
+                    for (uint32_t i = 0u; i < K32_TP_MAX_IOS; ++i) {
+                        if (s_tpIos[i] && reinterpret_cast<uint64_t>(s_tpIos[i]) == compKey &&
+                            s_tpIos[i]->magic == K32_TP_IO_MAGIC) {
+                            matchedIo = s_tpIos[i];
+                            break;
+                        }
+                    }
+                    if (matchedIo) {
+                        if (matchedIo->pendingIoCount > 0u) matchedIo->pendingIoCount--;
+                        matchedIo->runningCount++;
+                        K32TpIoCallbackFn cb = matchedIo->callback;
+                        void* ctx = matchedIo->context;
+                        ReleaseSRWLockExclusive(&s_tpLock);
+                        if (cb) cb(nullptr, ctx, ov, ioRes, static_cast<uint64_t>(bytesXfer), matchedIo);
+                        AcquireSRWLockExclusive(&s_tpLock);
+                        if (matchedIo->runningCount > 0u) matchedIo->runningCount--;
+                        WakeAllConditionVariable(&s_tpDoneCv);
+                        continue;
+                    }
+                } else {
+                    hasActiveWaitOrIo = true;
+                }
+            }
+        }
+
+        // 4. Pop next queued TP_WORK / Simple callback
         if (s_tpCount > 0u) {
             K32TpQueueItem item = s_tpQueue[s_tpHead];
             s_tpHead = (s_tpHead + 1u) % K32_TP_QUEUE_CAP;
@@ -5614,13 +5843,15 @@ static uint32_t K32TpWorkerProc(void* /*param*/) noexcept {
             continue;
         }
 
-        // 3. Exit cleanly if pool shutdown requested and queue drained
+        // 5. Exit cleanly if pool shutdown requested and queue drained
         if (s_tpShutdown != 0u) {
             break;
         }
 
         uint32_t sleepMs = 0xFFFFFFFFu;
-        if (minWaitMs != 0xFFFFFFFFULL) {
+        if (hasActiveWaitOrIo) {
+            sleepMs = 2u;
+        } else if (minWaitMs != 0xFFFFFFFFULL) {
             sleepMs = (minWaitMs > 10ULL) ? 10u : static_cast<uint32_t>(minWaitMs ? minWaitMs : 1ULL);
         }
         (void)SleepConditionVariableSRW(&s_tpWorkCv, &s_tpLock, sleepMs, 0u);
@@ -5650,7 +5881,7 @@ static void K32TpEnsureStartedLocked() noexcept {
 
 __declspec(dllexport) void ShutdownThreadpoolMica() noexcept {
     AcquireSRWLockExclusive(&s_tpLock);
-    if (s_tpStarted == 0u) {
+    if (s_tpStarted == 0u && s_tpIocp == nullptr) {
         ReleaseSRWLockExclusive(&s_tpLock);
         return;
     }
@@ -5673,10 +5904,16 @@ __declspec(dllexport) void ShutdownThreadpoolMica() noexcept {
     }
 
     AcquireSRWLockExclusive(&s_tpLock);
+    void* iocpToClose = s_tpIocp;
+    s_tpIocp = nullptr;
     s_tpStarted = 0u;
     s_tpShutdown = 0u;
     s_tpHead = s_tpTail = s_tpCount = 0u;
     ReleaseSRWLockExclusive(&s_tpLock);
+
+    if (iocpToClose) {
+        (void)CloseHandle(iocpToClose);
+    }
 }
 
 __declspec(dllexport) void* CreateThreadpoolWork(
@@ -5865,6 +6102,876 @@ __declspec(dllexport) void CloseThreadpoolTimer(void* pti) noexcept {
 __declspec(dllexport) int32_t QueryMtThreadTelemetryMica(micant::abi::MicaMtThreadTelemetry* outTel) noexcept {
     if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
     uint64_t st = NtQueryMtThreadTelemetry(outTel, sizeof(micant::abi::MicaMtThreadTelemetry));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// ============================================================================
+// Milestone 67: Complete NT Thread Pool Quartet (TP_WAIT + TP_IO) & Full Win32
+//               Real-Time Filesystem / Symlink / Hardlink / Metadata /
+//               ReadDirectoryChangesW Ecosystem (0 Direct Syscalls!)
+// ============================================================================
+
+__declspec(dllexport) void* CreateThreadpoolWait(
+    K32TpWaitCallbackFn pfnwa,
+    void* pv,
+    void* /*pcbe*/
+) noexcept {
+    if (!pfnwa) { K32SetLastErrorRaw(87u); return nullptr; }
+    auto* w = static_cast<K32TpWait*>(RtlAllocateHeap(RtlGetProcessHeapMica(), 0x08u, sizeof(K32TpWait)));
+    if (!w) { K32SetLastErrorRaw(8u); return nullptr; }
+    w->magic    = K32_TP_WAIT_MAGIC;
+    w->callback = pfnwa;
+    w->context  = pv;
+    AcquireSRWLockExclusive(&s_tpLock);
+    bool placed = false;
+    for (uint32_t i = 0u; i < K32_TP_MAX_WAITS; ++i) {
+        if (!s_tpWaits[i]) { s_tpWaits[i] = w; placed = true; break; }
+    }
+    ReleaseSRWLockExclusive(&s_tpLock);
+    if (!placed) {
+        (void)RtlFreeHeap(RtlGetProcessHeapMica(), 0u, w);
+        K32SetLastErrorRaw(8u);
+        return nullptr;
+    }
+    K32SetLastErrorRaw(0u);
+    return w;
+}
+
+__declspec(dllexport) void SetThreadpoolWait(
+    void* pwa,
+    void* h,
+    const int64_t* pftTimeout
+) noexcept {
+    auto* w = static_cast<K32TpWait*>(pwa);
+    if (!w || w->magic != K32_TP_WAIT_MAGIC) return;
+    AcquireSRWLockExclusive(&s_tpLock);
+    if (!h) {
+        w->armed      = 0u;
+        w->handle     = nullptr;
+        w->hasTimeout = 0u;
+        ReleaseSRWLockExclusive(&s_tpLock);
+        return;
+    }
+    K32TpEnsureStartedLocked();
+    w->handle = h;
+    if (!pftTimeout) {
+        w->hasTimeout = 0u;
+        w->dueMs      = ~0ULL;
+    } else {
+        int64_t ft = *pftTimeout;
+        uint64_t delayMs = 0ULL;
+        if (ft < 0) delayMs = static_cast<uint64_t>(-ft) / 10000ULL;
+        else if (ft > 0 && ft < 10000000LL) delayMs = static_cast<uint64_t>(ft);
+        w->hasTimeout = 1u;
+        w->dueMs      = K32TpNowMs() + delayMs;
+    }
+    w->armed = 1u;
+    WakeAllConditionVariable(&s_tpWorkCv);
+    ReleaseSRWLockExclusive(&s_tpLock);
+}
+
+__declspec(dllexport) void WaitForThreadpoolWaitCallbacks(void* pwa, int32_t fCancelPendingCallbacks) noexcept {
+    auto* w = static_cast<K32TpWait*>(pwa);
+    if (!w || w->magic != K32_TP_WAIT_MAGIC) return;
+    AcquireSRWLockExclusive(&s_tpLock);
+    if (fCancelPendingCallbacks != 0) {
+        w->armed = 0u;
+    }
+    while (w->runningCount > 0u || (fCancelPendingCallbacks == 0 && w->armed != 0u)) {
+        (void)SleepConditionVariableSRW(&s_tpDoneCv, &s_tpLock, 5u, 0u);
+    }
+    ReleaseSRWLockExclusive(&s_tpLock);
+}
+
+__declspec(dllexport) void CloseThreadpoolWait(void* pwa) noexcept {
+    auto* w = static_cast<K32TpWait*>(pwa);
+    if (!w || w->magic != K32_TP_WAIT_MAGIC) return;
+    WaitForThreadpoolWaitCallbacks(w, 1);
+    AcquireSRWLockExclusive(&s_tpLock);
+    for (uint32_t i = 0u; i < K32_TP_MAX_WAITS; ++i) {
+        if (s_tpWaits[i] == w) { s_tpWaits[i] = nullptr; break; }
+    }
+    ReleaseSRWLockExclusive(&s_tpLock);
+    w->magic = 0u;
+    (void)RtlFreeHeap(RtlGetProcessHeapMica(), 0u, w);
+}
+
+__declspec(dllexport) void* CreateThreadpoolIo(
+    void* fl,
+    K32TpIoCallbackFn pfnio,
+    void* pv,
+    void* /*pcbe*/
+) noexcept {
+    if (!fl || fl == reinterpret_cast<void*>(-1) || !pfnio) {
+        K32SetLastErrorRaw(87u);
+        return nullptr;
+    }
+    auto* io = static_cast<K32TpIo*>(RtlAllocateHeap(RtlGetProcessHeapMica(), 0x08u, sizeof(K32TpIo)));
+    if (!io) { K32SetLastErrorRaw(8u); return nullptr; }
+    io->magic      = K32_TP_IO_MAGIC;
+    io->fileHandle = fl;
+    io->callback   = pfnio;
+    io->context    = pv;
+
+    AcquireSRWLockExclusive(&s_tpLock);
+    if (s_tpIocp == nullptr) {
+        s_tpIocp = CreateIoCompletionPort(reinterpret_cast<void*>(-1), nullptr, 0ULL, 0u);
+    }
+    void* iocp = s_tpIocp;
+    bool placed = false;
+    if (iocp != nullptr) {
+        for (uint32_t i = 0u; i < K32_TP_MAX_IOS; ++i) {
+            if (!s_tpIos[i]) { s_tpIos[i] = io; placed = true; break; }
+        }
+    }
+    ReleaseSRWLockExclusive(&s_tpLock);
+
+    if (!iocp || !placed) {
+        (void)RtlFreeHeap(RtlGetProcessHeapMica(), 0u, io);
+        K32SetLastErrorRaw(8u);
+        return nullptr;
+    }
+
+    if (!CreateIoCompletionPort(fl, iocp, reinterpret_cast<uint64_t>(io), 0u)) {
+        AcquireSRWLockExclusive(&s_tpLock);
+        for (uint32_t i = 0u; i < K32_TP_MAX_IOS; ++i) {
+            if (s_tpIos[i] == io) { s_tpIos[i] = nullptr; break; }
+        }
+        ReleaseSRWLockExclusive(&s_tpLock);
+        (void)RtlFreeHeap(RtlGetProcessHeapMica(), 0u, io);
+        return nullptr;
+    }
+    K32SetLastErrorRaw(0u);
+    return io;
+}
+
+__declspec(dllexport) void StartThreadpoolIo(void* pio) noexcept {
+    auto* io = static_cast<K32TpIo*>(pio);
+    if (!io || io->magic != K32_TP_IO_MAGIC) return;
+    AcquireSRWLockExclusive(&s_tpLock);
+    K32TpEnsureStartedLocked();
+    io->pendingIoCount++;
+    WakeAllConditionVariable(&s_tpWorkCv);
+    ReleaseSRWLockExclusive(&s_tpLock);
+}
+
+__declspec(dllexport) void CancelThreadpoolIo(void* pio) noexcept {
+    auto* io = static_cast<K32TpIo*>(pio);
+    if (!io || io->magic != K32_TP_IO_MAGIC) return;
+    AcquireSRWLockExclusive(&s_tpLock);
+    if (io->pendingIoCount > 0u) io->pendingIoCount--;
+    WakeAllConditionVariable(&s_tpDoneCv);
+    ReleaseSRWLockExclusive(&s_tpLock);
+}
+
+__declspec(dllexport) void WaitForThreadpoolIoCallbacks(void* pio, int32_t fCancelPendingCallbacks) noexcept {
+    auto* io = static_cast<K32TpIo*>(pio);
+    if (!io || io->magic != K32_TP_IO_MAGIC) return;
+    AcquireSRWLockExclusive(&s_tpLock);
+    if (fCancelPendingCallbacks != 0) {
+        io->pendingIoCount = 0u;
+    }
+    while (io->pendingIoCount > 0u || io->runningCount > 0u) {
+        (void)SleepConditionVariableSRW(&s_tpDoneCv, &s_tpLock, 5u, 0u);
+    }
+    ReleaseSRWLockExclusive(&s_tpLock);
+}
+
+__declspec(dllexport) void CloseThreadpoolIo(void* pio) noexcept {
+    auto* io = static_cast<K32TpIo*>(pio);
+    if (!io || io->magic != K32_TP_IO_MAGIC) return;
+    WaitForThreadpoolIoCallbacks(io, 1);
+    void* iocpToClose = nullptr;
+    AcquireSRWLockExclusive(&s_tpLock);
+    uint32_t remaining = 0u;
+    for (uint32_t i = 0u; i < K32_TP_MAX_IOS; ++i) {
+        if (s_tpIos[i] == io) s_tpIos[i] = nullptr;
+        else if (s_tpIos[i] != nullptr) remaining++;
+    }
+    if (remaining == 0u && s_tpIocp != nullptr) {
+        iocpToClose = s_tpIocp;
+        s_tpIocp = nullptr;
+    }
+    ReleaseSRWLockExclusive(&s_tpLock);
+    io->magic = 0u;
+    (void)RtlFreeHeap(RtlGetProcessHeapMica(), 0u, io);
+    if (iocpToClose) {
+        (void)CloseHandle(iocpToClose);
+    }
+}
+
+// --- Process Current Working Directory (CWD) & Relative Path Resolution ---
+
+static micant::abi::MicaSrwLock s_k32CwdLock{0ULL};
+static wchar_t s_k32CwdW[260] = L"C:\\";
+
+static const wchar_t* K32ResolveRelPathW(const wchar_t* inPath, wchar_t* outBuf, size_t outCap) noexcept {
+    if (!inPath || !outBuf || outCap < 8u) return inPath;
+    // Already absolute / rooted / device / pipe / extended-length / drive / Titan volume tag (e.g. C:\, Nvme0:\) path?
+    if (inPath[0] == L'\\' || inPath[0] == L'/') {
+        return inPath;
+    }
+    for (size_t k = 0u; inPath[k] && inPath[k] != L'\\' && inPath[k] != L'/'; ++k) {
+        if (inPath[k] == L':') return inPath;
+    }
+    AcquireSRWLockShared(&s_k32CwdLock);
+    size_t pos = 0u;
+    while (s_k32CwdW[pos] && pos + 2u < outCap) {
+        outBuf[pos] = s_k32CwdW[pos];
+        ++pos;
+    }
+    ReleaseSRWLockShared(&s_k32CwdLock);
+    if (pos == 0u) { outBuf[0] = L'C'; outBuf[1] = L':'; outBuf[2] = L'\\'; pos = 3u; }
+    if (outBuf[pos - 1u] != L'\\' && pos + 1u < outCap) outBuf[pos++] = L'\\';
+    for (size_t i = 0u; inPath[i] && pos + 1u < outCap; ++i) {
+        outBuf[pos++] = (inPath[i] == L'/') ? L'\\' : inPath[i];
+    }
+    outBuf[pos] = L'\0';
+    return outBuf;
+}
+
+static void K32WideToAsciiPath(const wchar_t* src, char* dst, size_t dstCap) noexcept {
+    if (!dst || dstCap == 0u) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t i = 0u;
+    while (src[i] && i + 1u < dstCap) {
+        dst[i] = (src[i] < 128) ? static_cast<char>(src[i]) : '?';
+        ++i;
+    }
+    dst[i] = '\0';
+}
+
+__declspec(dllexport) int32_t AreFileApisANSI() noexcept {
+    return 1;
+}
+
+__declspec(dllexport) uint32_t GetCurrentDirectoryW(uint32_t nBufferLength, wchar_t* lpBuffer) noexcept {
+    AcquireSRWLockShared(&s_k32CwdLock);
+    uint32_t len = 0u;
+    while (s_k32CwdW[len]) ++len;
+    if (!lpBuffer || nBufferLength <= len) {
+        ReleaseSRWLockShared(&s_k32CwdLock);
+        return len + 1u;
+    }
+    for (uint32_t i = 0u; i <= len; ++i) lpBuffer[i] = s_k32CwdW[i];
+    ReleaseSRWLockShared(&s_k32CwdLock);
+    K32SetLastErrorRaw(0u);
+    return len;
+}
+
+__declspec(dllexport) uint32_t GetCurrentDirectoryA(uint32_t nBufferLength, char* lpBuffer) noexcept {
+    wchar_t wBuf[260]{};
+    uint32_t len = GetCurrentDirectoryW(260u, wBuf);
+    if (len == 0u) return 0u;
+    if (!lpBuffer || nBufferLength <= len) return len + 1u;
+    for (uint32_t i = 0u; i <= len; ++i) lpBuffer[i] = (wBuf[i] < 128) ? static_cast<char>(wBuf[i]) : '?';
+    return len;
+}
+
+__declspec(dllexport) int32_t SetCurrentDirectoryW(const wchar_t* lpPathName) noexcept {
+    if (!lpPathName || !lpPathName[0]) { K32SetLastErrorRaw(87u); return 0; }
+    wchar_t resolved[260]{};
+    const wchar_t* eff = K32ResolveRelPathW(lpPathName, resolved, 260u);
+    micant::abi::MicaFsMetaReq req{};
+    req.op    = micant::abi::MICA_FS_OP_QUERY_BY_PATH;
+    req.flags = 1u; // follow symlinks
+    K32WideToAsciiPath(eff, req.path, sizeof(req.path));
+    uint64_t st = NtFsMetaControl(&req, sizeof(req));
+    if (!NtSucceeded(st)) {
+        K32SetLastErrorRaw(3u); // ERROR_PATH_NOT_FOUND
+        return 0;
+    }
+    if ((req.attributes & micant::abi::MICA_FILE_ATTR_DIRECTORY) == 0u) {
+        K32SetLastErrorRaw(267u); // ERROR_DIRECTORY
+        return 0;
+    }
+    AcquireSRWLockExclusive(&s_k32CwdLock);
+    size_t i = 0u;
+    while (req.path[i] && i + 1u < 260u) {
+        s_k32CwdW[i] = static_cast<wchar_t>(static_cast<unsigned char>(req.path[i]));
+        ++i;
+    }
+    s_k32CwdW[i] = L'\0';
+    ReleaseSRWLockExclusive(&s_k32CwdLock);
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t SetCurrentDirectoryA(const char* lpPathName) noexcept {
+    if (!lpPathName) { K32SetLastErrorRaw(87u); return 0; }
+    wchar_t wBuf[260]{};
+    size_t i = 0u;
+    while (lpPathName[i] && i + 1u < 260u) {
+        wBuf[i] = static_cast<wchar_t>(static_cast<unsigned char>(lpPathName[i]));
+        ++i;
+    }
+    wBuf[i] = L'\0';
+    return SetCurrentDirectoryW(wBuf);
+}
+
+__declspec(dllexport) uint32_t GetTempPathW(uint32_t nBufferLength, wchar_t* lpBuffer) noexcept {
+    static constexpr wchar_t kTmp[] = L"C:\\Windows\\Temp\\";
+    constexpr uint32_t kLen = 16u;
+    // Ensure C:\Windows\Temp exists on disk transparently (best-effort)
+    (void)CreateDirectoryW(L"C:\\Windows\\Temp", nullptr);
+    if (!lpBuffer || nBufferLength <= kLen) return kLen + 1u;
+    for (uint32_t i = 0u; i <= kLen; ++i) lpBuffer[i] = kTmp[i];
+    K32SetLastErrorRaw(0u);
+    return kLen;
+}
+
+__declspec(dllexport) uint32_t GetTempPathA(uint32_t nBufferLength, char* lpBuffer) noexcept {
+    static constexpr char kTmp[] = "C:\\Windows\\Temp\\";
+    constexpr uint32_t kLen = 16u;
+    (void)CreateDirectoryW(L"C:\\Windows\\Temp", nullptr);
+    if (!lpBuffer || nBufferLength <= kLen) return kLen + 1u;
+    for (uint32_t i = 0u; i <= kLen; ++i) lpBuffer[i] = kTmp[i];
+    K32SetLastErrorRaw(0u);
+    return kLen;
+}
+
+__declspec(dllexport) uint32_t GetFullPathNameW(
+    const wchar_t* lpFileName,
+    uint32_t nBufferLength,
+    wchar_t* lpBuffer,
+    wchar_t** lpFilePart
+) noexcept {
+    if (!lpFileName) { K32SetLastErrorRaw(87u); return 0u; }
+    wchar_t resolved[260]{};
+    const wchar_t* eff = K32ResolveRelPathW(lpFileName, resolved, 260u);
+    wchar_t norm[260]{};
+    size_t pos = 0u;
+    const wchar_t* s = eff;
+    if (s[0] == L'\\' && (s[1] == L'\\' || s[1] == L'?') && s[2] == L'?' && s[3] == L'\\') s += 4;
+    if (s[0] == L'\\' || s[0] == L'/') {
+        norm[pos++] = L'C'; norm[pos++] = L':';
+    }
+    for (size_t i = 0u; s[i] && pos + 1u < 260u; ++i) {
+        wchar_t c = (s[i] == L'/') ? L'\\' : s[i];
+        if (c == L'\\' && pos > 0u && norm[pos - 1u] == L'\\') continue;
+        norm[pos++] = c;
+    }
+    norm[pos] = L'\0';
+    uint32_t len = static_cast<uint32_t>(pos);
+    if (!lpBuffer || nBufferLength <= len) return len + 1u;
+    wchar_t* lastSlash = nullptr;
+    for (uint32_t i = 0u; i <= len; ++i) {
+        lpBuffer[i] = norm[i];
+        if (norm[i] == L'\\') lastSlash = &lpBuffer[i];
+    }
+    if (lpFilePart) {
+        *lpFilePart = (lastSlash && lastSlash[1] != L'\0') ? (lastSlash + 1) : nullptr;
+    }
+    K32SetLastErrorRaw(0u);
+    return len;
+}
+
+__declspec(dllexport) uint32_t GetFileAttributesW(const wchar_t* lpFileName) noexcept {
+    if (!lpFileName) { K32SetLastErrorRaw(87u); return micant::abi::MICA_INVALID_FILE_ATTRIBUTES; }
+    wchar_t resolved[260]{};
+    const wchar_t* eff = K32ResolveRelPathW(lpFileName, resolved, 260u);
+    micant::abi::MicaFsMetaReq req{};
+    req.op    = micant::abi::MICA_FS_OP_QUERY_BY_PATH;
+    req.flags = 0u; // Do not follow symlink so FILE_ATTRIBUTE_REPARSE_POINT is returned!
+    K32WideToAsciiPath(eff, req.path, sizeof(req.path));
+    uint64_t st = NtFsMetaControl(&req, sizeof(req));
+    if (!NtSucceeded(st)) {
+        K32SetLastErrorRaw(2u); // ERROR_FILE_NOT_FOUND
+        return micant::abi::MICA_INVALID_FILE_ATTRIBUTES;
+    }
+    K32SetLastErrorRaw(0u);
+    return req.attributes;
+}
+
+__declspec(dllexport) uint32_t GetFileAttributesA(const char* lpFileName) noexcept {
+    if (!lpFileName) { K32SetLastErrorRaw(87u); return micant::abi::MICA_INVALID_FILE_ATTRIBUTES; }
+    wchar_t wBuf[260]{};
+    size_t i = 0u;
+    while (lpFileName[i] && i + 1u < 260u) {
+        wBuf[i] = static_cast<wchar_t>(static_cast<unsigned char>(lpFileName[i]));
+        ++i;
+    }
+    wBuf[i] = L'\0';
+    return GetFileAttributesW(wBuf);
+}
+
+struct K32FileAttributeData {
+    uint32_t    dwFileAttributes;
+    K32FileTime ftCreationTime;
+    K32FileTime ftLastAccessTime;
+    K32FileTime ftLastWriteTime;
+    uint32_t    nFileSizeHigh;
+    uint32_t    nFileSizeLow;
+};
+static_assert(sizeof(K32FileAttributeData) == 36);
+
+__declspec(dllexport) int32_t GetFileAttributesExW(
+    const wchar_t* lpFileName,
+    uint32_t /*fInfoLevelId*/,
+    void* lpFileInformation
+) noexcept {
+    if (!lpFileName || !lpFileInformation) { K32SetLastErrorRaw(87u); return 0; }
+    wchar_t resolved[260]{};
+    const wchar_t* eff = K32ResolveRelPathW(lpFileName, resolved, 260u);
+    micant::abi::MicaFsMetaReq req{};
+    req.op    = micant::abi::MICA_FS_OP_QUERY_BY_PATH;
+    req.flags = 0u;
+    K32WideToAsciiPath(eff, req.path, sizeof(req.path));
+    uint64_t st = NtFsMetaControl(&req, sizeof(req));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(2u); return 0; }
+    auto* out = static_cast<K32FileAttributeData*>(lpFileInformation);
+    out->dwFileAttributes = req.attributes;
+    out->ftCreationTime   = K32U64ToFileTime(req.creationTime);
+    out->ftLastAccessTime = K32U64ToFileTime(req.lastAccessTime);
+    out->ftLastWriteTime  = K32U64ToFileTime(req.lastWriteTime);
+    out->nFileSizeHigh    = static_cast<uint32_t>(req.fileSize >> 32);
+    out->nFileSizeLow     = static_cast<uint32_t>(req.fileSize & 0xFFFFFFFFu);
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t SetFileAttributesW(const wchar_t* lpFileName, uint32_t dwFileAttributes) noexcept {
+    if (!lpFileName) { K32SetLastErrorRaw(87u); return 0; }
+    wchar_t resolved[260]{};
+    const wchar_t* eff = K32ResolveRelPathW(lpFileName, resolved, 260u);
+    micant::abi::MicaFsMetaReq req{};
+    req.op         = micant::abi::MICA_FS_OP_SET_ATTR_PATH;
+    req.attributes = dwFileAttributes;
+    K32WideToAsciiPath(eff, req.path, sizeof(req.path));
+    uint64_t st = NtFsMetaControl(&req, sizeof(req));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t SetFileAttributesA(const char* lpFileName, uint32_t dwFileAttributes) noexcept {
+    if (!lpFileName) { K32SetLastErrorRaw(87u); return 0; }
+    wchar_t wBuf[260]{};
+    size_t i = 0u;
+    while (lpFileName[i] && i + 1u < 260u) {
+        wBuf[i] = static_cast<wchar_t>(static_cast<unsigned char>(lpFileName[i]));
+        ++i;
+    }
+    wBuf[i] = L'\0';
+    return SetFileAttributesW(wBuf, dwFileAttributes);
+}
+
+__declspec(dllexport) uint32_t GetFileSize(void* hFile, uint32_t* lpFileSizeHigh) noexcept {
+    if (!hFile || hFile == reinterpret_cast<void*>(-1)) { K32SetLastErrorRaw(6u); return 0xFFFFFFFFu; }
+    micant::abi::MicaFsMetaReq req{};
+    req.op     = micant::abi::MICA_FS_OP_QUERY_BY_HANDLE;
+    req.handle = reinterpret_cast<uint64_t>(hFile);
+    uint64_t st = NtFsMetaControl(&req, sizeof(req));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0xFFFFFFFFu; }
+    if (lpFileSizeHigh) *lpFileSizeHigh = static_cast<uint32_t>(req.fileSize >> 32);
+    K32SetLastErrorRaw(0u);
+    return static_cast<uint32_t>(req.fileSize & 0xFFFFFFFFULL);
+}
+
+__declspec(dllexport) int32_t GetFileSizeEx(void* hFile, int64_t* lpFileSize) noexcept {
+    if (!hFile || hFile == reinterpret_cast<void*>(-1) || !lpFileSize) { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaFsMetaReq req{};
+    req.op     = micant::abi::MICA_FS_OP_QUERY_BY_HANDLE;
+    req.handle = reinterpret_cast<uint64_t>(hFile);
+    uint64_t st = NtFsMetaControl(&req, sizeof(req));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    *lpFileSize = static_cast<int64_t>(req.fileSize);
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+struct K32ByHandleFileInfo {
+    uint32_t    dwFileAttributes;
+    K32FileTime ftCreationTime;
+    K32FileTime ftLastAccessTime;
+    K32FileTime ftLastWriteTime;
+    uint32_t    dwVolumeSerialNumber;
+    uint32_t    nFileSizeHigh;
+    uint32_t    nFileSizeLow;
+    uint32_t    nNumberOfLinks;
+    uint32_t    nFileIndexHigh;
+    uint32_t    nFileIndexLow;
+};
+static_assert(sizeof(K32ByHandleFileInfo) == 52);
+
+__declspec(dllexport) int32_t GetFileInformationByHandle(
+    void* hFile,
+    K32ByHandleFileInfo* lpFileInformation
+) noexcept {
+    if (!hFile || hFile == reinterpret_cast<void*>(-1) || !lpFileInformation) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    micant::abi::MicaFsMetaReq req{};
+    req.op     = micant::abi::MICA_FS_OP_QUERY_BY_HANDLE;
+    req.handle = reinterpret_cast<uint64_t>(hFile);
+    uint64_t st = NtFsMetaControl(&req, sizeof(req));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    lpFileInformation->dwFileAttributes     = req.attributes;
+    lpFileInformation->ftCreationTime       = K32U64ToFileTime(req.creationTime);
+    lpFileInformation->ftLastAccessTime     = K32U64ToFileTime(req.lastAccessTime);
+    lpFileInformation->ftLastWriteTime      = K32U64ToFileTime(req.lastWriteTime);
+    lpFileInformation->dwVolumeSerialNumber = req.volumeSerial;
+    lpFileInformation->nFileSizeHigh        = static_cast<uint32_t>(req.fileSize >> 32);
+    lpFileInformation->nFileSizeLow         = static_cast<uint32_t>(req.fileSize & 0xFFFFFFFFu);
+    lpFileInformation->nNumberOfLinks       = req.nNumberOfLinks;
+    lpFileInformation->nFileIndexHigh       = static_cast<uint32_t>(req.fileIndex >> 32);
+    lpFileInformation->nFileIndexLow        = static_cast<uint32_t>(req.fileIndex & 0xFFFFFFFFu);
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetFileInformationByHandleEx(
+    void* hFile,
+    uint32_t FileInformationClass,
+    void* lpFileInformation,
+    uint32_t dwBufferSize
+) noexcept {
+    if (!hFile || hFile == reinterpret_cast<void*>(-1) || !lpFileInformation) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    micant::abi::MicaFsMetaReq req{};
+    req.op     = micant::abi::MICA_FS_OP_QUERY_BY_HANDLE;
+    req.handle = reinterpret_cast<uint64_t>(hFile);
+    uint64_t st = NtFsMetaControl(&req, sizeof(req));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+
+    auto* dst = static_cast<uint8_t*>(lpFileInformation);
+    if (FileInformationClass == 0u /*FileBasicInfo*/) {
+        if (dwBufferSize < 40u) { K32SetLastErrorRaw(122u); return 0; }
+        *reinterpret_cast<int64_t*>(dst + 0)   = static_cast<int64_t>(req.creationTime);
+        *reinterpret_cast<int64_t*>(dst + 8)   = static_cast<int64_t>(req.lastAccessTime);
+        *reinterpret_cast<int64_t*>(dst + 16)  = static_cast<int64_t>(req.lastWriteTime);
+        *reinterpret_cast<int64_t*>(dst + 24)  = static_cast<int64_t>(req.lastWriteTime);
+        *reinterpret_cast<uint32_t*>(dst + 32) = req.attributes;
+        *reinterpret_cast<uint32_t*>(dst + 36) = 0u;
+    } else if (FileInformationClass == 1u /*FileStandardInfo*/) {
+        if (dwBufferSize < 24u) { K32SetLastErrorRaw(122u); return 0; }
+        uint64_t allocSz = (req.fileSize + 4095ULL) & ~4095ULL;
+        *reinterpret_cast<int64_t*>(dst + 0)   = static_cast<int64_t>(allocSz);
+        *reinterpret_cast<int64_t*>(dst + 8)   = static_cast<int64_t>(req.fileSize);
+        *reinterpret_cast<uint32_t*>(dst + 16) = req.nNumberOfLinks;
+        dst[20] = 0u; // DeletePending
+        dst[21] = ((req.attributes & micant::abi::MICA_FILE_ATTR_DIRECTORY) != 0u) ? 1u : 0u;
+        dst[22] = 0u; dst[23] = 0u;
+    } else if (FileInformationClass == 2u /*FileNameInfo*/) {
+        const char* rel = req.path;
+        if (rel[0] != '\0' && rel[1] == ':') rel += 2;
+        uint32_t nChars = 0u;
+        while (rel[nChars]) ++nChars;
+        uint32_t byteLen = nChars * 2u;
+        if (dwBufferSize < 4u + byteLen) { K32SetLastErrorRaw(234u); return 0; }
+        *reinterpret_cast<uint32_t*>(dst + 0) = byteLen;
+        auto* wDst = reinterpret_cast<wchar_t*>(dst + 4);
+        for (uint32_t i = 0u; i < nChars; ++i) wDst[i] = static_cast<wchar_t>(static_cast<unsigned char>(rel[i]));
+        if (dwBufferSize >= 4u + byteLen + 2u) wDst[nChars] = L'\0';
+    } else if (FileInformationClass == 9u /*FileAttributeTagInfo*/) {
+        if (dwBufferSize < 8u) { K32SetLastErrorRaw(122u); return 0; }
+        *reinterpret_cast<uint32_t*>(dst + 0) = req.attributes;
+        *reinterpret_cast<uint32_t*>(dst + 4) = req.reparseTag;
+    } else if (FileInformationClass == 18u /*FileIdInfo*/) {
+        if (dwBufferSize < 24u) { K32SetLastErrorRaw(122u); return 0; }
+        *reinterpret_cast<uint64_t*>(dst + 0)  = static_cast<uint64_t>(req.volumeSerial);
+        *reinterpret_cast<uint64_t*>(dst + 8)  = req.fileIndex;
+        *reinterpret_cast<uint64_t*>(dst + 16) = 0ULL;
+    } else {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t SetFileInformationByHandle(
+    void* hFile,
+    uint32_t FileInformationClass,
+    void* lpFileInformation,
+    uint32_t dwBufferSize
+) noexcept {
+    if (!hFile || hFile == reinterpret_cast<void*>(-1) || !lpFileInformation) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    const auto* src = static_cast<const uint8_t*>(lpFileInformation);
+    micant::abi::MicaFsMetaReq req{};
+    req.handle = reinterpret_cast<uint64_t>(hFile);
+    if (FileInformationClass == 0u /*FileBasicInfo*/) {
+        if (dwBufferSize < 40u) { K32SetLastErrorRaw(87u); return 0; }
+        req.op             = micant::abi::MICA_FS_OP_SET_ATTR_HANDLE;
+        req.creationTime   = static_cast<uint64_t>(*reinterpret_cast<const int64_t*>(src + 0));
+        req.lastAccessTime = static_cast<uint64_t>(*reinterpret_cast<const int64_t*>(src + 8));
+        req.lastWriteTime  = static_cast<uint64_t>(*reinterpret_cast<const int64_t*>(src + 16));
+        req.attributes     = *reinterpret_cast<const uint32_t*>(src + 32);
+    } else if (FileInformationClass == 4u /*FileDispositionInfo*/) {
+        if (dwBufferSize < 1u) { K32SetLastErrorRaw(87u); return 0; }
+        req.op    = micant::abi::MICA_FS_OP_SET_DISPOSITION;
+        req.flags = (src[0] != 0u) ? 1u : 0u;
+    } else if (FileInformationClass == 21u /*FileDispositionInfoEx*/) {
+        if (dwBufferSize < 4u) { K32SetLastErrorRaw(87u); return 0; }
+        req.op    = micant::abi::MICA_FS_OP_SET_DISPOSITION;
+        req.flags = ((*reinterpret_cast<const uint32_t*>(src) & 1u) != 0u) ? 1u : 0u;
+    } else if (FileInformationClass == 6u /*FileEndOfFileInfo*/) {
+        if (dwBufferSize < 8u) { K32SetLastErrorRaw(87u); return 0; }
+        req.op       = micant::abi::MICA_FS_OP_SET_END_OF_FILE;
+        req.flags    = 1u; // Explicit EOF size in req.fileSize
+        req.fileSize = static_cast<uint64_t>(*reinterpret_cast<const int64_t*>(src));
+    } else {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    uint64_t st = NtFsMetaControl(&req, sizeof(req));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) uint32_t GetFinalPathNameByHandleW(
+    void* hFile,
+    wchar_t* lpszFilePath,
+    uint32_t cchFilePath,
+    uint32_t dwFlags
+) noexcept {
+    if (!hFile || hFile == reinterpret_cast<void*>(-1)) { K32SetLastErrorRaw(6u); return 0u; }
+    micant::abi::MicaFsMetaReq req{};
+    req.op     = micant::abi::MICA_FS_OP_QUERY_BY_HANDLE;
+    req.handle = reinterpret_cast<uint64_t>(hFile);
+    uint64_t st = NtFsMetaControl(&req, sizeof(req));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0u; }
+
+    wchar_t full[160]{};
+    uint32_t pos = 0u;
+    uint32_t volMode = dwFlags & 0x0Fu;
+    if (volMode == 0u /*VOLUME_NAME_DOS*/) {
+        full[pos++] = L'\\'; full[pos++] = L'\\'; full[pos++] = L'?'; full[pos++] = L'\\';
+        for (size_t i = 0u; req.path[i] && pos + 1u < 160u; ++i) {
+            full[pos++] = static_cast<wchar_t>(static_cast<unsigned char>(req.path[i]));
+        }
+    } else if (volMode == 0x08u /*VOLUME_NAME_NONE*/) {
+        const char* rel = req.path;
+        if (rel[0] != '\0' && rel[1] == ':') rel += 2;
+        for (size_t i = 0u; rel[i] && pos + 1u < 160u; ++i) {
+            full[pos++] = static_cast<wchar_t>(static_cast<unsigned char>(rel[i]));
+        }
+    } else {
+        for (size_t i = 0u; req.path[i] && pos + 1u < 160u; ++i) {
+            full[pos++] = static_cast<wchar_t>(static_cast<unsigned char>(req.path[i]));
+        }
+    }
+    full[pos] = L'\0';
+    if (!lpszFilePath || cchFilePath <= pos) {
+        K32SetLastErrorRaw(122u);
+        return pos + 1u;
+    }
+    for (uint32_t i = 0u; i <= pos; ++i) lpszFilePath[i] = full[i];
+    K32SetLastErrorRaw(0u);
+    return pos;
+}
+
+__declspec(dllexport) int32_t SetEndOfFile(void* hFile) noexcept {
+    if (!hFile || hFile == reinterpret_cast<void*>(-1)) { K32SetLastErrorRaw(6u); return 0; }
+    micant::abi::MicaFsMetaReq req{};
+    req.op     = micant::abi::MICA_FS_OP_SET_END_OF_FILE;
+    req.flags  = 0u; // Use handle's current file pointer
+    req.handle = reinterpret_cast<uint64_t>(hFile);
+    uint64_t st = NtFsMetaControl(&req, sizeof(req));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t SetFileTime(
+    void* hFile,
+    const K32FileTime* lpCreationTime,
+    const K32FileTime* lpLastAccessTime,
+    const K32FileTime* lpLastWriteTime
+) noexcept {
+    if (!hFile || hFile == reinterpret_cast<void*>(-1)) { K32SetLastErrorRaw(6u); return 0; }
+    micant::abi::MicaFsMetaReq req{};
+    req.op     = micant::abi::MICA_FS_OP_SET_TIME_HANDLE;
+    req.handle = reinterpret_cast<uint64_t>(hFile);
+    req.creationTime   = lpCreationTime   ? K32FileTimeToU64(*lpCreationTime)   : 0ULL;
+    req.lastAccessTime = lpLastAccessTime ? K32FileTimeToU64(*lpLastAccessTime) : 0ULL;
+    req.lastWriteTime  = lpLastWriteTime  ? K32FileTimeToU64(*lpLastWriteTime)  : 0ULL;
+    uint64_t st = NtFsMetaControl(&req, sizeof(req));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t MoveFileExW(
+    const wchar_t* lpExistingFileName,
+    const wchar_t* lpNewFileName,
+    uint32_t dwFlags
+) noexcept {
+    if (!lpExistingFileName || !lpNewFileName) { K32SetLastErrorRaw(87u); return 0; }
+    wchar_t rSrc[260]{}, rDst[260]{};
+    const wchar_t* effSrc = K32ResolveRelPathW(lpExistingFileName, rSrc, 260u);
+    const wchar_t* effDst = K32ResolveRelPathW(lpNewFileName, rDst, 260u);
+    if ((dwFlags & 0x00000001u /*MOVEFILE_REPLACE_EXISTING*/) != 0u) {
+        if (GetFileAttributesW(effDst) != micant::abi::MICA_INVALID_FILE_ATTRIBUTES) {
+            (void)DeleteFileW(effDst);
+        }
+    }
+    return MoveFileW(effSrc, effDst);
+}
+
+__declspec(dllexport) uint8_t CreateSymbolicLinkW(
+    const wchar_t* lpSymlinkFileName,
+    const wchar_t* lpTargetFileName,
+    uint32_t dwFlags
+) noexcept {
+    if (!lpSymlinkFileName || !lpTargetFileName) { K32SetLastErrorRaw(87u); return 0u; }
+    wchar_t rLink[260]{}, rTgt[260]{};
+    const wchar_t* effLink = K32ResolveRelPathW(lpSymlinkFileName, rLink, 260u);
+    const wchar_t* effTgt  = K32ResolveRelPathW(lpTargetFileName, rTgt, 260u);
+    micant::abi::MicaFsMetaReq req{};
+    req.op    = micant::abi::MICA_FS_OP_CREATE_SYMLINK;
+    req.flags = (dwFlags & 1u); // SYMBOLIC_LINK_FLAG_DIRECTORY
+    K32WideToAsciiPath(effLink, req.path, sizeof(req.path));
+    K32WideToAsciiPath(effTgt, req.targetPath, sizeof(req.targetPath));
+    uint64_t st = NtFsMetaControl(&req, sizeof(req));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0u; }
+    K32SetLastErrorRaw(0u);
+    return 1u;
+}
+
+__declspec(dllexport) int32_t CreateHardLinkW(
+    const wchar_t* lpFileName,
+    const wchar_t* lpExistingFileName,
+    void* /*lpSecurityAttributes*/
+) noexcept {
+    if (!lpFileName || !lpExistingFileName) { K32SetLastErrorRaw(87u); return 0; }
+    wchar_t rLink[260]{}, rExist[260]{};
+    const wchar_t* effLink  = K32ResolveRelPathW(lpFileName, rLink, 260u);
+    const wchar_t* effExist = K32ResolveRelPathW(lpExistingFileName, rExist, 260u);
+    micant::abi::MicaFsMetaReq req{};
+    req.op = micant::abi::MICA_FS_OP_CREATE_HARDLINK;
+    K32WideToAsciiPath(effLink, req.path, sizeof(req.path));
+    K32WideToAsciiPath(effExist, req.targetPath, sizeof(req.targetPath));
+    uint64_t st = NtFsMetaControl(&req, sizeof(req));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t DeviceIoControl(
+    void* hDevice,
+    uint32_t dwIoControlCode,
+    void* /*lpInBuffer*/,
+    uint32_t /*nInBufferSize*/,
+    void* lpOutBuffer,
+    uint32_t nOutBufferSize,
+    uint32_t* lpBytesReturned,
+    void* /*lpOverlapped*/
+) noexcept {
+    if (lpBytesReturned) *lpBytesReturned = 0u;
+    if (!hDevice || hDevice == reinterpret_cast<void*>(-1)) { K32SetLastErrorRaw(6u); return 0; }
+    if (dwIoControlCode == micant::abi::MICA_FSCTL_GET_REPARSE_POINT) {
+        if (!lpOutBuffer || nOutBufferSize < 24u) { K32SetLastErrorRaw(122u); return 0; }
+        micant::abi::MicaFsMetaReq req{};
+        req.op     = micant::abi::MICA_FS_OP_READ_SYMLINK;
+        req.handle = reinterpret_cast<uint64_t>(hDevice);
+        uint64_t st = NtFsMetaControl(&req, sizeof(req));
+        if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+        uint32_t tLen = 0u;
+        while (req.targetPath[tLen]) ++tLen;
+        uint16_t subBytes   = static_cast<uint16_t>(tLen * 2u);
+        uint16_t printBytes = static_cast<uint16_t>(tLen * 2u);
+        uint32_t totalBytes = 20u + static_cast<uint32_t>(subBytes) + static_cast<uint32_t>(printBytes);
+        if (nOutBufferSize < totalBytes) { K32SetLastErrorRaw(122u); return 0; }
+        auto* out = static_cast<uint8_t*>(lpOutBuffer);
+        for (uint32_t i = 0u; i < totalBytes; ++i) out[i] = 0u;
+        *reinterpret_cast<uint32_t*>(out + 0)  = micant::abi::MICA_IO_REPARSE_TAG_SYMLINK;
+        *reinterpret_cast<uint16_t*>(out + 4)  = static_cast<uint16_t>(12u + subBytes + printBytes);
+        *reinterpret_cast<uint16_t*>(out + 6)  = 0u;
+        *reinterpret_cast<uint16_t*>(out + 8)  = 0u;        // SubstituteNameOffset
+        *reinterpret_cast<uint16_t*>(out + 10) = subBytes;  // SubstituteNameLength
+        *reinterpret_cast<uint16_t*>(out + 12) = subBytes;  // PrintNameOffset
+        *reinterpret_cast<uint16_t*>(out + 14) = printBytes;// PrintNameLength
+        bool isRel = !(tLen >= 2u && (req.targetPath[1] == ':' || req.targetPath[0] == '\\'));
+        *reinterpret_cast<uint32_t*>(out + 16) = isRel ? 1u : 0u; // SYMLINK_FLAG_RELATIVE
+        auto* pathBuf = reinterpret_cast<wchar_t*>(out + 20);
+        for (uint32_t i = 0u; i < tLen; ++i) {
+            wchar_t wc = static_cast<wchar_t>(static_cast<unsigned char>(req.targetPath[i]));
+            pathBuf[i]        = wc;
+            pathBuf[tLen + i] = wc;
+        }
+        if (lpBytesReturned) *lpBytesReturned = totalBytes;
+        K32SetLastErrorRaw(0u);
+        return 1;
+    }
+    K32SetLastErrorRaw(1u); // ERROR_INVALID_FUNCTION
+    return 0;
+}
+
+__declspec(dllexport) int32_t ReadDirectoryChangesW(
+    void* hDirectory,
+    void* lpBuffer,
+    uint32_t nBufferLength,
+    int32_t bWatchSubtree,
+    uint32_t dwNotifyFilter,
+    uint32_t* lpBytesReturned,
+    void* /*lpOverlapped*/,
+    void* /*lpCompletionRoutine*/
+) noexcept {
+    if (lpBytesReturned) *lpBytesReturned = 0u;
+    if (!hDirectory || hDirectory == reinterpret_cast<void*>(-1) || !lpBuffer || nBufferLength < 16u) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    auto* outBuf = static_cast<uint8_t*>(lpBuffer);
+    uint32_t offset = 0u;
+    uint32_t prevEntryOff = 0xFFFFFFFFu;
+    uint32_t lastSeq = 0u;
+
+    for (uint32_t batch = 0u; batch < 8u; ++batch) {
+        micant::abi::MicaDirNotifyReq req{};
+        req.dirHandle    = reinterpret_cast<uint64_t>(hDirectory);
+        req.watchSubtree = bWatchSubtree ? 1u : 0u;
+        req.notifyFilter = dwNotifyFilter ? dwNotifyFilter : 0x1Fu;
+        req.timeoutMs    = (batch == 0u) ? 5000ULL : 0ULL;
+        req.afterSeq     = lastSeq;
+        uint64_t st = NtNotifyChangeDirectoryFile(&req, sizeof(req));
+        if (!NtSucceeded(st)) {
+            if (batch == 0u) {
+                K32SetLastErrorRaw(K32NtStatusToWin32(st));
+                return 0;
+            }
+            break;
+        }
+        uint32_t nameBytes = req.outNameLenChars * 2u;
+        uint32_t recSize   = 12u + nameBytes;
+        uint32_t alignedSz = (recSize + 3u) & ~3u;
+        if (offset + recSize > nBufferLength) {
+            if (batch == 0u) { K32SetLastErrorRaw(122u); return 0; }
+            break;
+        }
+        if (prevEntryOff != 0xFFFFFFFFu) {
+            *reinterpret_cast<uint32_t*>(outBuf + prevEntryOff) = offset - prevEntryOff;
+        }
+        *reinterpret_cast<uint32_t*>(outBuf + offset + 0u) = 0u; // NextEntryOffset
+        *reinterpret_cast<uint32_t*>(outBuf + offset + 4u) = req.outAction;
+        *reinterpret_cast<uint32_t*>(outBuf + offset + 8u) = nameBytes;
+        auto* wName = reinterpret_cast<wchar_t*>(outBuf + offset + 12u);
+        for (uint32_t i = 0u; i < req.outNameLenChars; ++i) {
+            wName[i] = static_cast<wchar_t>(static_cast<unsigned char>(req.outFileName[i]));
+        }
+        prevEntryOff = offset;
+        offset += alignedSz;
+        lastSeq = req.afterSeq;
+        if (req.outHasMore == 0u) break;
+    }
+    if (lpBytesReturned) *lpBytesReturned = offset;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryFs67TelemetryMica(micant::abi::MicaFs67Telemetry* outTel) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryFs67Telemetry(outTel, sizeof(micant::abi::MicaFs67Telemetry));
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;
