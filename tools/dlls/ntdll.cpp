@@ -51,6 +51,7 @@
 #include "micant/shared/abi/threadpool.hpp"
 #include "micant/shared/abi/fs_notify.hpp"
 #include "micant/shared/abi/net_ext.hpp"
+#include "micant/shared/abi/sysinfo_ext.hpp"
 
 extern "C" {
 
@@ -4394,6 +4395,15 @@ __declspec(dllexport) uint64_t NtQueryNet68Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaNet68Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0xFC, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// Milestone 69: System Telemetry, Toolhelp32, PSAPI & 186-Export WDK Telemetry (SSN 0xFD)
+__declspec(dllexport) uint64_t NtQuerySysInfo69Telemetry(
+    micant::abi::MicaSysInfo69Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaSysInfo69Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0xFD, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

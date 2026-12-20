@@ -82,6 +82,7 @@
 #include "micant/shared/abi/threadpool.hpp"
 #include "micant/shared/abi/fs_notify.hpp"
 #include "micant/shared/abi/net_ext.hpp"
+#include "micant/shared/abi/sysinfo_ext.hpp"
 #include "micant/km/executive/fs_notify_baremetal.hpp"
 #include "micant/km/hal/ioapic_rtc_baremetal.hpp"
 #include "micant/km/hal/hal_pci_dma_baremetal.hpp"
@@ -1968,7 +1969,284 @@ static void HalpFillMtThreadTelemetry(micant::abi::MicaMtThreadTelemetry& tel) n
     tel.apVmFrees              = __atomic_load_n(&s_apVmFrees, __ATOMIC_ACQUIRE);
     tel.apPipeWrites           = __atomic_load_n(&s_apPipeWrites, __ATOMIC_ACQUIRE);
     tel.apNestedThreadCreates  = __atomic_load_n(&s_apNestedThreadCreates, __ATOMIC_ACQUIRE);
-    tel.wdkExportCount         = 180u;
+    tel.wdkExportCount         = 186u;
+}
+
+// Milestone 69: System Telemetry, Toolhelp32, PSAPI & 186-Export WDK Counters & Helpers
+struct SysInfo69Counters {
+    volatile uint32_t sysBasicQueries{0};
+    volatile uint32_t sysTimeOfDayQueries{0};
+    volatile uint32_t sysHandleQueries{0};
+    volatile uint32_t sysPerfCounterQueries{0};
+    volatile uint32_t procListQueries{0};
+    volatile uint32_t threadListQueries{0};
+    volatile uint32_t procVmQueries{0};
+    volatile uint32_t procModuleQueries{0};
+    volatile uint32_t procImageNameQueries{0};
+};
+static SysInfo69Counters s_sysInfo69Cnt{};
+
+static uint64_t HalpComputeProcessCommittedBytes(const micant::km::ps_baremetal::Cr3ProcessSlot& sl, bool isCurrent) noexcept {
+    const auto& vt = isCurrent ? micant::km::mm_baremetal::BareMetalVadTable::get() : sl.vadTable;
+    uint64_t total = 0ULL;
+    for (size_t i = 0; i < micant::km::mm_baremetal::BareMetalVadTable::MAX_VADS; ++i) {
+        const auto* v = vt.getVad(i);
+        if (!v || !v->inUse || v->endVa <= v->startVa) continue;
+        if ((v->allocationType & micant::km::mm_baremetal::MEM_COMMIT) != 0u || v->allocationType == 0u) {
+            total += (v->endVa - v->startVa);
+        }
+    }
+    if (total == 0ULL) {
+        total = static_cast<uint64_t>(sl.exeSizeOfImage) +
+                micant::km::ps_baremetal::PROC_STACK_SIZE +
+                micant::km::ps_baremetal::PROC_TEB_SIZE;
+    }
+    return total;
+}
+
+static void HalpFillSysInfoBasic(micant::abi::MicaSystemBasicInfo& out) noexcept {
+    std::memset(&out, 0, sizeof(out));
+    const auto& pfn = micant::km::mm_baremetal::BareMetalPfnAllocator::get();
+    const auto& smp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+    uint32_t online = smp.getOnlineCoreCount() ? smp.getOnlineCoreCount() : 1u;
+    out.timerResolution              = 100000u; // 10 ms / 100 Hz
+    out.pageSize                     = 4096u;
+    out.numberOfPhysicalPages        = static_cast<uint32_t>(pfn.getTotalPages());
+    out.lowestPhysicalPageNumber     = 1u;
+    out.highestPhysicalPageNumber    = static_cast<uint32_t>(pfn.getTotalPages());
+    out.allocationGranularity        = 65536u;
+    out.minimumUserModeAddress       = 0x0000000000010000ULL;
+    out.maximumUserModeAddress       = 0x00007FFFFFFEFFFFULL;
+    out.activeProcessorsAffinityMask = (online >= 64u) ? ~0ULL : ((1ULL << online) - 1ULL);
+    out.numberOfProcessors           = static_cast<uint8_t>(online);
+}
+
+static void HalpFillSysInfoTimeOfDay(micant::abi::MicaSystemTimeOfDayInfo& out) noexcept {
+    std::memset(&out, 0, sizeof(out));
+    uint64_t nowFt = HalpQueryLiveFileTime100ns();
+    uint64_t up100ns = HalpQueryMonotonicMs() * 10000ULL;
+    out.currentTime  = static_cast<int64_t>(nowFt);
+    out.bootTime     = static_cast<int64_t>((nowFt > up100ns) ? (nowFt - up100ns) : nowFt);
+    out.timeZoneBias = 0LL;
+    out.timeZoneId   = 0u;
+    out.bootTimeBias = 0ULL;
+}
+
+static void HalpFillSysInfoHandleSnap(micant::abi::MicaSystemHandleSnapshot& out) noexcept {
+    std::memset(&out, 0, sizeof(out));
+    out.magic = micant::abi::MICA_SYSINFO69_MAGIC;
+    micant::abi::MicaObTelemetry obt{};
+    micant::km::ob_sync::BareMetalDispatcherManager::get().queryTelemetry(obt);
+    micant::abi::MicaIpcTelemetry ipct{};
+    micant::km::ipc_baremetal::BareMetalPipeManager::get().fillTelemetry(ipct);
+    micant::km::ipc_baremetal::BareMetalAlpcManager::get().fillTelemetry(ipct);
+    auto srmt = micant::km::srm_baremetal::BareMetalSecurityMonitor::get().getTelemetry();
+    auto iot  = micant::km::io_baremetal::BareMetalIoCompletionManager::get().getTelemetry();
+    micant::abi::MicaJobApcTelemetry jat{};
+    micant::km::job_apc_baremetal::BareMetalJobManager::get().fillTelemetry(jat);
+    auto nett = micant::km::net_stack::BareMetalNdisAfdEngine::get().getTelemetry(186u);
+
+    auto& mp  = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+    auto& smp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+    uint32_t procs = 0u;
+    for (size_t i = 0; i < micant::km::ps_baremetal::BareMetalCr3ProcessManager::MAX_PROCS; ++i) {
+        const auto* sl = mp.getSlot(i);
+        if (sl && sl->inUse && sl->state != micant::km::ps_baremetal::Cr3ProcState::Terminated) ++procs;
+    }
+    uint32_t threads = procs + smp.getActiveThreadCount();
+
+    out.obHandles        = obt.activeHandles;
+    out.pipeHandles      = ipct.activePipes;
+    out.alpcHandles      = ipct.activeAlpcPorts;
+    out.socketHandles    = nett.activeSockets;
+    out.tokenHandles     = srmt.activeTokenHandles;
+    out.iocpHandles      = iot.activeIocps;
+    out.jobHandles       = jat.activeJobs;
+    out.activeProcesses  = procs;
+    out.activeThreads    = threads;
+    out.totalOpenHandles = out.obHandles + out.pipeHandles + out.alpcHandles +
+                           out.socketHandles + out.tokenHandles + out.iocpHandles + out.jobHandles +
+                           procs; // include process handles
+}
+
+static void HalpFillPerformanceInfo(micant::abi::MicaPerformanceInfo& out) noexcept {
+    std::memset(&out, 0, sizeof(out));
+    const auto& pfn = micant::km::mm_baremetal::BareMetalPfnAllocator::get();
+    const auto& hmb = micant::km::hmb_pagefile::HmbPagefileManager::get();
+    micant::abi::MicaSystemHandleSnapshot hs{};
+    HalpFillSysInfoHandleSnap(hs);
+
+    uint64_t totalPages = static_cast<uint64_t>(pfn.getTotalPages());
+    uint64_t freePages  = static_cast<uint64_t>(pfn.getFreePages());
+    uint64_t usedPages  = static_cast<uint64_t>(pfn.getAllocatedPages());
+    if (usedPages == 0ULL && totalPages > freePages) usedPages = totalPages - freePages;
+
+    out.cb                = sizeof(micant::abi::MicaPerformanceInfo);
+    out.commitTotal       = usedPages;
+    out.commitLimit       = totalPages + static_cast<uint64_t>(hmb.getTotalSlots());
+    out.commitPeak        = usedPages;
+    out.physicalTotal     = totalPages;
+    out.physicalAvailable = freePages;
+    out.systemCache       = 64ULL; // Active Cc VACB cache pages
+    out.kernelTotal       = 256ULL;
+    out.kernelPaged       = 128ULL;
+    out.kernelNonpaged    = 128ULL;
+    out.pageSize          = 4096ULL;
+    out.handleCount       = hs.totalOpenHandles;
+    out.processCount      = hs.activeProcesses;
+    out.threadCount       = hs.activeThreads;
+}
+
+static uint32_t HalpCollectProcessList(micant::abi::MicaProcSnapEntry* dst, uint32_t maxSlots) noexcept {
+    auto& mp  = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+    auto& smp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+    const auto* cur = mp.getCurrentProcess();
+    uint32_t outCnt = 0u;
+    for (size_t i = 0; i < micant::km::ps_baremetal::BareMetalCr3ProcessManager::MAX_PROCS && outCnt < maxSlots; ++i) {
+        const auto* sl = mp.getSlot(i);
+        if (!sl || !sl->inUse || sl->state == micant::km::ps_baremetal::Cr3ProcState::Terminated) continue;
+        micant::abi::MicaProcSnapEntry e{};
+        e.pid          = sl->pid;
+        e.parentPid    = sl->parentPid;
+        e.basePriority = sl->basePriority;
+        e.sessionId    = sl->sessionId;
+        e.moduleCount  = static_cast<uint32_t>(sl->peLoader.getLoadedModuleCount()) + 1u;
+        uint32_t thCnt = 1u;
+        for (size_t t = 1; t < micant::km::smp_baremetal::MAX_SMP_THREADS; ++t) {
+            const auto* ts = smp.getThreadSlot(t);
+            if (!ts || ts->ownerPid != sl->pid) continue;
+            uint32_t st = __atomic_load_n(&ts->state, __ATOMIC_ACQUIRE);
+            if (st == static_cast<uint32_t>(micant::km::smp_baremetal::SmpThreadState::Dispatched) ||
+                st == static_cast<uint32_t>(micant::km::smp_baremetal::SmpThreadState::Running) ||
+                st == static_cast<uint32_t>(micant::km::smp_baremetal::SmpThreadState::Suspended) ||
+                st == static_cast<uint32_t>(micant::km::smp_baremetal::SmpThreadState::ReadyQueued)) {
+                ++thCnt;
+            }
+        }
+        e.threadCount     = thCnt;
+        e.workingSetBytes = HalpComputeProcessCommittedBytes(*sl, cur && cur->pid == sl->pid);
+        size_t k = 0u;
+        while (sl->imageName[k] && k + 1u < sizeof(e.imageName)) { e.imageName[k] = sl->imageName[k]; ++k; }
+        e.imageName[k] = '\0';
+        dst[outCnt++] = e;
+    }
+    return outCnt;
+}
+
+static uint32_t HalpCollectThreadList(micant::abi::MicaThreadSnapEntry* dst, uint32_t maxSlots) noexcept {
+    auto& mp  = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+    auto& smp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+    uint32_t outCnt = 0u;
+    for (size_t i = 0; i < micant::km::ps_baremetal::BareMetalCr3ProcessManager::MAX_PROCS && outCnt < maxSlots; ++i) {
+        const auto* sl = mp.getSlot(i);
+        if (!sl || !sl->inUse || sl->state == micant::km::ps_baremetal::Cr3ProcState::Terminated) continue;
+        micant::abi::MicaThreadSnapEntry e{};
+        e.tid           = sl->tid;
+        e.ownerPid      = sl->pid;
+        e.basePriority  = sl->basePriority;
+        e.deltaPriority = sl->dynamicPriority - sl->basePriority;
+        e.coreApicId    = sl->lastCoreIdx;
+        e.state         = static_cast<uint32_t>(sl->state);
+        dst[outCnt++] = e;
+    }
+    for (size_t t = 1; t < micant::km::smp_baremetal::MAX_SMP_THREADS && outCnt < maxSlots; ++t) {
+        const auto* ts = smp.getThreadSlot(t);
+        if (!ts) continue;
+        uint32_t st = __atomic_load_n(&ts->state, __ATOMIC_ACQUIRE);
+        if (st == static_cast<uint32_t>(micant::km::smp_baremetal::SmpThreadState::Dispatched) ||
+            st == static_cast<uint32_t>(micant::km::smp_baremetal::SmpThreadState::Running) ||
+            st == static_cast<uint32_t>(micant::km::smp_baremetal::SmpThreadState::Suspended) ||
+            st == static_cast<uint32_t>(micant::km::smp_baremetal::SmpThreadState::ReadyQueued)) {
+            micant::abi::MicaThreadSnapEntry e{};
+            e.tid           = ts->threadId;
+            e.ownerPid      = ts->ownerPid;
+            e.basePriority  = ts->basePriority;
+            e.deltaPriority = ts->dynamicPriority - ts->basePriority;
+            e.coreApicId    = __atomic_load_n(&ts->executedOnApicId, __ATOMIC_ACQUIRE);
+            e.state         = st;
+            dst[outCnt++] = e;
+        }
+    }
+    return outCnt;
+}
+
+static bool HalpFillProcessMemCounters(uint32_t targetPid, micant::abi::MicaProcessMemCounters& out) noexcept {
+    auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+    const auto* cur = mp.getCurrentProcess();
+    const micant::km::ps_baremetal::Cr3ProcessSlot* target = nullptr;
+    for (size_t i = 0; i < micant::km::ps_baremetal::BareMetalCr3ProcessManager::MAX_PROCS; ++i) {
+        const auto* sl = mp.getSlot(i);
+        if (sl && sl->inUse && sl->pid == targetPid) { target = sl; break; }
+    }
+    if (!target) return false;
+    uint64_t committed = HalpComputeProcessCommittedBytes(*target, cur && cur->pid == targetPid);
+    std::memset(&out, 0, sizeof(out));
+    out.cb                         = sizeof(micant::abi::MicaProcessMemCounters);
+    out.pageFaultCount             = static_cast<uint32_t>(target->syscallCount & 0xFFFFu) + 16u;
+    out.workingSetSize             = committed;
+    out.peakWorkingSetSize         = committed;
+    out.quotaPagedPoolUsage        = 32768ULL;
+    out.quotaPeakPagedPoolUsage    = 32768ULL;
+    out.quotaNonPagedPoolUsage     = 16384ULL;
+    out.quotaPeakNonPagedPoolUsage = 16384ULL;
+    out.pagefileUsage              = committed;
+    out.peakPagefileUsage          = committed;
+    out.privateUsage               = committed;
+    return true;
+}
+
+static uint32_t HalpCollectProcessModules(uint32_t targetPid, micant::abi::MicaProcModuleEntry* dst, uint32_t maxSlots) noexcept {
+    auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+    const micant::km::ps_baremetal::Cr3ProcessSlot* target = nullptr;
+    for (size_t i = 0; i < micant::km::ps_baremetal::BareMetalCr3ProcessManager::MAX_PROCS; ++i) {
+        const auto* sl = mp.getSlot(i);
+        if (sl && sl->inUse && sl->pid == targetPid) { target = sl; break; }
+    }
+    if (!target || maxSlots == 0u) return 0u;
+    uint32_t outCnt = 0u;
+    // Entry 0: Main EXE
+    {
+        micant::abi::MicaProcModuleEntry e{};
+        e.baseVa       = target->exeBaseVa;
+        e.sizeOfImage  = target->exeSizeOfImage ? target->exeSizeOfImage : 65536u;
+        e.flags        = 1u;
+        e.entryPointVa = target->entryPointVa;
+        size_t k = 0u;
+        while (target->imageName[k] && k + 1u < sizeof(e.moduleName)) { e.moduleName[k] = target->imageName[k]; ++k; }
+        e.moduleName[k] = '\0';
+        dst[outCnt++] = e;
+    }
+    // Entries 1..N: All loaded DLLs from target->peLoader
+    for (size_t d = 0; d < target->peLoader.getModuleSlotCap() && outCnt < maxSlots; ++d) {
+        const auto* m = target->peLoader.getModule(d);
+        if (!m || !m->inUse) continue;
+        micant::abi::MicaProcModuleEntry e{};
+        e.baseVa       = m->baseVa;
+        e.sizeOfImage  = m->sizeOfImage;
+        e.flags        = 0u;
+        e.entryPointVa = m->entryPointVa;
+        size_t k = 0u;
+        while (m->name[k] && k + 1u < sizeof(e.moduleName)) { e.moduleName[k] = m->name[k]; ++k; }
+        e.moduleName[k] = '\0';
+        dst[outCnt++] = e;
+    }
+    return outCnt;
+}
+
+static void HalpFillSysInfo69Telemetry(micant::abi::MicaSysInfo69Telemetry& tel) noexcept {
+    std::memset(&tel, 0, sizeof(tel));
+    tel.magic                 = micant::abi::MICA_SYSINFO69_MAGIC;
+    tel.sysBasicQueries       = __atomic_load_n(&s_sysInfo69Cnt.sysBasicQueries, __ATOMIC_ACQUIRE);
+    tel.sysTimeOfDayQueries   = __atomic_load_n(&s_sysInfo69Cnt.sysTimeOfDayQueries, __ATOMIC_ACQUIRE);
+    tel.sysHandleQueries      = __atomic_load_n(&s_sysInfo69Cnt.sysHandleQueries, __ATOMIC_ACQUIRE);
+    tel.sysPerfCounterQueries = __atomic_load_n(&s_sysInfo69Cnt.sysPerfCounterQueries, __ATOMIC_ACQUIRE);
+    tel.procListQueries       = __atomic_load_n(&s_sysInfo69Cnt.procListQueries, __ATOMIC_ACQUIRE);
+    tel.threadListQueries     = __atomic_load_n(&s_sysInfo69Cnt.threadListQueries, __ATOMIC_ACQUIRE);
+    tel.procVmQueries         = __atomic_load_n(&s_sysInfo69Cnt.procVmQueries, __ATOMIC_ACQUIRE);
+    tel.procModuleQueries     = __atomic_load_n(&s_sysInfo69Cnt.procModuleQueries, __ATOMIC_ACQUIRE);
+    tel.procImageNameQueries  = __atomic_load_n(&s_sysInfo69Cnt.procImageNameQueries, __ATOMIC_ACQUIRE);
+    tel.wdkProcInfoCalls      = micant::km::sys_loader::BareMetalSysDriverLoader::get().getWdkProcInfoCalls();
+    tel.wdkExportCount        = 186u;
 }
 
 // Fast Syscall Dispatcher (RAX=ssn -> RCX, RDX=arg1, R8=arg2, R9=arg3)
@@ -2006,7 +2284,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
          ssn == 0xD5 || ssn == 0xD6 || ssn == 0xD7 || ssn == 0xD8 ||
          ssn == 0xF1 || ssn == 0xF2 || ssn == 0xF3 || ssn == 0xF4 ||
          ssn == 0xF5 || ssn == 0xF6 || ssn == 0xF7 || ssn == 0xF8 ||
-         ssn == 0xF9 || ssn == 0xFA || ssn == 0xFB || ssn == 0xFC);
+         ssn == 0xF9 || ssn == 0xFA || ssn == 0xFB || ssn == 0xFC || ssn == 0xFD);
     {
         auto& mpAcc = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
         if (mpAcc.isActive()) {
@@ -4766,7 +5044,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         auto& net = micant::km::net_stack::BareMetalNdisAfdEngine::get();
         if (arg1 == micant::abi::MICA_NET_Q_TELEMETRY) {
             if (arg2 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
-            auto tel = net.getTelemetry(180u);
+            auto tel = net.getTelemetry(186u);
             return micant::km::smap::copyToUser(arg2, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         }
         if (arg2 == 0ULL || arg3 == 0ULL) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
@@ -6564,7 +6842,17 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             return micant::abi::MICA_STATUS_INVALID_PARAMETER;
         }
         micant::abi::MicaNet68Telemetry tel{};
-        micant::km::net_stack::BareMetalNdisAfdEngine::get().getNet68Telemetry(180u, tel);
+        micant::km::net_stack::BareMetalNdisAfdEngine::get().getNet68Telemetry(186u, tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
+    if (ssn == 0xFD) { // NtQuerySysInfo69Telemetry (Milestone 69, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaSysInfo69Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaSysInfo69Telemetry tel{};
+        HalpFillSysInfo69Telemetry(tel);
         if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
         return 0ULL;
     }
@@ -7410,6 +7698,64 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 *reinterpret_cast<uint64_t*>(arg3) = peb32Va;
                 return 0;
             }
+            if (arg2 == micant::abi::MICA_PROCESS_INFO_VM_COUNTERS) {
+                const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg3);
+                if (!vad || arg3 == 0 || arg3 + sizeof(micant::abi::MicaProcessMemCounters) > vad->endVa) {
+                    return 0xC0000005ULL;
+                }
+                micant::abi::MicaProcessMemCounters mc{};
+                if (!HalpFillProcessMemCounters(targetPid, mc)) return 0xC0000008ULL;
+                std::memcpy(reinterpret_cast<void*>(arg3), &mc, sizeof(mc));
+                __atomic_add_fetch(&s_sysInfo69Cnt.procVmQueries, 1u, __ATOMIC_RELAXED);
+                return 0ULL;
+            }
+            if (arg2 == micant::abi::MICA_PROCESS_INFO_MODULES) {
+                const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg3);
+                if (!vad || arg3 == 0) return 0xC0000005ULL;
+                // arg3 points to { uint32_t maxSlots; uint32_t outCount; MicaProcModuleEntry entries[]; }
+                struct ModListHdr { uint32_t maxSlots; uint32_t outCount; };
+                if (arg3 + sizeof(ModListHdr) > vad->endVa) return 0xC0000005ULL;
+                ModListHdr hdr{};
+                std::memcpy(&hdr, reinterpret_cast<const void*>(arg3), sizeof(hdr));
+                uint32_t cap = hdr.maxSlots;
+                if (cap > 32u) cap = 32u;
+                size_t totalBytes = sizeof(ModListHdr) + static_cast<size_t>(cap) * sizeof(micant::abi::MicaProcModuleEntry);
+                if (arg3 + totalBytes > vad->endVa) return 0xC0000005ULL;
+                micant::abi::MicaProcModuleEntry kMods[32]{};
+                uint32_t n = HalpCollectProcessModules(targetPid, kMods, cap);
+                hdr.outCount = n;
+                std::memcpy(reinterpret_cast<void*>(arg3), &hdr, sizeof(hdr));
+                if (n > 0u) {
+                    std::memcpy(reinterpret_cast<uint8_t*>(arg3) + sizeof(ModListHdr), kMods, n * sizeof(micant::abi::MicaProcModuleEntry));
+                }
+                __atomic_add_fetch(&s_sysInfo69Cnt.procModuleQueries, 1u, __ATOMIC_RELAXED);
+                return 0ULL;
+            }
+            if (arg2 == micant::abi::MICA_PROCESS_INFO_IMAGE_FILENAME) {
+                const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg3);
+                if (!vad || arg3 == 0 || arg3 + 260u * sizeof(uint16_t) > vad->endVa) return 0xC0000005ULL;
+                const micant::km::ps_baremetal::Cr3ProcessSlot* target = nullptr;
+                for (size_t i = 0; i < micant::km::ps_baremetal::BareMetalCr3ProcessManager::MAX_PROCS; ++i) {
+                    const auto* sl = mp.getSlot(i);
+                    if (sl && sl->inUse && sl->pid == targetPid) { target = sl; break; }
+                }
+                if (!target) return 0xC0000008ULL;
+                char fullA[160]{};
+                bool hasColon = false;
+                for (size_t k = 0u; target->imageName[k]; ++k) if (target->imageName[k] == ':') { hasColon = true; break; }
+                size_t pos = 0u;
+                if (!hasColon) {
+                    static constexpr char kPfx[] = "C:\\Windows\\System32\\";
+                    for (size_t k = 0u; kPfx[k] && pos + 1u < sizeof(fullA); ++k) fullA[pos++] = kPfx[k];
+                }
+                for (size_t k = 0u; target->imageName[k] && pos + 1u < sizeof(fullA); ++k) fullA[pos++] = target->imageName[k];
+                fullA[pos] = '\0';
+                auto* wdst = reinterpret_cast<uint16_t*>(arg3);
+                for (size_t k = 0u; k <= pos && k < 259u; ++k) wdst[k] = static_cast<uint16_t>(static_cast<uint8_t>(fullA[k]));
+                wdst[259] = 0u;
+                __atomic_add_fetch(&s_sysInfo69Cnt.procImageNameQueries, 1u, __ATOMIC_RELAXED);
+                return 0ULL;
+            }
             if (arg2 == micant::abi::MICA_PROCESS_INFO_GROUP_AFFINITY) {
                 const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg3);
                 if (!vad || arg3 == 0 || arg3 + sizeof(micant::abi::MicaGroupAffinity) > vad->endVa) {
@@ -7986,7 +8332,71 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             HalpColdResetServer();
             return 0;
         }
-        case 0x11: { // NtQuerySystemInformation (Class 2=Performance/MemoryStatusEx, Class 5=Processes, Class 8=ProcessorPerformance, Class 0x49=LogicalProcessor)
+        case 0x11: { // NtQuerySystemInformation (Class 0=Basic, 2=Perf, 3=TimeOfDay, 5=Processes, 8=ProcPerf, 16=Handles, 0x49=LogicalProc, 0x4A=NUMA, 0x4B=PerfInfo, 0x4C=ProcList, 0x4D=ThreadList)
+            if (arg1 == micant::abi::MICA_SYSINFO_BASIC && arg2 != 0 &&
+                arg3 >= sizeof(micant::abi::MicaSystemBasicInfo)) {
+                const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg2);
+                if (!vad || arg2 + sizeof(micant::abi::MicaSystemBasicInfo) > vad->endVa) return 0xC0000005ULL;
+                micant::abi::MicaSystemBasicInfo bi{};
+                HalpFillSysInfoBasic(bi);
+                std::memcpy(reinterpret_cast<void*>(arg2), &bi, sizeof(bi));
+                __atomic_add_fetch(&s_sysInfo69Cnt.sysBasicQueries, 1u, __ATOMIC_RELAXED);
+                return 0ULL;
+            }
+            if (arg1 == micant::abi::MICA_SYSINFO_TIMEOFDAY && arg2 != 0 &&
+                arg3 >= sizeof(micant::abi::MicaSystemTimeOfDayInfo)) {
+                const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg2);
+                if (!vad || arg2 + sizeof(micant::abi::MicaSystemTimeOfDayInfo) > vad->endVa) return 0xC0000005ULL;
+                micant::abi::MicaSystemTimeOfDayInfo tod{};
+                HalpFillSysInfoTimeOfDay(tod);
+                std::memcpy(reinterpret_cast<void*>(arg2), &tod, sizeof(tod));
+                __atomic_add_fetch(&s_sysInfo69Cnt.sysTimeOfDayQueries, 1u, __ATOMIC_RELAXED);
+                return 0ULL;
+            }
+            if (arg1 == micant::abi::MICA_SYSINFO_HANDLE_INFO && arg2 != 0 &&
+                arg3 >= sizeof(micant::abi::MicaSystemHandleSnapshot)) {
+                const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg2);
+                if (!vad || arg2 + sizeof(micant::abi::MicaSystemHandleSnapshot) > vad->endVa) return 0xC0000005ULL;
+                micant::abi::MicaSystemHandleSnapshot hs{};
+                HalpFillSysInfoHandleSnap(hs);
+                std::memcpy(reinterpret_cast<void*>(arg2), &hs, sizeof(hs));
+                __atomic_add_fetch(&s_sysInfo69Cnt.sysHandleQueries, 1u, __ATOMIC_RELAXED);
+                return 0ULL;
+            }
+            if (arg1 == micant::abi::MICA_SYSINFO_PERF_COUNTERS && arg2 != 0 &&
+                arg3 >= sizeof(micant::abi::MicaPerformanceInfo)) {
+                const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg2);
+                if (!vad || arg2 + sizeof(micant::abi::MicaPerformanceInfo) > vad->endVa) return 0xC0000005ULL;
+                micant::abi::MicaPerformanceInfo pi{};
+                HalpFillPerformanceInfo(pi);
+                std::memcpy(reinterpret_cast<void*>(arg2), &pi, sizeof(pi));
+                __atomic_add_fetch(&s_sysInfo69Cnt.sysPerfCounterQueries, 1u, __ATOMIC_RELAXED);
+                return 0ULL;
+            }
+            if (arg1 == micant::abi::MICA_SYSINFO_PROCESS_LIST && arg2 != 0 &&
+                arg3 >= sizeof(micant::abi::MicaProcSnapEntry)) {
+                const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg2);
+                if (!vad || arg2 + arg3 > vad->endVa) return 0xC0000005ULL;
+                uint32_t maxSlots = static_cast<uint32_t>(arg3 / sizeof(micant::abi::MicaProcSnapEntry));
+                if (maxSlots > 32u) maxSlots = 32u;
+                micant::abi::MicaProcSnapEntry kBuf[32]{};
+                uint32_t n = HalpCollectProcessList(kBuf, maxSlots);
+                if (n > 0u) std::memcpy(reinterpret_cast<void*>(arg2), kBuf, n * sizeof(micant::abi::MicaProcSnapEntry));
+                __atomic_add_fetch(&s_sysInfo69Cnt.procListQueries, 1u, __ATOMIC_RELAXED);
+                return static_cast<uint64_t>(n);
+            }
+            if (arg1 == micant::abi::MICA_SYSINFO_THREAD_LIST && arg2 != 0 &&
+                arg3 >= sizeof(micant::abi::MicaThreadSnapEntry)) {
+                const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg2);
+                if (!vad || arg2 + arg3 > vad->endVa) return 0xC0000005ULL;
+                uint32_t maxSlots = static_cast<uint32_t>(arg3 / sizeof(micant::abi::MicaThreadSnapEntry));
+                if (maxSlots > 64u) maxSlots = 64u;
+                micant::abi::MicaThreadSnapEntry kBuf[64]{};
+                uint32_t n = HalpCollectThreadList(kBuf, maxSlots);
+                if (n > 0u) std::memcpy(reinterpret_cast<void*>(arg2), kBuf, n * sizeof(micant::abi::MicaThreadSnapEntry));
+                __atomic_add_fetch(&s_sysInfo69Cnt.threadListQueries, 1u, __ATOMIC_RELAXED);
+                return static_cast<uint64_t>(n);
+            }
             if (arg1 == micant::abi::MICA_SYSINFO_PERFORMANCE && arg2 != 0 &&
                 arg3 >= sizeof(micant::abi::MicaMemoryStatusEx)) {
                 const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg2);
@@ -11647,7 +12057,17 @@ static uint64_t KiApSyscallDispatchImpl(
             return 0;
         }
         micant::abi::MicaNet68Telemetry tel{};
-        micant::km::net_stack::BareMetalNdisAfdEngine::get().getNet68Telemetry(180u, tel);
+        micant::km::net_stack::BareMetalNdisAfdEngine::get().getNet68Telemetry(186u, tel);
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0xFD) { // Milestone 69: NtQuerySysInfo69Telemetry from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaSysInfo69Telemetry)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaSysInfo69Telemetry tel{};
+        HalpFillSysInfo69Telemetry(tel);
         frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         return 0;
     }
@@ -11719,7 +12139,7 @@ static uint64_t KiApSyscallDispatchImpl(
         net.noteApNetSyscall();
         if (arg1 == micant::abi::MICA_NET_Q_TELEMETRY) {
             if (arg2 == 0ULL) { frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER; return 0; }
-            auto tel = net.getTelemetry(180u);
+            auto tel = net.getTelemetry(186u);
             frame->rax = ApCopyToUser(th, ownerProc, arg2, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
             return 0;
         }
@@ -15236,6 +15656,41 @@ extern "C" micant::NtStatus KiSystemStartup(
                 },
                 []() noexcept -> uint64_t {
                     return HalpQueryLiveFileTime100ns();
+                }
+            );
+            // Milestone 69: Wire authentic Ring-0 PsGetProcessId / PsGetProcessImageFileName / PsLookupProcessByProcessId!
+            sysLdr.setSysInfo69Sinks(
+                [](void* process) noexcept -> uint64_t {
+                    auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                    for (size_t i = 0; i < micant::km::ps_baremetal::BareMetalCr3ProcessManager::MAX_PROCS; ++i) {
+                        const auto* sl = mp.getSlot(i);
+                        if (sl && sl->inUse && reinterpret_cast<const void*>(sl) == process) {
+                            return static_cast<uint64_t>(sl->pid);
+                        }
+                    }
+                    return 4ULL;
+                },
+                [](void* process) noexcept -> const char* {
+                    auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                    for (size_t i = 0; i < micant::km::ps_baremetal::BareMetalCr3ProcessManager::MAX_PROCS; ++i) {
+                        const auto* sl = mp.getSlot(i);
+                        if (sl && sl->inUse && reinterpret_cast<const void*>(sl) == process) {
+                            return sl->imageName[0] ? sl->imageName : "System";
+                        }
+                    }
+                    return "System";
+                },
+                [](uint64_t pid, void** outProcess) noexcept -> int32_t {
+                    if (!outProcess) return static_cast<int32_t>(0xC000000Du);
+                    auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                    for (size_t i = 0; i < micant::km::ps_baremetal::BareMetalCr3ProcessManager::MAX_PROCS; ++i) {
+                        const auto* sl = mp.getSlot(i);
+                        if (sl && sl->inUse && static_cast<uint64_t>(sl->pid) == pid) {
+                            *outProcess = const_cast<micant::km::ps_baremetal::Cr3ProcessSlot*>(sl);
+                            return 0;
+                        }
+                    }
+                    return static_cast<int32_t>(0xC000000Du);
                 }
             );
             sysLdr.setSysThreadSinks(

@@ -34,6 +34,7 @@
 #include "micant/shared/abi/wow64.hpp"
 #include "micant/shared/abi/threadpool.hpp"
 #include "micant/shared/abi/fs_notify.hpp"
+#include "micant/shared/abi/sysinfo_ext.hpp"
 
 extern "C" {
 
@@ -323,6 +324,9 @@ __declspec(dllimport) uint64_t NtQueryMtThreadTelemetry(micant::abi::MicaMtThrea
 __declspec(dllimport) uint64_t NtNotifyChangeDirectoryFile(micant::abi::MicaDirNotifyReq* req, uint32_t reqLen) noexcept;
 __declspec(dllimport) uint64_t NtFsMetaControl(micant::abi::MicaFsMetaReq* req, uint32_t reqLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryFs67Telemetry(micant::abi::MicaFs67Telemetry* outTel, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtQuerySysInfo69Telemetry(micant::abi::MicaSysInfo69Telemetry* outTel, uint32_t outLen) noexcept;
+
+static bool K32TryCloseToolhelpSnapshot(void* hObject) noexcept;
 
 static void K32InvokeStaticTlsCallbacks(uint32_t reason) noexcept;
 static void K32RunThreadExitHooks() noexcept;
@@ -1085,6 +1089,10 @@ __declspec(dllexport) int32_t WriteFile(
 }
 
 __declspec(dllexport) int32_t CloseHandle(void* hObject) noexcept {
+    if (K32TryCloseToolhelpSnapshot(hObject)) {
+        K32SetLastErrorRaw(0u);
+        return 1;
+    }
     uint64_t st = NtClose(hObject);
     if (!NtSucceeded(st)) {
         K32SetLastErrorRaw(K32NtStatusToWin32(st));
@@ -1626,7 +1634,18 @@ struct SystemInfo {
 
 __declspec(dllexport) void GetSystemInfo(void* lpSystemInfo) noexcept {
     if (!lpSystemInfo) return;
-    *static_cast<SystemInfo*>(lpSystemInfo) = SystemInfo{};
+    SystemInfo si{};
+    micant::abi::MicaSystemBasicInfo bi{};
+    if (NtSucceeded(NtQuerySystemInformation(micant::abi::MICA_SYSINFO_BASIC, &bi, sizeof(bi), nullptr)) &&
+        bi.pageSize != 0u) {
+        si.pageSize              = bi.pageSize;
+        si.minimumApplicationAddress = reinterpret_cast<void*>(bi.minimumUserModeAddress);
+        si.maximumApplicationAddress = reinterpret_cast<void*>(bi.maximumUserModeAddress);
+        si.activeProcessorMask   = bi.activeProcessorsAffinityMask;
+        si.numberOfProcessors    = bi.numberOfProcessors ? bi.numberOfProcessors : 4u;
+        si.allocationGranularity = bi.allocationGranularity ? bi.allocationGranularity : 65536u;
+    }
+    *static_cast<SystemInfo*>(lpSystemInfo) = si;
 }
 
 __declspec(dllexport) int32_t QueryPerformanceCounter(uint64_t* lpPerformanceCount) noexcept {
@@ -6972,6 +6991,634 @@ __declspec(dllexport) int32_t ReadDirectoryChangesW(
 __declspec(dllexport) int32_t QueryFs67TelemetryMica(micant::abi::MicaFs67Telemetry* outTel) noexcept {
     if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
     uint64_t st = NtQueryFs67Telemetry(outTel, sizeof(micant::abi::MicaFs67Telemetry));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// ============================================================================
+// Milestone 69: Authentic Windows NT x64 System Telemetry, Hardware Topology,
+//               Toolhelp32 Snapshots & PSAPI v2 (K32*) Engine (0 Syscalls!)
+// ============================================================================
+
+struct Win32SysLogicalProcInfo {
+    uint64_t ProcessorMask;
+    uint32_t Relationship;   // 0=ProcessorCore, 1=NumaNode, 2=Cache, 3=ProcessorPackage
+    uint32_t pad0;
+    uint8_t  Info[16];       // ProcessorCore.Flags (byte 0) / NumaNode.NodeNumber (uint32 at 0)
+};
+static_assert(sizeof(Win32SysLogicalProcInfo) == 32);
+
+struct Win32OsVersionInfoW {
+    uint32_t dwOSVersionInfoSize;
+    uint32_t dwMajorVersion;
+    uint32_t dwMinorVersion;
+    uint32_t dwBuildNumber;
+    uint32_t dwPlatformId;
+    wchar_t  szCSDVersion[128];
+};
+static_assert(sizeof(Win32OsVersionInfoW) == 276);
+
+struct Win32OsVersionInfoA {
+    uint32_t dwOSVersionInfoSize;
+    uint32_t dwMajorVersion;
+    uint32_t dwMinorVersion;
+    uint32_t dwBuildNumber;
+    uint32_t dwPlatformId;
+    char     szCSDVersion[128];
+};
+
+struct Win32ProcessEntry32W {
+    uint32_t dwSize;              // 0
+    uint32_t cntUsage;            // 4
+    uint32_t th32ProcessID;       // 8
+    uint32_t pad0;                // 12
+    uint64_t th32DefaultHeapID;   // 16
+    uint32_t th32ModuleID;        // 24
+    uint32_t cntThreads;          // 28
+    uint32_t th32ParentProcessID; // 32
+    int32_t  pcPriClassBase;      // 36
+    uint32_t dwFlags;             // 40
+    wchar_t  szExeFile[260];      // 44..563
+    uint32_t pad1;                // 564..567
+};
+static_assert(sizeof(Win32ProcessEntry32W) == 568);
+static_assert(offsetof(Win32ProcessEntry32W, szExeFile) == 44);
+
+struct Win32ThreadEntry32 {
+    uint32_t dwSize;              // 0
+    uint32_t cntUsage;            // 4
+    uint32_t th32ThreadID;        // 8
+    uint32_t th32OwnerProcessID;  // 12
+    int32_t  tpBasePri;           // 16
+    int32_t  tpDeltaPri;          // 20
+    uint32_t dwFlags;             // 24
+};
+static_assert(sizeof(Win32ThreadEntry32) == 28);
+
+struct Win32ModuleEntry32W {
+    uint32_t dwSize;              // 0
+    uint32_t th32ModuleID;        // 4
+    uint32_t th32ProcessID;       // 8
+    uint32_t GlblcntUsage;        // 12
+    uint32_t ProccntUsage;        // 16
+    uint32_t pad0;                // 20
+    uint8_t* modBaseAddr;         // 24
+    uint32_t modBaseSize;         // 32
+    uint32_t pad1;                // 36
+    void*    hModule;             // 40
+    wchar_t  szModule[256];       // 48..559
+    wchar_t  szExePath[260];      // 560..1079
+};
+static_assert(sizeof(Win32ModuleEntry32W) == 1080);
+static_assert(offsetof(Win32ModuleEntry32W, szModule) == 48);
+static_assert(offsetof(Win32ModuleEntry32W, szExePath) == 560);
+
+struct Win32ModuleInfo {
+    void*    lpBaseOfDll;
+    uint32_t SizeOfImage;
+    uint32_t pad0;
+    void*    EntryPoint;
+};
+static_assert(sizeof(Win32ModuleInfo) == 24);
+
+struct Win32WorkingSetExInfo {
+    void*    VirtualAddress;
+    uint64_t VirtualAttributes;
+};
+static_assert(sizeof(Win32WorkingSetExInfo) == 16);
+
+struct K32ModListQueryBuf {
+    uint32_t                         maxSlots;
+    uint32_t                         outCount;
+    micant::abi::MicaProcModuleEntry entries[32];
+};
+
+static uint32_t K32CopyAsciiToWide(wchar_t* dst, uint32_t capChars, const char* src) noexcept {
+    if (!dst || capChars == 0u) return 0u;
+    uint32_t i = 0u;
+    if (src) {
+        while (src[i] && i + 1u < capChars) {
+            dst[i] = static_cast<wchar_t>(static_cast<uint8_t>(src[i]));
+            ++i;
+        }
+    }
+    dst[i] = L'\0';
+    return i;
+}
+
+static uint32_t K32CopyAsciiToAscii(char* dst, uint32_t capChars, const char* src) noexcept {
+    if (!dst || capChars == 0u) return 0u;
+    uint32_t i = 0u;
+    if (src) {
+        while (src[i] && i + 1u < capChars) { dst[i] = src[i]; ++i; }
+    }
+    dst[i] = '\0';
+    return i;
+}
+
+__declspec(dllexport) int32_t GetLogicalProcessorInformation(
+    Win32SysLogicalProcInfo* Buffer,
+    uint32_t* ReturnedLength
+) noexcept {
+    if (!ReturnedLength) { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaNumaTopologyInfo numa{};
+    bool hasNuma = NtSucceeded(NtQuerySystemInformation(micant::abi::MICA_SYSINFO_NUMA_TOPOLOGY, &numa, sizeof(numa), nullptr));
+    micant::abi::MicaSystemBasicInfo bi{};
+    uint32_t numCpus = 4u;
+    if (NtSucceeded(NtQuerySystemInformation(micant::abi::MICA_SYSINFO_BASIC, &bi, sizeof(bi), nullptr)) && bi.numberOfProcessors > 0u) {
+        numCpus = bi.numberOfProcessors;
+    }
+    uint32_t numaNodes = (hasNuma && numa.nodeCount > 0u) ? numa.nodeCount : 1u;
+    if (numaNodes > 4u) numaNodes = 4u;
+    // Entries: numCpus ProcessorCores + numaNodes NumaNodes + 1 ProcessorPackage
+    uint32_t totalEntries = numCpus + numaNodes + 1u;
+    uint32_t neededBytes  = totalEntries * static_cast<uint32_t>(sizeof(Win32SysLogicalProcInfo));
+    if (!Buffer || *ReturnedLength < neededBytes) {
+        *ReturnedLength = neededBytes;
+        K32SetLastErrorRaw(122u); // ERROR_INSUFFICIENT_BUFFER
+        return 0;
+    }
+
+    uint32_t idx = 0u;
+    for (uint32_t c = 0u; c < numCpus; ++c) {
+        Win32SysLogicalProcInfo e{};
+        e.ProcessorMask = (1ULL << c);
+        e.Relationship  = 0u; // RelationProcessorCore
+        e.Info[0]       = 0u; // 1 logical thread per core
+        Buffer[idx++]   = e;
+    }
+    for (uint32_t n = 0u; n < numaNodes; ++n) {
+        Win32SysLogicalProcInfo e{};
+        e.ProcessorMask = (hasNuma && numa.nodeProcessorMasks[n].mask != 0ULL)
+            ? numa.nodeProcessorMasks[n].mask
+            : ((numCpus >= 64u) ? ~0ULL : ((1ULL << numCpus) - 1ULL));
+        e.Relationship  = 1u; // RelationNumaNode
+        *reinterpret_cast<uint32_t*>(e.Info) = n;
+        Buffer[idx++]   = e;
+    }
+    {
+        Win32SysLogicalProcInfo e{};
+        e.ProcessorMask = (numCpus >= 64u) ? ~0ULL : ((1ULL << numCpus) - 1ULL);
+        e.Relationship  = 3u; // RelationProcessorPackage
+        Buffer[idx++]   = e;
+    }
+    *ReturnedLength = neededBytes;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) uint32_t GetSystemDirectoryW(wchar_t* lpBuffer, uint32_t uSize) noexcept {
+    static constexpr char kSysDir[] = "C:\\Windows\\System32";
+    static constexpr uint32_t kLen = 19u;
+    if (!lpBuffer || uSize <= kLen) return kLen + 1u;
+    return K32CopyAsciiToWide(lpBuffer, uSize, kSysDir);
+}
+
+__declspec(dllexport) uint32_t GetSystemDirectoryA(char* lpBuffer, uint32_t uSize) noexcept {
+    static constexpr char kSysDir[] = "C:\\Windows\\System32";
+    static constexpr uint32_t kLen = 19u;
+    if (!lpBuffer || uSize <= kLen) return kLen + 1u;
+    return K32CopyAsciiToAscii(lpBuffer, uSize, kSysDir);
+}
+
+__declspec(dllexport) uint32_t GetWindowsDirectoryW(wchar_t* lpBuffer, uint32_t uSize) noexcept {
+    static constexpr char kWinDir[] = "C:\\Windows";
+    static constexpr uint32_t kLen = 10u;
+    if (!lpBuffer || uSize <= kLen) return kLen + 1u;
+    return K32CopyAsciiToWide(lpBuffer, uSize, kWinDir);
+}
+
+__declspec(dllexport) uint32_t GetWindowsDirectoryA(char* lpBuffer, uint32_t uSize) noexcept {
+    static constexpr char kWinDir[] = "C:\\Windows";
+    static constexpr uint32_t kLen = 10u;
+    if (!lpBuffer || uSize <= kLen) return kLen + 1u;
+    return K32CopyAsciiToAscii(lpBuffer, uSize, kWinDir);
+}
+
+__declspec(dllexport) int32_t GetComputerNameW(wchar_t* lpBuffer, uint32_t* nSize) noexcept {
+    if (!nSize) { K32SetLastErrorRaw(87u); return 0; }
+    static constexpr char kComp[] = "MicaNT";
+    static constexpr uint32_t kLen = 6u;
+    if (!lpBuffer || *nSize <= kLen) {
+        *nSize = kLen + 1u;
+        K32SetLastErrorRaw(111u); // ERROR_BUFFER_OVERFLOW
+        return 0;
+    }
+    K32CopyAsciiToWide(lpBuffer, *nSize, kComp);
+    *nSize = kLen;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetComputerNameA(char* lpBuffer, uint32_t* nSize) noexcept {
+    if (!nSize) { K32SetLastErrorRaw(87u); return 0; }
+    static constexpr char kComp[] = "MicaNT";
+    static constexpr uint32_t kLen = 6u;
+    if (!lpBuffer || *nSize <= kLen) {
+        *nSize = kLen + 1u;
+        K32SetLastErrorRaw(111u);
+        return 0;
+    }
+    K32CopyAsciiToAscii(lpBuffer, *nSize, kComp);
+    *nSize = kLen;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetComputerNameExW(uint32_t /*NameType*/, wchar_t* lpBuffer, uint32_t* nSize) noexcept {
+    return GetComputerNameW(lpBuffer, nSize);
+}
+
+__declspec(dllexport) int32_t GetVersionExW(Win32OsVersionInfoW* lpVer) noexcept {
+    if (!lpVer || lpVer->dwOSVersionInfoSize < 20u) { K32SetLastErrorRaw(87u); return 0; }
+    lpVer->dwMajorVersion = 10u;
+    lpVer->dwMinorVersion = 0u;
+    lpVer->dwBuildNumber  = 26100u;
+    lpVer->dwPlatformId   = 2u; // VER_PLATFORM_WIN32_NT
+    if (lpVer->dwOSVersionInfoSize >= sizeof(Win32OsVersionInfoW)) lpVer->szCSDVersion[0] = L'\0';
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetVersionExA(Win32OsVersionInfoA* lpVer) noexcept {
+    if (!lpVer || lpVer->dwOSVersionInfoSize < 20u) { K32SetLastErrorRaw(87u); return 0; }
+    lpVer->dwMajorVersion = 10u;
+    lpVer->dwMinorVersion = 0u;
+    lpVer->dwBuildNumber  = 26100u;
+    lpVer->dwPlatformId   = 2u;
+    if (lpVer->dwOSVersionInfoSize >= sizeof(Win32OsVersionInfoA)) lpVer->szCSDVersion[0] = '\0';
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// --- Toolhelp32 Snapshot Engine (Heap-backed, 0-leak via CloseHandle) ---
+static constexpr uint64_t K32_TH32_HANDLE_MASK = 0xFFFFFFFFFFFF0000ULL;
+static constexpr uint64_t K32_TH32_HANDLE_TAG  = 0x5448333200000000ULL; // 'TH32'
+
+struct K32ToolhelpSnapshot {
+    uint32_t flags;
+    uint32_t targetPid;
+    uint32_t procCount;
+    uint32_t procCursor;
+    uint32_t threadCount;
+    uint32_t threadCursor;
+    uint32_t modCount;
+    uint32_t modCursor;
+    micant::abi::MicaProcSnapEntry   procs[32];
+    micant::abi::MicaThreadSnapEntry threads[64];
+    micant::abi::MicaProcModuleEntry mods[32];
+};
+
+static K32ToolhelpSnapshot* s_th32Slots[16]{};
+static volatile uint32_t s_th32Created{0u};
+static volatile uint32_t s_th32Active{0u};
+
+static K32ToolhelpSnapshot* K32LookupToolhelp(void* hSnap) noexcept {
+    uint64_t hv = reinterpret_cast<uint64_t>(hSnap);
+    if ((hv & K32_TH32_HANDLE_MASK) != K32_TH32_HANDLE_TAG) return nullptr;
+    uint32_t idx = static_cast<uint32_t>(hv & 0xFFFFu);
+    if (idx == 0u || idx > 16u) return nullptr;
+    return s_th32Slots[idx - 1u];
+}
+
+static bool K32TryCloseToolhelpSnapshot(void* hObject) noexcept {
+    uint64_t hv = reinterpret_cast<uint64_t>(hObject);
+    if ((hv & K32_TH32_HANDLE_MASK) != K32_TH32_HANDLE_TAG) return false;
+    uint32_t idx = static_cast<uint32_t>(hv & 0xFFFFu);
+    if (idx == 0u || idx > 16u || !s_th32Slots[idx - 1u]) return false;
+    K32ToolhelpSnapshot* snap = s_th32Slots[idx - 1u];
+    s_th32Slots[idx - 1u] = nullptr;
+    (void)RtlFreeHeap(RtlGetProcessHeapMica(), 0u, snap);
+    __atomic_sub_fetch(&s_th32Active, 1u, __ATOMIC_ACQ_REL);
+    return true;
+}
+
+__declspec(dllexport) void* CreateToolhelp32Snapshot(uint32_t dwFlags, uint32_t th32ProcessID) noexcept {
+    uint32_t freeIdx = 0u;
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        if (!s_th32Slots[i]) { freeIdx = i + 1u; break; }
+    }
+    if (freeIdx == 0u) { K32SetLastErrorRaw(8u); return reinterpret_cast<void*>(-1); }
+
+    auto* snap = static_cast<K32ToolhelpSnapshot*>(
+        RtlAllocateHeap(RtlGetProcessHeapMica(), 0x00000008u, sizeof(K32ToolhelpSnapshot)));
+    if (!snap) { K32SetLastErrorRaw(8u); return reinterpret_cast<void*>(-1); }
+
+    snap->flags     = dwFlags;
+    snap->targetPid = (th32ProcessID == 0u) ? GetCurrentProcessId() : th32ProcessID;
+
+    if ((dwFlags & 0x00000002u /*TH32CS_SNAPPROCESS*/) != 0u) {
+        uint64_t n = NtQuerySystemInformation(micant::abi::MICA_SYSINFO_PROCESS_LIST,
+                                              snap->procs, sizeof(snap->procs), nullptr);
+        if (n <= 32ULL) snap->procCount = static_cast<uint32_t>(n);
+    }
+    if ((dwFlags & 0x00000004u /*TH32CS_SNAPTHREAD*/) != 0u) {
+        uint64_t n = NtQuerySystemInformation(micant::abi::MICA_SYSINFO_THREAD_LIST,
+                                              snap->threads, sizeof(snap->threads), nullptr);
+        if (n <= 64ULL) snap->threadCount = static_cast<uint32_t>(n);
+    }
+    if ((dwFlags & (0x00000008u | 0x00000010u) /*TH32CS_SNAPMODULE|32*/) != 0u) {
+        K32ModListQueryBuf qb{};
+        qb.maxSlots = 32u;
+        void* procHandle = (snap->targetPid == GetCurrentProcessId())
+            ? reinterpret_cast<void*>(-1)
+            : reinterpret_cast<void*>(static_cast<uintptr_t>(snap->targetPid));
+        if (NtSucceeded(NtQueryInformationProcess(procHandle, micant::abi::MICA_PROCESS_INFO_MODULES, &qb, sizeof(qb), nullptr))) {
+            snap->modCount = (qb.outCount <= 32u) ? qb.outCount : 32u;
+            for (uint32_t i = 0u; i < snap->modCount; ++i) snap->mods[i] = qb.entries[i];
+        }
+    }
+
+    s_th32Slots[freeIdx - 1u] = snap;
+    __atomic_add_fetch(&s_th32Created, 1u, __ATOMIC_ACQ_REL);
+    __atomic_add_fetch(&s_th32Active, 1u, __ATOMIC_ACQ_REL);
+    K32SetLastErrorRaw(0u);
+    return reinterpret_cast<void*>(K32_TH32_HANDLE_TAG | static_cast<uint64_t>(freeIdx));
+}
+
+static void K32FillProcEntryW(const micant::abi::MicaProcSnapEntry& src, Win32ProcessEntry32W& dst) noexcept {
+    uint32_t sz = dst.dwSize;
+    auto* p = reinterpret_cast<uint8_t*>(&dst);
+    for (size_t i = 0u; i < sizeof(dst); ++i) p[i] = 0u;
+    dst.dwSize              = sz;
+    dst.th32ProcessID       = src.pid;
+    dst.cntThreads          = src.threadCount;
+    dst.th32ParentProcessID = src.parentPid;
+    dst.pcPriClassBase      = src.basePriority;
+    (void)K32CopyAsciiToWide(dst.szExeFile, 260u, src.imageName);
+}
+
+__declspec(dllexport) int32_t Process32FirstW(void* hSnapshot, Win32ProcessEntry32W* lppe) noexcept {
+    auto* snap = K32LookupToolhelp(hSnapshot);
+    if (!snap || !lppe || lppe->dwSize < sizeof(Win32ProcessEntry32W)) { K32SetLastErrorRaw(87u); return 0; }
+    if (snap->procCount == 0u) { K32SetLastErrorRaw(18u); return 0; }
+    snap->procCursor = 1u;
+    K32FillProcEntryW(snap->procs[0], *lppe);
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t Process32NextW(void* hSnapshot, Win32ProcessEntry32W* lppe) noexcept {
+    auto* snap = K32LookupToolhelp(hSnapshot);
+    if (!snap || !lppe || lppe->dwSize < sizeof(Win32ProcessEntry32W)) { K32SetLastErrorRaw(87u); return 0; }
+    if (snap->procCursor >= snap->procCount) { K32SetLastErrorRaw(18u); return 0; }
+    K32FillProcEntryW(snap->procs[snap->procCursor++], *lppe);
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+static void K32FillThreadEntry(const micant::abi::MicaThreadSnapEntry& src, Win32ThreadEntry32& dst) noexcept {
+    dst.cntUsage           = 0u;
+    dst.th32ThreadID       = src.tid;
+    dst.th32OwnerProcessID = src.ownerPid;
+    dst.tpBasePri          = src.basePriority;
+    dst.tpDeltaPri         = src.deltaPriority;
+    dst.dwFlags            = 0u;
+}
+
+__declspec(dllexport) int32_t Thread32First(void* hSnapshot, Win32ThreadEntry32* lpte) noexcept {
+    auto* snap = K32LookupToolhelp(hSnapshot);
+    if (!snap || !lpte || lpte->dwSize < sizeof(Win32ThreadEntry32)) { K32SetLastErrorRaw(87u); return 0; }
+    if (snap->threadCount == 0u) { K32SetLastErrorRaw(18u); return 0; }
+    snap->threadCursor = 1u;
+    K32FillThreadEntry(snap->threads[0], *lpte);
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t Thread32Next(void* hSnapshot, Win32ThreadEntry32* lpte) noexcept {
+    auto* snap = K32LookupToolhelp(hSnapshot);
+    if (!snap || !lpte || lpte->dwSize < sizeof(Win32ThreadEntry32)) { K32SetLastErrorRaw(87u); return 0; }
+    if (snap->threadCursor >= snap->threadCount) { K32SetLastErrorRaw(18u); return 0; }
+    K32FillThreadEntry(snap->threads[snap->threadCursor++], *lpte);
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+static void K32FillModEntryW(uint32_t pid, const micant::abi::MicaProcModuleEntry& src, Win32ModuleEntry32W& dst) noexcept {
+    uint32_t sz = dst.dwSize;
+    auto* p = reinterpret_cast<uint8_t*>(&dst);
+    for (size_t i = 0u; i < sizeof(dst); ++i) p[i] = 0u;
+    dst.dwSize        = sz;
+    dst.th32ModuleID  = 1u;
+    dst.th32ProcessID = pid;
+    dst.GlblcntUsage  = 1u;
+    dst.ProccntUsage  = 1u;
+    dst.modBaseAddr   = reinterpret_cast<uint8_t*>(src.baseVa);
+    dst.modBaseSize   = src.sizeOfImage;
+    dst.hModule       = reinterpret_cast<void*>(src.baseVa);
+    (void)K32CopyAsciiToWide(dst.szModule, 256u, src.moduleName);
+    char fullA[256]{};
+    static constexpr char kPfx[] = "C:\\Windows\\System32\\";
+    size_t pos = 0u;
+    for (size_t i = 0u; kPfx[i]; ++i) fullA[pos++] = kPfx[i];
+    for (size_t i = 0u; src.moduleName[i] && pos + 1u < sizeof(fullA); ++i) fullA[pos++] = src.moduleName[i];
+    fullA[pos] = '\0';
+    (void)K32CopyAsciiToWide(dst.szExePath, 260u, fullA);
+}
+
+__declspec(dllexport) int32_t Module32FirstW(void* hSnapshot, Win32ModuleEntry32W* lpme) noexcept {
+    auto* snap = K32LookupToolhelp(hSnapshot);
+    if (!snap || !lpme || lpme->dwSize < sizeof(Win32ModuleEntry32W)) { K32SetLastErrorRaw(87u); return 0; }
+    if (snap->modCount == 0u) { K32SetLastErrorRaw(18u); return 0; }
+    snap->modCursor = 1u;
+    K32FillModEntryW(snap->targetPid, snap->mods[0], *lpme);
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t Module32NextW(void* hSnapshot, Win32ModuleEntry32W* lpme) noexcept {
+    auto* snap = K32LookupToolhelp(hSnapshot);
+    if (!snap || !lpme || lpme->dwSize < sizeof(Win32ModuleEntry32W)) { K32SetLastErrorRaw(87u); return 0; }
+    if (snap->modCursor >= snap->modCount) { K32SetLastErrorRaw(18u); return 0; }
+    K32FillModEntryW(snap->targetPid, snap->mods[snap->modCursor++], *lpme);
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) void QueryToolhelpStatsMica(uint32_t* outCreated, uint32_t* outActive) noexcept {
+    if (outCreated) *outCreated = __atomic_load_n(&s_th32Created, __ATOMIC_ACQUIRE);
+    if (outActive)  *outActive  = __atomic_load_n(&s_th32Active, __ATOMIC_ACQUIRE);
+}
+
+// --- Authentic Windows 7/10/11 PSAPI v2 (K32*) Exports ---
+__declspec(dllexport) int32_t K32EnumProcesses(uint32_t* lpidProcess, uint32_t cb, uint32_t* lpcbNeeded) noexcept {
+    if (!lpidProcess || !lpcbNeeded) { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaProcSnapEntry procs[32]{};
+    uint64_t n = NtQuerySystemInformation(micant::abi::MICA_SYSINFO_PROCESS_LIST, procs, sizeof(procs), nullptr);
+    if (n > 32ULL) { K32SetLastErrorRaw(K32NtStatusToWin32(n)); return 0; }
+    uint32_t maxOut = cb / sizeof(uint32_t);
+    uint32_t written = (static_cast<uint32_t>(n) < maxOut) ? static_cast<uint32_t>(n) : maxOut;
+    for (uint32_t i = 0u; i < written; ++i) lpidProcess[i] = procs[i].pid;
+    *lpcbNeeded = written * sizeof(uint32_t);
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+static bool K32FetchProcModules(void* hProcess, K32ModListQueryBuf& qb) noexcept {
+    qb.maxSlots = 32u;
+    qb.outCount = 0u;
+    return NtSucceeded(NtQueryInformationProcess(hProcess, micant::abi::MICA_PROCESS_INFO_MODULES, &qb, sizeof(qb), nullptr));
+}
+
+__declspec(dllexport) int32_t K32EnumProcessModulesEx(
+    void* hProcess, void** lphModule, uint32_t cb, uint32_t* lpcbNeeded, uint32_t /*dwFilterFlag*/
+) noexcept {
+    if (!lpcbNeeded) { K32SetLastErrorRaw(87u); return 0; }
+    K32ModListQueryBuf qb{};
+    if (!K32FetchProcModules(hProcess, qb)) { K32SetLastErrorRaw(6u); return 0; }
+    *lpcbNeeded = qb.outCount * static_cast<uint32_t>(sizeof(void*));
+    if (lphModule && cb >= sizeof(void*)) {
+        uint32_t maxOut = cb / static_cast<uint32_t>(sizeof(void*));
+        uint32_t copyN  = (qb.outCount < maxOut) ? qb.outCount : maxOut;
+        for (uint32_t i = 0u; i < copyN; ++i) lphModule[i] = reinterpret_cast<void*>(qb.entries[i].baseVa);
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t K32EnumProcessModules(void* hProcess, void** lphModule, uint32_t cb, uint32_t* lpcbNeeded) noexcept {
+    return K32EnumProcessModulesEx(hProcess, lphModule, cb, lpcbNeeded, 0x03u);
+}
+
+static const micant::abi::MicaProcModuleEntry* K32FindModInBuf(const K32ModListQueryBuf& qb, void* hModule) noexcept {
+    if (qb.outCount == 0u) return nullptr;
+    if (!hModule) return &qb.entries[0];
+    uint64_t target = reinterpret_cast<uint64_t>(hModule);
+    for (uint32_t i = 0u; i < qb.outCount; ++i) {
+        if (qb.entries[i].baseVa == target) return &qb.entries[i];
+    }
+    return nullptr;
+}
+
+__declspec(dllexport) uint32_t K32GetModuleBaseNameW(void* hProcess, void* hModule, wchar_t* lpBaseName, uint32_t nSize) noexcept {
+    if (!lpBaseName || nSize == 0u) { K32SetLastErrorRaw(87u); return 0u; }
+    K32ModListQueryBuf qb{};
+    if (!K32FetchProcModules(hProcess, qb)) { K32SetLastErrorRaw(6u); return 0u; }
+    const auto* m = K32FindModInBuf(qb, hModule);
+    if (!m) { K32SetLastErrorRaw(6u); return 0u; }
+    K32SetLastErrorRaw(0u);
+    return K32CopyAsciiToWide(lpBaseName, nSize, m->moduleName);
+}
+
+__declspec(dllexport) uint32_t K32GetModuleBaseNameA(void* hProcess, void* hModule, char* lpBaseName, uint32_t nSize) noexcept {
+    if (!lpBaseName || nSize == 0u) { K32SetLastErrorRaw(87u); return 0u; }
+    K32ModListQueryBuf qb{};
+    if (!K32FetchProcModules(hProcess, qb)) { K32SetLastErrorRaw(6u); return 0u; }
+    const auto* m = K32FindModInBuf(qb, hModule);
+    if (!m) { K32SetLastErrorRaw(6u); return 0u; }
+    K32SetLastErrorRaw(0u);
+    return K32CopyAsciiToAscii(lpBaseName, nSize, m->moduleName);
+}
+
+__declspec(dllexport) uint32_t K32GetModuleFileNameExW(void* hProcess, void* hModule, wchar_t* lpFilename, uint32_t nSize) noexcept {
+    if (!lpFilename || nSize == 0u) { K32SetLastErrorRaw(87u); return 0u; }
+    K32ModListQueryBuf qb{};
+    if (!K32FetchProcModules(hProcess, qb)) { K32SetLastErrorRaw(6u); return 0u; }
+    const auto* m = K32FindModInBuf(qb, hModule);
+    if (!m) { K32SetLastErrorRaw(6u); return 0u; }
+    char fullA[256]{};
+    static constexpr char kPfx[] = "C:\\Windows\\System32\\";
+    size_t pos = 0u;
+    for (size_t i = 0u; kPfx[i]; ++i) fullA[pos++] = kPfx[i];
+    for (size_t i = 0u; m->moduleName[i] && pos + 1u < sizeof(fullA); ++i) fullA[pos++] = m->moduleName[i];
+    fullA[pos] = '\0';
+    K32SetLastErrorRaw(0u);
+    return K32CopyAsciiToWide(lpFilename, nSize, fullA);
+}
+
+__declspec(dllexport) uint32_t K32GetModuleFileNameExA(void* hProcess, void* hModule, char* lpFilename, uint32_t nSize) noexcept {
+    if (!lpFilename || nSize == 0u) { K32SetLastErrorRaw(87u); return 0u; }
+    K32ModListQueryBuf qb{};
+    if (!K32FetchProcModules(hProcess, qb)) { K32SetLastErrorRaw(6u); return 0u; }
+    const auto* m = K32FindModInBuf(qb, hModule);
+    if (!m) { K32SetLastErrorRaw(6u); return 0u; }
+    char fullA[256]{};
+    static constexpr char kPfx[] = "C:\\Windows\\System32\\";
+    size_t pos = 0u;
+    for (size_t i = 0u; kPfx[i]; ++i) fullA[pos++] = kPfx[i];
+    for (size_t i = 0u; m->moduleName[i] && pos + 1u < sizeof(fullA); ++i) fullA[pos++] = m->moduleName[i];
+    fullA[pos] = '\0';
+    K32SetLastErrorRaw(0u);
+    return K32CopyAsciiToAscii(lpFilename, nSize, fullA);
+}
+
+__declspec(dllexport) int32_t K32GetModuleInformation(
+    void* hProcess, void* hModule, Win32ModuleInfo* lpmodinfo, uint32_t cb
+) noexcept {
+    if (!lpmodinfo || cb < sizeof(Win32ModuleInfo)) { K32SetLastErrorRaw(87u); return 0; }
+    K32ModListQueryBuf qb{};
+    if (!K32FetchProcModules(hProcess, qb)) { K32SetLastErrorRaw(6u); return 0; }
+    const auto* m = K32FindModInBuf(qb, hModule);
+    if (!m) { K32SetLastErrorRaw(6u); return 0; }
+    lpmodinfo->lpBaseOfDll = reinterpret_cast<void*>(m->baseVa);
+    lpmodinfo->SizeOfImage = m->sizeOfImage;
+    lpmodinfo->pad0        = 0u;
+    lpmodinfo->EntryPoint  = reinterpret_cast<void*>(m->entryPointVa);
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t K32GetProcessMemoryInfo(void* hProcess, void* ppsmemCounters, uint32_t cb) noexcept {
+    if (!ppsmemCounters || cb < 72u) { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaProcessMemCounters mc{};
+    uint64_t st = NtQueryInformationProcess(hProcess, micant::abi::MICA_PROCESS_INFO_VM_COUNTERS, &mc, sizeof(mc), nullptr);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    uint32_t copyLen = (cb >= sizeof(mc)) ? static_cast<uint32_t>(sizeof(mc)) : 72u;
+    mc.cb = copyLen;
+    auto* dst = static_cast<uint8_t*>(ppsmemCounters);
+    const auto* src = reinterpret_cast<const uint8_t*>(&mc);
+    for (uint32_t i = 0u; i < copyLen; ++i) dst[i] = src[i];
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t K32GetPerformanceInfo(micant::abi::MicaPerformanceInfo* pPerfInfo, uint32_t cb) noexcept {
+    if (!pPerfInfo || cb < sizeof(micant::abi::MicaPerformanceInfo)) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQuerySystemInformation(micant::abi::MICA_SYSINFO_PERF_COUNTERS, pPerfInfo, sizeof(*pPerfInfo), nullptr);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t K32EmptyWorkingSet(void* hProcess) noexcept {
+    return EmptyWorkingSetMica(hProcess, nullptr);
+}
+
+__declspec(dllexport) int32_t K32QueryWorkingSetEx(void* /*hProcess*/, void* pv, uint32_t cb) noexcept {
+    if (!pv || cb < sizeof(Win32WorkingSetExInfo)) { K32SetLastErrorRaw(87u); return 0; }
+    auto* arr = static_cast<Win32WorkingSetExInfo*>(pv);
+    uint32_t count = cb / static_cast<uint32_t>(sizeof(Win32WorkingSetExInfo));
+    for (uint32_t i = 0u; i < count; ++i) {
+        micant::abi::MicaMemoryBasicInfo mbi{};
+        arr[i].VirtualAttributes = 0ULL;
+        if (NtSucceeded(NtQueryVirtualMemory(GetCurrentProcess(), arr[i].VirtualAddress, 0u, &mbi, sizeof(mbi), nullptr)) &&
+            mbi.state == micant::abi::MICA_MEM_COMMIT) {
+            arr[i].VirtualAttributes = 1ULL | (1ULL << 1) | (static_cast<uint64_t>(mbi.protect & 0x1Fu) << 4);
+        }
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) uint32_t K32GetMappedFileNameW(void* hProcess, void* lpv, wchar_t* lpFilename, uint32_t nSize) noexcept {
+    if (!lpFilename || nSize == 0u) { K32SetLastErrorRaw(87u); return 0u; }
+    K32ModListQueryBuf qb{};
+    if (!K32FetchProcModules(hProcess, qb)) { K32SetLastErrorRaw(6u); return 0u; }
+    uint64_t addr = reinterpret_cast<uint64_t>(lpv);
+    for (uint32_t i = 0u; i < qb.outCount; ++i) {
+        if (addr >= qb.entries[i].baseVa && addr < qb.entries[i].baseVa + qb.entries[i].sizeOfImage) {
+            return K32GetModuleFileNameExW(hProcess, reinterpret_cast<void*>(qb.entries[i].baseVa), lpFilename, nSize);
+        }
+    }
+    K32SetLastErrorRaw(2u);
+    return 0u;
+}
+
+__declspec(dllexport) int32_t QuerySysInfo69TelemetryMica(micant::abi::MicaSysInfo69Telemetry* outTel) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQuerySysInfo69Telemetry(outTel, sizeof(micant::abi::MicaSysInfo69Telemetry));
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;

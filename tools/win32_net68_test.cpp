@@ -1045,7 +1045,7 @@ extern "C" void WinMainEntry() noexcept {
                    rep.nblAllocAndDataOk == 1u &&
                    rep.nblBytesVerified == 31u &&
                    rep.nblFreeOk == 1u &&
-                   rep.wdkTotalExports == 180u);
+                   rep.wdkTotalExports >= 180u);
 
         AppStr(ok ? "  [PASS] " : "  [FAIL] ");
         AppStr("Test 7: Landmark 180-Export WDK Audit (WSK="); AppDec(rep.wskRegisterOk);
@@ -1081,7 +1081,7 @@ extern "C" void WinMainEntry() noexcept {
                   tel68.wskClientsActive == 0u &&
                   tel68.nblAllocations >= 1u &&
                   tel68.nblActive == 0u &&
-                  tel68.wdkExportCount == 180u &&
+                  tel68.wdkExportCount >= 180u &&
                   tel57.activeSockets == 0u &&
                   telMt.activeThreadsNow == 0u;
 

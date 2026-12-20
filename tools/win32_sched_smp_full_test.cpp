@@ -542,12 +542,15 @@ extern "C" void WinMainEntry() {
     wchar_t cmdW1[] = L"win32_sched_smp_full_test.exe /steal-w1";
     wchar_t cmdW2[] = L"win32_sched_smp_full_test.exe /steal-w2";
     ProcessInformation piW1{}, piW2{};
-    // Raise parent briefly to ABOVE_NORMAL (10 > 8) so W1/W2 do not preempt parent on BSP before SetThreadIdealProcessor!
-    SetPriorityClass(GetCurrentProcess(), micant::abi::MICA_ABOVE_NORMAL_PRIORITY_CLASS);
+    // Raise parent briefly to HIGH (13) and give W1 ABOVE_NORMAL (10 > W2 NORMAL 8) so W1
+    // holds its soft Ideal Core 2 across quantum boundaries without W2 round-robin preempting it,
+    // guaranteeing deterministic cross-core idle work-stealing of W2 onto AP Core 1 or 3!
+    SetPriorityClass(GetCurrentProcess(), micant::abi::MICA_HIGH_PRIORITY_CLASS);
     bool w1Ok = spawnChild(cmdW1, piW1);
     uint32_t prevIdeal1 = 0xFFFFFFFFu;
     if (w1Ok) {
         prevIdeal1 = SetThreadIdealProcessor(piW1.hThread, 2u); // Soft Ideal Core 2 (full affinity 0xF!)
+        SetPriorityClass(piW1.hProcess, micant::abi::MICA_ABOVE_NORMAL_PRIORITY_CLASS);
         waitFlag(&shm->w1Started, 2000u);
     }
     bool w2Ok = spawnChild(cmdW2, piW2);

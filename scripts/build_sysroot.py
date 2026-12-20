@@ -212,6 +212,8 @@ def main():
         ("tools/dlls/bcrypt.cpp", "bcrypt.dll"),
         ("tools/dlls/crypt32.cpp", "crypt32.dll"),
         ("tools/dlls/wow64cpu.cpp", "wow64cpu.dll"),
+        ("tools/dlls/psapi.cpp", "psapi.dll"),
+        ("tools/dlls/version.cpp", "version.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -351,6 +353,20 @@ def main():
                 if ntdll_implib.exists():
                     cmd.append(str(ntdll_implib))
                 cmd.append("-Wl,--image-base,0x78000000")
+            elif name == "psapi.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                psapi_implib = repo_root / "build" / "libpsapi.a"
+                cmd.append(f"-Wl,--out-implib,{psapi_implib}")
+            elif name == "version.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                ver_implib = repo_root / "build" / "libversion.a"
+                cmd.append(f"-Wl,--out-implib,{ver_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -937,6 +953,38 @@ def main():
         ]
         run_command(cmd_m68, "win32_net68_test.exe")
         print(f"      {GREEN}Compiled win32_net68_test.exe ({m68_out.stat().st_size:,} bytes, dynamic KERNEL32+WS2_32+IPHLPAPI+WINHTTP IAT){RESET}")
+
+    # Milestone 69: Unmodified Retail C++23 System Introspection Binary + M69 8-Test Suite
+    unmod_si_src = repo_root / "tools" / "unmod_sysinfo_cxx23.cpp"
+    if unmod_si_src.exists():
+        unmod_si_out = system32 / "unmod_sysinfo_cxx23.exe"
+        cmd_usi = [
+            cxx, "-std=c++23", "-O2", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_si_src), "-lpsapi", "-lversion", "-ladvapi32", "-o", str(unmod_si_out)
+        ]
+        run_command(cmd_usi, "unmod_sysinfo_cxx23.exe (Unmodified Retail C++23 System Introspection)")
+        print(f"      {GREEN}Compiled unmod_sysinfo_cxx23.exe ({unmod_si_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 Toolhelp32+PSAPI+Version+Advapi32){RESET}")
+
+    ntdll_implib   = repo_root / "build" / "libntdll.a"
+    advapi_implib  = repo_root / "build" / "libadvapi32.a"
+    psapi_implib   = repo_root / "build" / "libpsapi.a"
+    version_implib = repo_root / "build" / "libversion.a"
+    m69_src = repo_root / "tools" / "win32_sysinfo69_test.cpp"
+    if (ntdll_implib.exists() and kernel32_implib.exists() and advapi_implib.exists()
+            and psapi_implib.exists() and version_implib.exists() and m69_src.exists()):
+        m69_out = system32 / "win32_sysinfo69_test.exe"
+        cmd_m69 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,WinMainEntry", "-Wl,--dynamicbase",
+            "-nostdlib", str(m69_src),
+            str(ntdll_implib), str(kernel32_implib), str(advapi_implib),
+            str(psapi_implib), str(version_implib),
+            "-o", str(m69_out)
+        ]
+        run_command(cmd_m69, "win32_sysinfo69_test.exe")
+        print(f"      {GREEN}Compiled win32_sysinfo69_test.exe ({m69_out.stat().st_size:,} bytes, dynamic NTDLL+KERNEL32+ADVAPI32+PSAPI+VERSION IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

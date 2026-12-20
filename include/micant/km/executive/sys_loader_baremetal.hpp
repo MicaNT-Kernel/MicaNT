@@ -122,6 +122,9 @@ public:
     using ZwWriteFileSinkFn     = int32_t (*)(void* handle, const void* buf, uint32_t len, uint32_t* outWritten) noexcept;
     using ZwCloseSinkFn         = int32_t (*)(void* handle) noexcept;
     using SysTimeFileTimeSinkFn = uint64_t (*)() noexcept;
+    using PsGetProcIdSinkFn     = uint64_t (*)(void* process) noexcept;
+    using PsGetProcNameSinkFn   = const char* (*)(void* process) noexcept;
+    using PsLookupProcSinkFn    = int32_t (*)(uint64_t pid, void** outProcess) noexcept;
 
 private:
     struct ContigAllocEntry {
@@ -202,6 +205,11 @@ private:
     ZwWriteFileSinkFn             m_zwWriteFileSink{nullptr};
     ZwCloseSinkFn                 m_zwCloseSink{nullptr};
     SysTimeFileTimeSinkFn         m_sysTimeFileTimeSink{nullptr};
+    PsGetProcIdSinkFn             m_psGetProcIdSink{nullptr};
+    PsGetProcNameSinkFn           m_psGetProcNameSink{nullptr};
+    PsLookupProcSinkFn            m_psLookupProcSink{nullptr};
+    volatile uint32_t             m_wdkProcInfoCalls{0};
+    volatile uint32_t             m_obRefCountActive{0};
     volatile uint32_t             m_lookasideAllocs{0};
     volatile uint32_t             m_lookasideFrees{0};
     volatile uint32_t             m_mdlsAllocated{0};
@@ -2221,6 +2229,80 @@ private:
         kExFreePool(nbl);
     }
 
+    // Milestone 69: 6 New Authentic NT WDK Exports (180 -> 186):
+    // KeQueryMaximumProcessorCountEx, PsGetProcessId, PsGetProcessImageFileName,
+    // PsLookupProcessByProcessId, ObDereferenceObject, RtlGetVersion
+    static uint32_t kKeQueryMaximumProcessorCountEx(uint16_t groupNumber) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkProcInfoCalls, 1u, __ATOMIC_RELAXED);
+        if (groupNumber != 0u && groupNumber != 0xFFFFu /*ALL_PROCESSOR_GROUPS*/) return 0u;
+        uint64_t activeMask = 0ULL;
+        return self.m_queryActiveCntSink ? self.m_queryActiveCntSink(&activeMask) : 1u;
+    }
+
+    static uint64_t kPsGetProcessId(void* process) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkProcInfoCalls, 1u, __ATOMIC_RELAXED);
+        if (self.m_psGetProcIdSink) return self.m_psGetProcIdSink(process);
+        return self.m_curPidSink ? static_cast<uint64_t>(self.m_curPidSink()) : 4ULL;
+    }
+
+    static const char* kPsGetProcessImageFileName(void* process) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkProcInfoCalls, 1u, __ATOMIC_RELAXED);
+        if (self.m_psGetProcNameSink) return self.m_psGetProcNameSink(process);
+        return "System";
+    }
+
+    static int32_t kPsLookupProcessByProcessId(uint64_t processId, void** outProcess) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkProcInfoCalls, 1u, __ATOMIC_RELAXED);
+        if (!outProcess) return static_cast<int32_t>(0xC000000Du);
+        *outProcess = nullptr;
+        if (!self.m_psLookupProcSink) return static_cast<int32_t>(0xC000000Du);
+        int32_t st = self.m_psLookupProcSink(processId, outProcess);
+        if (st == 0 && *outProcess != nullptr) {
+            __atomic_add_fetch(&self.m_obRefCountActive, 1u, __ATOMIC_ACQ_REL);
+        }
+        return st;
+    }
+
+    static void kObDereferenceObject(void* object) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkProcInfoCalls, 1u, __ATOMIC_RELAXED);
+        if (!object) return;
+        uint32_t cur = __atomic_load_n(&self.m_obRefCountActive, __ATOMIC_ACQUIRE);
+        while (cur > 0u) {
+            if (__atomic_compare_exchange_n(&self.m_obRefCountActive, &cur, cur - 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                break;
+            }
+        }
+    }
+
+    static int32_t kRtlGetVersion(void* lpVersionInformation) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkProcInfoCalls, 1u, __ATOMIC_RELAXED);
+        if (!lpVersionInformation) return static_cast<int32_t>(0xC000000Du);
+        struct RtlOsVerInfoW {
+            uint32_t dwOSVersionInfoSize;
+            uint32_t dwMajorVersion;
+            uint32_t dwMinorVersion;
+            uint32_t dwBuildNumber;
+            uint32_t dwPlatformId;
+            uint16_t szCSDVersion[128];
+        };
+        auto* vi = static_cast<RtlOsVerInfoW*>(lpVersionInformation);
+        if (vi->dwOSVersionInfoSize < 20u) return static_cast<int32_t>(0xC000000Du);
+        vi->dwMajorVersion = 10u;
+        vi->dwMinorVersion = 0u;
+        vi->dwBuildNumber  = 26100u;
+        vi->dwPlatformId   = 2u; // VER_PLATFORM_WIN32_NT
+        if (vi->dwOSVersionInfoSize >= sizeof(RtlOsVerInfoW)) {
+            vi->szCSDVersion[0] = 0u;
+        }
+        return 0;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -2403,6 +2485,12 @@ private:
         if (equalExact(funcName, "WskReleaseProviderNPI"))          return reinterpret_cast<uint64_t>(&kWskReleaseProviderNPI);
         if (equalExact(funcName, "NdisAllocateNetBufferAndNetBufferList")) return reinterpret_cast<uint64_t>(&kNdisAllocateNetBufferAndNetBufferList);
         if (equalExact(funcName, "NdisFreeNetBufferList"))          return reinterpret_cast<uint64_t>(&kNdisFreeNetBufferList);
+        if (equalExact(funcName, "KeQueryMaximumProcessorCountEx")) return reinterpret_cast<uint64_t>(&kKeQueryMaximumProcessorCountEx);
+        if (equalExact(funcName, "PsGetProcessId"))                 return reinterpret_cast<uint64_t>(&kPsGetProcessId);
+        if (equalExact(funcName, "PsGetProcessImageFileName"))      return reinterpret_cast<uint64_t>(&kPsGetProcessImageFileName);
+        if (equalExact(funcName, "PsLookupProcessByProcessId"))     return reinterpret_cast<uint64_t>(&kPsLookupProcessByProcessId);
+        if (equalExact(funcName, "ObDereferenceObject"))            return reinterpret_cast<uint64_t>(&kObDereferenceObject);
+        if (equalExact(funcName, "RtlGetVersion"))                  return reinterpret_cast<uint64_t>(&kRtlGetVersion);
         return 0;
     }
 
@@ -2619,6 +2707,19 @@ public:
         m_zwCloseSink         = zwClose;
         m_sysTimeFileTimeSink = sysTimeFt;
     }
+
+    void setSysInfo69Sinks(
+        PsGetProcIdSinkFn getProcId,
+        PsGetProcNameSinkFn getProcName,
+        PsLookupProcSinkFn lookupProc
+    ) noexcept {
+        m_psGetProcIdSink   = getProcId;
+        m_psGetProcNameSink = getProcName;
+        m_psLookupProcSink  = lookupProc;
+    }
+
+    [[nodiscard]] uint32_t getWdkProcInfoCalls() const noexcept { return __atomic_load_n(&m_wdkProcInfoCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getObRefCountActive() const noexcept { return __atomic_load_n(&m_obRefCountActive, __ATOMIC_ACQUIRE); }
 
     [[nodiscard]] uint32_t getLookasideAllocs() const noexcept { return __atomic_load_n(&m_lookasideAllocs, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getLookasideFrees() const noexcept  { return __atomic_load_n(&m_lookasideFrees, __ATOMIC_ACQUIRE); }
