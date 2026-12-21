@@ -218,6 +218,8 @@ def main():
         ("tools/dlls/userenv.cpp", "userenv.dll"),
         ("tools/dlls/rpcrt4.cpp", "rpcrt4.dll"),
         ("tools/dlls/wevtapi.cpp", "wevtapi.dll"),
+        ("tools/dlls/oleaut32.cpp", "oleaut32.dll"),
+        ("tools/dlls/secur32.cpp", "secur32.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -415,6 +417,26 @@ def main():
                     cmd.append(str(k32_implib))
                 wevtapi_implib = repo_root / "build" / "libwevtapi.a"
                 cmd.append(f"-Wl,--out-implib,{wevtapi_implib}")
+            elif name == "oleaut32.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                oleaut_implib = repo_root / "build" / "liboleaut32.a"
+                cmd.append(f"-Wl,--out-implib,{oleaut_implib}")
+            elif name == "secur32.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                adv_implib = repo_root / "build" / "libadvapi32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                if adv_implib.exists():
+                    cmd.append(str(adv_implib))
+                secur32_implib = repo_root / "build" / "libsecur32.a"
+                cmd.append(f"-Wl,--out-implib,{secur32_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -1119,6 +1141,35 @@ def main():
         ]
         run_command(cmd_m72, "win32_rpc_evt72_test.exe")
         print(f"      {GREEN}Compiled win32_rpc_evt72_test.exe ({m72_out.stat().st_size:,} bytes, dynamic KERNEL32+ADVAPI32+RPCRT4+WEVTAPI IAT){RESET}")
+
+    # Milestone 73: Unmodified Retail C++23 OLE Automation & SSPI App + M73 8-Test Suite
+    unmod_so_src = repo_root / "tools" / "unmod_ole_sspi_cxx23.cpp"
+    if unmod_so_src.exists():
+        unmod_so_out = system32 / "unmod_ole_sspi_cxx23.exe"
+        cmd_uso = [
+            cxx, "-std=c++23", "-O2", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_so_src), "-loleaut32", "-lsecur32", "-lole32", "-o", str(unmod_so_out)
+        ]
+        run_command(cmd_uso, "unmod_ole_sspi_cxx23.exe (Unmodified Retail C++23 OLEAUT32+SECUR32+OLE32)")
+        print(f"      {GREEN}Compiled unmod_ole_sspi_cxx23.exe ({unmod_so_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 OLEAUT32+SECUR32+OLE32){RESET}")
+
+    oleaut32_implib = repo_root / "build" / "liboleaut32.a"
+    secur32_implib  = repo_root / "build" / "libsecur32.a"
+    m73_src = repo_root / "tools" / "win32_sspi_ole73_test.cpp"
+    if (kernel32_implib.exists() and advapi_implib.exists()
+            and oleaut32_implib.exists() and secur32_implib.exists() and m73_src.exists()):
+        m73_out = system32 / "win32_sspi_ole73_test.exe"
+        cmd_m73 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m73_src),
+            str(kernel32_implib), str(advapi32_implib), str(oleaut32_implib), str(secur32_implib),
+            "-o", str(m73_out)
+        ]
+        run_command(cmd_m73, "win32_sspi_ole73_test.exe")
+        print(f"      {GREEN}Compiled win32_sspi_ole73_test.exe ({m73_out.stat().st_size:,} bytes, dynamic KERNEL32+ADVAPI32+OLEAUT32+SECUR32 IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

@@ -87,6 +87,8 @@
 #include "micant/km/executive/scm_baremetal.hpp"
 #include "micant/shared/abi/rpc_evtlog.hpp"
 #include "micant/km/executive/evtlog_baremetal.hpp"
+#include "micant/shared/abi/sspi_ole.hpp"
+#include "micant/km/executive/sspi_baremetal.hpp"
 #include "micant/km/hal/ioapic_rtc_baremetal.hpp"
 #include "micant/km/hal/hal_pci_dma_baremetal.hpp"
 #include "micant/km/hal/hal_clock_irq_baremetal.hpp"
@@ -1361,6 +1363,7 @@ static bool HalpTerminateNonCurrentProcessFull(uint32_t targetPid, uint32_t exit
     micant::km::cng_ci::BareMetalCngCiEngine::get().cleanupProcess(targetPid);
     micant::km::scm_baremetal::BareMetalScmEngine::get().cleanupProcess(targetPid);
     micant::km::evtlog_baremetal::BareMetalEventLogEngine::get().cleanupProcess(targetPid);
+    micant::km::sspi_baremetal::BareMetalSspiEngine::get().cleanupProcess(targetPid);
     {
         uint32_t orphans[16]{};
         size_t orphanCnt = 0;
@@ -2007,14 +2010,20 @@ static void HalpFillProcEnv71Telemetry(micant::abi::MicaProcEnv71Telemetry& tel)
     tel.primaryThreadsResumed     = __atomic_load_n(&s_procEnv71Cnt.primaryThreadsResumed, __ATOMIC_ACQUIRE);
     tel.activeSuspendedProcesses  = mp.getActiveSuspendedCount();
     tel.wdkProcEnvCalls           = sl.getWdkProcEnvCalls();
-    tel.wdkExportCount            = 208u;
+    tel.wdkExportCount            = 216u;
     tel.ntGlobalFlags             = sl.getNtGlobalFlags();
 }
 
 static void HalpFillRpcEvt72Telemetry(micant::abi::MicaRpcEvt72Telemetry& tel) noexcept {
     auto& sl = micant::km::sys_loader::BareMetalSysDriverLoader::get();
     micant::km::evtlog_baremetal::BareMetalEventLogEngine::get().fillTelemetry(
-        sl.getWdkRpcEvtCalls(), 208u, tel);
+        sl.getWdkRpcEvtCalls(), 216u, tel);
+}
+
+static void HalpFillSspiOle73Telemetry(micant::abi::MicaSspiOle73Telemetry& tel) noexcept {
+    auto& sl = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+    micant::km::sspi_baremetal::BareMetalSspiEngine::get().fillTelemetry(
+        sl.getWdkRegStrCalls(), 216u, tel);
 }
 
 // Milestone 69: System Telemetry, Toolhelp32, PSAPI & 186-Export WDK Counters & Helpers
@@ -2291,7 +2300,7 @@ static void HalpFillSysInfo69Telemetry(micant::abi::MicaSysInfo69Telemetry& tel)
     tel.procModuleQueries     = __atomic_load_n(&s_sysInfo69Cnt.procModuleQueries, __ATOMIC_ACQUIRE);
     tel.procImageNameQueries  = __atomic_load_n(&s_sysInfo69Cnt.procImageNameQueries, __ATOMIC_ACQUIRE);
     tel.wdkProcInfoCalls      = micant::km::sys_loader::BareMetalSysDriverLoader::get().getWdkProcInfoCalls();
-    tel.wdkExportCount        = 208u;
+    tel.wdkExportCount        = 216u;
 }
 
 // Fast Syscall Dispatcher (RAX=ssn -> RCX, RDX=arg1, R8=arg2, R9=arg3)
@@ -2330,7 +2339,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
          ssn == 0xF1 || ssn == 0xF2 || ssn == 0xF3 || ssn == 0xF4 ||
          ssn == 0xF5 || ssn == 0xF6 || ssn == 0xF7 || ssn == 0xF8 ||
          ssn == 0xF9 || ssn == 0xFA || ssn == 0xFB || ssn == 0xFC || ssn == 0xFD || ssn == 0xFE || ssn == 0xFF ||
-         ssn == 0x100 || ssn == 0x101 || ssn == 0x102);
+         ssn == 0x100 || ssn == 0x101 || ssn == 0x102 || ssn == 0x103 || ssn == 0x104);
     {
         auto& mpAcc = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
         if (mpAcc.isActive()) {
@@ -7059,6 +7068,58 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
         return 0ULL;
     }
 
+    if (ssn == 0x103) { // NtSspiOpMica (Milestone 73, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaSspiOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaSspiOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.packageName[sizeof(req.packageName) - 1]     = '\0';
+        req.principalName[sizeof(req.principalName) - 1] = '\0';
+        req.targetName[sizeof(req.targetName) - 1]       = '\0';
+        uint32_t callerPid = 4u;
+        if (const auto* cp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().getCurrentProcess()) {
+            callerPid = cp->pid;
+        }
+        uint8_t kIn[1024]{}, kAux[64]{}, kOut[1024]{};
+        uint32_t inLen  = (req.inBufBytes  <= sizeof(kIn))  ? req.inBufBytes  : static_cast<uint32_t>(sizeof(kIn));
+        uint32_t auxCap = (req.auxBufBytes <= sizeof(kAux)) ? req.auxBufBytes : static_cast<uint32_t>(sizeof(kAux));
+        uint32_t outCap = (req.outBufBytes <= sizeof(kOut)) ? req.outBufBytes : static_cast<uint32_t>(sizeof(kOut));
+        if (req.inBufVa != 0ULL && inLen > 0u) {
+            if (!micant::km::smap::copyFromUser(kIn, req.inBufVa, inLen)) return 0xC0000005ULL;
+        }
+        if (req.auxBufVa != 0ULL && auxCap > 0u &&
+            (req.op == micant::abi::MICA_SSPI_OP_VERIFY_SIG || req.op == micant::abi::MICA_SSPI_OP_DECRYPT_MSG)) {
+            if (!micant::km::smap::copyFromUser(kAux, req.auxBufVa, auxCap)) return 0xC0000005ULL;
+        }
+        uint32_t st = micant::km::sspi_baremetal::BareMetalSspiEngine::get().executeOp(
+            callerPid, req,
+            (req.inBufVa != 0ULL)  ? kIn  : nullptr, inLen,
+            (req.auxBufVa != 0ULL) ? kAux : nullptr, auxCap,
+            (req.outBufVa != 0ULL) ? kOut : nullptr, outCap
+        );
+        if (req.outBufVa != 0ULL && req.outBufBytes > 0u && req.outBufBytes <= outCap &&
+            (req.outSecStatus == micant::abi::MICA_SEC_E_OK || req.outSecStatus == micant::abi::MICA_SEC_I_CONTINUE_NEEDED)) {
+            if (!micant::km::smap::copyToUser(req.outBufVa, kOut, req.outBufBytes)) return 0xC0000005ULL;
+        }
+        if (req.auxBufVa != 0ULL && req.outAuxBytes > 0u && req.outAuxBytes <= auxCap &&
+            req.outSecStatus == micant::abi::MICA_SEC_E_OK) {
+            if (!micant::km::smap::copyToUser(req.auxBufVa, kAux, req.outAuxBytes)) return 0xC0000005ULL;
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x104) { // NtQuerySspiOle73Telemetry (Milestone 73, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaSspiOle73Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaSspiOle73Telemetry tel{};
+        HalpFillSspiOle73Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     // Scoped STAC/CLAC guard for legacy user-buffer syscalls; CLAC automatically executes on return!
     micant::km::smap::SmapUserAccessGuard legacyUac;
 
@@ -10189,6 +10250,7 @@ static uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFram
             micant::km::cng_ci::BareMetalCngCiEngine::get().cleanupProcess(dyingPid);
             micant::km::scm_baremetal::BareMetalScmEngine::get().cleanupProcess(dyingPid);
             micant::km::evtlog_baremetal::BareMetalEventLogEngine::get().cleanupProcess(dyingPid);
+            micant::km::sspi_baremetal::BareMetalSspiEngine::get().cleanupProcess(dyingPid);
             {
                 uint32_t orphans[16]{};
                 size_t orphanCnt = 0;
@@ -10284,6 +10346,7 @@ static uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFram
             micant::km::cng_ci::BareMetalCngCiEngine::get().cleanupProcess(dyingPid);
             micant::km::scm_baremetal::BareMetalScmEngine::get().cleanupProcess(dyingPid);
             micant::km::evtlog_baremetal::BareMetalEventLogEngine::get().cleanupProcess(dyingPid);
+            micant::km::sspi_baremetal::BareMetalSspiEngine::get().cleanupProcess(dyingPid);
                 {
                     uint32_t orphans[16]{};
                     size_t orphanCnt = 0;
@@ -11289,6 +11352,7 @@ static uint64_t KiDispatchHardwareExceptionImpl(
             micant::km::cng_ci::BareMetalCngCiEngine::get().cleanupProcess(dyingPid);
             micant::km::scm_baremetal::BareMetalScmEngine::get().cleanupProcess(dyingPid);
             micant::km::evtlog_baremetal::BareMetalEventLogEngine::get().cleanupProcess(dyingPid);
+            micant::km::sspi_baremetal::BareMetalSspiEngine::get().cleanupProcess(dyingPid);
                 {
                     uint32_t orphans[16]{};
                     size_t orphanCnt = 0;
@@ -12482,6 +12546,56 @@ static uint64_t KiApSyscallDispatchImpl(
         }
         micant::abi::MicaRpcEvt72Telemetry tel{};
         HalpFillRpcEvt72Telemetry(tel);
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0x103) { // Milestone 73: NtSspiOpMica from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaSspiOpReq)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaSspiOpReq req{};
+        if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }
+        req.packageName[sizeof(req.packageName) - 1]     = '\0';
+        req.principalName[sizeof(req.principalName) - 1] = '\0';
+        req.targetName[sizeof(req.targetName) - 1]       = '\0';
+        uint8_t kIn[1024]{}, kAux[64]{}, kOut[1024]{};
+        uint32_t inLen  = (req.inBufBytes  <= sizeof(kIn))  ? req.inBufBytes  : static_cast<uint32_t>(sizeof(kIn));
+        uint32_t auxCap = (req.auxBufBytes <= sizeof(kAux)) ? req.auxBufBytes : static_cast<uint32_t>(sizeof(kAux));
+        uint32_t outCap = (req.outBufBytes <= sizeof(kOut)) ? req.outBufBytes : static_cast<uint32_t>(sizeof(kOut));
+        if (req.inBufVa != 0ULL && inLen > 0u) {
+            if (!ApCopyFromUser(th, ownerProc, kIn, req.inBufVa, inLen)) { frame->rax = 0xC0000005ULL; return 0; }
+        }
+        if (req.auxBufVa != 0ULL && auxCap > 0u &&
+            (req.op == micant::abi::MICA_SSPI_OP_VERIFY_SIG || req.op == micant::abi::MICA_SSPI_OP_DECRYPT_MSG)) {
+            if (!ApCopyFromUser(th, ownerProc, kAux, req.auxBufVa, auxCap)) { frame->rax = 0xC0000005ULL; return 0; }
+        }
+        auto& sspi = micant::km::sspi_baremetal::BareMetalSspiEngine::get();
+        sspi.noteApSspiCall();
+        uint32_t st = sspi.executeOp(
+            apPid, req,
+            (req.inBufVa != 0ULL)  ? kIn  : nullptr, inLen,
+            (req.auxBufVa != 0ULL) ? kAux : nullptr, auxCap,
+            (req.outBufVa != 0ULL) ? kOut : nullptr, outCap
+        );
+        if (req.outBufVa != 0ULL && req.outBufBytes > 0u && req.outBufBytes <= outCap &&
+            (req.outSecStatus == micant::abi::MICA_SEC_E_OK || req.outSecStatus == micant::abi::MICA_SEC_I_CONTINUE_NEEDED)) {
+            if (!ApCopyToUser(th, ownerProc, req.outBufVa, kOut, req.outBufBytes)) { frame->rax = 0xC0000005ULL; return 0; }
+        }
+        if (req.auxBufVa != 0ULL && req.outAuxBytes > 0u && req.outAuxBytes <= auxCap &&
+            req.outSecStatus == micant::abi::MICA_SEC_E_OK) {
+            if (!ApCopyToUser(th, ownerProc, req.auxBufVa, kAux, req.outAuxBytes)) { frame->rax = 0xC0000005ULL; return 0; }
+        }
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? static_cast<uint64_t>(st) : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0x104) { // Milestone 73: NtQuerySspiOle73Telemetry from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaSspiOle73Telemetry)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaSspiOle73Telemetry tel{};
+        HalpFillSspiOle73Telemetry(tel);
         frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         return 0;
     }
@@ -16246,6 +16360,8 @@ extern "C" micant::NtStatus KiSystemStartup(
             micant::km::scm_baremetal::BareMetalScmEngine::get().initialize();
             // Milestone 72: Initialize Ring-0 Event Log Engine (System/Application/Security/Setup)!
             micant::km::evtlog_baremetal::BareMetalEventLogEngine::get().initialize();
+            // Milestone 73: Initialize Ring-0 SSPI Engine (Negotiate/NTLM/Schannel over CNG)!
+            micant::km::sspi_baremetal::BareMetalSspiEngine::get().initialize();
             sysLdr.setDiag70Sinks(
                 [](uint32_t infoClass, void* buf, uint32_t len, uint32_t* retLen) noexcept -> int32_t {
                     if (!buf) return static_cast<int32_t>(0xC000000Du);

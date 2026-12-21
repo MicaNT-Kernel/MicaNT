@@ -26,6 +26,7 @@
 #include "micant/shared/abi/ddk.hpp"
 #include "micant/km/executive/fs_notify_baremetal.hpp"
 #include "micant/km/executive/evtlog_baremetal.hpp"
+#include "micant/km/executive/cm_baremetal.hpp"
 #include "micant/km/executive/mm_baremetal.hpp"
 #include "micant/km/executive/cc_baremetal.hpp"
 #include "micant/km/executive/srm_baremetal.hpp"
@@ -219,6 +220,7 @@ private:
     volatile uint32_t             m_wdkDiagCalls{0};
     volatile uint32_t             m_wdkProcEnvCalls{0};
     volatile uint32_t             m_wdkRpcEvtCalls{0};
+    volatile uint32_t             m_wdkRegStrCalls{0};
     uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
@@ -2143,6 +2145,12 @@ private:
 
     static int32_t kZwClose(void* handle) noexcept {
         auto& self = get();
+        uint64_t hv = reinterpret_cast<uint64_t>(handle);
+        if ((hv & 0xFF000000ULL) == micant::km::cm_baremetal::REG_KEY_HANDLE_TAG) {
+            __atomic_add_fetch(&self.m_wdkRegStrCalls, 1u, __ATOMIC_RELAXED);
+            return micant::km::cm_baremetal::BareMetalConfigManager::get().closeKey(hv)
+                ? 0 : static_cast<int32_t>(0xC0000008u);
+        }
         if (!self.m_zwCloseSink) return static_cast<int32_t>(0xC000000Du);
         int32_t st = self.m_zwCloseSink(handle);
         if (st == 0) micant::km::fs_notify::BareMetalFsNotifyEngine::get().noteZwFileOp();
@@ -2752,6 +2760,199 @@ private:
         return i;
     }
 
+    // Milestone 73: 8 New Authentic NT WDK Exports (208 -> 216!):
+    // ZwOpenKey, ZwCreateKey, ZwSetValueKey, ZwQueryValueKey,
+    // RtlInitAnsiString, RtlAnsiStringToUnicodeString, RtlUnicodeStringToAnsiString, RtlFreeAnsiString
+    static bool startsWithICase(const char* s, const char* prefix, const char*& rest) noexcept {
+        if (!s || !prefix) return false;
+        while (*prefix) {
+            if (*s == '\0' || toLowerAscii(*s) != toLowerAscii(*prefix)) return false;
+            ++s; ++prefix;
+        }
+        rest = s;
+        return true;
+    }
+
+    static bool parseZwRegPath(const char* pathAscii, uint64_t& outRoot, const char*& outSub) noexcept {
+        if (!pathAscii || !pathAscii[0]) return false;
+        const char* r = nullptr;
+        if (startsWithICase(pathAscii, "\\Registry\\Machine\\", r) ||
+            startsWithICase(pathAscii, "HKLM\\", r)) {
+            outRoot = micant::km::cm_baremetal::HKEY_LOCAL_MACHINE_VAL;
+            outSub  = r;
+            return true;
+        }
+        if (startsWithICase(pathAscii, "\\Registry\\User\\", r) ||
+            startsWithICase(pathAscii, "HKU\\", r)) {
+            outRoot = micant::km::cm_baremetal::HKEY_USERS_VAL;
+            outSub  = r;
+            return true;
+        }
+        if (startsWithICase(pathAscii, "HKCU\\", r)) {
+            outRoot = micant::km::cm_baremetal::HKEY_CURRENT_USER_VAL;
+            outSub  = r;
+            return true;
+        }
+        outRoot = micant::km::cm_baremetal::HKEY_LOCAL_MACHINE_VAL;
+        outSub  = pathAscii;
+        return true;
+    }
+
+    static int32_t kZwOpenKey(void** keyHandle, uint32_t /*desiredAccess*/, const char* pathAscii) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRegStrCalls, 1u, __ATOMIC_RELAXED);
+        if (!keyHandle || !pathAscii) return static_cast<int32_t>(0xC000000Du);
+        *keyHandle = nullptr;
+        uint64_t rootH = 0ULL;
+        const char* sub = nullptr;
+        if (!parseZwRegPath(pathAscii, rootH, sub)) return static_cast<int32_t>(0xC0000034u);
+        uint64_t h = 0ULL;
+        uint32_t disp = 0u;
+        bool ok = micant::km::cm_baremetal::BareMetalConfigManager::get().openOrCreateKey(rootH, sub, false, h, disp, 4u);
+        if (!ok || h == 0ULL) return static_cast<int32_t>(0xC0000034u);
+        *keyHandle = reinterpret_cast<void*>(h);
+        return 0;
+    }
+
+    static int32_t kZwCreateKey(
+        void** keyHandle, uint32_t /*desiredAccess*/, const char* pathAscii,
+        uint32_t /*createOptions*/, uint32_t* disposition
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRegStrCalls, 1u, __ATOMIC_RELAXED);
+        if (!keyHandle || !pathAscii) return static_cast<int32_t>(0xC000000Du);
+        *keyHandle = nullptr;
+        uint64_t rootH = 0ULL;
+        const char* sub = nullptr;
+        if (!parseZwRegPath(pathAscii, rootH, sub)) return static_cast<int32_t>(0xC0000034u);
+        uint64_t h = 0ULL;
+        uint32_t disp = 0u;
+        bool ok = micant::km::cm_baremetal::BareMetalConfigManager::get().openOrCreateKey(rootH, sub, true, h, disp, 4u);
+        if (!ok || h == 0ULL) return static_cast<int32_t>(0xC0000022u);
+        *keyHandle = reinterpret_cast<void*>(h);
+        if (disposition) *disposition = disp;
+        return 0;
+    }
+
+    static int32_t kZwSetValueKey(
+        void* keyHandle, const char* valueName, uint32_t type, const void* data, uint32_t dataSize
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRegStrCalls, 1u, __ATOMIC_RELAXED);
+        if (!keyHandle || !valueName) return static_cast<int32_t>(0xC000000Du);
+        bool ok = micant::km::cm_baremetal::BareMetalConfigManager::get().setValue(
+            reinterpret_cast<uint64_t>(keyHandle), valueName, type, data, dataSize, 4u);
+        return ok ? 0 : static_cast<int32_t>(0xC0000022u);
+    }
+
+    static int32_t kZwQueryValueKey(
+        void* keyHandle, const char* valueName, uint32_t* outType, void* outData, uint32_t* inOutDataSize
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRegStrCalls, 1u, __ATOMIC_RELAXED);
+        if (!keyHandle || !valueName || !inOutDataSize) return static_cast<int32_t>(0xC000000Du);
+        uint32_t tp = 0u;
+        uint32_t sz = *inOutDataSize;
+        bool ok = micant::km::cm_baremetal::BareMetalConfigManager::get().queryValue(
+            reinterpret_cast<uint64_t>(keyHandle), valueName, tp, outData, sz);
+        *inOutDataSize = sz;
+        if (outType) *outType = tp;
+        return ok ? 0 : static_cast<int32_t>(0xC0000034u);
+    }
+
+    static void kRtlInitAnsiString(micant::abi::MicaDdkAnsiString* dest, const char* source) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRegStrCalls, 1u, __ATOMIC_RELAXED);
+        if (!dest) return;
+        dest->reserved = 0u;
+        if (!source) {
+            dest->length        = 0u;
+            dest->maximumLength = 0u;
+            dest->buffer        = nullptr;
+            return;
+        }
+        size_t len = 0u;
+        while (source[len] && len < 32766u) ++len;
+        dest->length        = static_cast<uint16_t>(len);
+        dest->maximumLength = static_cast<uint16_t>(len + 1u);
+        dest->buffer        = const_cast<char*>(source);
+    }
+
+    static int32_t kRtlAnsiStringToUnicodeString(
+        micant::abi::MicaDdkUnicodeString* dest,
+        const micant::abi::MicaDdkAnsiString* src,
+        uint8_t allocateDest
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRegStrCalls, 1u, __ATOMIC_RELAXED);
+        if (!dest || !src) return static_cast<int32_t>(0xC000000Du);
+        size_t n = src->length;
+        size_t needBytes = (n + 1u) * sizeof(uint16_t);
+        if (allocateDest) {
+            auto* buf = static_cast<uint16_t*>(kExAllocatePoolWithTag(0u, needBytes, 0x75417452u /*'RtAu'*/));
+            if (!buf) return static_cast<int32_t>(0xC000009Au);
+            dest->buffer        = buf;
+            dest->maximumLength = static_cast<uint16_t>(needBytes);
+            dest->reserved      = 0u;
+        } else {
+            if (!dest->buffer || dest->maximumLength < n * sizeof(uint16_t)) {
+                return static_cast<int32_t>(0xC0000023u);
+            }
+        }
+        for (size_t i = 0u; i < n; ++i) {
+            dest->buffer[i] = static_cast<uint16_t>(static_cast<uint8_t>(src->buffer ? src->buffer[i] : 0));
+        }
+        dest->length = static_cast<uint16_t>(n * sizeof(uint16_t));
+        if (static_cast<size_t>(dest->length) + sizeof(uint16_t) <= dest->maximumLength) {
+            dest->buffer[n] = 0u;
+        }
+        return 0;
+    }
+
+    static int32_t kRtlUnicodeStringToAnsiString(
+        micant::abi::MicaDdkAnsiString* dest,
+        const micant::abi::MicaDdkUnicodeString* src,
+        uint8_t allocateDest
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRegStrCalls, 1u, __ATOMIC_RELAXED);
+        if (!dest || !src) return static_cast<int32_t>(0xC000000Du);
+        size_t n = src->length / sizeof(uint16_t);
+        size_t needBytes = n + 1u;
+        if (allocateDest) {
+            auto* buf = static_cast<char*>(kExAllocatePoolWithTag(0u, needBytes, 0x61557452u /*'RtUa'*/));
+            if (!buf) return static_cast<int32_t>(0xC000009Au);
+            dest->buffer        = buf;
+            dest->maximumLength = static_cast<uint16_t>(needBytes);
+            dest->reserved      = 0u;
+        } else {
+            if (!dest->buffer || dest->maximumLength < n) {
+                return static_cast<int32_t>(0xC0000023u);
+            }
+        }
+        for (size_t i = 0u; i < n; ++i) {
+            uint16_t ch = src->buffer ? src->buffer[i] : 0u;
+            dest->buffer[i] = (ch < 128u) ? static_cast<char>(ch) : '?';
+        }
+        dest->length = static_cast<uint16_t>(n);
+        if (static_cast<size_t>(dest->length) + 1u <= dest->maximumLength) {
+            dest->buffer[n] = '\0';
+        }
+        return 0;
+    }
+
+    static void kRtlFreeAnsiString(micant::abi::MicaDdkAnsiString* ansiString) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRegStrCalls, 1u, __ATOMIC_RELAXED);
+        if (!ansiString) return;
+        if (ansiString->buffer) {
+            kExFreePool(ansiString->buffer);
+            ansiString->buffer = nullptr;
+        }
+        ansiString->length        = 0u;
+        ansiString->maximumLength = 0u;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -2962,6 +3163,14 @@ private:
         if (equalExact(funcName, "RtlGUIDFromString"))              return reinterpret_cast<uint64_t>(&kRtlGUIDFromString);
         if (equalExact(funcName, "RtlFreeUnicodeString"))           return reinterpret_cast<uint64_t>(&kRtlFreeUnicodeString);
         if (equalExact(funcName, "RtlCompareMemory"))               return reinterpret_cast<uint64_t>(&kRtlCompareMemory);
+        if (equalExact(funcName, "ZwOpenKey"))                      return reinterpret_cast<uint64_t>(&kZwOpenKey);
+        if (equalExact(funcName, "ZwCreateKey"))                    return reinterpret_cast<uint64_t>(&kZwCreateKey);
+        if (equalExact(funcName, "ZwSetValueKey"))                  return reinterpret_cast<uint64_t>(&kZwSetValueKey);
+        if (equalExact(funcName, "ZwQueryValueKey"))                return reinterpret_cast<uint64_t>(&kZwQueryValueKey);
+        if (equalExact(funcName, "RtlInitAnsiString"))              return reinterpret_cast<uint64_t>(&kRtlInitAnsiString);
+        if (equalExact(funcName, "RtlAnsiStringToUnicodeString"))   return reinterpret_cast<uint64_t>(&kRtlAnsiStringToUnicodeString);
+        if (equalExact(funcName, "RtlUnicodeStringToAnsiString"))   return reinterpret_cast<uint64_t>(&kRtlUnicodeStringToAnsiString);
+        if (equalExact(funcName, "RtlFreeAnsiString"))              return reinterpret_cast<uint64_t>(&kRtlFreeAnsiString);
         return 0;
     }
 
@@ -3199,6 +3408,7 @@ public:
 
     [[nodiscard]] uint32_t getWdkProcEnvCalls() const noexcept { return __atomic_load_n(&m_wdkProcEnvCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkRpcEvtCalls() const noexcept  { return __atomic_load_n(&m_wdkRpcEvtCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkRegStrCalls() const noexcept  { return __atomic_load_n(&m_wdkRegStrCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

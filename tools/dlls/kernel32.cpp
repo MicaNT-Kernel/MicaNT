@@ -38,6 +38,7 @@
 #include "micant/shared/abi/scm_diag.hpp"
 #include "micant/shared/abi/proc_env.hpp"
 #include "micant/shared/abi/rpc_evtlog.hpp"
+#include "micant/shared/abi/sspi_ole.hpp"
 
 extern "C" {
 
@@ -331,6 +332,7 @@ __declspec(dllimport) uint64_t NtQuerySysInfo69Telemetry(micant::abi::MicaSysInf
 __declspec(dllimport) uint64_t NtQueryDiag70Telemetry(micant::abi::MicaDiag70Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryProcEnv71Telemetry(micant::abi::MicaProcEnv71Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryRpcEvt72Telemetry(micant::abi::MicaRpcEvt72Telemetry* outTel, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtQuerySspiOle73Telemetry(micant::abi::MicaSspiOle73Telemetry* outTel, uint32_t outLen) noexcept;
 
 static void K32EnsureCwdInit() noexcept;
 static void K32WideToAsciiPath(const wchar_t* src, char* dst, size_t dstCap) noexcept;
@@ -8479,6 +8481,14 @@ __declspec(dllexport) int32_t QueryProcEnv71TelemetryMica(micant::abi::MicaProcE
 __declspec(dllexport) int32_t QueryRpcEvt72TelemetryMica(micant::abi::MicaRpcEvt72Telemetry* outTel) noexcept {
     if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
     uint64_t st = NtQueryRpcEvt72Telemetry(outTel, sizeof(micant::abi::MicaRpcEvt72Telemetry));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QuerySspiOle73TelemetryMica(micant::abi::MicaSspiOle73Telemetry* outTel) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQuerySspiOle73Telemetry(outTel, sizeof(micant::abi::MicaSspiOle73Telemetry));
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;
