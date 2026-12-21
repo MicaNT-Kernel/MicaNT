@@ -17,6 +17,7 @@
 #include "micant/shared/abi/lsa_audit.hpp"
 #include "micant/shared/abi/dbg_etw.hpp"
 #include "micant/shared/abi/scm_diag.hpp"
+#include "micant/shared/abi/rpc_evtlog.hpp"
 
 extern "C" {
 
@@ -104,6 +105,7 @@ __declspec(dllimport) uint64_t NtQuerySecurityAuditLogMica(uint32_t op, void* ou
 __declspec(dllimport) uint64_t NtLogonSessionOpMica(micant::abi::MicaLogonSessionOpReq* req) noexcept;
 __declspec(dllimport) uint64_t NtEtwOpMica(micant::abi::MicaEtwOpReq* req) noexcept;
 __declspec(dllimport) uint64_t NtScmOpMica(micant::abi::MicaScmOpReq* req, uint32_t reqLen) noexcept;
+__declspec(dllimport) uint64_t NtEventLogOpMica(micant::abi::MicaEventLogOpReq* req, uint32_t reqLen) noexcept;
 
 static constexpr uint32_t WIN_ERROR_SUCCESS             = 0u;
 static constexpr uint32_t WIN_ERROR_FILE_NOT_FOUND      = 2u;
@@ -1859,6 +1861,373 @@ __declspec(dllexport) int32_t GetUserNameW(wchar_t* lpBuffer, uint32_t* pcbBuffe
     *pcbBuffer = needed;
     AdvSetLastError(WIN_ERROR_SUCCESS);
     return 1;
+}
+
+// ============================================================================
+// Milestone 72: Authentic Win32 Classic Event Log APIs (advapi32.dll)
+//               ZERO direct syscalls (IAT -> ntdll.dll!NtEventLogOpMica SSN 0x101!)
+// ============================================================================
+
+struct Win32EventLogRecord {
+    uint32_t Length;
+    uint32_t Reserved;            // 0x654C664C ('LfLe')
+    uint32_t RecordNumber;
+    uint32_t TimeGenerated;
+    uint32_t TimeWritten;
+    uint32_t EventID;
+    uint16_t EventType;
+    uint16_t NumStrings;
+    uint16_t EventCategory;
+    uint16_t ReservedFlags;
+    uint32_t ClosingRecordNumber;
+    uint32_t StringOffset;
+    uint32_t UserSidLength;
+    uint32_t UserSidOffset;
+    uint32_t DataLength;
+    uint32_t DataOffset;
+};
+static_assert(sizeof(Win32EventLogRecord) == 56);
+
+static uint32_t advPackEventLogRecord(
+    const micant::abi::MicaEventLogRecord& src,
+    bool wide,
+    uint8_t* dst,
+    uint32_t cap
+) noexcept {
+    size_t srcLen  = advScmLenA(src.sourceName) + 1u;
+    size_t compLen = advScmLenA(src.computerName) + 1u;
+    size_t msgLen  = advScmLenA(src.message) + 1u;
+    uint32_t charSz = wide ? 2u : 1u;
+    uint32_t hdrSz  = static_cast<uint32_t>(sizeof(Win32EventLogRecord));
+    uint32_t strOff = hdrSz + static_cast<uint32_t>((srcLen + compLen) * charSz);
+    uint32_t datOff = strOff + static_cast<uint32_t>(msgLen * charSz);
+    uint32_t rawSz  = src.rawDataLen;
+    uint32_t unaligned = datOff + rawSz + 4u; // trailing 4-byte Length footer
+    uint32_t totalLen  = (unaligned + 3u) & ~3u;
+    if (!dst || cap < totalLen) return totalLen;
+
+    for (uint32_t i = 0u; i < totalLen; ++i) dst[i] = 0u;
+    auto* r = reinterpret_cast<Win32EventLogRecord*>(dst);
+    r->Length              = totalLen;
+    r->Reserved            = micant::abi::MICA_EVENTLOG_RECORD_MAGIC;
+    r->RecordNumber        = src.recordNumber;
+    r->TimeGenerated       = src.timeGenerated;
+    r->TimeWritten         = src.timeWritten;
+    r->EventID             = src.eventId;
+    r->EventType           = src.eventType;
+    r->NumStrings          = src.numStrings ? src.numStrings : 1u;
+    r->EventCategory       = src.eventCategory;
+    r->ReservedFlags       = 0u;
+    r->ClosingRecordNumber = 0u;
+    r->StringOffset        = strOff;
+    r->UserSidLength       = 0u;
+    r->UserSidOffset       = strOff;
+    r->DataLength          = rawSz;
+    r->DataOffset          = datOff;
+
+    uint32_t pos = hdrSz;
+    auto writeStr = [&](const char* s, size_t nWithNul) noexcept {
+        if (wide) {
+            auto* w = reinterpret_cast<uint16_t*>(dst + pos);
+            for (size_t i = 0u; i < nWithNul; ++i) w[i] = static_cast<uint16_t>(static_cast<uint8_t>(s[i]));
+            pos += static_cast<uint32_t>(nWithNul * 2u);
+        } else {
+            for (size_t i = 0u; i < nWithNul; ++i) dst[pos + i] = static_cast<uint8_t>(s[i]);
+            pos += static_cast<uint32_t>(nWithNul);
+        }
+    };
+    writeStr(src.sourceName, srcLen);
+    writeStr(src.computerName, compLen);
+    writeStr(src.message, msgLen);
+    for (uint32_t i = 0u; i < rawSz; ++i) dst[datOff + i] = src.rawData[i];
+    *reinterpret_cast<uint32_t*>(dst + totalLen - 4u) = totalLen;
+    return totalLen;
+}
+
+__declspec(dllexport) void* OpenEventLogW(const wchar_t* /*lpUNCServerName*/, const wchar_t* lpSourceName) noexcept {
+    if (!lpSourceName || !lpSourceName[0]) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return nullptr; }
+    micant::abi::MicaEventLogOpReq req{};
+    req.op = micant::abi::MICA_EVTLOG_OP_OPEN_LOG;
+    advScmCopyWToA(req.channelName, sizeof(req.channelName), lpSourceName);
+    uint64_t st = NtEventLogOpMica(&req, sizeof(req));
+    if (!NtOk(st) || req.outHandle == 0ULL) {
+        AdvSetLastError(req.outWin32Error ? req.outWin32Error : AdvNtStatusToWin32(st));
+        return nullptr;
+    }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return reinterpret_cast<void*>(req.outHandle);
+}
+
+__declspec(dllexport) void* OpenEventLogA(const char* /*lpUNCServerName*/, const char* lpSourceName) noexcept {
+    if (!lpSourceName || !lpSourceName[0]) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return nullptr; }
+    micant::abi::MicaEventLogOpReq req{};
+    req.op = micant::abi::MICA_EVTLOG_OP_OPEN_LOG;
+    advScmCopyAToA(req.channelName, sizeof(req.channelName), lpSourceName);
+    uint64_t st = NtEventLogOpMica(&req, sizeof(req));
+    if (!NtOk(st) || req.outHandle == 0ULL) {
+        AdvSetLastError(req.outWin32Error ? req.outWin32Error : AdvNtStatusToWin32(st));
+        return nullptr;
+    }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return reinterpret_cast<void*>(req.outHandle);
+}
+
+__declspec(dllexport) void* RegisterEventSourceW(const wchar_t* /*lpUNCServerName*/, const wchar_t* lpSourceName) noexcept {
+    if (!lpSourceName || !lpSourceName[0]) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return nullptr; }
+    micant::abi::MicaEventLogOpReq req{};
+    req.op = micant::abi::MICA_EVTLOG_OP_REGISTER_SOURCE;
+    advScmCopyWToA(req.sourceName, sizeof(req.sourceName), lpSourceName);
+    uint64_t st = NtEventLogOpMica(&req, sizeof(req));
+    if (!NtOk(st) || req.outHandle == 0ULL) {
+        AdvSetLastError(req.outWin32Error ? req.outWin32Error : AdvNtStatusToWin32(st));
+        return nullptr;
+    }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return reinterpret_cast<void*>(req.outHandle);
+}
+
+__declspec(dllexport) void* RegisterEventSourceA(const char* /*lpUNCServerName*/, const char* lpSourceName) noexcept {
+    if (!lpSourceName || !lpSourceName[0]) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return nullptr; }
+    micant::abi::MicaEventLogOpReq req{};
+    req.op = micant::abi::MICA_EVTLOG_OP_REGISTER_SOURCE;
+    advScmCopyAToA(req.sourceName, sizeof(req.sourceName), lpSourceName);
+    uint64_t st = NtEventLogOpMica(&req, sizeof(req));
+    if (!NtOk(st) || req.outHandle == 0ULL) {
+        AdvSetLastError(req.outWin32Error ? req.outWin32Error : AdvNtStatusToWin32(st));
+        return nullptr;
+    }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return reinterpret_cast<void*>(req.outHandle);
+}
+
+__declspec(dllexport) int32_t CloseEventLog(void* hEventLog) noexcept {
+    if (!hEventLog) { AdvSetLastError(WIN_ERROR_INVALID_HANDLE); return 0; }
+    micant::abi::MicaEventLogOpReq req{};
+    req.op     = micant::abi::MICA_EVTLOG_OP_CLOSE_HANDLE;
+    req.handle = reinterpret_cast<uint64_t>(hEventLog);
+    uint64_t st = NtEventLogOpMica(&req, sizeof(req));
+    if (!NtOk(st)) {
+        AdvSetLastError(req.outWin32Error ? req.outWin32Error : AdvNtStatusToWin32(st));
+        return 0;
+    }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t DeregisterEventSource(void* hEventLog) noexcept {
+    return CloseEventLog(hEventLog);
+}
+
+__declspec(dllexport) int32_t ReportEventW(
+    void* hEventLog, uint16_t wType, uint16_t wCategory, uint32_t dwEventID,
+    void* /*lpUserSid*/, uint16_t wNumStrings, uint32_t dwDataSize,
+    const wchar_t** lpStrings, void* lpRawData
+) noexcept {
+    if (!hEventLog) { AdvSetLastError(WIN_ERROR_INVALID_HANDLE); return 0; }
+    micant::abi::MicaEventLogRecord rec{};
+    rec.eventId       = dwEventID;
+    rec.eventType     = wType;
+    rec.eventCategory = wCategory;
+    rec.numStrings    = wNumStrings;
+    size_t pos = 0u;
+    if (lpStrings && wNumStrings > 0u) {
+        for (uint16_t s = 0u; s < wNumStrings && pos + 2u < sizeof(rec.message); ++s) {
+            if (s > 0u && pos + 2u < sizeof(rec.message)) rec.message[pos++] = ' ';
+            const wchar_t* str = lpStrings[s];
+            if (str) {
+                for (size_t i = 0u; str[i] && pos + 1u < sizeof(rec.message); ++i) {
+                    rec.message[pos++] = static_cast<char>(str[i] & 0x7Fu);
+                }
+            }
+        }
+    }
+    rec.message[pos] = '\0';
+    uint16_t rLen = (dwDataSize > sizeof(rec.rawData)) ? static_cast<uint16_t>(sizeof(rec.rawData)) : static_cast<uint16_t>(dwDataSize);
+    rec.rawDataLen = rLen;
+    if (lpRawData && rLen > 0u) {
+        const auto* src = static_cast<const uint8_t*>(lpRawData);
+        for (uint16_t i = 0u; i < rLen; ++i) rec.rawData[i] = src[i];
+    }
+
+    micant::abi::MicaEventLogOpReq req{};
+    req.op           = micant::abi::MICA_EVTLOG_OP_REPORT_EVENT;
+    req.handle       = reinterpret_cast<uint64_t>(hEventLog);
+    req.userBufVa    = reinterpret_cast<uint64_t>(&rec);
+    req.userBufBytes = sizeof(rec);
+    uint64_t st = NtEventLogOpMica(&req, sizeof(req));
+    if (!NtOk(st)) {
+        AdvSetLastError(req.outWin32Error ? req.outWin32Error : AdvNtStatusToWin32(st));
+        return 0;
+    }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t ReportEventA(
+    void* hEventLog, uint16_t wType, uint16_t wCategory, uint32_t dwEventID,
+    void* /*lpUserSid*/, uint16_t wNumStrings, uint32_t dwDataSize,
+    const char** lpStrings, void* lpRawData
+) noexcept {
+    if (!hEventLog) { AdvSetLastError(WIN_ERROR_INVALID_HANDLE); return 0; }
+    micant::abi::MicaEventLogRecord rec{};
+    rec.eventId       = dwEventID;
+    rec.eventType     = wType;
+    rec.eventCategory = wCategory;
+    rec.numStrings    = wNumStrings;
+    size_t pos = 0u;
+    if (lpStrings && wNumStrings > 0u) {
+        for (uint16_t s = 0u; s < wNumStrings && pos + 2u < sizeof(rec.message); ++s) {
+            if (s > 0u && pos + 2u < sizeof(rec.message)) rec.message[pos++] = ' ';
+            const char* str = lpStrings[s];
+            if (str) {
+                for (size_t i = 0u; str[i] && pos + 1u < sizeof(rec.message); ++i) {
+                    rec.message[pos++] = str[i];
+                }
+            }
+        }
+    }
+    rec.message[pos] = '\0';
+    uint16_t rLen = (dwDataSize > sizeof(rec.rawData)) ? static_cast<uint16_t>(sizeof(rec.rawData)) : static_cast<uint16_t>(dwDataSize);
+    rec.rawDataLen = rLen;
+    if (lpRawData && rLen > 0u) {
+        const auto* src = static_cast<const uint8_t*>(lpRawData);
+        for (uint16_t i = 0u; i < rLen; ++i) rec.rawData[i] = src[i];
+    }
+
+    micant::abi::MicaEventLogOpReq req{};
+    req.op           = micant::abi::MICA_EVTLOG_OP_REPORT_EVENT;
+    req.handle       = reinterpret_cast<uint64_t>(hEventLog);
+    req.userBufVa    = reinterpret_cast<uint64_t>(&rec);
+    req.userBufBytes = sizeof(rec);
+    uint64_t st = NtEventLogOpMica(&req, sizeof(req));
+    if (!NtOk(st)) {
+        AdvSetLastError(req.outWin32Error ? req.outWin32Error : AdvNtStatusToWin32(st));
+        return 0;
+    }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+static int32_t advReadEventLogCommon(
+    void* hEventLog, uint32_t dwReadFlags, uint32_t dwRecordOffset,
+    void* lpBuffer, uint32_t nNumberOfBytesToRead,
+    uint32_t* pnBytesRead, uint32_t* pnMinNumberOfBytesNeeded, bool wide
+) noexcept {
+    if (!hEventLog) { AdvSetLastError(WIN_ERROR_INVALID_HANDLE); return 0; }
+    if (!pnBytesRead || !pnMinNumberOfBytesNeeded) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return 0; }
+    *pnBytesRead = 0u;
+    *pnMinNumberOfBytesNeeded = 0u;
+
+    micant::abi::MicaEventLogRecord recs[8]{};
+    micant::abi::MicaEventLogOpReq req{};
+    req.op           = micant::abi::MICA_EVTLOG_OP_READ_EVENT;
+    req.handle       = reinterpret_cast<uint64_t>(hEventLog);
+    req.param0       = dwReadFlags;
+    req.param1       = dwRecordOffset;
+    req.param2       = 1u; // Read 1 record first to guarantee exact ERROR_INSUFFICIENT_BUFFER without dropping records!
+    if (lpBuffer && nNumberOfBytesToRead >= 512u) {
+        req.param2 = (nNumberOfBytesToRead >= 4096u) ? 8u : (nNumberOfBytesToRead / 512u);
+        if (req.param2 == 0u) req.param2 = 1u;
+    }
+    req.userBufVa    = reinterpret_cast<uint64_t>(recs);
+    req.userBufBytes = sizeof(recs);
+
+    uint64_t st = NtEventLogOpMica(&req, sizeof(req));
+    if (!NtOk(st)) {
+        AdvSetLastError(req.outWin32Error ? req.outWin32Error : AdvNtStatusToWin32(st));
+        return 0;
+    }
+    if (req.outCount == 0u) {
+        AdvSetLastError(req.outWin32Error ? req.outWin32Error : 38u /*ERROR_HANDLE_EOF*/);
+        return 0;
+    }
+
+    uint32_t firstNeed = advPackEventLogRecord(recs[0], wide, nullptr, 0u);
+    if (!lpBuffer || nNumberOfBytesToRead < firstNeed) {
+        *pnMinNumberOfBytesNeeded = firstNeed;
+        // Rewind seek cursor back onto recs[0] so caller's retry reads the exact same record!
+        micant::abi::MicaEventLogOpReq rewindReq{};
+        rewindReq.op           = micant::abi::MICA_EVTLOG_OP_READ_EVENT;
+        rewindReq.handle       = reinterpret_cast<uint64_t>(hEventLog);
+        rewindReq.param0       = micant::abi::MICA_EVENTLOG_SEEK_READ |
+                                 ((dwReadFlags & micant::abi::MICA_EVENTLOG_BACKWARDS_READ)
+                                     ? micant::abi::MICA_EVENTLOG_BACKWARDS_READ
+                                     : micant::abi::MICA_EVENTLOG_FORWARDS_READ);
+        rewindReq.param1       = recs[0].recordNumber;
+        rewindReq.param2       = 0u;
+        (void)NtEventLogOpMica(&rewindReq, sizeof(rewindReq));
+        AdvSetLastError(122u); // ERROR_INSUFFICIENT_BUFFER
+        return 0;
+    }
+
+    auto* out = static_cast<uint8_t*>(lpBuffer);
+    uint32_t used = 0u;
+    for (uint32_t i = 0u; i < req.outCount; ++i) {
+        uint32_t need = advPackEventLogRecord(recs[i], wide, nullptr, 0u);
+        if (used + need > nNumberOfBytesToRead) break;
+        (void)advPackEventLogRecord(recs[i], wide, out + used, nNumberOfBytesToRead - used);
+        used += need;
+    }
+    *pnBytesRead = used;
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t ReadEventLogW(
+    void* hEventLog, uint32_t dwReadFlags, uint32_t dwRecordOffset,
+    void* lpBuffer, uint32_t nNumberOfBytesToRead,
+    uint32_t* pnBytesRead, uint32_t* pnMinNumberOfBytesNeeded
+) noexcept {
+    return advReadEventLogCommon(hEventLog, dwReadFlags, dwRecordOffset, lpBuffer, nNumberOfBytesToRead,
+                                 pnBytesRead, pnMinNumberOfBytesNeeded, true);
+}
+
+__declspec(dllexport) int32_t ReadEventLogA(
+    void* hEventLog, uint32_t dwReadFlags, uint32_t dwRecordOffset,
+    void* lpBuffer, uint32_t nNumberOfBytesToRead,
+    uint32_t* pnBytesRead, uint32_t* pnMinNumberOfBytesNeeded
+) noexcept {
+    return advReadEventLogCommon(hEventLog, dwReadFlags, dwRecordOffset, lpBuffer, nNumberOfBytesToRead,
+                                 pnBytesRead, pnMinNumberOfBytesNeeded, false);
+}
+
+__declspec(dllexport) int32_t GetNumberOfEventLogRecords(void* hEventLog, uint32_t* NumberOfRecords) noexcept {
+    if (!hEventLog || !NumberOfRecords) { AdvSetLastError(hEventLog ? WIN_ERROR_INVALID_PARAM : WIN_ERROR_INVALID_HANDLE); return 0; }
+    micant::abi::MicaEventLogOpReq req{};
+    req.op     = micant::abi::MICA_EVTLOG_OP_QUERY_INFO;
+    req.handle = reinterpret_cast<uint64_t>(hEventLog);
+    uint64_t st = NtEventLogOpMica(&req, sizeof(req));
+    if (!NtOk(st)) { AdvSetLastError(req.outWin32Error ? req.outWin32Error : AdvNtStatusToWin32(st)); return 0; }
+    *NumberOfRecords = req.outCount;
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetOldestEventLogRecord(void* hEventLog, uint32_t* OldestRecord) noexcept {
+    if (!hEventLog || !OldestRecord) { AdvSetLastError(hEventLog ? WIN_ERROR_INVALID_PARAM : WIN_ERROR_INVALID_HANDLE); return 0; }
+    micant::abi::MicaEventLogOpReq req{};
+    req.op     = micant::abi::MICA_EVTLOG_OP_QUERY_INFO;
+    req.handle = reinterpret_cast<uint64_t>(hEventLog);
+    uint64_t st = NtEventLogOpMica(&req, sizeof(req));
+    if (!NtOk(st)) { AdvSetLastError(req.outWin32Error ? req.outWin32Error : AdvNtStatusToWin32(st)); return 0; }
+    *OldestRecord = req.outOldest;
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t ClearEventLogW(void* hEventLog, const wchar_t* /*lpBackupFileName*/) noexcept {
+    if (!hEventLog) { AdvSetLastError(WIN_ERROR_INVALID_HANDLE); return 0; }
+    micant::abi::MicaEventLogOpReq req{};
+    req.op     = micant::abi::MICA_EVTLOG_OP_CLEAR_LOG;
+    req.handle = reinterpret_cast<uint64_t>(hEventLog);
+    uint64_t st = NtEventLogOpMica(&req, sizeof(req));
+    if (!NtOk(st)) { AdvSetLastError(req.outWin32Error ? req.outWin32Error : AdvNtStatusToWin32(st)); return 0; }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t ClearEventLogA(void* hEventLog, const char* /*lpBackupFileName*/) noexcept {
+    return ClearEventLogW(hEventLog, nullptr);
 }
 
 } // extern "C"

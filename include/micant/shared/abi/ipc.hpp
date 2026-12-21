@@ -81,6 +81,7 @@ inline constexpr uint16_t MICA_LPC_PORT_CLOSED        = 5u;
 inline constexpr uint16_t MICA_LPC_CONNECTION_REQUEST = 10u;
 
 // ALPC SendWaitReceive Flags
+inline constexpr uint32_t MICA_ALPC_MSGFLG_NONBLOCK     = 0x00010000u; // Return MICA_IPC_WOULD_BLOCK immediately if empty
 inline constexpr uint32_t MICA_ALPC_MSGFLG_SYNC_REQUEST = 0x00020000u;
 inline constexpr uint32_t MICA_ALPC_INTERNAL_SENT       = 0x80000000u; // Kernel retry guard (never double-send!)
 

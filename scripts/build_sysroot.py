@@ -216,6 +216,8 @@ def main():
         ("tools/dlls/version.cpp", "version.dll"),
         ("tools/dlls/dbghelp.cpp", "dbghelp.dll"),
         ("tools/dlls/userenv.cpp", "userenv.dll"),
+        ("tools/dlls/rpcrt4.cpp", "rpcrt4.dll"),
+        ("tools/dlls/wevtapi.cpp", "wevtapi.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -393,6 +395,26 @@ def main():
                     cmd.append(str(adv_implib))
                 userenv_implib = repo_root / "build" / "libuserenv.a"
                 cmd.append(f"-Wl,--out-implib,{userenv_implib}")
+            elif name == "rpcrt4.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                rpcrt4_implib = repo_root / "build" / "librpcrt4.a"
+                cmd.append(f"-Wl,--out-implib,{rpcrt4_implib}")
+            elif name == "wevtapi.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                wevtapi_implib = repo_root / "build" / "libwevtapi.a"
+                cmd.append(f"-Wl,--out-implib,{wevtapi_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -1068,6 +1090,35 @@ def main():
         ]
         run_command(cmd_m71, "win32_proc_env71_test.exe")
         print(f"      {GREEN}Compiled win32_proc_env71_test.exe ({m71_out.stat().st_size:,} bytes, dynamic KERNEL32+ADVAPI32+USERENV+SHLWAPI IAT){RESET}")
+
+    # Milestone 72: Unmodified Retail C++23 RPC & EventLog App + M72 8-Test Suite
+    unmod_re_src = repo_root / "tools" / "unmod_rpc_evt_cxx23.cpp"
+    if unmod_re_src.exists():
+        unmod_re_out = system32 / "unmod_rpc_evt_cxx23.exe"
+        cmd_ure = [
+            cxx, "-std=c++23", "-O2", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_re_src), "-lrpcrt4", "-lwevtapi", "-ladvapi32", "-o", str(unmod_re_out)
+        ]
+        run_command(cmd_ure, "unmod_rpc_evt_cxx23.exe (Unmodified Retail C++23 RPC+EventLog+WevtApi)")
+        print(f"      {GREEN}Compiled unmod_rpc_evt_cxx23.exe ({unmod_re_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 RPCRT4+WEVTAPI+ADVAPI32){RESET}")
+
+    rpcrt4_implib  = repo_root / "build" / "librpcrt4.a"
+    wevtapi_implib = repo_root / "build" / "libwevtapi.a"
+    m72_src = repo_root / "tools" / "win32_rpc_evt72_test.cpp"
+    if (kernel32_implib.exists() and advapi_implib.exists()
+            and rpcrt4_implib.exists() and wevtapi_implib.exists() and m72_src.exists()):
+        m72_out = system32 / "win32_rpc_evt72_test.exe"
+        cmd_m72 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m72_src),
+            str(kernel32_implib), str(advapi_implib), str(rpcrt4_implib), str(wevtapi_implib),
+            "-o", str(m72_out)
+        ]
+        run_command(cmd_m72, "win32_rpc_evt72_test.exe")
+        print(f"      {GREEN}Compiled win32_rpc_evt72_test.exe ({m72_out.stat().st_size:,} bytes, dynamic KERNEL32+ADVAPI32+RPCRT4+WEVTAPI IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

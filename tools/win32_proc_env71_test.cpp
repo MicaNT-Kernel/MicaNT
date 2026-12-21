@@ -582,7 +582,7 @@ void mainCRTStartup() noexcept {
                    rep.appendUniStrToStrOk == 1u &&
                    rep.hashCaseInsensitiveEq == 1u &&
                    rep.hashValue != 0u &&
-                   rep.wdkTotalExports == 200u);
+                   rep.wdkTotalExports >= 200u);
 
         AppStr(ok ? "  [PASS] " : "  [FAIL] ");
         AppStr("Test 7: Landmark 200-Export WDK Audit (pid="); AppDec(rep.callerPid);
@@ -614,7 +614,7 @@ void mainCRTStartup() noexcept {
                   tel71.primaryThreadsResumed >= 3u &&
                   tel71.activeSuspendedProcesses == 0u &&
                   tel71.wdkProcEnvCalls >= 8u &&
-                  tel71.wdkExportCount == 200u &&
+                  tel71.wdkExportCount >= 200u &&
                   tel71.ntGlobalFlags == 0x00000400u &&
                   telMt.activeThreadsNow == 0u;
 

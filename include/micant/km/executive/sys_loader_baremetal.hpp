@@ -25,6 +25,7 @@
 #include <cstring>
 #include "micant/shared/abi/ddk.hpp"
 #include "micant/km/executive/fs_notify_baremetal.hpp"
+#include "micant/km/executive/evtlog_baremetal.hpp"
 #include "micant/km/executive/mm_baremetal.hpp"
 #include "micant/km/executive/cc_baremetal.hpp"
 #include "micant/km/executive/srm_baremetal.hpp"
@@ -217,6 +218,7 @@ private:
     volatile uint32_t             m_bugCheckActive{0};
     volatile uint32_t             m_wdkDiagCalls{0};
     volatile uint32_t             m_wdkProcEnvCalls{0};
+    volatile uint32_t             m_wdkRpcEvtCalls{0};
     uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
@@ -2567,6 +2569,189 @@ private:
         return 0;
     }
 
+    // Milestone 72: 8 New Authentic NT WDK Exports (200 -> 208!):
+    // IoAllocateErrorLogEntry, IoWriteErrorLogEntry, IoFreeErrorLogEntry,
+    // ExUuidCreate, RtlStringFromGUID, RtlGUIDFromString, RtlFreeUnicodeString, RtlCompareMemory
+    struct ErrorLogAllocHeader {
+        uint32_t magic;        // 0x454C4F47 ('ELOG')
+        uint32_t entrySize;
+        char     driverName[24];
+    };
+    static_assert(sizeof(ErrorLogAllocHeader) == 32);
+
+    static void* kIoAllocateErrorLogEntry(void* ioObject, uint8_t entrySize) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRpcEvtCalls, 1u, __ATOMIC_RELAXED);
+        size_t payloadSz = (entrySize >= sizeof(micant::abi::MicaIoErrorLogPacket))
+            ? static_cast<size_t>(entrySize)
+            : sizeof(micant::abi::MicaIoErrorLogPacket);
+        size_t totalSz = sizeof(ErrorLogAllocHeader) + payloadSz;
+        auto* raw = static_cast<uint8_t*>(kExAllocatePoolWithTag(0u, totalSz, 0x676F4C45u /*'ELog'*/));
+        if (!raw) return nullptr;
+        std::memset(raw, 0, totalSz);
+        auto* hdr = reinterpret_cast<ErrorLogAllocHeader*>(raw);
+        hdr->magic     = 0x454C4F47u;
+        hdr->entrySize = static_cast<uint32_t>(payloadSz);
+        const char* drvName = "MicaDriver";
+        if (ioObject) {
+            for (size_t i = 0; i < MAX_SYS_DRIVERS; ++i) {
+                if (self.m_drivers[i].inUse && &self.m_drivers[i].driverObj == ioObject) {
+                    drvName = self.m_drivers[i].name;
+                    break;
+                }
+            }
+            for (size_t d = 0; d < MAX_SYS_DEVICES; ++d) {
+                if (&self.m_devices[d] == ioObject && self.m_devices[d].deviceName[0] != '\0') {
+                    // Strip \Device\ prefix if present for clean Event Log source name
+                    const char* dn = self.m_devices[d].deviceName;
+                    if (dn[0] == '\\' && dn[1] == 'D' && dn[2] == 'e' && dn[3] == 'v' &&
+                        dn[4] == 'i' && dn[5] == 'c' && dn[6] == 'e' && dn[7] == '\\' && dn[8] != '\0') {
+                        drvName = dn + 8;
+                    } else {
+                        drvName = dn;
+                    }
+                    break;
+                }
+            }
+        }
+        copyStr(hdr->driverName, drvName, sizeof(hdr->driverName));
+        return raw + sizeof(ErrorLogAllocHeader);
+    }
+
+    static void kIoWriteErrorLogEntry(void* elEntry) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRpcEvtCalls, 1u, __ATOMIC_RELAXED);
+        if (!elEntry) return;
+        auto* raw = static_cast<uint8_t*>(elEntry) - sizeof(ErrorLogAllocHeader);
+        auto* hdr = reinterpret_cast<ErrorLogAllocHeader*>(raw);
+        if (hdr->magic != 0x454C4F47u) return;
+        const auto* pkt = static_cast<const micant::abi::MicaIoErrorLogPacket*>(elEntry);
+        micant::km::evtlog_baremetal::BareMetalEventLogEngine::get().writeKernelErrorLogEntry(hdr->driverName, *pkt);
+        hdr->magic = 0u;
+        kExFreePool(raw);
+    }
+
+    static void kIoFreeErrorLogEntry(void* elEntry) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRpcEvtCalls, 1u, __ATOMIC_RELAXED);
+        if (!elEntry) return;
+        auto* raw = static_cast<uint8_t*>(elEntry) - sizeof(ErrorLogAllocHeader);
+        auto* hdr = reinterpret_cast<ErrorLogAllocHeader*>(raw);
+        if (hdr->magic != 0x454C4F47u) return;
+        hdr->magic = 0u;
+        kExFreePool(raw);
+    }
+
+    static int32_t kExUuidCreate(micant::abi::MicaDdkGuid* uuid) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRpcEvtCalls, 1u, __ATOMIC_RELAXED);
+        if (!uuid) return static_cast<int32_t>(0xC000000Du);
+        micant::km::evtlog_baremetal::BareMetalEventLogEngine::get().generateUuid(*uuid, false);
+        return 0;
+    }
+
+    static int32_t kRtlStringFromGUID(
+        const micant::abi::MicaDdkGuid* guid,
+        micant::abi::MicaDdkUnicodeString* guidString
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRpcEvtCalls, 1u, __ATOMIC_RELAXED);
+        if (!guid || !guidString) return static_cast<int32_t>(0xC000000Du);
+        // "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}" = 38 chars + NUL = 78 bytes
+        auto* buf = static_cast<uint16_t*>(kExAllocatePoolWithTag(0u, 80u, 0x74536447u /*'GdSt'*/));
+        if (!buf) return static_cast<int32_t>(0xC000009Au);
+        static constexpr char kHex[] = "0123456789ABCDEF";
+        size_t p = 0u;
+        auto putHex = [&](uint32_t val, int digits) noexcept {
+            for (int i = digits - 1; i >= 0; --i) {
+                buf[p++] = static_cast<uint16_t>(kHex[(val >> (i * 4)) & 0xFu]);
+            }
+        };
+        buf[p++] = '{';
+        putHex(guid->data1, 8); buf[p++] = '-';
+        putHex(guid->data2, 4); buf[p++] = '-';
+        putHex(guid->data3, 4); buf[p++] = '-';
+        putHex(guid->data4[0], 2); putHex(guid->data4[1], 2); buf[p++] = '-';
+        for (int i = 2; i < 8; ++i) putHex(guid->data4[i], 2);
+        buf[p++] = '}';
+        buf[p]   = 0u;
+        guidString->length        = static_cast<uint16_t>(p * sizeof(uint16_t));       // 76
+        guidString->maximumLength = static_cast<uint16_t>((p + 1u) * sizeof(uint16_t));// 78
+        guidString->reserved      = 0u;
+        guidString->buffer        = buf;
+        return 0;
+    }
+
+    static int32_t kRtlGUIDFromString(
+        const micant::abi::MicaDdkUnicodeString* guidString,
+        micant::abi::MicaDdkGuid* guid
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRpcEvtCalls, 1u, __ATOMIC_RELAXED);
+        if (!guidString || !guidString->buffer || !guid || guidString->length < 76u) {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        const uint16_t* s = guidString->buffer;
+        if (s[0] != '{' || s[9] != '-' || s[14] != '-' || s[19] != '-' || s[24] != '-' || s[37] != '}') {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        auto hexVal = [](uint16_t c) noexcept -> int32_t {
+            if (c >= '0' && c <= '9') return static_cast<int32_t>(c - '0');
+            if (c >= 'a' && c <= 'f') return static_cast<int32_t>(c - 'a' + 10);
+            if (c >= 'A' && c <= 'F') return static_cast<int32_t>(c - 'A' + 10);
+            return -1;
+        };
+        auto parseU32 = [&](size_t off, int digits, uint32_t& outVal) noexcept -> bool {
+            uint32_t acc = 0u;
+            for (int i = 0; i < digits; ++i) {
+                int32_t d = hexVal(s[off + static_cast<size_t>(i)]);
+                if (d < 0) return false;
+                acc = (acc << 4) | static_cast<uint32_t>(d);
+            }
+            outVal = acc;
+            return true;
+        };
+        uint32_t d1 = 0u, d2 = 0u, d3 = 0u, tmp = 0u;
+        if (!parseU32(1u, 8, d1) || !parseU32(10u, 4, d2) || !parseU32(15u, 4, d3)) {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        micant::abi::MicaDdkGuid g{};
+        g.data1 = d1;
+        g.data2 = static_cast<uint16_t>(d2);
+        g.data3 = static_cast<uint16_t>(d3);
+        if (!parseU32(20u, 2, tmp)) return static_cast<int32_t>(0xC000000Du); g.data4[0] = static_cast<uint8_t>(tmp);
+        if (!parseU32(22u, 2, tmp)) return static_cast<int32_t>(0xC000000Du); g.data4[1] = static_cast<uint8_t>(tmp);
+        for (int i = 0; i < 6; ++i) {
+            if (!parseU32(25u + static_cast<size_t>(i) * 2u, 2, tmp)) return static_cast<int32_t>(0xC000000Du);
+            g.data4[2 + i] = static_cast<uint8_t>(tmp);
+        }
+        *guid = g;
+        return 0;
+    }
+
+    static void kRtlFreeUnicodeString(micant::abi::MicaDdkUnicodeString* unicodeString) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRpcEvtCalls, 1u, __ATOMIC_RELAXED);
+        if (!unicodeString) return;
+        if (unicodeString->buffer) {
+            kExFreePool(unicodeString->buffer);
+            unicodeString->buffer = nullptr;
+        }
+        unicodeString->length        = 0u;
+        unicodeString->maximumLength = 0u;
+    }
+
+    static size_t kRtlCompareMemory(const void* source1, const void* source2, size_t length) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRpcEvtCalls, 1u, __ATOMIC_RELAXED);
+        if (!source1 || !source2 || length == 0u) return 0u;
+        const auto* a = static_cast<const uint8_t*>(source1);
+        const auto* b = static_cast<const uint8_t*>(source2);
+        size_t i = 0u;
+        while (i < length && a[i] == b[i]) ++i;
+        return i;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -2769,6 +2954,14 @@ private:
         if (equalExact(funcName, "RtlAppendUnicodeToString"))       return reinterpret_cast<uint64_t>(&kRtlAppendUnicodeToString);
         if (equalExact(funcName, "RtlAppendUnicodeStringToString")) return reinterpret_cast<uint64_t>(&kRtlAppendUnicodeStringToString);
         if (equalExact(funcName, "RtlHashUnicodeString"))           return reinterpret_cast<uint64_t>(&kRtlHashUnicodeString);
+        if (equalExact(funcName, "IoAllocateErrorLogEntry"))        return reinterpret_cast<uint64_t>(&kIoAllocateErrorLogEntry);
+        if (equalExact(funcName, "IoWriteErrorLogEntry"))           return reinterpret_cast<uint64_t>(&kIoWriteErrorLogEntry);
+        if (equalExact(funcName, "IoFreeErrorLogEntry"))            return reinterpret_cast<uint64_t>(&kIoFreeErrorLogEntry);
+        if (equalExact(funcName, "ExUuidCreate"))                   return reinterpret_cast<uint64_t>(&kExUuidCreate);
+        if (equalExact(funcName, "RtlStringFromGUID"))              return reinterpret_cast<uint64_t>(&kRtlStringFromGUID);
+        if (equalExact(funcName, "RtlGUIDFromString"))              return reinterpret_cast<uint64_t>(&kRtlGUIDFromString);
+        if (equalExact(funcName, "RtlFreeUnicodeString"))           return reinterpret_cast<uint64_t>(&kRtlFreeUnicodeString);
+        if (equalExact(funcName, "RtlCompareMemory"))               return reinterpret_cast<uint64_t>(&kRtlCompareMemory);
         return 0;
     }
 
@@ -3005,6 +3198,7 @@ public:
     }
 
     [[nodiscard]] uint32_t getWdkProcEnvCalls() const noexcept { return __atomic_load_n(&m_wdkProcEnvCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkRpcEvtCalls() const noexcept  { return __atomic_load_n(&m_wdkRpcEvtCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

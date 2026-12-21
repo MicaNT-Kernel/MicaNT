@@ -54,6 +54,7 @@
 #include "micant/shared/abi/sysinfo_ext.hpp"
 #include "micant/shared/abi/scm_diag.hpp"
 #include "micant/shared/abi/proc_env.hpp"
+#include "micant/shared/abi/rpc_evtlog.hpp"
 
 extern "C" {
 
@@ -4432,6 +4433,23 @@ __declspec(dllexport) uint64_t NtQueryProcEnv71Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaProcEnv71Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x100, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// Milestone 72: Authentic Ring-0 Event Log Service & Hardware UUID (SSN 0x101) + Telemetry (SSN 0x102)
+__declspec(dllexport) uint64_t NtEventLogOpMica(
+    micant::abi::MicaEventLogOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaEventLogOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x101, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryRpcEvt72Telemetry(
+    micant::abi::MicaRpcEvt72Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaRpcEvt72Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x102, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).
