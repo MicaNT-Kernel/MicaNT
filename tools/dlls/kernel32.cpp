@@ -754,24 +754,24 @@ __declspec(dllexport) int32_t CreateProcessW(
     RtlInitUnicodeString(&uPath, effectiveApp);
 
     micant::abi::MicaStartupExt ext{};
-    ext.base.flags   |= micant::abi::MICA_STARTF_HAS_EXT71;
+    ext.flags        |= micant::abi::MICA_STARTF_HAS_EXT71;
     ext.extMagic      = micant::abi::MICA_PROC_ENV71_MAGIC;
     ext.creationFlags = dwCreationFlags;
 
     if (lpStartupInfo) {
         const auto* si = static_cast<const Win32StartupInfoW*>(lpStartupInfo);
         if ((si->dwFlags & micant::abi::MICA_STARTF_USESTDHANDLES) != 0) {
-            ext.base.flags      |= micant::abi::MICA_STARTF_USESTDHANDLES;
-            ext.base.hStdInput   = reinterpret_cast<uint64_t>(si->hStdInput);
-            ext.base.hStdOutput  = reinterpret_cast<uint64_t>(si->hStdOutput);
-            ext.base.hStdError   = reinterpret_cast<uint64_t>(si->hStdError);
+            ext.flags      |= micant::abi::MICA_STARTF_USESTDHANDLES;
+            ext.hStdInput   = reinterpret_cast<uint64_t>(si->hStdInput);
+            ext.hStdOutput  = reinterpret_cast<uint64_t>(si->hStdOutput);
+            ext.hStdError   = reinterpret_cast<uint64_t>(si->hStdError);
         }
     }
     if ((dwCreationFlags & 0x01000000u) != 0u) { // CREATE_BREAKAWAY_FROM_JOB
-        ext.base.flags |= micant::abi::MICA_STARTF_BREAKAWAY_JOB;
+        ext.flags |= micant::abi::MICA_STARTF_BREAKAWAY_JOB;
     }
     if ((dwCreationFlags & micant::abi::MICA_CREATE_SMP_PARALLEL) != 0u) {
-        ext.base.flags |= micant::abi::MICA_STARTF_SMP_PARALLEL;
+        ext.flags |= micant::abi::MICA_STARTF_SMP_PARALLEL;
     }
 
     // Propagate explicit lpEnvironment OR inherit parent's live mutable environment block!

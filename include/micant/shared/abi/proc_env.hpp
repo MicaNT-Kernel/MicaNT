@@ -12,7 +12,6 @@
 
 #include <cstdint>
 #include <cstddef>
-#include "micant/shared/abi/ipc.hpp"
 
 namespace micant::abi {
 
@@ -40,16 +39,21 @@ inline constexpr uint32_t MICA_HASH_STRING_ALGORITHM_DEFAULT   = 0u;
 inline constexpr uint32_t MICA_HASH_STRING_ALGORITHM_X65599    = 1u;
 
 // Extended NtCreateUserProcess (SSN 0x58) Startup Payload (200 bytes)
-// Starts with binary-exact 40-byte MicaStartupStdio so legacy callers remain 100% compatible.
+// First 40 bytes match binary-exact MicaStartupStdio so legacy callers remain 100% compatible.
 struct MicaStartupExt {
-    MicaStartupStdio base{};           // +0x00 (40 B)
-    uint32_t         extMagic{0};      // +0x28: MICA_PROC_ENV71_MAGIC ('PE71')
-    uint32_t         creationFlags{0}; // +0x2C: CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | ...
-    uint64_t         envBlockVa{0};    // +0x30: optional double-NUL environment block in caller VA
-    uint32_t         envBlockBytes{0}; // +0x38: byte length of envBlockVa (capped to 4096 B)
-    uint32_t         envIsAnsi{0};     // +0x3C: 0 = UTF-16LE, 1 = ANSI double-NUL
-    char             currentDir[128]{};// +0x40: optional NUL-terminated ASCII CWD
-    uint32_t         reserved[2]{};    // +0xC0: pad to 200 B
+    uint32_t flags{0};                 // +0x00: MICA_STARTF_* | MICA_STARTF_HAS_EXT71
+    uint32_t reserved0{0};             // +0x04
+    uint64_t hStdInput{0};             // +0x08
+    uint64_t hStdOutput{0};            // +0x10
+    uint64_t hStdError{0};             // +0x18
+    uint64_t hPrimaryToken{0};         // +0x20
+    uint32_t extMagic{0};              // +0x28: MICA_PROC_ENV71_MAGIC ('PE71')
+    uint32_t creationFlags{0};         // +0x2C: CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | ...
+    uint64_t envBlockVa{0};            // +0x30: optional double-NUL environment block in caller VA
+    uint32_t envBlockBytes{0};         // +0x38: byte length of envBlockVa (capped to 4096 B)
+    uint32_t envIsAnsi{0};             // +0x3C: 0 = UTF-16LE, 1 = ANSI double-NUL
+    char     currentDir[128]{};        // +0x40: optional NUL-terminated ASCII CWD
+    uint32_t reserved[2]{};            // +0xC0: pad to 200 B
 };
 
 // SSN 0x100: NtQueryProcEnv71Telemetry Snapshot (96 bytes)
@@ -85,7 +89,7 @@ struct MicaProcEnv71WdkAuditReply {
     uint32_t reserved[4];
 };
 
-static_assert(offsetof(MicaStartupExt, base) == 0, "MicaStartupExt::base must be at offset 0");
+static_assert(offsetof(MicaStartupExt, extMagic) == 40, "MicaStartupExt 40-byte stdio prefix ABI mismatch");
 static_assert(sizeof(MicaStartupExt) == 200, "MicaStartupExt ABI mismatch");
 static_assert(sizeof(MicaProcEnv71Telemetry) == 96, "MicaProcEnv71Telemetry ABI mismatch");
 static_assert(sizeof(MicaProcEnv71WdkAuditReply) == 64, "MicaProcEnv71WdkAuditReply ABI mismatch");
