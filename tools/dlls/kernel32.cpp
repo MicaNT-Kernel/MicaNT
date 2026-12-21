@@ -36,6 +36,7 @@
 #include "micant/shared/abi/fs_notify.hpp"
 #include "micant/shared/abi/sysinfo_ext.hpp"
 #include "micant/shared/abi/scm_diag.hpp"
+#include "micant/shared/abi/proc_env.hpp"
 
 extern "C" {
 
@@ -327,6 +328,14 @@ __declspec(dllimport) uint64_t NtFsMetaControl(micant::abi::MicaFsMetaReq* req, 
 __declspec(dllimport) uint64_t NtQueryFs67Telemetry(micant::abi::MicaFs67Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQuerySysInfo69Telemetry(micant::abi::MicaSysInfo69Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryDiag70Telemetry(micant::abi::MicaDiag70Telemetry* outTel, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtQueryProcEnv71Telemetry(micant::abi::MicaProcEnv71Telemetry* outTel, uint32_t outLen) noexcept;
+
+static void K32EnsureCwdInit() noexcept;
+static void K32WideToAsciiPath(const wchar_t* src, char* dst, size_t dstCap) noexcept;
+__declspec(dllexport) wchar_t* GetEnvironmentStringsW() noexcept;
+__declspec(dllexport) int32_t  FreeEnvironmentStringsW(wchar_t* lpszEnvironmentBlock) noexcept;
+__declspec(dllexport) uint32_t GetCurrentDirectoryW(uint32_t nBufferLength, wchar_t* lpBuffer) noexcept;
+__declspec(dllexport) uint32_t SearchPathW(const wchar_t* lpPath, const wchar_t* lpFileName, const wchar_t* lpExtension, uint32_t nBufferLength, wchar_t* lpBuffer, wchar_t** lpFilePart) noexcept;
 
 static bool K32TryCloseToolhelpSnapshot(void* hObject) noexcept;
 
@@ -692,35 +701,127 @@ __declspec(dllexport) int32_t CreateProcessW(
     void* /*lpThreadAttributes*/,
     int32_t /*bInheritHandles*/,
     uint32_t dwCreationFlags,
-    void* /*lpEnvironment*/,
-    const wchar_t* /*lpCurrentDirectory*/,
+    void* lpEnvironment,
+    const wchar_t* lpCurrentDirectory,
     void* lpStartupInfo,
     ProcessInformation* lpProcessInformation
 ) noexcept {
-    if (!lpApplicationName) { K32SetLastErrorRaw(87u); return 0; }
+    wchar_t resolvedAppBuf[260]{};
+    const wchar_t* effectiveApp = lpApplicationName;
+    if (!effectiveApp || effectiveApp[0] == L'\0') {
+        if (!lpCommandLine || lpCommandLine[0] == L'\0') { K32SetLastErrorRaw(87u); return 0; }
+        const wchar_t* p = lpCommandLine;
+        while (*p == L' ' || *p == L'\t') ++p;
+        wchar_t tok[260]{};
+        size_t ti = 0u;
+        if (*p == L'"') {
+            ++p;
+            while (*p != L'\0' && *p != L'"' && ti + 1u < 260u) tok[ti++] = *p++;
+        } else {
+            while (*p != L'\0' && *p != L' ' && *p != L'\t' && ti + 1u < 260u) tok[ti++] = *p++;
+        }
+        tok[ti] = L'\0';
+        if (ti == 0u) { K32SetLastErrorRaw(87u); return 0; }
+        bool hasSep = false;
+        for (size_t k = 0u; k < ti; ++k) {
+            if (tok[k] == L'\\' || tok[k] == L'/' || tok[k] == L':') { hasSep = true; break; }
+        }
+        if (hasSep) {
+            for (size_t k = 0u; k <= ti; ++k) resolvedAppBuf[k] = tok[k];
+            if (GetFileAttributesW(resolvedAppBuf) == 0xFFFFFFFFu && ti + 4u < 260u) {
+                resolvedAppBuf[ti] = L'.'; resolvedAppBuf[ti + 1u] = L'e';
+                resolvedAppBuf[ti + 2u] = L'x'; resolvedAppBuf[ti + 3u] = L'e';
+                resolvedAppBuf[ti + 4u] = L'\0';
+                if (GetFileAttributesW(resolvedAppBuf) == 0xFFFFFFFFu) {
+                    for (size_t k = 0u; k <= ti; ++k) resolvedAppBuf[k] = tok[k];
+                }
+            }
+            effectiveApp = resolvedAppBuf;
+        } else if (SearchPathW(nullptr, tok, L".exe", 260u, resolvedAppBuf, nullptr) > 0u) {
+            effectiveApp = resolvedAppBuf;
+        } else {
+            // Fallback to C:\Windows\System32\<tok>
+            const wchar_t* pfx = L"C:\\Windows\\System32\\";
+            size_t pos = 0u;
+            while (pfx[pos]) { resolvedAppBuf[pos] = pfx[pos]; ++pos; }
+            for (size_t k = 0u; k < ti && pos + 1u < 260u; ++k) resolvedAppBuf[pos++] = tok[k];
+            resolvedAppBuf[pos] = L'\0';
+            effectiveApp = resolvedAppBuf;
+        }
+    }
 
     UnicodeString uPath{0, 0, nullptr};
-    RtlInitUnicodeString(&uPath, lpApplicationName);
+    RtlInitUnicodeString(&uPath, effectiveApp);
 
-    micant::abi::MicaStartupStdio stdio{};
-    void* stdioPtr = nullptr;
+    micant::abi::MicaStartupExt ext{};
+    ext.base.flags   |= micant::abi::MICA_STARTF_HAS_EXT71;
+    ext.extMagic      = micant::abi::MICA_PROC_ENV71_MAGIC;
+    ext.creationFlags = dwCreationFlags;
+
     if (lpStartupInfo) {
         const auto* si = static_cast<const Win32StartupInfoW*>(lpStartupInfo);
         if ((si->dwFlags & micant::abi::MICA_STARTF_USESTDHANDLES) != 0) {
-            stdio.flags      |= micant::abi::MICA_STARTF_USESTDHANDLES;
-            stdio.hStdInput   = reinterpret_cast<uint64_t>(si->hStdInput);
-            stdio.hStdOutput  = reinterpret_cast<uint64_t>(si->hStdOutput);
-            stdio.hStdError   = reinterpret_cast<uint64_t>(si->hStdError);
-            stdioPtr = &stdio;
+            ext.base.flags      |= micant::abi::MICA_STARTF_USESTDHANDLES;
+            ext.base.hStdInput   = reinterpret_cast<uint64_t>(si->hStdInput);
+            ext.base.hStdOutput  = reinterpret_cast<uint64_t>(si->hStdOutput);
+            ext.base.hStdError   = reinterpret_cast<uint64_t>(si->hStdError);
         }
     }
     if ((dwCreationFlags & 0x01000000u) != 0u) { // CREATE_BREAKAWAY_FROM_JOB
-        stdio.flags |= micant::abi::MICA_STARTF_BREAKAWAY_JOB;
-        stdioPtr = &stdio;
+        ext.base.flags |= micant::abi::MICA_STARTF_BREAKAWAY_JOB;
     }
     if ((dwCreationFlags & micant::abi::MICA_CREATE_SMP_PARALLEL) != 0u) {
-        stdio.flags |= micant::abi::MICA_STARTF_SMP_PARALLEL;
-        stdioPtr = &stdio;
+        ext.base.flags |= micant::abi::MICA_STARTF_SMP_PARALLEL;
+    }
+
+    // Propagate explicit lpEnvironment OR inherit parent's live mutable environment block!
+    wchar_t* inheritedEnvBlk = nullptr;
+    if (lpEnvironment != nullptr) {
+        const bool isUni = (dwCreationFlags & micant::abi::MICA_CREATE_UNICODE_ENVIRONMENT) != 0u;
+        ext.envBlockVa = reinterpret_cast<uint64_t>(lpEnvironment);
+        ext.envIsAnsi  = isUni ? 0u : 1u;
+        if (isUni) {
+            const auto* p = static_cast<const uint16_t*>(lpEnvironment);
+            size_t n = 0u;
+            while (n + 2u < 2048u) {
+                if (p[n] == 0u && p[n + 1u] == 0u) { n += 2u; break; }
+                ++n;
+            }
+            ext.envBlockBytes = static_cast<uint32_t>(n * sizeof(uint16_t));
+        } else {
+            const auto* p = static_cast<const uint8_t*>(lpEnvironment);
+            size_t n = 0u;
+            while (n + 2u < 4096u) {
+                if (p[n] == 0u && p[n + 1u] == 0u) { n += 2u; break; }
+                ++n;
+            }
+            ext.envBlockBytes = static_cast<uint32_t>(n);
+        }
+    } else {
+        inheritedEnvBlk = GetEnvironmentStringsW();
+        if (inheritedEnvBlk) {
+            const auto* p = reinterpret_cast<const uint16_t*>(inheritedEnvBlk);
+            size_t n = 0u;
+            while (n + 2u < 2048u) {
+                if (p[n] == 0u && p[n + 1u] == 0u) { n += 2u; break; }
+                ++n;
+            }
+            ext.envBlockVa    = reinterpret_cast<uint64_t>(inheritedEnvBlk);
+            ext.envBlockBytes = static_cast<uint32_t>(n * sizeof(uint16_t));
+            ext.envIsAnsi     = 0u;
+        }
+    }
+
+    // Propagate explicit lpCurrentDirectory OR inherit parent's live CWD!
+    if (lpCurrentDirectory && lpCurrentDirectory[0] != L'\0') {
+        wchar_t relBuf[260]{};
+        const wchar_t* effCwd = K32ResolveRelPathW(lpCurrentDirectory, relBuf, 260u);
+        K32WideToAsciiPath(effCwd, ext.currentDir, sizeof(ext.currentDir));
+    } else {
+        wchar_t curCwd[260]{};
+        if (GetCurrentDirectoryW(260u, curCwd) > 0u) {
+            K32WideToAsciiPath(curCwd, ext.currentDir, sizeof(ext.currentDir));
+        }
     }
 
     ObjectAttributes oa{};
@@ -728,12 +829,13 @@ __declspec(dllexport) int32_t CreateProcessW(
     oa.rootDirectory = reinterpret_cast<void*>(lpCommandLine);
     oa.objectName = &uPath;
     oa.attributes = 0x00000040u;
-    oa.securityDescriptor = stdioPtr;
+    oa.securityDescriptor = &ext;
 
     void* hProc = nullptr;
     void* hThread = nullptr;
     uint64_t childPid = 0;
     uint64_t st = NtCreateUserProcess(&hProc, &hThread, &oa, &childPid);
+    if (inheritedEnvBlk) FreeEnvironmentStringsW(inheritedEnvBlk);
     if (!NtSucceeded(st) || childPid == 0) {
         K32SetLastErrorRaw(K32NtStatusToWin32(st));
         return 0;
@@ -746,6 +848,58 @@ __declspec(dllexport) int32_t CreateProcessW(
         lpProcessInformation->dwThreadId = static_cast<uint32_t>(childPid + 100);
     }
     return 1;
+}
+
+__declspec(dllexport) int32_t CreateProcessA(
+    const char* lpApplicationName,
+    char* lpCommandLine,
+    void* lpProcessAttributes,
+    void* lpThreadAttributes,
+    int32_t bInheritHandles,
+    uint32_t dwCreationFlags,
+    void* lpEnvironment,
+    const char* lpCurrentDirectory,
+    void* lpStartupInfo,
+    ProcessInformation* lpProcessInformation
+) noexcept {
+    wchar_t appW[260]{};
+    wchar_t cmdW[512]{};
+    wchar_t cwdW[260]{};
+    const wchar_t* pApp = nullptr;
+    wchar_t* pCmd = nullptr;
+    const wchar_t* pCwd = nullptr;
+    if (lpApplicationName) {
+        size_t i = 0u;
+        while (lpApplicationName[i] && i + 1u < 260u) { appW[i] = static_cast<wchar_t>(static_cast<unsigned char>(lpApplicationName[i])); ++i; }
+        appW[i] = L'\0';
+        pApp = appW;
+    }
+    if (lpCommandLine) {
+        size_t i = 0u;
+        while (lpCommandLine[i] && i + 1u < 512u) { cmdW[i] = static_cast<wchar_t>(static_cast<unsigned char>(lpCommandLine[i])); ++i; }
+        cmdW[i] = L'\0';
+        pCmd = cmdW;
+    }
+    if (lpCurrentDirectory) {
+        size_t i = 0u;
+        while (lpCurrentDirectory[i] && i + 1u < 260u) { cwdW[i] = static_cast<wchar_t>(static_cast<unsigned char>(lpCurrentDirectory[i])); ++i; }
+        cwdW[i] = L'\0';
+        pCwd = cwdW;
+    }
+    Win32StartupInfoW siW{};
+    void* pSi = nullptr;
+    if (lpStartupInfo) {
+        const auto* siA = static_cast<const Win32StartupInfoW*>(lpStartupInfo);
+        siW.cb         = sizeof(Win32StartupInfoW);
+        siW.dwFlags    = siA->dwFlags;
+        siW.wShowWindow = siA->wShowWindow;
+        siW.hStdInput  = siA->hStdInput;
+        siW.hStdOutput = siA->hStdOutput;
+        siW.hStdError  = siA->hStdError;
+        pSi = &siW;
+    }
+    return CreateProcessW(pApp, pCmd, lpProcessAttributes, lpThreadAttributes,
+                          bInheritHandles, dwCreationFlags, lpEnvironment, pCwd, pSi, lpProcessInformation);
 }
 
 // ============================================================================
@@ -5283,13 +5437,13 @@ __declspec(dllexport) int32_t WideCharToMultiByte(
     return needed;
 }
 
-// Per-process mutable environment store seeded lazily from PEB+0x1600
+// Per-process mutable environment store seeded lazily from PEB+0x2800 (4 KiB ext) or PEB+0x1600
 struct K32EnvEntry {
     bool    inUse;
     wchar_t name[64];
     wchar_t value[192];
 };
-static constexpr size_t K32_MAX_ENV_VARS = 32u;
+static constexpr size_t K32_MAX_ENV_VARS = 64u;
 static K32EnvEntry s_k32EnvVars[K32_MAX_ENV_VARS]{};
 static bool        s_k32EnvInit = false;
 
@@ -5313,7 +5467,9 @@ static void K32EnsureEnvInit() noexcept {
     uint64_t peb = 0ULL;
     __asm__ __volatile__("movq %%gs:0x60, %0" : "=r"(peb));
     if (peb >= 0x10000ULL) {
-        const auto* p = reinterpret_cast<const uint16_t*>(peb + micant::abi::MICA_PEB_ENV_OFFSET);
+        const auto* pExt = reinterpret_cast<const uint16_t*>(peb + micant::abi::MICA_PEB_ENV_EXT_OFFSET);
+        const auto* pLeg = reinterpret_cast<const uint16_t*>(peb + micant::abi::MICA_PEB_ENV_OFFSET);
+        const uint16_t* p = (*pExt != 0u) ? pExt : pLeg;
         while (*p != 0u && slot < K32_MAX_ENV_VARS) {
             size_t nPos = 0u;
             while (*p != 0u && *p != L'=') {
@@ -6327,6 +6483,31 @@ __declspec(dllexport) void CloseThreadpoolIo(void* pio) noexcept {
 
 static micant::abi::MicaSrwLock s_k32CwdLock{0ULL};
 static wchar_t s_k32CwdW[260] = L"C:\\";
+static bool    s_k32CwdInit   = false;
+
+static void K32EnsureCwdInit() noexcept {
+    if (s_k32CwdInit) return;
+    AcquireSRWLockExclusive(&s_k32CwdLock);
+    if (!s_k32CwdInit) {
+        s_k32CwdInit = true;
+#if defined(__x86_64__)
+        uint64_t peb = 0ULL;
+        __asm__ __volatile__("movq %%gs:0x60, %0" : "=r"(peb));
+        if (peb >= 0x10000ULL) {
+            const auto* pebCwd = reinterpret_cast<const uint16_t*>(peb + micant::abi::MICA_PEB_CWD_OFFSET);
+            if (pebCwd[0] != 0u) {
+                size_t i = 0u;
+                while (pebCwd[i] != 0u && i + 1u < 260u) {
+                    s_k32CwdW[i] = static_cast<wchar_t>(pebCwd[i]);
+                    ++i;
+                }
+                s_k32CwdW[i] = L'\0';
+            }
+        }
+#endif
+    }
+    ReleaseSRWLockExclusive(&s_k32CwdLock);
+}
 
 static const wchar_t* K32ResolveRelPathW(const wchar_t* inPath, wchar_t* outBuf, size_t outCap) noexcept {
     if (!inPath || !outBuf || outCap < 8u) return inPath;
@@ -6337,6 +6518,7 @@ static const wchar_t* K32ResolveRelPathW(const wchar_t* inPath, wchar_t* outBuf,
     for (size_t k = 0u; inPath[k] && inPath[k] != L'\\' && inPath[k] != L'/'; ++k) {
         if (inPath[k] == L':') return inPath;
     }
+    K32EnsureCwdInit();
     AcquireSRWLockShared(&s_k32CwdLock);
     size_t pos = 0u;
     while (s_k32CwdW[pos] && pos + 2u < outCap) {
@@ -6369,6 +6551,7 @@ __declspec(dllexport) int32_t AreFileApisANSI() noexcept {
 }
 
 __declspec(dllexport) uint32_t GetCurrentDirectoryW(uint32_t nBufferLength, wchar_t* lpBuffer) noexcept {
+    K32EnsureCwdInit();
     AcquireSRWLockShared(&s_k32CwdLock);
     uint32_t len = 0u;
     while (s_k32CwdW[len]) ++len;
@@ -6393,6 +6576,7 @@ __declspec(dllexport) uint32_t GetCurrentDirectoryA(uint32_t nBufferLength, char
 
 __declspec(dllexport) int32_t SetCurrentDirectoryW(const wchar_t* lpPathName) noexcept {
     if (!lpPathName || !lpPathName[0]) { K32SetLastErrorRaw(87u); return 0; }
+    K32EnsureCwdInit();
     wchar_t resolved[260]{};
     const wchar_t* eff = K32ResolveRelPathW(lpPathName, resolved, 260u);
     micant::abi::MicaFsMetaReq req{};
@@ -6433,24 +6617,33 @@ __declspec(dllexport) int32_t SetCurrentDirectoryA(const char* lpPathName) noexc
 }
 
 __declspec(dllexport) uint32_t GetTempPathW(uint32_t nBufferLength, wchar_t* lpBuffer) noexcept {
-    static constexpr wchar_t kTmp[] = L"C:\\Windows\\Temp\\";
-    constexpr uint32_t kLen = 16u;
-    // Ensure C:\Windows\Temp exists on disk transparently (best-effort)
-    (void)CreateDirectoryW(L"C:\\Windows\\Temp", nullptr);
-    if (!lpBuffer || nBufferLength <= kLen) return kLen + 1u;
-    for (uint32_t i = 0u; i <= kLen; ++i) lpBuffer[i] = kTmp[i];
+    wchar_t tmp[260]{};
+    uint32_t len = GetEnvironmentVariableW(L"TMP", tmp, 258u);
+    if (len == 0u || len >= 258u) len = GetEnvironmentVariableW(L"TEMP", tmp, 258u);
+    if (len == 0u || len >= 258u) len = GetEnvironmentVariableW(L"USERPROFILE", tmp, 258u);
+    if (len == 0u || len >= 258u) {
+        static constexpr wchar_t kTmp[] = L"C:\\Windows\\Temp\\";
+        len = 16u;
+        for (uint32_t i = 0u; i <= len; ++i) tmp[i] = kTmp[i];
+        (void)CreateDirectoryW(L"C:\\Windows\\Temp", nullptr);
+    } else if (tmp[len - 1u] != L'\\' && tmp[len - 1u] != L'/') {
+        tmp[len++] = L'\\';
+        tmp[len] = L'\0';
+    }
+    if (!lpBuffer || nBufferLength <= len) return len + 1u;
+    for (uint32_t i = 0u; i <= len; ++i) lpBuffer[i] = tmp[i];
     K32SetLastErrorRaw(0u);
-    return kLen;
+    return len;
 }
 
 __declspec(dllexport) uint32_t GetTempPathA(uint32_t nBufferLength, char* lpBuffer) noexcept {
-    static constexpr char kTmp[] = "C:\\Windows\\Temp\\";
-    constexpr uint32_t kLen = 16u;
-    (void)CreateDirectoryW(L"C:\\Windows\\Temp", nullptr);
-    if (!lpBuffer || nBufferLength <= kLen) return kLen + 1u;
-    for (uint32_t i = 0u; i <= kLen; ++i) lpBuffer[i] = kTmp[i];
+    wchar_t w[260]{};
+    uint32_t len = GetTempPathW(260u, w);
+    if (len == 0u) return 0u;
+    if (!lpBuffer || nBufferLength <= len) return len + 1u;
+    for (uint32_t i = 0u; i <= len; ++i) lpBuffer[i] = static_cast<char>(w[i] & 0xFFu);
     K32SetLastErrorRaw(0u);
-    return kLen;
+    return len;
 }
 
 __declspec(dllexport) uint32_t GetFullPathNameW(
@@ -7988,6 +8181,294 @@ __declspec(dllexport) int32_t  SetConsoleOutputCP(uint32_t wCodePageID) noexcept
 __declspec(dllexport) int32_t QueryDiag70TelemetryMica(micant::abi::MicaDiag70Telemetry* outTel) noexcept {
     if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
     uint64_t st = NtQueryDiag70Telemetry(outTel, sizeof(micant::abi::MicaDiag70Telemetry));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// ============================================================================
+// Milestone 71: Authentic Environment Expansion, ANSI Env Block, SearchPath,
+//               GetTempFileName & ProcEnv71 Telemetry (0 Direct Syscalls!)
+// ============================================================================
+
+__declspec(dllexport) uint32_t ExpandEnvironmentStringsW(
+    const wchar_t* lpSrc,
+    wchar_t* lpDst,
+    uint32_t nSize
+) noexcept {
+    if (!lpSrc) { K32SetLastErrorRaw(87u); return 0u; }
+    K32EnsureEnvInit();
+    uint32_t need = 0u;
+    const wchar_t* p = lpSrc;
+    while (*p != L'\0') {
+        if (*p == L'%') {
+            const wchar_t* close = p + 1;
+            while (*close != L'\0' && *close != L'%') ++close;
+            if (*close == L'%' && close > p + 1) {
+                wchar_t name[64]{};
+                size_t nl = static_cast<size_t>(close - (p + 1));
+                if (nl < 64u) {
+                    for (size_t i = 0u; i < nl; ++i) name[i] = p[1 + i];
+                    name[nl] = L'\0';
+                    wchar_t val[192]{};
+                    uint32_t vl = GetEnvironmentVariableW(name, val, 192u);
+                    if (vl > 0u && vl < 192u) {
+                        for (uint32_t i = 0u; i < vl; ++i) {
+                            if (lpDst && need + 1u < nSize) lpDst[need] = val[i];
+                            ++need;
+                        }
+                        p = close + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if (lpDst && need + 1u < nSize) lpDst[need] = *p;
+        ++need;
+        ++p;
+    }
+    ++need; // include NUL terminator per Win32 ExpandEnvironmentStringsW contract
+    if (lpDst && nSize > 0u) {
+        lpDst[(need - 1u < nSize) ? (need - 1u) : (nSize - 1u)] = L'\0';
+    }
+    K32SetLastErrorRaw(0u);
+    return need;
+}
+
+__declspec(dllexport) uint32_t ExpandEnvironmentStringsA(
+    const char* lpSrc,
+    char* lpDst,
+    uint32_t nSize
+) noexcept {
+    if (!lpSrc) { K32SetLastErrorRaw(87u); return 0u; }
+    wchar_t srcW[512]{};
+    size_t i = 0u;
+    while (lpSrc[i] && i + 1u < 512u) {
+        srcW[i] = static_cast<wchar_t>(static_cast<unsigned char>(lpSrc[i]));
+        ++i;
+    }
+    srcW[i] = L'\0';
+    wchar_t dstW[512]{};
+    uint32_t need = ExpandEnvironmentStringsW(srcW, dstW, 512u);
+    if (need == 0u) return 0u;
+    if (lpDst && nSize >= need) {
+        for (uint32_t k = 0u; k < need && k < 512u; ++k) lpDst[k] = static_cast<char>(dstW[k] & 0xFFu);
+        if (need >= 512u) lpDst[nSize - 1u] = '\0';
+    }
+    K32SetLastErrorRaw(0u);
+    return need;
+}
+
+__declspec(dllexport) char* GetEnvironmentStringsA() noexcept {
+    wchar_t* wBlk = GetEnvironmentStringsW();
+    if (!wBlk) return nullptr;
+    size_t n = 0u;
+    while (!(wBlk[n] == L'\0' && wBlk[n + 1u] == L'\0')) ++n;
+    size_t total = n + 2u;
+    auto* aBlk = static_cast<char*>(RtlAllocateHeap(RtlGetProcessHeapMica(), 0x08u, total));
+    if (aBlk) {
+        for (size_t i = 0u; i < total; ++i) aBlk[i] = static_cast<char>(wBlk[i] & 0xFFu);
+    }
+    FreeEnvironmentStringsW(wBlk);
+    return aBlk;
+}
+
+__declspec(dllexport) int32_t FreeEnvironmentStringsA(char* lpszEnvironmentBlock) noexcept {
+    if (!lpszEnvironmentBlock) return 0;
+    return RtlFreeHeap(RtlGetProcessHeapMica(), 0u, lpszEnvironmentBlock) ? 1 : 0;
+}
+
+static bool K32ProbeCandidateW(
+    const wchar_t* dir,
+    const wchar_t* file,
+    const wchar_t* ext,
+    wchar_t* outBuf,
+    size_t outCap
+) noexcept {
+    size_t pos = 0u;
+    if (dir && dir[0]) {
+        for (size_t i = 0u; dir[i] && pos + 1u < outCap; ++i) outBuf[pos++] = (dir[i] == L'/') ? L'\\' : dir[i];
+        if (pos > 0u && outBuf[pos - 1u] != L'\\' && pos + 1u < outCap) outBuf[pos++] = L'\\';
+    }
+    bool hasDot = false;
+    for (size_t i = 0u; file[i] && pos + 1u < outCap; ++i) {
+        if (file[i] == L'.') hasDot = true;
+        outBuf[pos++] = (file[i] == L'/') ? L'\\' : file[i];
+    }
+    if (!hasDot && ext && ext[0]) {
+        for (size_t i = 0u; ext[i] && pos + 1u < outCap; ++i) outBuf[pos++] = ext[i];
+    }
+    outBuf[pos] = L'\0';
+    uint32_t attr = GetFileAttributesW(outBuf);
+    return (attr != 0xFFFFFFFFu && (attr & 0x10u) == 0u);
+}
+
+__declspec(dllexport) uint32_t SearchPathW(
+    const wchar_t* lpPath,
+    const wchar_t* lpFileName,
+    const wchar_t* lpExtension,
+    uint32_t nBufferLength,
+    wchar_t* lpBuffer,
+    wchar_t** lpFilePart
+) noexcept {
+    if (!lpFileName || !lpFileName[0]) { K32SetLastErrorRaw(87u); return 0u; }
+    wchar_t cand[260]{};
+    bool found = false;
+
+    auto tryDirList = [&](const wchar_t* list) noexcept {
+        if (!list) return;
+        const wchar_t* p = list;
+        while (*p != L'\0' && !found) {
+            while (*p == L';' || *p == L' ') ++p;
+            if (*p == L'\0') break;
+            wchar_t dir[260]{};
+            size_t di = 0u;
+            while (*p != L'\0' && *p != L';' && di + 1u < 260u) dir[di++] = *p++;
+            while (di > 0u && dir[di - 1u] == L' ') --di;
+            dir[di] = L'\0';
+            if (di > 0u && K32ProbeCandidateW(dir, lpFileName, lpExtension, cand, 260u)) {
+                found = true;
+            }
+        }
+    };
+
+    if (lpPath && lpPath[0]) {
+        tryDirList(lpPath);
+    } else {
+        wchar_t cwd[260]{};
+        if (GetCurrentDirectoryW(260u, cwd) > 0u) {
+            found = K32ProbeCandidateW(cwd, lpFileName, lpExtension, cand, 260u);
+        }
+        if (!found) found = K32ProbeCandidateW(L"C:\\Windows\\System32", lpFileName, lpExtension, cand, 260u);
+        if (!found) found = K32ProbeCandidateW(L"C:\\Windows", lpFileName, lpExtension, cand, 260u);
+        if (!found) {
+            wchar_t pathEnv[512]{};
+            if (GetEnvironmentVariableW(L"PATH", pathEnv, 512u) > 0u) {
+                tryDirList(pathEnv);
+            }
+        }
+    }
+
+    if (!found) {
+        K32SetLastErrorRaw(2u); // ERROR_FILE_NOT_FOUND
+        return 0u;
+    }
+    uint32_t len = 0u;
+    while (cand[len]) ++len;
+    if (!lpBuffer || nBufferLength <= len) {
+        K32SetLastErrorRaw(0u);
+        return len + 1u;
+    }
+    wchar_t* lastSlash = nullptr;
+    for (uint32_t i = 0u; i <= len; ++i) {
+        lpBuffer[i] = cand[i];
+        if (cand[i] == L'\\') lastSlash = lpBuffer + i;
+    }
+    if (lpFilePart) *lpFilePart = lastSlash ? (lastSlash + 1) : lpBuffer;
+    K32SetLastErrorRaw(0u);
+    return len;
+}
+
+__declspec(dllexport) uint32_t SearchPathA(
+    const char* lpPath,
+    const char* lpFileName,
+    const char* lpExtension,
+    uint32_t nBufferLength,
+    char* lpBuffer,
+    char** lpFilePart
+) noexcept {
+    if (!lpFileName || !lpFileName[0]) { K32SetLastErrorRaw(87u); return 0u; }
+    wchar_t pathW[512]{}, fileW[260]{}, extW[64]{}, outW[260]{};
+    const wchar_t* pP = nullptr;
+    const wchar_t* pE = nullptr;
+    if (lpPath) {
+        size_t i = 0u; while (lpPath[i] && i + 1u < 512u) { pathW[i] = static_cast<wchar_t>(static_cast<unsigned char>(lpPath[i])); ++i; }
+        pathW[i] = L'\0'; pP = pathW;
+    }
+    { size_t i = 0u; while (lpFileName[i] && i + 1u < 260u) { fileW[i] = static_cast<wchar_t>(static_cast<unsigned char>(lpFileName[i])); ++i; } fileW[i] = L'\0'; }
+    if (lpExtension) {
+        size_t i = 0u; while (lpExtension[i] && i + 1u < 64u) { extW[i] = static_cast<wchar_t>(static_cast<unsigned char>(lpExtension[i])); ++i; }
+        extW[i] = L'\0'; pE = extW;
+    }
+    wchar_t* fpW = nullptr;
+    uint32_t len = SearchPathW(pP, fileW, pE, 260u, outW, &fpW);
+    if (len == 0u) return 0u;
+    if (!lpBuffer || nBufferLength <= len) return len + 1u;
+    for (uint32_t i = 0u; i <= len; ++i) lpBuffer[i] = static_cast<char>(outW[i] & 0xFFu);
+    if (lpFilePart) *lpFilePart = fpW ? (lpBuffer + (fpW - outW)) : lpBuffer;
+    K32SetLastErrorRaw(0u);
+    return len;
+}
+
+static volatile uint32_t s_k32TempSeq = 0x100u;
+
+__declspec(dllexport) uint32_t GetTempFileNameW(
+    const wchar_t* lpPathName,
+    const wchar_t* lpPrefixString,
+    uint32_t uUnique,
+    wchar_t* lpTempFileName
+) noexcept {
+    if (!lpPathName || !lpPrefixString || !lpTempFileName) { K32SetLastErrorRaw(87u); return 0u; }
+    static constexpr wchar_t kHex[] = L"0123456789ABCDEF";
+    uint32_t id = (uUnique != 0u) ? (uUnique & 0xFFFFu)
+                                  : (__atomic_add_fetch(&s_k32TempSeq, 1u, __ATOMIC_RELAXED) & 0xFFFFu);
+    if (id == 0u) id = 1u;
+
+    for (uint32_t attempt = 0u; attempt < 32u; ++attempt) {
+        uint32_t curId = ((id + attempt) & 0xFFFFu);
+        if (curId == 0u) curId = 1u;
+        size_t pos = 0u;
+        for (size_t i = 0u; lpPathName[i] && pos + 16u < 260u; ++i) {
+            lpTempFileName[pos++] = (lpPathName[i] == L'/') ? L'\\' : lpPathName[i];
+        }
+        if (pos > 0u && lpTempFileName[pos - 1u] != L'\\') lpTempFileName[pos++] = L'\\';
+        for (size_t i = 0u; i < 3u && lpPrefixString[i]; ++i) lpTempFileName[pos++] = lpPrefixString[i];
+        lpTempFileName[pos++] = kHex[(curId >> 12) & 0xFu];
+        lpTempFileName[pos++] = kHex[(curId >> 8)  & 0xFu];
+        lpTempFileName[pos++] = kHex[(curId >> 4)  & 0xFu];
+        lpTempFileName[pos++] = kHex[curId & 0xFu];
+        lpTempFileName[pos++] = L'.'; lpTempFileName[pos++] = L'T';
+        lpTempFileName[pos++] = L'M'; lpTempFileName[pos++] = L'P';
+        lpTempFileName[pos]   = L'\0';
+
+        if (uUnique != 0u) {
+            K32SetLastErrorRaw(0u);
+            return curId;
+        }
+        if (GetFileAttributesW(lpTempFileName) == 0xFFFFFFFFu) {
+            void* h = CreateFileW(lpTempFileName, 0x40000000u, 0u, nullptr, 2u /*CREATE_ALWAYS*/, 0x80u, nullptr);
+            if (h && h != reinterpret_cast<void*>(-1)) {
+                CloseHandle(h);
+                K32SetLastErrorRaw(0u);
+                return curId;
+            }
+        }
+    }
+    K32SetLastErrorRaw(80u);
+    return 0u;
+}
+
+__declspec(dllexport) uint32_t GetTempFileNameA(
+    const char* lpPathName,
+    const char* lpPrefixString,
+    uint32_t uUnique,
+    char* lpTempFileName
+) noexcept {
+    if (!lpPathName || !lpPrefixString || !lpTempFileName) { K32SetLastErrorRaw(87u); return 0u; }
+    wchar_t pathW[260]{}, prefW[16]{}, outW[260]{};
+    { size_t i = 0u; while (lpPathName[i] && i + 1u < 260u) { pathW[i] = static_cast<wchar_t>(static_cast<unsigned char>(lpPathName[i])); ++i; } pathW[i] = L'\0'; }
+    { size_t i = 0u; while (lpPrefixString[i] && i + 1u < 16u) { prefW[i] = static_cast<wchar_t>(static_cast<unsigned char>(lpPrefixString[i])); ++i; } prefW[i] = L'\0'; }
+    uint32_t id = GetTempFileNameW(pathW, prefW, uUnique, outW);
+    if (id == 0u) return 0u;
+    size_t i = 0u;
+    while (outW[i] && i + 1u < 260u) { lpTempFileName[i] = static_cast<char>(outW[i] & 0xFFu); ++i; }
+    lpTempFileName[i] = '\0';
+    return id;
+}
+
+__declspec(dllexport) int32_t QueryProcEnv71TelemetryMica(micant::abi::MicaProcEnv71Telemetry* outTel) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryProcEnv71Telemetry(outTel, sizeof(micant::abi::MicaProcEnv71Telemetry));
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;

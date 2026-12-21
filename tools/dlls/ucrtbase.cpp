@@ -1429,6 +1429,54 @@ __declspec(dllexport) int wcscmp(const wchar_t* a, const wchar_t* b) noexcept {
     return static_cast<int>(*a) - static_cast<int>(*b);
 }
 
+__declspec(dllexport) int _wcsicmp(const wchar_t* a, const wchar_t* b) noexcept {
+    if (!a && !b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    auto lo = [](wchar_t c) noexcept -> wchar_t { return (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + 32) : c; };
+    while (*a && (lo(*a) == lo(*b))) { ++a; ++b; }
+    return static_cast<int>(lo(*a)) - static_cast<int>(lo(*b));
+}
+
+__declspec(dllexport) int _wcsnicmp(const wchar_t* a, const wchar_t* b, size_t n) noexcept {
+    if (n == 0u) return 0;
+    if (!a && !b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    auto lo = [](wchar_t c) noexcept -> wchar_t { return (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + 32) : c; };
+    for (size_t i = 0u; i < n; ++i) {
+        int d = static_cast<int>(lo(a[i])) - static_cast<int>(lo(b[i]));
+        if (d != 0 || a[i] == L'\0') return d;
+    }
+    return 0;
+}
+
+__declspec(dllexport) int _stricmp(const char* a, const char* b) noexcept {
+    if (!a && !b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    auto lo = [](char c) noexcept -> unsigned char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + 32) : static_cast<unsigned char>(c);
+    };
+    while (*a && (lo(*a) == lo(*b))) { ++a; ++b; }
+    return static_cast<int>(lo(*a)) - static_cast<int>(lo(*b));
+}
+
+__declspec(dllexport) int _strnicmp(const char* a, const char* b, size_t n) noexcept {
+    if (n == 0u) return 0;
+    if (!a && !b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    auto lo = [](char c) noexcept -> unsigned char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + 32) : static_cast<unsigned char>(c);
+    };
+    for (size_t i = 0u; i < n; ++i) {
+        int d = static_cast<int>(lo(a[i])) - static_cast<int>(lo(b[i]));
+        if (d != 0 || a[i] == '\0') return d;
+    }
+    return 0;
+}
+
 __declspec(dllexport) wchar_t* wcscpy(wchar_t* dst, const wchar_t* src) noexcept {
     wchar_t* out = dst;
     while ((*dst++ = *src++) != L'\0') {}

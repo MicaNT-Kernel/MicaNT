@@ -215,6 +215,7 @@ def main():
         ("tools/dlls/psapi.cpp", "psapi.dll"),
         ("tools/dlls/version.cpp", "version.dll"),
         ("tools/dlls/dbghelp.cpp", "dbghelp.dll"),
+        ("tools/dlls/userenv.cpp", "userenv.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -368,6 +369,13 @@ def main():
                     cmd.append(str(k32_implib))
                 ver_implib = repo_root / "build" / "libversion.a"
                 cmd.append(f"-Wl,--out-implib,{ver_implib}")
+            elif name == "shlwapi.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                shlw_implib = repo_root / "build" / "libshlwapi.a"
+                cmd.append(f"-Wl,--out-implib,{shlw_implib}")
             elif name == "dbghelp.dll":
                 cmd.extend(["-Wall", "-Wextra", "-Werror"])
                 k32_implib = repo_root / "build" / "libkernel32.a"
@@ -375,6 +383,16 @@ def main():
                     cmd.append(str(k32_implib))
                 dbghelp_implib = repo_root / "build" / "libdbghelp.a"
                 cmd.append(f"-Wl,--out-implib,{dbghelp_implib}")
+            elif name == "userenv.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                adv_implib = repo_root / "build" / "libadvapi32.a"
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                if adv_implib.exists():
+                    cmd.append(str(adv_implib))
+                userenv_implib = repo_root / "build" / "libuserenv.a"
+                cmd.append(f"-Wl,--out-implib,{userenv_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -1021,6 +1039,35 @@ def main():
         ]
         run_command(cmd_m70, "win32_diag70_test.exe")
         print(f"      {GREEN}Compiled win32_diag70_test.exe ({m70_out.stat().st_size:,} bytes, dynamic KERNEL32+ADVAPI32+DBGHELP IAT){RESET}")
+
+    # Milestone 71: Unmodified Retail C++23 Shell/UserEnv/Shlwapi/Suspended App + M71 8-Test Suite
+    unmod_sh_src = repo_root / "tools" / "unmod_shell_cxx23.cpp"
+    if unmod_sh_src.exists():
+        unmod_sh_out = system32 / "unmod_shell_cxx23.exe"
+        cmd_ush = [
+            cxx, "-std=c++23", "-O2", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_sh_src), "-luserenv", "-lshlwapi", "-lshell32", "-lole32", "-luuid", "-o", str(unmod_sh_out)
+        ]
+        run_command(cmd_ush, "unmod_shell_cxx23.exe (Unmodified Retail C++23 UserEnv+Shlwapi+Shell32+Suspended)")
+        print(f"      {GREEN}Compiled unmod_shell_cxx23.exe ({unmod_sh_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 UserEnv+Shlwapi+Shell32+Suspended){RESET}")
+
+    userenv_implib = repo_root / "build" / "libuserenv.a"
+    shlwapi_implib = repo_root / "build" / "libshlwapi.a"
+    m71_src = repo_root / "tools" / "win32_proc_env71_test.cpp"
+    if (kernel32_implib.exists() and advapi_implib.exists()
+            and userenv_implib.exists() and shlwapi_implib.exists() and m71_src.exists()):
+        m71_out = system32 / "win32_proc_env71_test.exe"
+        cmd_m71 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m71_src),
+            str(kernel32_implib), str(advapi_implib), str(userenv_implib), str(shlwapi_implib),
+            "-o", str(m71_out)
+        ]
+        run_command(cmd_m71, "win32_proc_env71_test.exe")
+        print(f"      {GREEN}Compiled win32_proc_env71_test.exe ({m71_out.stat().st_size:,} bytes, dynamic KERNEL32+ADVAPI32+USERENV+SHLWAPI IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

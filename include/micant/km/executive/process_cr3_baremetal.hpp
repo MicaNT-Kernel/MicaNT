@@ -50,6 +50,7 @@
 #include "micant/km/executive/cm_baremetal.hpp"
 #include "micant/shared/abi/cm_ldr.hpp"
 #include "micant/shared/abi/apiset.hpp"
+#include "micant/shared/abi/proc_env.hpp"
 #include "micant/km/executive/srm_baremetal.hpp"
 #include "micant/km/executive/job_apc_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
@@ -2495,8 +2496,98 @@ public:
     }
 
     /**
-     * @brief Wake all Waiting processes blocked on NPFS Pipe or ALPC Port IPC so they retry cleanly.
+     * @brief Milestone 71: Install inherited or custom double-NUL UTF-16LE environment block
+     *        into PEB+0x2800 (4 KiB) + PEB+0x1600 (512 B legacy mirror) and CWD into PEB+0x0C00!
      */
+    bool setProcessEnvAndCwd(
+        size_t slotIdx,
+        const uint16_t* envW,
+        size_t envWChars,
+        const char* cwdAscii
+    ) noexcept {
+        if (slotIdx >= MAX_PROCS || !m_procs[slotIdx].inUse || m_procs[slotIdx].cr3Phys == 0) return false;
+        uint64_t savedCr3 = readCr3();
+        writeCr3(m_procs[slotIdx].cr3Phys);
+        {
+            micant::km::smap::SmapUserAccessGuard uac;
+            if (envW && envWChars >= 2u) {
+                auto* dstExt = reinterpret_cast<uint16_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_ENV_EXT_OFFSET);
+                constexpr size_t maxExtW = micant::abi::MICA_PEB_ENV_EXT_BYTES / sizeof(uint16_t);
+                size_t cp = (envWChars < maxExtW) ? envWChars : (maxExtW - 2u);
+                for (size_t i = 0u; i < cp; ++i) dstExt[i] = envW[i];
+                dstExt[cp] = 0u;
+                if (cp + 1u < maxExtW) dstExt[cp + 1u] = 0u;
+
+                auto* dstLeg = reinterpret_cast<uint16_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_ENV_OFFSET);
+                size_t cpLeg = (cp < 254u) ? cp : 254u;
+                for (size_t i = 0u; i < cpLeg; ++i) dstLeg[i] = envW[i];
+                dstLeg[cpLeg] = 0u;
+                dstLeg[cpLeg + 1u] = 0u;
+            }
+            if (cwdAscii && cwdAscii[0] != '\0') {
+                auto* dstCwd = reinterpret_cast<uint16_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_CWD_OFFSET);
+                constexpr size_t maxCwdW = (micant::abi::MICA_PEB_CWD_BYTES / sizeof(uint16_t)) - 1u;
+                size_t ci = 0u;
+                while (cwdAscii[ci] != '\0' && ci < maxCwdW) {
+                    dstCwd[ci] = static_cast<uint16_t>(static_cast<unsigned char>(cwdAscii[ci]));
+                    ++ci;
+                }
+                dstCwd[ci] = 0u;
+            }
+        }
+        writeCr3(savedCr3);
+        return true;
+    }
+
+    /**
+     * @brief Resolve a primary process thread handle (tid == pid + 100) back to its owning PID.
+     */
+    bool findPidByPrimaryThreadHandle(uint64_t threadHandle, uint32_t& outPid) noexcept {
+        outPid = 0u;
+        if (threadHandle < 100ULL || threadHandle > 0x00FFFFFFULL) return false;
+        uint64_t f = lockSchedIrqSave();
+        for (size_t i = 0; i < MAX_PROCS; ++i) {
+            const auto& s = m_procs[i];
+            if (s.inUse && s.state != Cr3ProcState::Terminated && static_cast<uint64_t>(s.tid) == threadHandle) {
+                outPid = s.pid;
+                unlockSchedIrqRestore(f);
+                return true;
+            }
+        }
+        unlockSchedIrqRestore(f);
+        return false;
+    }
+
+    [[nodiscard]] uint32_t getActiveSuspendedCount() noexcept {
+        uint64_t f = lockSchedIrqSave();
+        uint32_t cnt = 0u;
+        for (size_t i = 0; i < MAX_PROCS; ++i) {
+            const auto& s = m_procs[i];
+            if (s.inUse && s.state == Cr3ProcState::Waiting &&
+                s.waitKind == Cr3WaitKind::UserSuspended && s.suspendCount > 0u) {
+                ++cnt;
+            }
+        }
+        unlockSchedIrqRestore(f);
+        return cnt;
+    }
+
+    [[nodiscard]] int32_t getProcessExitStatusByPtr(void* procPtr) noexcept {
+        if (!procPtr) return static_cast<int32_t>(0xC000000Du);
+        uint64_t f = lockSchedIrqSave();
+        for (size_t i = 0; i < MAX_PROCS; ++i) {
+            const auto& s = m_procs[i];
+            if (s.inUse && static_cast<const void*>(&s) == procPtr) {
+                int32_t st = (s.state == Cr3ProcState::Terminated)
+                             ? static_cast<int32_t>(s.exitCode)
+                             : 0x00000103; // STATUS_PENDING
+                unlockSchedIrqRestore(f);
+                return st;
+            }
+        }
+        unlockSchedIrqRestore(f);
+        return 0x00000103; // STATUS_PENDING for System/kernel PEPROCESS
+    }
     size_t wakeWaitersForIpc() noexcept {
         uint64_t f = lockSchedIrqSave();
         size_t woken = 0;
@@ -3023,7 +3114,8 @@ public:
         uint64_t& outNextCr3,
         uint8_t* fxBuf = nullptr,
         uint64_t (*nowMsFn)() = nullptr,
-        void (*dispatchApsFn)() = nullptr
+        void (*dispatchApsFn)() = nullptr,
+        uint64_t timeoutMs = 0xFFFFFFFFULL
     ) noexcept {
         outCallerPid = outSwitchedPid = 0;
         outNextCr3 = 0;
@@ -3041,6 +3133,12 @@ public:
             return false; // Already signaled!
         }
 
+        if (timeoutMs == 0ULL) {
+            frame->rax = micant::abi::MICA_STATUS_TIMEOUT;
+            unlockSchedIrqRestore(f);
+            return false;
+        }
+
         const size_t savedCurIdx = m_currentIdx;
         cur.trapFrame = *frame;
         if (fxBuf) {
@@ -3053,7 +3151,9 @@ public:
         cur.runningOnCore = INVALID_CORE_SLOT;
         cur.waitKind = Cr3WaitKind::ProcessExit;
         cur.waitTargetPid = targetPid;
-        cur.waitDeadlineMs = ~0ULL;
+        cur.waitDeadlineMs = (timeoutMs != 0xFFFFFFFFULL && timeoutMs != ~0ULL && nowMsFn)
+                             ? (nowMsFn() + timeoutMs)
+                             : ~0ULL;
         cur.waitCount++;
         m_totalBlockingWaits++;
         unlockSchedIrqRestore(f);

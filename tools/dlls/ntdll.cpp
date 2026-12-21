@@ -53,6 +53,7 @@
 #include "micant/shared/abi/net_ext.hpp"
 #include "micant/shared/abi/sysinfo_ext.hpp"
 #include "micant/shared/abi/scm_diag.hpp"
+#include "micant/shared/abi/proc_env.hpp"
 
 extern "C" {
 
@@ -4422,6 +4423,15 @@ __declspec(dllexport) uint64_t NtQueryDiag70Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaDiag70Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0xFF, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// Milestone 71: Process Env/CWD Inheritance, CREATE_SUSPENDED & 200-Export WDK Telemetry (SSN 0x100)
+__declspec(dllexport) uint64_t NtQueryProcEnv71Telemetry(
+    micant::abi::MicaProcEnv71Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaProcEnv71Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x100, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

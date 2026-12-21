@@ -430,6 +430,44 @@ __declspec(dllexport) int32_t RegEnumValueA(
     return static_cast<int32_t>(WIN_ERROR_SUCCESS);
 }
 
+__declspec(dllexport) int32_t RegEnumValueW(
+    void* hKey,
+    uint32_t dwIndex,
+    wchar_t* lpValueName,
+    uint32_t* lpcchValueName,
+    uint32_t* /*lpReserved*/,
+    uint32_t* lpType,
+    uint8_t* lpData,
+    uint32_t* lpcbData
+) noexcept {
+    if (!lpValueName || !lpcchValueName) return static_cast<int32_t>(WIN_ERROR_INVALID_PARAM);
+    char nameA[64]{};
+    uint8_t rawBuf[160]{};
+    uint32_t rawLen = sizeof(rawBuf);
+    uint32_t type = 0;
+    uint64_t st = NtEnumerateValueKey(hKey, dwIndex, nameA, sizeof(nameA), &type, rawBuf, &rawLen);
+    if (!NtOk(st)) return static_cast<int32_t>(WIN_ERROR_NO_MORE_ITEMS);
+
+    uint32_t cap = *lpcchValueName;
+    uint32_t nlen = 0;
+    while (nameA[nlen] && nlen + 1u < cap) {
+        lpValueName[nlen] = static_cast<wchar_t>(static_cast<unsigned char>(nameA[nlen]));
+        ++nlen;
+    }
+    if (cap > 0u) lpValueName[nlen] = 0;
+    *lpcchValueName = nlen;
+    if (lpType) *lpType = type;
+
+    if (lpcbData) {
+        if (lpData) {
+            uint32_t cp = (*lpcbData < rawLen) ? *lpcbData : rawLen;
+            for (uint32_t i = 0; i < cp; ++i) lpData[i] = rawBuf[i];
+        }
+        *lpcbData = rawLen;
+    }
+    return static_cast<int32_t>(WIN_ERROR_SUCCESS);
+}
+
 __declspec(dllexport) int32_t RegEnumKeyExA(
     void* hKey,
     uint32_t dwIndex,

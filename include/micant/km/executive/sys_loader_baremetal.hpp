@@ -126,6 +126,7 @@ public:
     using PsGetProcNameSinkFn   = const char* (*)(void* process) noexcept;
     using PsLookupProcSinkFn    = int32_t (*)(uint64_t pid, void** outProcess) noexcept;
     using ZwQuerySysInfoSinkFn  = int32_t (*)(uint32_t infoClass, void* buf, uint32_t len, uint32_t* retLen) noexcept;
+    using PsGetExitStatusSinkFn = int32_t (*)(void* process) noexcept;
 
 private:
     struct ContigAllocEntry {
@@ -210,10 +211,13 @@ private:
     PsGetProcNameSinkFn           m_psGetProcNameSink{nullptr};
     PsLookupProcSinkFn            m_psLookupProcSink{nullptr};
     ZwQuerySysInfoSinkFn          m_zwQuerySysInfoSink{nullptr};
+    PsGetExitStatusSinkFn         m_psGetExitStatusSink{nullptr};
     micant::abi::MicaBugCheckCallbackRecord* m_bugCheckCallbacks[8]{};
     volatile uint32_t             m_bugCheckRegTotal{0};
     volatile uint32_t             m_bugCheckActive{0};
     volatile uint32_t             m_wdkDiagCalls{0};
+    volatile uint32_t             m_wdkProcEnvCalls{0};
+    uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
     volatile uint32_t             m_lookasideAllocs{0};
@@ -2441,6 +2445,128 @@ private:
         return (kMmGetPhysicalAddress(virtualAddress) != 0ULL) ? 1u : 0u;
     }
 
+    // Milestone 71: 8 New Authentic NT WDK Exports (192 -> 200 Landmark!):
+    // PsGetCurrentProcess, PsGetCurrentThread, PsGetProcessExitStatus, PsIsSystemThread,
+    // RtlGetNtGlobalFlags, RtlAppendUnicodeToString, RtlAppendUnicodeStringToString, RtlHashUnicodeString
+    static void* kPsGetCurrentProcess() noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkProcEnvCalls, 1u, __ATOMIC_RELAXED);
+        return self.m_curProcSink ? self.m_curProcSink() : reinterpret_cast<void*>(0xFFFFF80000000004ULL);
+    }
+
+    static void* kPsGetCurrentThread() noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkProcEnvCalls, 1u, __ATOMIC_RELAXED);
+        uint64_t tid = self.m_curTidSink ? static_cast<uint64_t>(self.m_curTidSink()) : 4ULL;
+        return reinterpret_cast<void*>(0xFFFFFA8000000000ULL | (tid << 4));
+    }
+
+    static int32_t kPsGetProcessExitStatus(void* process) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkProcEnvCalls, 1u, __ATOMIC_RELAXED);
+        if (!process) return static_cast<int32_t>(0xC000000Du);
+        if (self.m_psGetExitStatusSink) return self.m_psGetExitStatusSink(process);
+        return 0x00000103; // STATUS_PENDING
+    }
+
+    static uint8_t kPsIsSystemThread(void* thread) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkProcEnvCalls, 1u, __ATOMIC_RELAXED);
+        if (!thread) return 0u;
+        uint64_t tv = reinterpret_cast<uint64_t>(thread);
+        if ((tv & 0xFFFFFA8000000000ULL) == 0xFFFFFA8000000000ULL) {
+            uint64_t tid = (tv & 0x000000000FFFFFFFULL) >> 4;
+            return (tid <= 8ULL) ? 1u : 0u;
+        }
+        uint32_t pid = self.m_curPidSink ? self.m_curPidSink() : 4u;
+        return (pid <= 4u) ? 1u : 0u;
+    }
+
+    static uint32_t kRtlGetNtGlobalFlags() noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkProcEnvCalls, 1u, __ATOMIC_RELAXED);
+        return self.m_ntGlobalFlags;
+    }
+
+    static int32_t kRtlAppendUnicodeToString(
+        micant::abi::MicaDdkUnicodeString* destination,
+        const uint16_t* source
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkProcEnvCalls, 1u, __ATOMIC_RELAXED);
+        if (!destination) return static_cast<int32_t>(0xC000000Du);
+        if (!source) return 0;
+        size_t srcChars = 0u;
+        while (source[srcChars] != 0u && srcChars < 16384u) ++srcChars;
+        size_t srcBytes = srcChars * sizeof(uint16_t);
+        size_t curBytes = destination->length;
+        if (curBytes + srcBytes > destination->maximumLength) {
+            return static_cast<int32_t>(0xC0000023u); // STATUS_BUFFER_TOO_SMALL
+        }
+        if (srcBytes > 0u) {
+            if (!destination->buffer) return static_cast<int32_t>(0xC000000Du);
+            uint16_t* dst = destination->buffer + (curBytes / sizeof(uint16_t));
+            for (size_t i = 0u; i < srcChars; ++i) dst[i] = source[i];
+            destination->length = static_cast<uint16_t>(curBytes + srcBytes);
+            if (static_cast<size_t>(destination->length) + sizeof(uint16_t) <= destination->maximumLength) {
+                destination->buffer[destination->length / sizeof(uint16_t)] = 0u;
+            }
+        }
+        return 0;
+    }
+
+    static int32_t kRtlAppendUnicodeStringToString(
+        micant::abi::MicaDdkUnicodeString* destination,
+        const micant::abi::MicaDdkUnicodeString* source
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkProcEnvCalls, 1u, __ATOMIC_RELAXED);
+        if (!destination || !source) return static_cast<int32_t>(0xC000000Du);
+        if (source->length == 0u) return 0;
+        size_t curBytes = destination->length;
+        size_t srcBytes = source->length;
+        if (curBytes + srcBytes > destination->maximumLength) {
+            return static_cast<int32_t>(0xC0000023u); // STATUS_BUFFER_TOO_SMALL
+        }
+        if (!destination->buffer || !source->buffer) return static_cast<int32_t>(0xC000000Du);
+        size_t srcChars = srcBytes / sizeof(uint16_t);
+        uint16_t* dst = destination->buffer + (curBytes / sizeof(uint16_t));
+        for (size_t i = 0u; i < srcChars; ++i) dst[i] = source->buffer[i];
+        destination->length = static_cast<uint16_t>(curBytes + srcBytes);
+        if (static_cast<size_t>(destination->length) + sizeof(uint16_t) <= destination->maximumLength) {
+            destination->buffer[destination->length / sizeof(uint16_t)] = 0u;
+        }
+        return 0;
+    }
+
+    static int32_t kRtlHashUnicodeString(
+        const micant::abi::MicaDdkUnicodeString* string,
+        uint8_t caseInSensitive,
+        uint32_t hashAlgorithm,
+        uint32_t* hashValue
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkProcEnvCalls, 1u, __ATOMIC_RELAXED);
+        if (!string || !hashValue) return static_cast<int32_t>(0xC000000Du);
+        if (hashAlgorithm != micant::abi::MICA_HASH_STRING_ALGORITHM_DEFAULT &&
+            hashAlgorithm != micant::abi::MICA_HASH_STRING_ALGORITHM_X65599) {
+            return static_cast<int32_t>(0xC000000Du); // STATUS_INVALID_PARAMETER
+        }
+        uint32_t h = 0u;
+        size_t nChars = string->length / sizeof(uint16_t);
+        if (nChars > 0u && string->buffer) {
+            for (size_t i = 0u; i < nChars; ++i) {
+                uint16_t ch = string->buffer[i];
+                if (caseInSensitive && ch >= 'a' && ch <= 'z') {
+                    ch = static_cast<uint16_t>(ch - ('a' - 'A'));
+                }
+                h = h * 65599u + static_cast<uint32_t>(ch);
+            }
+        }
+        *hashValue = h;
+        return 0;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -2635,6 +2761,14 @@ private:
         if (equalExact(funcName, "ZwQuerySystemInformation"))       return reinterpret_cast<uint64_t>(&kZwQuerySystemInformation);
         if (equalExact(funcName, "ExGetPreviousMode"))              return reinterpret_cast<uint64_t>(&kExGetPreviousMode);
         if (equalExact(funcName, "MmIsAddressValid"))               return reinterpret_cast<uint64_t>(&kMmIsAddressValid);
+        if (equalExact(funcName, "PsGetCurrentProcess"))            return reinterpret_cast<uint64_t>(&kPsGetCurrentProcess);
+        if (equalExact(funcName, "PsGetCurrentThread"))             return reinterpret_cast<uint64_t>(&kPsGetCurrentThread);
+        if (equalExact(funcName, "PsGetProcessExitStatus"))         return reinterpret_cast<uint64_t>(&kPsGetProcessExitStatus);
+        if (equalExact(funcName, "PsIsSystemThread"))               return reinterpret_cast<uint64_t>(&kPsIsSystemThread);
+        if (equalExact(funcName, "RtlGetNtGlobalFlags"))            return reinterpret_cast<uint64_t>(&kRtlGetNtGlobalFlags);
+        if (equalExact(funcName, "RtlAppendUnicodeToString"))       return reinterpret_cast<uint64_t>(&kRtlAppendUnicodeToString);
+        if (equalExact(funcName, "RtlAppendUnicodeStringToString")) return reinterpret_cast<uint64_t>(&kRtlAppendUnicodeStringToString);
+        if (equalExact(funcName, "RtlHashUnicodeString"))           return reinterpret_cast<uint64_t>(&kRtlHashUnicodeString);
         return 0;
     }
 
@@ -2865,6 +2999,13 @@ public:
     void setDiag70Sinks(ZwQuerySysInfoSinkFn zwQuerySysInfo) noexcept {
         m_zwQuerySysInfoSink = zwQuerySysInfo;
     }
+
+    void setProcEnv71Sinks(PsGetExitStatusSinkFn psGetExitStatus) noexcept {
+        m_psGetExitStatusSink = psGetExitStatus;
+    }
+
+    [[nodiscard]] uint32_t getWdkProcEnvCalls() const noexcept { return __atomic_load_n(&m_wdkProcEnvCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getBugCheckCallbacksActive() const noexcept     { return __atomic_load_n(&m_bugCheckActive, __ATOMIC_ACQUIRE); }
