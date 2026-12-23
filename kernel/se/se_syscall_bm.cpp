@@ -1320,6 +1320,38 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x108) { // NtPnpPowerOpMica (Milestone 76, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaPnpPwrOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaPnpPwrOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.text[sizeof(req.text) - 1] = '\0';
+        uint32_t callerPid = 4u;
+        if (const auto* cp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().getCurrentProcess()) {
+            callerPid = cp->pid;
+        }
+        uint8_t kOut[4096]{};
+        uint32_t outCap = (req.outBufBytes <= sizeof(kOut)) ? req.outBufBytes : static_cast<uint32_t>(sizeof(kOut));
+        uint32_t outBytes = 0u;
+        uint32_t st = HalpExecutePnpPwrOp76(callerPid, false, req, (req.outBufVa != 0ULL) ? kOut : nullptr, outCap, outBytes);
+        if (req.outBufVa != 0ULL && outBytes > 0u && outBytes <= outCap) {
+            if (!micant::km::smap::copyToUser(req.outBufVa, kOut, outBytes)) return 0xC0000005ULL;
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x109) { // NtQueryPnpPwr76Telemetry (Milestone 76, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaPnpPwr76Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaPnpPwr76Telemetry tel{};
+        HalpFillPnpPwr76Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -1487,6 +1519,100 @@ uint32_t HalpExecuteNetWtsOp75(
 
 KernelTuSingletonAddrs SeDbgProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
+}
+
+uint32_t HalpExecutePnpPwrOp76(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaPnpPwrOpReq& req,
+    uint8_t* kOut, uint32_t outCap, uint32_t& outBytes
+) noexcept {
+    auto& pp = micant::km::pnp_power76_baremetal::BareMetalPnpPower76Engine::get();
+    if (isAp) pp.noteApCall();
+    outBytes = 0u;
+
+    switch (req.op) {
+        case micant::abi::MICA_PP_OP_OPEN_DEVINFO_SET: {
+            uint64_t h = pp.openDevInfoSet(callerPid, req.guid1, req.flags);
+            if (h == 0ULL) { req.status = 8u; return 0u; }
+            req.handle = h;
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_PP_OP_CLOSE_DEVINFO_SET: {
+            req.status = pp.closeDevInfoSet(callerPid, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_PP_OP_ENUM_DEVICES: {
+            uint32_t maxRecs = (kOut != nullptr) ? (outCap / sizeof(micant::abi::MicaPnpDeviceRecord)) : 0u;
+            uint32_t cnt = 0u, tot = 0u;
+            req.status = pp.enumDevices(
+                callerPid, req.handle,
+                reinterpret_cast<micant::abi::MicaPnpDeviceRecord*>(kOut), maxRecs, cnt, tot);
+            req.outCount   = cnt;
+            req.totalCount = tot;
+            outBytes       = cnt * static_cast<uint32_t>(sizeof(micant::abi::MicaPnpDeviceRecord));
+            return 0u;
+        }
+        case micant::abi::MICA_PP_OP_ENUM_INTERFACES: {
+            uint32_t maxRecs = (kOut != nullptr) ? (outCap / sizeof(micant::abi::MicaDeviceInterfaceRecord)) : 0u;
+            uint32_t cnt = 0u, tot = 0u;
+            bool includeDisabled = (req.flags & 0x80000000u) != 0u;
+            req.status = pp.enumInterfaces(
+                req.guid1, includeDisabled,
+                reinterpret_cast<micant::abi::MicaDeviceInterfaceRecord*>(kOut), maxRecs, cnt, tot);
+            req.outCount   = cnt;
+            req.totalCount = tot;
+            outBytes       = cnt * static_cast<uint32_t>(sizeof(micant::abi::MicaDeviceInterfaceRecord));
+            return 0u;
+        }
+        case micant::abi::MICA_PP_OP_REGISTER_INTERFACE: {
+            bool ok = pp.registerDeviceInterface(req.guid1, req.param1 ? req.param1 : 3u, req.text, req.param2 != 0u);
+            req.status = ok ? 0u : 8u;
+            return 0u;
+        }
+        case micant::abi::MICA_PP_OP_QUERY_POWER_CAPS: {
+            if (!kOut || outCap < sizeof(micant::abi::MicaPowerCapsRecord)) { req.status = 122u; return 0u; }
+            micant::abi::MicaPowerCapsRecord caps{};
+            pp.queryPowerCaps(caps);
+            std::memcpy(kOut, &caps, sizeof(caps));
+            outBytes     = static_cast<uint32_t>(sizeof(caps));
+            req.outCount = 1u;
+            req.status   = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_PP_OP_ENUM_SCHEMES: {
+            uint32_t maxRecs = (kOut != nullptr) ? (outCap / sizeof(micant::abi::MicaPowerSchemeRecord)) : 0u;
+            uint32_t cnt = 0u, tot = 0u;
+            req.status = pp.enumSchemes(
+                reinterpret_cast<micant::abi::MicaPowerSchemeRecord*>(kOut), maxRecs, cnt, tot);
+            req.outCount   = cnt;
+            req.totalCount = tot;
+            outBytes       = cnt * static_cast<uint32_t>(sizeof(micant::abi::MicaPowerSchemeRecord));
+            return 0u;
+        }
+        case micant::abi::MICA_PP_OP_GET_ACTIVE_SCHEME: {
+            req.guid1  = pp.getActiveScheme();
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_PP_OP_SET_ACTIVE_SCHEME: {
+            req.status = pp.setActiveScheme(req.guid1);
+            return 0u;
+        }
+        case micant::abi::MICA_PP_OP_READ_SCHEME_VALUE: {
+            uint32_t val = 0u;
+            req.status = pp.readSchemeValue(req.guid1, req.param1, val);
+            req.param2 = val;
+            return 0u;
+        }
+        case micant::abi::MICA_PP_OP_WRITE_SCHEME_VALUE: {
+            req.status = pp.writeSchemeValue(req.guid1, req.param1, req.param2);
+            return 0u;
+        }
+        default:
+            req.status = 87u;
+            return 0u;
+    }
 }
 
 } // namespace micant::kernel

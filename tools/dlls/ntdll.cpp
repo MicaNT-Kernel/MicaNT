@@ -53,6 +53,7 @@
 #include "micant/shared/abi/net_ext.hpp"
 #include "micant/shared/abi/sysinfo_ext.hpp"
 #include "micant/shared/abi/scm_diag.hpp"
+#include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/proc_env.hpp"
 #include "micant/shared/abi/rpc_evtlog.hpp"
 #include "micant/shared/abi/sspi_ole.hpp"
@@ -4496,6 +4497,22 @@ __declspec(dllexport) uint64_t NtQueryNetWts75Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaNetWts75Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x107, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtPnpPowerOpMica(
+    micant::abi::MicaPnpPwrOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaPnpPwrOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x108, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryPnpPwr76Telemetry(
+    micant::abi::MicaPnpPwr76Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaPnpPwr76Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x109, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

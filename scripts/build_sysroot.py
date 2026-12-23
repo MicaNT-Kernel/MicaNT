@@ -259,6 +259,8 @@ def main():
         ("tools/dlls/secur32.cpp", "secur32.dll"),
         ("tools/dlls/netapi32.cpp", "netapi32.dll"),
         ("tools/dlls/wtsapi32.cpp", "wtsapi32.dll"),
+        ("tools/dlls/setupapi.cpp", "setupapi.dll"),
+        ("tools/dlls/powrprof.cpp", "powrprof.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -496,6 +498,26 @@ def main():
                     cmd.append(str(k32_implib))
                 wts_implib = repo_root / "build" / "libwtsapi32.a"
                 cmd.append(f"-Wl,--out-implib,{wts_implib}")
+            elif name == "setupapi.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                setupapi_implib = repo_root / "build" / "libsetupapi.a"
+                cmd.append(f"-Wl,--out-implib,{setupapi_implib}")
+            elif name == "powrprof.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                powrprof_implib = repo_root / "build" / "libpowrprof.a"
+                cmd.append(f"-Wl,--out-implib,{powrprof_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -1273,6 +1295,35 @@ def main():
         ]
         run_command(cmd_m75, "win32_net_wts75_test.exe")
         print(f"      {GREEN}Compiled win32_net_wts75_test.exe ({m75_out.stat().st_size:,} bytes, dynamic KERNEL32+NETAPI32+WTSAPI32 IAT){RESET}")
+
+    # Milestone 76: Unmodified Retail C++23 Hardware/Power Utility (SETUPAPI+POWRPROF) + M76 8-Test Suite
+    unmod_pp_src = repo_root / "tools" / "unmod_pnp_pwr_cxx23.cpp"
+    if unmod_pp_src.exists():
+        unmod_pp_out = system32 / "unmod_pnp_pwr_cxx23.exe"
+        cmd_upp = [
+            cxx, "-std=c++23", "-O2", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_pp_src), "-lsetupapi", "-lpowrprof", "-o", str(unmod_pp_out)
+        ]
+        run_command(cmd_upp, "unmod_pnp_pwr_cxx23.exe (Unmodified Retail C++23 SETUPAPI+POWRPROF)")
+        print(f"      {GREEN}Compiled unmod_pnp_pwr_cxx23.exe ({unmod_pp_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 SETUPAPI+POWRPROF){RESET}")
+
+    setupapi_implib = repo_root / "build" / "libsetupapi.a"
+    powrprof_implib = repo_root / "build" / "libpowrprof.a"
+    m76_src = repo_root / "tools" / "win32_pnp_pwr76_test.cpp"
+    if (kernel32_implib.exists() and setupapi_implib.exists()
+            and powrprof_implib.exists() and m76_src.exists()):
+        m76_out = system32 / "win32_pnp_pwr76_test.exe"
+        cmd_m76 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m76_src),
+            str(kernel32_implib), str(setupapi_implib), str(powrprof_implib),
+            "-o", str(m76_out)
+        ]
+        run_command(cmd_m76, "win32_pnp_pwr76_test.exe")
+        print(f"      {GREEN}Compiled win32_pnp_pwr76_test.exe ({m76_out.stat().st_size:,} bytes, dynamic KERNEL32+SETUPAPI+POWRPROF IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

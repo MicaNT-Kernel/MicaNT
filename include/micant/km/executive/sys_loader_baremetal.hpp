@@ -38,6 +38,7 @@
 #include "micant/km/executive/cng_ci_baremetal.hpp"
 #include "micant/km/executive/wow64_baremetal.hpp"
 #include "micant/km/executive/win32k_baremetal.hpp"
+#include "micant/km/executive/pnp_power76_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 
@@ -223,6 +224,7 @@ private:
     volatile uint32_t             m_wdkRegStrCalls{0};
     volatile uint32_t             m_wdkScaleCalls{0};
     volatile uint32_t             m_wdkNetWtsCalls{0};
+    volatile uint32_t             m_wdkPnpPwrCalls{0};
     uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
@@ -3197,6 +3199,202 @@ private:
         return 1u;
     }
 
+    // ------------------------------------------------------------------------
+    // Milestone 76: Landmark 240-Export WDK PnP Device Interface, Property,
+    //               Power Setting Callback & Unicode Equality Exports
+    // ------------------------------------------------------------------------
+
+    static int32_t kIoRegisterDeviceInterface(
+        void* physicalDeviceObject,
+        const micant::abi::MicaGuid16* interfaceClassGuid,
+        const micant::abi::MicaDdkUnicodeString* referenceString,
+        micant::abi::MicaDdkUnicodeString* symbolicLinkName
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkPnpPwrCalls, 1u, __ATOMIC_RELAXED);
+        if (!interfaceClassGuid || !symbolicLinkName) return static_cast<int32_t>(0xC000000Du);
+        char linkAscii[128]{};
+        const char* prefix = "\\??\\MicaNT#WDK76#";
+        size_t pos = 0u;
+        while (prefix[pos] && pos + 1u < sizeof(linkAscii)) { linkAscii[pos] = prefix[pos]; ++pos; }
+        if (referenceString && referenceString->buffer && referenceString->length > 0u) {
+            size_t chars = referenceString->length / sizeof(uint16_t);
+            for (size_t i = 0u; i < chars && pos + 1u < sizeof(linkAscii); ++i) {
+                uint16_t ch = referenceString->buffer[i];
+                linkAscii[pos++] = (ch < 128u) ? static_cast<char>(ch) : '_';
+            }
+        } else {
+            const char* defRef = "Default";
+            for (size_t i = 0u; defRef[i] && pos + 1u < sizeof(linkAscii); ++i) linkAscii[pos++] = defRef[i];
+        }
+        linkAscii[pos] = '\0';
+
+        uint32_t devNodeId = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(physicalDeviceObject));
+        if (devNodeId == 0u || devNodeId > 32u) devNodeId = 3u;
+        if (!micant::km::pnp_power76_baremetal::BareMetalPnpPower76Engine::get().registerDeviceInterface(
+                *interfaceClassGuid, devNodeId, linkAscii, false)) {
+            return static_cast<int32_t>(0xC000009Au);
+        }
+
+        size_t needBytes = (pos + 1u) * sizeof(uint16_t);
+        auto* wbuf = static_cast<uint16_t*>(kExAllocatePoolWithTag(0u, needBytes, 0x49463736u /*'IF76'*/));
+        if (!wbuf) return static_cast<int32_t>(0xC000009Au);
+        for (size_t i = 0u; i < pos; ++i) wbuf[i] = static_cast<uint16_t>(static_cast<uint8_t>(linkAscii[i]));
+        wbuf[pos] = 0u;
+        symbolicLinkName->length        = static_cast<uint16_t>(pos * sizeof(uint16_t));
+        symbolicLinkName->maximumLength = static_cast<uint16_t>(needBytes);
+        symbolicLinkName->reserved      = 0u;
+        symbolicLinkName->buffer        = wbuf;
+        return 0;
+    }
+
+    static int32_t kIoSetDeviceInterfaceState(
+        const micant::abi::MicaDdkUnicodeString* symbolicLinkName,
+        uint8_t enable
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkPnpPwrCalls, 1u, __ATOMIC_RELAXED);
+        if (!symbolicLinkName || !symbolicLinkName->buffer || symbolicLinkName->length == 0u) {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        char linkAscii[128]{};
+        size_t chars = symbolicLinkName->length / sizeof(uint16_t);
+        if (chars >= sizeof(linkAscii)) chars = sizeof(linkAscii) - 1u;
+        for (size_t i = 0u; i < chars; ++i) {
+            uint16_t ch = symbolicLinkName->buffer[i];
+            linkAscii[i] = (ch < 128u) ? static_cast<char>(ch) : '?';
+        }
+        linkAscii[chars] = '\0';
+        bool ok = micant::km::pnp_power76_baremetal::BareMetalPnpPower76Engine::get().setDeviceInterfaceState(
+            linkAscii, enable != 0u
+        );
+        return ok ? 0 : static_cast<int32_t>(0xC0000034u);
+    }
+
+    static int32_t kIoGetDeviceInterfaces(
+        const micant::abi::MicaGuid16* interfaceClassGuid,
+        void* /*physicalDeviceObject*/,
+        uint32_t flags,
+        uint16_t** symbolicLinkList
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkPnpPwrCalls, 1u, __ATOMIC_RELAXED);
+        if (!interfaceClassGuid || !symbolicLinkList) return static_cast<int32_t>(0xC000000Du);
+        *symbolicLinkList = nullptr;
+
+        micant::abi::MicaDeviceInterfaceRecord recs[16]{};
+        uint32_t cnt = 0u, tot = 0u;
+        bool includeAll = (flags & 1u) != 0u; // DEVICE_INTERFACE_INCLUDE_NONACTIVE
+        micant::km::pnp_power76_baremetal::BareMetalPnpPower76Engine::get().enumInterfaces(
+            *interfaceClassGuid, includeAll, recs, 16u, cnt, tot
+        );
+
+        size_t totalChars = 1u; // Final double-NUL terminator
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            size_t len = 0u;
+            while (recs[i].symbolicLink[len] && len < sizeof(recs[i].symbolicLink)) ++len;
+            totalChars += len + 1u;
+        }
+        auto* outBuf = static_cast<uint16_t*>(kExAllocatePoolWithTag(0u, totalChars * sizeof(uint16_t), 0x494C3736u));
+        if (!outBuf) return static_cast<int32_t>(0xC000009Au);
+        size_t pos = 0u;
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            for (size_t j = 0u; recs[i].symbolicLink[j] && j < sizeof(recs[i].symbolicLink); ++j) {
+                outBuf[pos++] = static_cast<uint16_t>(static_cast<uint8_t>(recs[i].symbolicLink[j]));
+            }
+            outBuf[pos++] = 0u;
+        }
+        outBuf[pos] = 0u;
+        *symbolicLinkList = outBuf;
+        return 0;
+    }
+
+    static int32_t kIoGetDeviceProperty(
+        void* deviceObject,
+        uint32_t deviceProperty,
+        uint32_t bufferLength,
+        void* propertyBuffer,
+        uint32_t* resultLength
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkPnpPwrCalls, 1u, __ATOMIC_RELAXED);
+        if (!resultLength) return static_cast<int32_t>(0xC000000Du);
+        uint32_t devNodeId = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(deviceObject));
+        if (devNodeId == 0u || devNodeId > 32u) devNodeId = 3u;
+
+        char ascii[96]{};
+        if (!micant::km::pnp_power76_baremetal::BareMetalPnpPower76Engine::get().getDevicePropertyByNode(
+                devNodeId, deviceProperty, ascii, sizeof(ascii))) {
+            *resultLength = 0u;
+            return static_cast<int32_t>(0xC0000034u);
+        }
+        size_t len = 0u;
+        while (ascii[len] && len < sizeof(ascii)) ++len;
+        bool multiSz = (deviceProperty == micant::abi::MICA_DEVPROP_HARDWARE_ID);
+        uint32_t needBytes = static_cast<uint32_t>((len + (multiSz ? 2u : 1u)) * sizeof(uint16_t));
+        *resultLength = needBytes;
+        if (!propertyBuffer || bufferLength < needBytes) {
+            return static_cast<int32_t>(0xC0000023u); // STATUS_BUFFER_TOO_SMALL
+        }
+        auto* dst = static_cast<uint16_t*>(propertyBuffer);
+        for (size_t i = 0u; i < len; ++i) dst[i] = static_cast<uint16_t>(static_cast<uint8_t>(ascii[i]));
+        dst[len] = 0u;
+        if (multiSz) dst[len + 1u] = 0u;
+        return 0;
+    }
+
+    static int32_t kPoRegisterPowerSettingCallback(
+        void* /*deviceObject*/,
+        const micant::abi::MicaGuid16* settingGuid,
+        micant::abi::MicaPowerSettingCallbackFn callback,
+        void* context,
+        void** handle
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkPnpPwrCalls, 1u, __ATOMIC_RELAXED);
+        return micant::km::pnp_power76_baremetal::BareMetalPnpPower76Engine::get().registerPowerCallback(
+            settingGuid, callback, context, handle
+        );
+    }
+
+    static int32_t kPoUnregisterPowerSettingCallback(void* handle) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkPnpPwrCalls, 1u, __ATOMIC_RELAXED);
+        return micant::km::pnp_power76_baremetal::BareMetalPnpPower76Engine::get().unregisterPowerCallback(handle);
+    }
+
+    static void kPoSetSystemState(uint32_t flags) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkPnpPwrCalls, 1u, __ATOMIC_RELAXED);
+        auto& pm = micant::km::pnp_po_flt::BareMetalPowerManager::get();
+        pm.notePowerIrp();
+        (void)pm.setThreadExecutionState(4u, flags);
+    }
+
+    static uint8_t kRtlEqualUnicodeString(
+        const micant::abi::MicaDdkUnicodeString* s1,
+        const micant::abi::MicaDdkUnicodeString* s2,
+        uint8_t caseInSensitive
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkPnpPwrCalls, 1u, __ATOMIC_RELAXED);
+        if (!s1 || !s2) return (s1 == s2) ? 1u : 0u;
+        if (s1->length != s2->length) return 0u;
+        size_t chars = s1->length / sizeof(uint16_t);
+        if (chars == 0u) return 1u;
+        if (!s1->buffer || !s2->buffer) return 0u;
+        for (size_t i = 0u; i < chars; ++i) {
+            uint16_t a = s1->buffer[i];
+            uint16_t b = s2->buffer[i];
+            if (caseInSensitive) {
+                if (a >= 'a' && a <= 'z') a = static_cast<uint16_t>(a - 32u);
+                if (b >= 'a' && b <= 'z') b = static_cast<uint16_t>(b - 32u);
+            }
+            if (a != b) return 0u;
+        }
+        return 1u;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -3431,6 +3629,14 @@ private:
         if (equalExact(funcName, "RtlCopyUnicodeString"))               return reinterpret_cast<uint64_t>(&kRtlCopyUnicodeString);
         if (equalExact(funcName, "RtlUpcaseUnicodeString"))             return reinterpret_cast<uint64_t>(&kRtlUpcaseUnicodeString);
         if (equalExact(funcName, "RtlCreateUnicodeString"))             return reinterpret_cast<uint64_t>(&kRtlCreateUnicodeString);
+        if (equalExact(funcName, "IoRegisterDeviceInterface"))          return reinterpret_cast<uint64_t>(&kIoRegisterDeviceInterface);
+        if (equalExact(funcName, "IoSetDeviceInterfaceState"))          return reinterpret_cast<uint64_t>(&kIoSetDeviceInterfaceState);
+        if (equalExact(funcName, "IoGetDeviceInterfaces"))              return reinterpret_cast<uint64_t>(&kIoGetDeviceInterfaces);
+        if (equalExact(funcName, "IoGetDeviceProperty"))                return reinterpret_cast<uint64_t>(&kIoGetDeviceProperty);
+        if (equalExact(funcName, "PoRegisterPowerSettingCallback"))     return reinterpret_cast<uint64_t>(&kPoRegisterPowerSettingCallback);
+        if (equalExact(funcName, "PoUnregisterPowerSettingCallback"))   return reinterpret_cast<uint64_t>(&kPoUnregisterPowerSettingCallback);
+        if (equalExact(funcName, "PoSetSystemState"))                   return reinterpret_cast<uint64_t>(&kPoSetSystemState);
+        if (equalExact(funcName, "RtlEqualUnicodeString"))              return reinterpret_cast<uint64_t>(&kRtlEqualUnicodeString);
         return 0;
     }
 
@@ -3671,6 +3877,7 @@ public:
     [[nodiscard]] uint32_t getWdkRegStrCalls() const noexcept  { return __atomic_load_n(&m_wdkRegStrCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkScaleCalls() const noexcept   { return __atomic_load_n(&m_wdkScaleCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkNetWtsCalls() const noexcept  { return __atomic_load_n(&m_wdkNetWtsCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkPnpPwrCalls() const noexcept  { return __atomic_load_n(&m_wdkPnpPwrCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }
