@@ -36,11 +36,11 @@ namespace micant::km::sec_baremetal {
 
 // Dedicated static 4 KiB page-table pool for boot-time 1 GiB / 2 MiB splits
 // (64 x 4 KiB = 256 KiB in .bss -> 0 dynamic PFN consumption, invariant FreePFN!)
-alignas(4096) static uint64_t s_bootSecPts[64][512]{};
+alignas(4096) inline uint64_t s_bootSecPts[64][512]{};
 
 // Canonical Windows NT KUSER_SHARED_DATA backing page (written in Ring 0 via .bss VA,
 // mapped Read-Only + NX at VA 0x00000000'7FFE0000 for all Ring-3 isolated CR3 processes!)
-alignas(4096) static micant::abi::MicaKUserSharedData64 s_kuserSharedData{};
+alignas(4096) inline micant::abi::MicaKUserSharedData64 s_kuserSharedData{};
 
 // ============================================================================
 // 1. Clean-Room RFC 8439 ChaCha20 Hardware-Seeded CSPRNG

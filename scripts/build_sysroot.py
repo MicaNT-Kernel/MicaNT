@@ -11,6 +11,7 @@ Assembles the authentic freestanding Windows NT operating system directory tree:
   - Windows/System32/drivers/etc/*(Network configuration databases)
 """
 
+import concurrent.futures
 import hashlib
 import os
 import struct
@@ -164,20 +165,56 @@ def main():
     sz = efi_out.stat().st_size
     print(f"      {GREEN}BOOTX64.EFI ready: {sz:,} bytes{RESET}")
 
-    # 3. Build ntoskrnl.exe
-    print(f"{YELLOW}[2/6] Compiling ntoskrnl.exe (Freestanding Native Ring 0 Kernel)...{RESET}")
-    krnl_src = repo_root / "kernel" / "init" / "ntoskrnl.cpp"
-    krnl_out = system32 / "ntoskrnl.exe"
-    cmd_krnl = [
-        cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-ffreestanding",
-        "-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics", "-fno-stack-protector",
-        "-mno-red-zone", "-mno-stack-arg-probe", "-O2", f"-I{include_dir}",
-        "-Wl,--subsystem,native", "-Wl,-e,KiSystemStartup", "-nostdlib",
-        str(krnl_src), "-o", str(krnl_out)
+    # 3. Build ntoskrnl.exe (Milestone 74: 7 Modular Freestanding Kernel TUs compiled in parallel!)
+    print(f"{YELLOW}[2/6] Compiling ntoskrnl.exe (7 Modular Freestanding Native Ring 0 Kernel TUs)...{RESET}")
+    krnl_tus = [
+        repo_root / "kernel" / "init" / "ntoskrnl.cpp",
+        repo_root / "kernel" / "ex"   / "ex_telemetry_bm.cpp",
+        repo_root / "kernel" / "ke"   / "ki_trap_irq_bm.cpp",
+        repo_root / "kernel" / "ke"   / "ki_ap_syscall_bm.cpp",
+        repo_root / "kernel" / "mm"   / "mm_ob_syscall_bm.cpp",
+        repo_root / "kernel" / "io"   / "io_syscall_bm.cpp",
+        repo_root / "kernel" / "se"   / "se_syscall_bm.cpp",
     ]
-    run_command(cmd_krnl, "ntoskrnl.exe")
+    krnl_obj_dir = repo_root / "build" / "obj" / "ntoskrnl"
+    krnl_obj_dir.mkdir(parents=True, exist_ok=True)
+    krnl_objs = [krnl_obj_dir / f"{tu.stem}.o" for tu in krnl_tus]
+
+    def _compile_krnl_tu(pair):
+        src_p, obj_p = pair
+        cmd_tu = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-ffreestanding",
+            "-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics", "-fno-stack-protector",
+            "-mno-red-zone", "-mno-stack-arg-probe", "-O2", f"-I{include_dir}",
+            "-c", str(src_p), "-o", str(obj_p)
+        ]
+        res = subprocess.run(cmd_tu, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        return (src_p.name, obj_p, res.returncode, res.stderr)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(krnl_tus)) as pool:
+        results = list(pool.map(_compile_krnl_tu, zip(krnl_tus, krnl_objs)))
+
+    tu_failed = False
+    for name, obj_p, rc, err in results:
+        if rc != 0:
+            print(f"{RED}[FAIL]{RESET} ntoskrnl TU {name}")
+            if err:
+                print(f"{RED}{err}{RESET}")
+            tu_failed = True
+        else:
+            print(f"      {GRAY}Compiled TU {name:24s} -> {obj_p.name} ({obj_p.stat().st_size:,} bytes){RESET}")
+    if tu_failed:
+        sys.exit(1)
+
+    krnl_out = system32 / "ntoskrnl.exe"
+    cmd_krnl_link = [
+        cxx, "-target", "x86_64-w64-mingw32",
+        "-Wl,--subsystem,native", "-Wl,-e,KiSystemStartup", "-nostdlib",
+        *[str(o) for o in krnl_objs], "-o", str(krnl_out)
+    ]
+    run_command(cmd_krnl_link, "ntoskrnl.exe (7-TU link)")
     sz = krnl_out.stat().st_size
-    print(f"      {GREEN}ntoskrnl.exe ready: {sz:,} bytes{RESET}")
+    print(f"      {GREEN}ntoskrnl.exe ready: {sz:,} bytes (linked from {len(krnl_tus)} modular freestanding TUs){RESET}")
 
     # Also deploy to EFI/MicaNT for UEFI loader pre-boot resolution + RFC 8032 Ed25519 signing
     micant_efi_dir = sysroot / "EFI" / "MicaNT"
@@ -1170,6 +1207,21 @@ def main():
         ]
         run_command(cmd_m73, "win32_sspi_ole73_test.exe")
         print(f"      {GREEN}Compiled win32_sspi_ole73_test.exe ({m73_out.stat().st_size:,} bytes, dynamic KERNEL32+ADVAPI32+OLEAUT32+SECUR32 IAT){RESET}")
+
+    # Milestone 74: Multi-TU Kernel Scaling, Dynamic PFN-Backed VAD Slabs & Landmark 224-Export WDK Suite
+    m74_src = repo_root / "tools" / "win32_scale74_test.cpp"
+    if kernel32_implib.exists() and m74_src.exists():
+        m74_out = system32 / "win32_scale74_test.exe"
+        cmd_m74 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m74_src), str(kernel32_implib),
+            "-o", str(m74_out)
+        ]
+        run_command(cmd_m74, "win32_scale74_test.exe")
+        print(f"      {GREEN}Compiled win32_scale74_test.exe ({m74_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

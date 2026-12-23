@@ -119,7 +119,7 @@ inline constexpr int32_t  DWM_TITLEBAR_H        = 30;
 inline constexpr int32_t  DWM_TASKBAR_H         = 44;
 
 // Static BSS Ring-0 System Clipboard storage (zero dynamic heap fragmentation!)
-alignas(64) static uint8_t s_win32kClipboardBuf[W32K_CLIPBOARD_CAP];
+alignas(64) inline uint8_t s_win32kClipboardBuf[W32K_CLIPBOARD_CAP];
 
 struct DwmWindowSlot {
     bool      inUse;

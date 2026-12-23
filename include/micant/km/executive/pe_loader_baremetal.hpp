@@ -199,7 +199,7 @@ struct LoadedPeModule {
 };
 
 // Scratch raw file read buffer for DLL ingestion (512 KB, page-aligned)
-alignas(4096) static uint8_t s_dllRawReadBuf[524288];
+alignas(4096) inline uint8_t s_dllRawReadBuf[524288];
 
 class BareMetalPeLoader {
 public:

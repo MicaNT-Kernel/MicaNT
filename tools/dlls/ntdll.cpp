@@ -56,6 +56,7 @@
 #include "micant/shared/abi/proc_env.hpp"
 #include "micant/shared/abi/rpc_evtlog.hpp"
 #include "micant/shared/abi/sspi_ole.hpp"
+#include "micant/shared/abi/kernel_scale74.hpp"
 
 extern "C" {
 
@@ -4468,6 +4469,15 @@ __declspec(dllexport) uint64_t NtQuerySspiOle73Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaSspiOle73Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x104, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// Milestone 74: Multi-TU Kernel Scaling, Dynamic VAD Slabs & 224-Export WDK Telemetry (SSN 0x105)
+__declspec(dllexport) uint64_t NtQueryKernelScale74Telemetry(
+    micant::abi::MicaKernelScale74Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaKernelScale74Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x105, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

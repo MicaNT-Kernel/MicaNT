@@ -1,0 +1,804 @@
+/**
+ * @file ex_telemetry_bm.cpp
+ * @brief Freestanding Bare-Metal NT Executive Telemetry & System Information Gatherers (TU 1/7).
+ *
+ * Extracted from kernel/init/ntoskrnl.cpp in Milestone 74 modularization.
+ * Clean-Room ISO C++23. Zero host STL, zero proprietary headers.
+ */
+
+#include "micant/km/core/ntoskrnl_internal.hpp"
+
+namespace micant::kernel {
+
+void HalpFillKprcbTelemetry(micant::abi::MicaKprcbTelemetry& tel) noexcept {
+    std::memset(&tel, 0, sizeof(tel));
+    auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+    auto& hwSmp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+
+    uint32_t madtCores = hwSmp.getMadtCoreCount();
+    tel.onlineCores             = hwSmp.getOnlineCoreCount();
+    tel.totalApCr3Dispatches    = mp.getTotalApCr3Dispatches();
+    tel.totalApCr3Switches      = mp.getTotalApCr3Switches();
+    tel.totalApPreemptions      = mp.getTotalApPreemptions();
+    tel.totalRescheduleIpisSent = hwSmp.getTotalRescheduleIpisSent();
+    tel.totalSyscallMigrations  = mp.getTotalSyscallMigrations();
+    tel.totalCrossCoreMigrations = mp.getTotalCrossCoreMigrations();
+
+    uint32_t rep = (madtCores < micant::abi::MICA_MAX_KPRCB_REPORTED_CPUS)
+        ? madtCores : micant::abi::MICA_MAX_KPRCB_REPORTED_CPUS;
+    for (uint32_t c = 0; c < rep; ++c) {
+        const auto* k = hwSmp.getKpcr(c);
+        if (!k) continue;
+        auto& dst = tel.cpus[c];
+        dst.logicalCoreIdx = k->logicalCoreIdx;
+        dst.hardwareApicId = k->hardwareApicId;
+        dst.online         = __atomic_load_n(&k->onlineFlag, __ATOMIC_ACQUIRE);
+        if (dst.online) tel.activeCoresMask |= (1u << c);
+        if (c == 0) {
+            const auto* bspProc = mp.getCurrentProcess();
+            dst.currentPid            = bspProc ? bspProc->pid : 0u;
+            dst.cr3Switches           = mp.getTotalPreemptiveSwitches() + mp.getTotalVoluntaryYields();
+            dst.processDispatches     = mp.getTotalProcessesCreated();
+            dst.rescheduleIpis        = 0ULL;
+            dst.apClockTicks          = mp.getTotalClockTicksInR3();
+            dst.apPreemptions         = mp.getTotalPreemptiveSwitches();
+            dst.syscallMigrationsToBsp = 0ULL;
+            dst.crossCoreMigrations   = __atomic_load_n(&k->prcb.crossCoreMigrations, __ATOMIC_ACQUIRE);
+            dst.r3SyscallsHandled     = s_ring3Telemetry.syscallDispatchCount;
+        } else {
+            dst.currentPid            = __atomic_load_n(&k->prcb.currentPid, __ATOMIC_ACQUIRE);
+            dst.cr3Switches           = __atomic_load_n(&k->prcb.cr3Switches, __ATOMIC_ACQUIRE);
+            dst.processDispatches     = __atomic_load_n(&k->prcb.processDispatches, __ATOMIC_ACQUIRE);
+            dst.rescheduleIpis        = __atomic_load_n(&k->prcb.rescheduleIpisReceived, __ATOMIC_ACQUIRE);
+            dst.apClockTicks          = __atomic_load_n(&k->prcb.apClockTicks, __ATOMIC_ACQUIRE);
+            dst.apPreemptions         = __atomic_load_n(&k->prcb.apPreemptions, __ATOMIC_ACQUIRE);
+            dst.syscallMigrationsToBsp = __atomic_load_n(&k->prcb.syscallMigrationsToBsp, __ATOMIC_ACQUIRE);
+            dst.crossCoreMigrations   = __atomic_load_n(&k->prcb.crossCoreMigrations, __ATOMIC_ACQUIRE);
+            dst.r3SyscallsHandled     = __atomic_load_n(&k->r3SyscallsHandled, __ATOMIC_ACQUIRE);
+        }
+    }
+}
+
+
+void HalpFillBootHalSecTelemetry(micant::abi::MicaBootHalSecTelemetry& tel) noexcept {
+    std::memset(&tel, 0, sizeof(tel));
+    auto& ksec    = micant::km::sec_baremetal::BareMetalKernelSec::get();
+    auto& acpi    = micant::km::acpi_baremetal::BareMetalAcpiHal::get();
+    auto& ioapic  = micant::km::hal_ioapic::BareMetalIoApicEngine::get();
+    auto& rtc     = micant::km::hal_ioapic::BareMetalRtcEngine::get();
+    auto& hwSmp   = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+
+    tel.bootSecValid = ksec.isBootSecValid() ? 1u : 0u;
+    if (ksec.isBootSecValid()) {
+        const auto& bs = ksec.getBootSec();
+        tel.kernelImageBase          = bs.kernelImageBase;
+        tel.kernelImageSize          = bs.kernelImageSize;
+        tel.kaslrSlide               = bs.kaslrSlide;
+        tel.smbiosPhys               = bs.smbiosPhys;
+        tel.uefiSecureBoot           = bs.uefiSecureBoot;
+        tel.uefiSetupMode            = bs.uefiSetupMode;
+        tel.entropySourceMask        = bs.entropySourceMask;
+        std::memcpy(tel.ntoskrnlSha256, bs.ntoskrnlSha256, 32);
+        // Milestone 44: 100% Clean-Room winload.efi High-Half, Ed25519, BCD, Boot-Start & UEFI Runtime
+        tel.kernelPhysBase           = bs.kernelPhysBase;
+        tel.bootCr3Phys              = bs.bootCr3Phys;
+        tel.bootStackGuardVa         = bs.bootStackGuardVa;
+        tel.uefiRuntimeServicesVa    = bs.uefiRuntimeServicesVa;
+        tel.kernelHighHalfActive     = bs.kernelHighHalfActive;
+        tel.ed25519SigVerified       = bs.ed25519SigVerified;
+        tel.manifestSha256Matched    = bs.manifestSha256Matched;
+        tel.tpm2Present              = bs.tpm2Present;
+        tel.tpm2PcrExtended          = bs.tpm2PcrExtended;
+        tel.bcdLoaded                = bs.bcdLoaded;
+        tel.bcdTimeoutSec            = bs.bcdTimeoutSec;
+        tel.bootHivePreloaded        = bs.bootHivePreloaded;
+        tel.bootHiveSize             = bs.bootHiveSize;
+        tel.bootDriversPreloaded     = bs.bootDriversPreloaded;
+        tel.uefiSetVirtualMapOk      = bs.uefiSetVirtualMapOk;
+        tel.uefiRuntimeRegionsMapped = bs.uefiRuntimeRegionsMapped;
+        std::memcpy(tel.bootLoadOptions, bs.bootLoadOptions, sizeof(tel.bootLoadOptions));
+    }
+    tel.kernelActualRip       = ksec.getKernelActualRip();
+    tel.kernelActualRsp       = ksec.getKernelActualRsp();
+    tel.bootStackGuardActive  = ksec.isBootStackGuardActive() ? 1u : 0u;
+    tel.uefiPostBootGetTimeOk = ksec.isUefiPostBootGetTimeOk() ? 1u : 0u;
+    tel.uefiRuntimeYear       = ksec.getUefiRuntimeYear();
+    tel.uefiRuntimeMonth      = ksec.getUefiRuntimeMonth();
+    tel.uefiRuntimeDay        = ksec.getUefiRuntimeDay();
+    if (acpi.isHpetRunning()) tel.entropySourceMask |= micant::abi::MICA_ENTROPY_HPET;
+    if (rtc.getBootFileTime100ns() != 0) tel.entropySourceMask |= micant::abi::MICA_ENTROPY_RTC;
+
+    tel.kernelWxActive       = ksec.isKernelWxActive() ? 1u : 0u;
+    tel.kernelCodePagesRx    = ksec.getKernelCodePagesRx();
+    tel.kernelRoPagesRNx     = ksec.getKernelRoPagesRNx();
+    tel.kernelDataPagesRwNx  = ksec.getKernelDataPagesRwNx();
+    tel.idtReadOnlyLocked    = ksec.isIdtReadOnlyLocked() ? 1u : 0u;
+    tel.kuserSharedMapped    = ksec.isKuserSharedMapped() ? 1u : 0u;
+    tel.idtBaseVa            = ksec.getIdtBaseVa();
+    tel.idtPteRaw            = ksec.getIdtPteRaw();
+    tel.kuserSharedPteRaw    = ksec.getKuserSharedPteRaw();
+
+    tel.pic8259Masked        = ioapic.isPic8259Masked() ? 1u : 0u;
+    tel.ioApicOnline         = ioapic.isOnline() ? 1u : 0u;
+    tel.ioApicId             = ioapic.getIoApicId();
+    tel.ioApicVersion        = ioapic.getIoApicVersion();
+    tel.ioApicMaxRedir       = ioapic.getMaxRedir();
+    tel.rtcIrqVector         = micant::hal::idt::VECTOR_RTC_IRQ;
+    tel.rtcIrqCount          = rtc.getRtcIrqCount();
+    tel.kbdIrqCount          = rtc.getKbdIrqCount();
+    tel.rtcYear              = rtc.getYear();
+    tel.rtcMonth             = rtc.getMonth();
+    tel.rtcDay               = rtc.getDay();
+    tel.rtcHour              = rtc.getHour();
+    tel.rtcMinute            = rtc.getMinute();
+    tel.rtcSecond            = rtc.getSecond();
+    tel.acpiHasS5            = acpi.hasS5() ? 1u : 0u;
+    tel.acpiS5SlpTypA        = acpi.getS5SlpTypA();
+    tel.acpiS5SlpTypB        = acpi.getS5SlpTypB();
+    tel.acpiHasResetReg      = acpi.hasResetReg() ? 1u : 0u;
+    tel.rtcBootFileTime100ns = rtc.getBootFileTime100ns();
+
+    tel.onlineCores          = hwSmp.getOnlineCoreCount();
+    tel.wpCoresMask          = hwSmp.getWpCoresMask();
+    tel.nxeCoresMask         = hwSmp.getNxeCoresMask();
+    tel.smepCoresMask        = hwSmp.getSmepCoresMask();
+    tel.smapCoresMask        = hwSmp.getSmapCoresMask();
+    tel.umipCoresMask        = hwSmp.getUmipCoresMask();
+    tel.pceLockedCoresMask   = hwSmp.getPceLockedCoresMask();
+    tel.dr7CleanCoresMask    = hwSmp.getDr7CleanCoresMask();
+    tel.ist123ArmedCoresMask = hwSmp.getIst123ArmedCoresMask();
+    tel.specCtrlCoresMask    = hwSmp.getSpecCtrlCoresMask();
+    tel.cpuSecurityCaps      = hwSmp.getCpuSecurityCaps();
+    tel.csprngBytesGenerated = ksec.getCsprngBytesGenerated();
+    tel.apExceptionsDispatched = __atomic_load_n(&micant::km::exc_baremetal::g_apExceptionsDispatched, __ATOMIC_ACQUIRE);
+    tel.apExceptionsRecovered  = __atomic_load_n(&micant::km::exc_baremetal::g_apExceptionsRecovered, __ATOMIC_ACQUIRE);
+}
+
+void HalpFillHalFullTelemetry(micant::abi::MicaHalFullTelemetry& tel) noexcept {
+    std::memset(&tel, 0, sizeof(tel));
+    auto& acpi    = micant::km::acpi_baremetal::BareMetalAcpiHal::get();
+    auto& pci     = micant::km::hal_pci_dma::BareMetalHalPciEngine::get();
+    auto& dma     = micant::km::hal_pci_dma::BareMetalHalDmaEngine::get();
+    auto& clk     = micant::km::hal_clock_irq::BareMetalHalClockEngine::get();
+    auto& irq     = micant::km::hal_clock_irq::BareMetalHalInterruptController::get();
+    auto& rtc     = micant::km::hal_ioapic::BareMetalRtcEngine::get();
+    auto& idtEng  = micant::hal::idt::InterruptEngine64::get();
+
+    // 1. ACPI Platform & Power Management
+    tel.acpiRevision     = acpi.getAcpiRevision();
+    tel.acpiTableCount   = acpi.getTableCount();
+    tel.acpiModeEnabled  = acpi.isAcpiModeEnabled() ? 1u : 0u;
+    tel.sciIrq           = acpi.getSciIrq();
+    tel.sciVector        = micant::hal::idt::VECTOR_ACPI_SCI;
+    tel.sciRouted        = irq.isSciRouted() ? 1u : 0u;
+    tel.sciIrqCount      = irq.getSciIrqCount();
+    tel.pm1aEvtPort      = acpi.getPm1aEvtPort();
+    tel.pm1aCntPort      = acpi.getPm1aCntPort();
+    tel.pmTimerPort      = acpi.getPmTimerPort();
+    tel.pmTimerDelta     = clk.getPmTimerDelta();
+    tel.hasDsdt          = acpi.hasDsdt() ? 1u : 0u;
+    tel.hasS5            = acpi.hasS5() ? 1u : 0u;
+    tel.hasS3            = acpi.hasS3() ? 1u : 0u;
+    tel.hasS4            = acpi.hasS4() ? 1u : 0u;
+    tel.hasBgrt          = acpi.hasBgrt() ? 1u : 0u;
+    tel.hasWaet          = acpi.hasWaet() ? 1u : 0u;
+    tel.hasMcfg          = acpi.hasMcfg() ? 1u : 0u;
+    tel.hasDmar          = acpi.hasDmar() ? 1u : 0u;
+    tel.dmarDrhdCount    = acpi.getDmarDrhdCount();
+    tel.hasSrat          = acpi.hasSrat() ? 1u : 0u;
+    tel.sratNumaNodes    = acpi.getSratNumaNodes();
+    tel.madtCpuCount     = acpi.getMadtCpuCount();
+    tel.madtIoApicCount  = acpi.getIoApicCount();
+    tel.madtIsoCount     = acpi.getIsoCount();
+    tel.madtLapicNmiCount = acpi.getLapicNmiCount();
+
+    // 2. PCI / PCIe ECAM Bus, BARs & Capability Discovery
+    tel.pciUsesEcam      = pci.usesEcam() ? 1u : 0u;
+    tel.pciDeviceCount   = pci.getDeviceCount();
+    tel.pciEcamPhys      = pci.getEcamPhys();
+    tel.pciPmCapCount    = pci.getPmCapCount();
+    tel.pciMsiCapCount   = pci.getMsiCapCount();
+    tel.pciPcieCapCount  = pci.getPcieCapCount();
+    tel.pciMsixCapCount  = pci.getMsixCapCount();
+    uint32_t snapCount = (tel.pciDeviceCount < micant::abi::MICA_HAL_MAX_PCI_SNAPSHOT)
+                         ? tel.pciDeviceCount : micant::abi::MICA_HAL_MAX_PCI_SNAPSHOT;
+    for (uint32_t i = 0; i < snapCount; ++i) {
+        if (const auto* dev = pci.getDevice(i)) {
+            tel.pciDevices[i] = *dev;
+        }
+    }
+
+    // 3. Multi-Source Calibrated Clocks, Precision Stall & RTC
+    tel.hpetFreqHz        = acpi.getHpetFreqHz();
+    tel.pmTimerFreqHz     = (acpi.getPmTimerPort() != 0) ? micant::km::acpi_baremetal::ACPI_PM_TIMER_FREQ_HZ : 0ULL;
+    tel.tscCalibratedHz   = clk.getTscCalibratedHz();
+    tel.lapicCalibratedHz = static_cast<uint64_t>(idtEng.getCalibratedBusHz());
+    tel.hasInvariantTsc   = clk.hasInvariantTsc() ? 1u : 0u;
+    tel.hasTscDeadline    = clk.hasTscDeadline() ? 1u : 0u;
+    tel.stallRequestedUs  = clk.getStallRequestedUs();
+    tel.stallMeasuredUs   = clk.getStallMeasuredUs();
+    micant::km::hal_clock_irq::BareMetalHalClockEngine::queryRealTimeClock(tel.rtcTime);
+    uint64_t nowMonotonicMs = HalpQueryMonotonicMs();
+    micant::km::sec_baremetal::BareMetalKernelSec::get().updateKuserSharedDataTick(nowMonotonicMs);
+    tel.rtcFileTime100ns  = rtc.getLastFileTime100ns();
+
+    // 4. Multi-I/O APIC & Dynamic KINTERRUPT Vector Allocator
+    tel.ioApicOnlineCount   = irq.getIoApicOnlineCount();
+    tel.totalGsiCapacity    = irq.getTotalGsiCapacity();
+    tel.dynVectorsAllocated = irq.getDynVectorsAllocated();
+    tel.dynVectorsFreed     = irq.getDynVectorsFreed();
+    tel.dynActiveVectors    = irq.getDynActiveVectors();
+    tel.dynIsrFiresTotal    = irq.getDynIsrFiresTotal();
+    tel.lastDynVector       = irq.getLastDynVector();
+    tel.lastDynIrql         = irq.getLastDynIrql();
+
+    // 5. HAL DMA Adapter Common Buffers (< 4 GiB) & Scatter-Gather Lists
+    tel.dmaCommonAllocs        = dma.getTotalAllocs();
+    tel.dmaCommonFrees         = dma.getTotalFrees();
+    tel.dmaActiveCommonBufs    = dma.getActiveCount();
+    tel.dmaSgBuilds            = dma.getSgBuilds();
+    tel.dmaSgMaxElements       = dma.getSgMaxElements();
+    tel.dmaTotalBytesAllocated = dma.getTotalBytesAllocated();
+    tel.dmaActiveBytes         = dma.getActiveBytes();
+}
+
+
+void HalpFillCpuSecurityTelemetry(
+    micant::abi::MicaCpuSecurityTelemetry& tel,
+    uint64_t callerKernelCr3,
+    uint32_t callerMitFlags
+) noexcept {
+    std::memset(&tel, 0, sizeof(tel));
+    auto& cpuSec = micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get();
+    auto& ksec   = micant::km::sec_baremetal::BareMetalKernelSec::get();
+    auto& hwSmp  = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+
+    // 1. Live Hardware KVA Shadow / KPTI Page-Table Isolation Audit
+    cpuSec.auditCallerKptiIsolation(callerKernelCr3, tel);
+
+    // 2. Read-Only GDT + Read-Only IDT + Kernel W^X + Boot Stack Guard
+    tel.gdtReadOnlyLocked    = ksec.isGdtReadOnlyLocked() ? 1u : 0u;
+    tel.idtReadOnlyLocked    = ksec.isIdtReadOnlyLocked() ? 1u : 0u;
+    tel.kernelWxActive       = ksec.isKernelWxActive() ? 1u : 0u;
+    tel.bootStackGuardActive = ksec.isBootStackGuardActive() ? 1u : 0u;
+    tel.gdtBaseVa            = ksec.getGdtBaseVa();
+    tel.gdtPteRaw            = ksec.getGdtPteRaw();
+    tel.idtBaseVa            = ksec.getIdtBaseVa();
+    tel.idtPteRaw            = ksec.getIdtPteRaw();
+
+    // 3. Per-Core Hardware Protection Masks
+    uint32_t online = hwSmp.getOnlineCoreCount();
+    tel.onlineCores          = online;
+    tel.wpCoresMask          = hwSmp.getWpCoresMask();
+    tel.nxeCoresMask         = hwSmp.getNxeCoresMask();
+    tel.smepCoresMask        = hwSmp.getSmepCoresMask();
+    tel.smapCoresMask        = hwSmp.getSmapCoresMask();
+    tel.umipCoresMask        = hwSmp.getUmipCoresMask();
+    tel.pceLockedCoresMask   = hwSmp.getPceLockedCoresMask();
+    tel.dr7CleanCoresMask    = hwSmp.getDr7CleanCoresMask();
+    tel.ist123ArmedCoresMask = hwSmp.getIst123ArmedCoresMask();
+    tel.fsgsbaseCoresMask    = hwSmp.getFsGsBaseCoresMask();
+    tel.osxsaveCoresMask     = hwSmp.getOsXsaveCoresMask();
+    tel.pkeCoresMask         = hwSmp.getPkeCoresMask();
+    tel.pcideCoresMask       = hwSmp.getPcideCoresMask();
+    tel.specCtrlCoresMask    = hwSmp.getSpecCtrlCoresMask();
+
+    // 4. Speculative Execution, Side-Channel & ISA Security Capabilities
+    tel.baseCpuCaps          = hwSmp.getCpuSecurityCaps();
+    tel.extCpuCaps           = hwSmp.getExtCpuSecurityCaps();
+    tel.archCapabilitiesMsr  = hwSmp.getArchCapabilitiesMsr();
+    tel.callerMitigationFlags = callerMitFlags;
+
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint32_t a0 = 0, b0 = 0, c0 = 0, d0 = 0;
+    __asm__ __volatile__("cpuid" : "=a"(a0), "=b"(b0), "=c"(c0), "=d"(d0) : "a"(0));
+    std::memcpy(tel.cpuVendor + 0, &b0, 4);
+    std::memcpy(tel.cpuVendor + 4, &d0, 4);
+    std::memcpy(tel.cpuVendor + 8, &c0, 4);
+    tel.cpuVendor[12] = '\0';
+#endif
+
+    // 5. Per-Core Live Hardware Register Audit Snapshots
+    uint32_t copyCores = (online < micant::abi::MICA_CPU_SEC_MAX_CORES)
+                       ? online : micant::abi::MICA_CPU_SEC_MAX_CORES;
+    for (uint32_t i = 0; i < copyCores; ++i) {
+        if (const auto* snap = hwSmp.getCoreSecuritySnapshot(i)) {
+            tel.cores[i] = *snap;
+        }
+    }
+}
+
+void HalpFillSchedulerSmpTelemetry(
+    micant::abi::MicaSchedulerSmpTelemetry& tel,
+    const micant::km::ps_baremetal::Cr3ProcessSlot* callerProc
+) noexcept {
+    tel = micant::abi::MicaSchedulerSmpTelemetry{};
+    auto& hwSmp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+    auto& irql  = micant::km::irql_dpc::BareMetalIrqlDpcEngine::get();
+    auto& mp    = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+    auto& acpi  = micant::km::acpi_baremetal::BareMetalAcpiHal::get();
+
+    uint32_t online = hwSmp.getOnlineCoreCount();
+    if (online == 0u) online = 1u;
+    uint32_t sratNodes = acpi.getSratNumaNodes();
+    tel.onlineCores           = online;
+    tel.numaNodeCount         = (sratNodes > 0u) ? sratNodes : 1u;
+    tel.apicModeX2            = hwSmp.isX2Apic() ? 1u : 0u;
+    tel.readySummaryMask      = mp.getReadySummaryMask();
+    tel.activeProcessorMask   = hwSmp.getActiveProcessorMask();
+    tel.balanceSetScans       = mp.getBalanceSetScans();
+    tel.starvationBoosts      = mp.getStarvationBoosts();
+    tel.priorityClassChanges  = mp.getPriorityClassChanges();
+    tel.realtimePreemptions   = mp.getRealtimePreemptions();
+    tel.idealProcessorHits    = mp.getIdealProcessorHits();
+    tel.workStealMigrations   = mp.getWorkStealMigrations();
+    tel.ipiGenericCallsTotal  = hwSmp.getIpiGenericCallsTotal();
+    tel.ipiGenericCoreExecs   = hwSmp.getIpiGenericCoreExecs();
+    tel.tlbShootdownsTotal    = hwSmp.getTotalTlbShootdowns();
+    tel.tlbShootdownCoreAcks  = hwSmp.getTlbShootdownCoreAcks();
+    tel.crossCoreDpcsQueued   = irql.getTotalCrossCoreDpcsQueued();
+    tel.crossCoreDpcsRetired  = irql.getTotalCrossCoreDpcsRetired();
+    tel.apClockDpcsTotal      = irql.getTotalApClockDpcs();
+    if (callerProc) {
+        tel.callerPriorityClass  = callerProc->priorityClass;
+        tel.callerBasePriority   = static_cast<int32_t>(callerProc->basePriority);
+        tel.callerIdealProcessor = (callerProc->idealProcessor < online)
+                                 ? callerProc->idealProcessor : callerProc->lastCoreIdx;
+    } else {
+        tel.callerPriorityClass  = micant::abi::MICA_NORMAL_PRIORITY_CLASS;
+        tel.callerBasePriority   = micant::abi::MICA_NT_PRIORITY_NORMAL;
+        tel.callerIdealProcessor = 0u;
+    }
+
+    uint32_t curCore = hwSmp.getCurrentLogicalCoreIdx();
+    uint32_t copyN = (online < micant::abi::MICA_SCHED_SMP_MAX_CORES)
+                   ? online : micant::abi::MICA_SCHED_SMP_MAX_CORES;
+    for (uint32_t i = 0; i < copyN; ++i) {
+        auto& dst = tel.perCpu[i];
+        dst.logicalCoreIdx = i;
+        if (const auto* kp = hwSmp.getKpcr(i)) {
+            dst.hardwareApicId  = kp->hardwareApicId;
+            dst.online          = __atomic_load_n(&kp->onlineFlag, __ATOMIC_ACQUIRE);
+            dst.currentPid      = (i == 0 && mp.getCurrentProcess())
+                                ? mp.getCurrentProcess()->pid
+                                : __atomic_load_n(&kp->prcb.currentPid, __ATOMIC_ACQUIRE);
+            dst.idleTicks       = __atomic_load_n(&kp->prcb.idleTicks, __ATOMIC_ACQUIRE);
+            dst.kernelTicks     = __atomic_load_n(&kp->prcb.kernelTicks, __ATOMIC_ACQUIRE);
+            dst.userTicks       = __atomic_load_n(&kp->prcb.userTicks, __ATOMIC_ACQUIRE);
+            dst.ipiGenericCount = __atomic_load_n(&kp->prcb.ipiGenericCount, __ATOMIC_ACQUIRE);
+            dst.tlbFlushCount   = __atomic_load_n(&kp->prcb.tlbFlushCount, __ATOMIC_ACQUIRE);
+            dst.contextSwitches = (i == 0)
+                                ? (mp.getTotalPreemptiveSwitches() + mp.getTotalVoluntaryYields())
+                                : __atomic_load_n(&kp->prcb.cr3Switches, __ATOMIC_ACQUIRE);
+        }
+        dst.currentIrql       = irql.getCurrentIrql(i);
+        dst.hwCr8             = (i == curCore) ? micant::km::irql_dpc::BareMetalIrqlDpcEngine::readHardwareCr8()
+                                               : dst.currentIrql;
+        dst.dpcCount          = irql.getPerCpuDpcsRetired(i);
+        dst.clockDpcCount     = irql.getPerCpuClockDpcs(i);
+        dst.crossCoreDpcCount = irql.getPerCpuCrossCoreDpcsRetired(i);
+    }
+}
+
+void HalpFillHmbMmTelemetry(micant::abi::MicaHmbMmTelemetry& tel) noexcept {
+    std::memset(&tel, 0, sizeof(tel));
+    const auto& hmb   = micant::km::hmb_pagefile::HmbPagefileManager::get();
+    const auto& ht    = hmb.getTelemetry();
+    const auto& zswap = micant::km::hmb_pagefile::HmbZSwapEngine::get();
+    const auto& pfn   = micant::km::mm_baremetal::BareMetalPfnAllocator::get();
+    const auto& mmt   = micant::km::mm_baremetal::BareMetalMemoryManager::get().getTelemetry();
+    const auto& kpool = micant::km::mm_baremetal::BareMetalHmbKernelPool::get();
+
+    tel.hmbMagic              = micant::km::hmb_pagefile::HMB_MAGIC_UINT64;
+    tel.hmbVersion            = micant::km::hmb_pagefile::HMB_VERSION_2_0;
+    tel.hmbMounted            = hmb.isDiskMounted() ? 1u : 0u;
+    tel.hmbBaseLba            = hmb.getBaseLba();
+    tel.hmbTotalSlots         = hmb.getTotalSlots();
+    tel.hmbActiveSlots        = hmb.getAllocatedSlots();
+    tel.hmbFreeSlots          = hmb.getFreeSlots();
+    tel.hmbPageOuts           = ht.pageOutsCount;
+    tel.hmbPageIns            = ht.pageInsCount;
+    tel.hmbZeroDedupHits      = ht.zeroPageDedupHits;
+    tel.hmbPatternDedupHits   = ht.patternDedupHits;
+    tel.hmbZSwapHits          = ht.zSwapHits;
+    tel.hmbZSwapActiveSlots   = zswap.getActiveZSlots();
+    tel.hmbDiskSwapOuts       = ht.diskSwapOuts;
+    tel.hmbDiskSwapIns        = ht.diskSwapIns;
+    tel.hmbSectorsWritten     = ht.totalSectorsWritten;
+    tel.hmbSectorsRead        = ht.totalSectorsRead;
+    tel.hmbBytesSaved         = ht.bytesSavedByCompression;
+    tel.hmbClusterBursts      = ht.dmaBurstCount;
+    tel.pfnTotalPages         = pfn.getTotalPages();
+    tel.pfnFreePages          = pfn.getFreePages();
+    tel.pfnAllocatedPages     = pfn.getAllocatedPages();
+    tel.pfnLockedPages        = pfn.getLockedPages();
+    tel.pfnLargePages2Mb      = pfn.getLargePages2Mb();
+    tel.mmTransitionFaults    = mmt.transitionFaults;
+    tel.mmApTransitionFaults  = mmt.apTransitionFaults;
+    tel.mmWorkingSetTrims     = mmt.workingSetTrims;
+    tel.mmPagesTrimmed        = mmt.pagesTrimmed;
+    tel.mmResetPagesDiscarded = mmt.resetPagesDiscarded;
+    tel.mmFlushedSectionPages = mmt.flushedSectionPages;
+    tel.kpoolTotalSlots       = kpool.getTotalSlots();
+    tel.kpoolActiveSlots      = kpool.getActiveSlots();
+    tel.kpoolTotalAllocs      = kpool.getTotalAllocs();
+    tel.kpoolTotalFrees       = kpool.getTotalFrees();
+    tel.kpoolBytesInUse       = kpool.getBytesInUse();
+    const char* tr = hmb.getTransportName();
+    size_t ti = 0;
+    if (tr) {
+        while (tr[ti] && ti + 1 < sizeof(tel.hmbTransport)) {
+            tel.hmbTransport[ti] = tr[ti];
+            ++ti;
+        }
+    }
+    tel.hmbTransport[ti] = '\0';
+}
+
+void HalpFillMemoryStatusEx(micant::abi::MicaMemoryStatusEx& ms) noexcept {
+    std::memset(&ms, 0, sizeof(ms));
+    const auto& pfn = micant::km::mm_baremetal::BareMetalPfnAllocator::get();
+    const auto& hmb = micant::km::hmb_pagefile::HmbPagefileManager::get();
+
+    uint64_t totalPhysBytes = static_cast<uint64_t>(pfn.getTotalPages()) * 4096ULL;
+    uint64_t availPhysBytes = static_cast<uint64_t>(pfn.getFreePages()) * 4096ULL;
+    uint64_t totalHmbBytes  = static_cast<uint64_t>(hmb.getTotalSlots()) * 4096ULL;
+    uint64_t availHmbBytes  = static_cast<uint64_t>(hmb.getFreeSlots()) * 4096ULL;
+
+    ms.dwLength                = sizeof(micant::abi::MicaMemoryStatusEx);
+    ms.ullTotalPhys            = totalPhysBytes;
+    ms.ullAvailPhys            = availPhysBytes;
+    ms.ullTotalPageFile        = totalPhysBytes + totalHmbBytes;
+    ms.ullAvailPageFile        = availPhysBytes + availHmbBytes;
+    ms.ullTotalVirtual         = 0x00007FFFFFFF0000ULL;
+    ms.ullAvailVirtual         = ms.ullTotalVirtual - (static_cast<uint64_t>(pfn.getAllocatedPages()) * 4096ULL);
+    ms.ullAvailExtendedVirtual = 0ULL;
+    if (totalPhysBytes > 0) {
+        uint64_t used = (totalPhysBytes > availPhysBytes) ? (totalPhysBytes - availPhysBytes) : 0ULL;
+        ms.dwMemoryLoad = static_cast<uint32_t>((used * 100ULL) / totalPhysBytes);
+    }
+}
+
+void HalpFillMtThreadTelemetry(micant::abi::MicaMtThreadTelemetry& tel) noexcept {
+    auto& smp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+    std::memset(&tel, 0, sizeof(tel));
+    tel.magic                  = micant::abi::MICA_MT_TELEMETRY_MAGIC;
+    tel.maxSmpThreadSlots      = micant::abi::MICA_MAX_SMP_THREAD_SLOTS;
+    tel.totalThreadsDispatched = smp.getTotalApR3ThreadsDispatched();
+    tel.totalThreadsQueued     = smp.getTotalThreadsQueued();
+    tel.totalThreadsCompleted  = smp.getTotalApR3ThreadsCompleted();
+    tel.activeThreadsNow       = smp.getActiveThreadCount();
+    tel.perThreadTlsClones     = smp.getTotalPerThreadTlsClones();
+    tel.apVmAllocs             = __atomic_load_n(&s_apVmAllocs, __ATOMIC_ACQUIRE);
+    tel.apVmFrees              = __atomic_load_n(&s_apVmFrees, __ATOMIC_ACQUIRE);
+    tel.apPipeWrites           = __atomic_load_n(&s_apPipeWrites, __ATOMIC_ACQUIRE);
+    tel.apNestedThreadCreates  = __atomic_load_n(&s_apNestedThreadCreates, __ATOMIC_ACQUIRE);
+    tel.wdkExportCount         = 200u;
+}
+
+// Milestone 71: Process Environment/CWD Inheritance, CREATE_SUSPENDED & 200-Export WDK Counters
+
+void HalpFillProcEnv71Telemetry(micant::abi::MicaProcEnv71Telemetry& tel) noexcept {
+    auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+    auto& sl = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+    std::memset(&tel, 0, sizeof(tel));
+    tel.magic                     = micant::abi::MICA_PROC_ENV71_MAGIC;
+    tel.processesCreatedWithExt   = __atomic_load_n(&s_procEnv71Cnt.processesCreatedWithExt, __ATOMIC_ACQUIRE);
+    tel.envBlocksPropagated       = __atomic_load_n(&s_procEnv71Cnt.envBlocksPropagated, __ATOMIC_ACQUIRE);
+    tel.cwdOverridesApplied       = __atomic_load_n(&s_procEnv71Cnt.cwdOverridesApplied, __ATOMIC_ACQUIRE);
+    tel.suspendedProcessesCreated = __atomic_load_n(&s_procEnv71Cnt.suspendedProcessesCreated, __ATOMIC_ACQUIRE);
+    tel.primaryThreadsSuspended   = __atomic_load_n(&s_procEnv71Cnt.primaryThreadsSuspended, __ATOMIC_ACQUIRE);
+    tel.primaryThreadsResumed     = __atomic_load_n(&s_procEnv71Cnt.primaryThreadsResumed, __ATOMIC_ACQUIRE);
+    tel.activeSuspendedProcesses  = mp.getActiveSuspendedCount();
+    tel.wdkProcEnvCalls           = sl.getWdkProcEnvCalls();
+    tel.wdkExportCount            = 224u;
+    tel.ntGlobalFlags             = sl.getNtGlobalFlags();
+}
+
+void HalpFillRpcEvt72Telemetry(micant::abi::MicaRpcEvt72Telemetry& tel) noexcept {
+    auto& sl = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+    micant::km::evtlog_baremetal::BareMetalEventLogEngine::get().fillTelemetry(
+        sl.getWdkRpcEvtCalls(), 224u, tel);
+}
+
+void HalpFillSspiOle73Telemetry(micant::abi::MicaSspiOle73Telemetry& tel) noexcept {
+    auto& sl = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+    micant::km::sspi_baremetal::BareMetalSspiEngine::get().fillTelemetry(
+        sl.getWdkRegStrCalls(), 224u, tel);
+}
+
+// Milestone 69: System Telemetry, Toolhelp32, PSAPI & 186-Export WDK Counters & Helpers
+
+uint64_t HalpComputeProcessCommittedBytes(const micant::km::ps_baremetal::Cr3ProcessSlot& sl, bool isCurrent) noexcept {
+    const auto& vt = isCurrent ? micant::km::mm_baremetal::BareMetalVadTable::get() : sl.vadTable;
+    uint64_t total = 0ULL;
+    for (size_t i = 0; i < micant::km::mm_baremetal::BareMetalVadTable::MAX_VADS; ++i) {
+        const auto* v = vt.getVad(i);
+        if (!v || !v->inUse || v->endVa <= v->startVa) continue;
+        if ((v->allocationType & micant::km::mm_baremetal::MEM_COMMIT) != 0u || v->allocationType == 0u) {
+            total += (v->endVa - v->startVa);
+        }
+    }
+    if (total == 0ULL) {
+        total = static_cast<uint64_t>(sl.exeSizeOfImage) +
+                micant::km::ps_baremetal::PROC_STACK_SIZE +
+                micant::km::ps_baremetal::PROC_TEB_SIZE;
+    }
+    return total;
+}
+
+void HalpFillSysInfoBasic(micant::abi::MicaSystemBasicInfo& out) noexcept {
+    std::memset(&out, 0, sizeof(out));
+    const auto& pfn = micant::km::mm_baremetal::BareMetalPfnAllocator::get();
+    const auto& smp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+    uint32_t online = smp.getOnlineCoreCount() ? smp.getOnlineCoreCount() : 1u;
+    out.timerResolution              = 100000u; // 10 ms / 100 Hz
+    out.pageSize                     = 4096u;
+    out.numberOfPhysicalPages        = static_cast<uint32_t>(pfn.getTotalPages());
+    out.lowestPhysicalPageNumber     = 1u;
+    out.highestPhysicalPageNumber    = static_cast<uint32_t>(pfn.getTotalPages());
+    out.allocationGranularity        = 65536u;
+    out.minimumUserModeAddress       = 0x0000000000010000ULL;
+    out.maximumUserModeAddress       = 0x00007FFFFFFEFFFFULL;
+    out.activeProcessorsAffinityMask = (online >= 64u) ? ~0ULL : ((1ULL << online) - 1ULL);
+    out.numberOfProcessors           = static_cast<uint8_t>(online);
+}
+
+void HalpFillSysInfoTimeOfDay(micant::abi::MicaSystemTimeOfDayInfo& out) noexcept {
+    std::memset(&out, 0, sizeof(out));
+    uint64_t nowFt = HalpQueryLiveFileTime100ns();
+    uint64_t up100ns = HalpQueryMonotonicMs() * 10000ULL;
+    out.currentTime  = static_cast<int64_t>(nowFt);
+    out.bootTime     = static_cast<int64_t>((nowFt > up100ns) ? (nowFt - up100ns) : nowFt);
+    out.timeZoneBias = 0LL;
+    out.timeZoneId   = 0u;
+    out.bootTimeBias = 0ULL;
+}
+
+void HalpFillSysInfoHandleSnap(micant::abi::MicaSystemHandleSnapshot& out) noexcept {
+    std::memset(&out, 0, sizeof(out));
+    out.magic = micant::abi::MICA_SYSINFO69_MAGIC;
+    micant::abi::MicaObTelemetry obt{};
+    micant::km::ob_sync::BareMetalDispatcherManager::get().queryTelemetry(obt);
+    micant::abi::MicaIpcTelemetry ipct{};
+    micant::km::ipc_baremetal::BareMetalPipeManager::get().fillTelemetry(ipct);
+    micant::km::ipc_baremetal::BareMetalAlpcManager::get().fillTelemetry(ipct);
+    auto srmt = micant::km::srm_baremetal::BareMetalSecurityMonitor::get().getTelemetry();
+    auto iot  = micant::km::io_baremetal::BareMetalIoCompletionManager::get().getTelemetry();
+    micant::abi::MicaJobApcTelemetry jat{};
+    micant::km::job_apc_baremetal::BareMetalJobManager::get().fillTelemetry(jat);
+    auto nett = micant::km::net_stack::BareMetalNdisAfdEngine::get().getTelemetry(200u);
+
+    auto& mp  = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+    auto& smp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+    uint32_t procs = 0u;
+    for (size_t i = 0; i < micant::km::ps_baremetal::BareMetalCr3ProcessManager::MAX_PROCS; ++i) {
+        const auto* sl = mp.getSlot(i);
+        if (sl && sl->inUse && sl->state != micant::km::ps_baremetal::Cr3ProcState::Terminated) ++procs;
+    }
+    uint32_t threads = procs + smp.getActiveThreadCount();
+
+    out.obHandles        = obt.activeHandles;
+    out.pipeHandles      = ipct.activePipes;
+    out.alpcHandles      = ipct.activeAlpcPorts;
+    out.socketHandles    = nett.activeSockets;
+    out.tokenHandles     = srmt.activeTokenHandles;
+    out.iocpHandles      = iot.activeIocps;
+    out.jobHandles       = jat.activeJobs;
+    out.activeProcesses  = procs;
+    out.activeThreads    = threads;
+    out.totalOpenHandles = out.obHandles + out.pipeHandles + out.alpcHandles +
+                           out.socketHandles + out.tokenHandles + out.iocpHandles + out.jobHandles +
+                           procs; // include process handles
+}
+
+void HalpFillPerformanceInfo(micant::abi::MicaPerformanceInfo& out) noexcept {
+    std::memset(&out, 0, sizeof(out));
+    const auto& pfn = micant::km::mm_baremetal::BareMetalPfnAllocator::get();
+    const auto& hmb = micant::km::hmb_pagefile::HmbPagefileManager::get();
+    micant::abi::MicaSystemHandleSnapshot hs{};
+    HalpFillSysInfoHandleSnap(hs);
+
+    uint64_t totalPages = static_cast<uint64_t>(pfn.getTotalPages());
+    uint64_t freePages  = static_cast<uint64_t>(pfn.getFreePages());
+    uint64_t usedPages  = static_cast<uint64_t>(pfn.getAllocatedPages());
+    if (usedPages == 0ULL && totalPages > freePages) usedPages = totalPages - freePages;
+
+    out.cb                = sizeof(micant::abi::MicaPerformanceInfo);
+    out.commitTotal       = usedPages;
+    out.commitLimit       = totalPages + static_cast<uint64_t>(hmb.getTotalSlots());
+    out.commitPeak        = usedPages;
+    out.physicalTotal     = totalPages;
+    out.physicalAvailable = freePages;
+    out.systemCache       = 64ULL; // Active Cc VACB cache pages
+    out.kernelTotal       = 256ULL;
+    out.kernelPaged       = 128ULL;
+    out.kernelNonpaged    = 128ULL;
+    out.pageSize          = 4096ULL;
+    out.handleCount       = hs.totalOpenHandles;
+    out.processCount      = hs.activeProcesses;
+    out.threadCount       = hs.activeThreads;
+}
+
+uint32_t HalpCollectProcessList(micant::abi::MicaProcSnapEntry* dst, uint32_t maxSlots) noexcept {
+    auto& mp  = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+    auto& smp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+    const auto* cur = mp.getCurrentProcess();
+    uint32_t outCnt = 0u;
+    for (size_t i = 0; i < micant::km::ps_baremetal::BareMetalCr3ProcessManager::MAX_PROCS && outCnt < maxSlots; ++i) {
+        const auto* sl = mp.getSlot(i);
+        if (!sl || !sl->inUse || sl->state == micant::km::ps_baremetal::Cr3ProcState::Terminated) continue;
+        micant::abi::MicaProcSnapEntry e{};
+        e.pid          = sl->pid;
+        e.parentPid    = sl->parentPid;
+        e.basePriority = sl->basePriority;
+        e.sessionId    = sl->sessionId;
+        e.moduleCount  = static_cast<uint32_t>(sl->peLoader.getLoadedModuleCount()) + 1u;
+        uint32_t thCnt = 1u;
+        for (size_t t = 1; t < micant::km::smp_baremetal::MAX_SMP_THREADS; ++t) {
+            const auto* ts = smp.getThreadSlot(t);
+            if (!ts || ts->ownerPid != sl->pid) continue;
+            uint32_t st = __atomic_load_n(&ts->state, __ATOMIC_ACQUIRE);
+            if (st == static_cast<uint32_t>(micant::km::smp_baremetal::SmpThreadState::Dispatched) ||
+                st == static_cast<uint32_t>(micant::km::smp_baremetal::SmpThreadState::Running) ||
+                st == static_cast<uint32_t>(micant::km::smp_baremetal::SmpThreadState::Suspended) ||
+                st == static_cast<uint32_t>(micant::km::smp_baremetal::SmpThreadState::ReadyQueued)) {
+                ++thCnt;
+            }
+        }
+        e.threadCount     = thCnt;
+        e.workingSetBytes = HalpComputeProcessCommittedBytes(*sl, cur && cur->pid == sl->pid);
+        size_t k = 0u;
+        while (sl->imageName[k] && k + 1u < sizeof(e.imageName)) { e.imageName[k] = sl->imageName[k]; ++k; }
+        e.imageName[k] = '\0';
+        dst[outCnt++] = e;
+    }
+    return outCnt;
+}
+
+uint32_t HalpCollectThreadList(micant::abi::MicaThreadSnapEntry* dst, uint32_t maxSlots) noexcept {
+    auto& mp  = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+    auto& smp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+    uint32_t outCnt = 0u;
+    for (size_t i = 0; i < micant::km::ps_baremetal::BareMetalCr3ProcessManager::MAX_PROCS && outCnt < maxSlots; ++i) {
+        const auto* sl = mp.getSlot(i);
+        if (!sl || !sl->inUse || sl->state == micant::km::ps_baremetal::Cr3ProcState::Terminated) continue;
+        micant::abi::MicaThreadSnapEntry e{};
+        e.tid           = sl->tid;
+        e.ownerPid      = sl->pid;
+        e.basePriority  = sl->basePriority;
+        e.deltaPriority = sl->dynamicPriority - sl->basePriority;
+        e.coreApicId    = sl->lastCoreIdx;
+        e.state         = static_cast<uint32_t>(sl->state);
+        dst[outCnt++] = e;
+    }
+    for (size_t t = 1; t < micant::km::smp_baremetal::MAX_SMP_THREADS && outCnt < maxSlots; ++t) {
+        const auto* ts = smp.getThreadSlot(t);
+        if (!ts) continue;
+        uint32_t st = __atomic_load_n(&ts->state, __ATOMIC_ACQUIRE);
+        if (st == static_cast<uint32_t>(micant::km::smp_baremetal::SmpThreadState::Dispatched) ||
+            st == static_cast<uint32_t>(micant::km::smp_baremetal::SmpThreadState::Running) ||
+            st == static_cast<uint32_t>(micant::km::smp_baremetal::SmpThreadState::Suspended) ||
+            st == static_cast<uint32_t>(micant::km::smp_baremetal::SmpThreadState::ReadyQueued)) {
+            micant::abi::MicaThreadSnapEntry e{};
+            e.tid           = ts->threadId;
+            e.ownerPid      = ts->ownerPid;
+            e.basePriority  = ts->basePriority;
+            e.deltaPriority = ts->dynamicPriority - ts->basePriority;
+            e.coreApicId    = __atomic_load_n(&ts->executedOnApicId, __ATOMIC_ACQUIRE);
+            e.state         = st;
+            dst[outCnt++] = e;
+        }
+    }
+    return outCnt;
+}
+
+bool HalpFillProcessMemCounters(uint32_t targetPid, micant::abi::MicaProcessMemCounters& out) noexcept {
+    auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+    const auto* cur = mp.getCurrentProcess();
+    const micant::km::ps_baremetal::Cr3ProcessSlot* target = nullptr;
+    for (size_t i = 0; i < micant::km::ps_baremetal::BareMetalCr3ProcessManager::MAX_PROCS; ++i) {
+        const auto* sl = mp.getSlot(i);
+        if (sl && sl->inUse && sl->pid == targetPid) { target = sl; break; }
+    }
+    if (!target) return false;
+    uint64_t committed = HalpComputeProcessCommittedBytes(*target, cur && cur->pid == targetPid);
+    std::memset(&out, 0, sizeof(out));
+    out.cb                         = sizeof(micant::abi::MicaProcessMemCounters);
+    out.pageFaultCount             = static_cast<uint32_t>(target->syscallCount & 0xFFFFu) + 16u;
+    out.workingSetSize             = committed;
+    out.peakWorkingSetSize         = committed;
+    out.quotaPagedPoolUsage        = 32768ULL;
+    out.quotaPeakPagedPoolUsage    = 32768ULL;
+    out.quotaNonPagedPoolUsage     = 16384ULL;
+    out.quotaPeakNonPagedPoolUsage = 16384ULL;
+    out.pagefileUsage              = committed;
+    out.peakPagefileUsage          = committed;
+    out.privateUsage               = committed;
+    return true;
+}
+
+uint32_t HalpCollectProcessModules(uint32_t targetPid, micant::abi::MicaProcModuleEntry* dst, uint32_t maxSlots) noexcept {
+    auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+    const micant::km::ps_baremetal::Cr3ProcessSlot* target = nullptr;
+    for (size_t i = 0; i < micant::km::ps_baremetal::BareMetalCr3ProcessManager::MAX_PROCS; ++i) {
+        const auto* sl = mp.getSlot(i);
+        if (sl && sl->inUse && sl->pid == targetPid) { target = sl; break; }
+    }
+    if (!target || maxSlots == 0u) return 0u;
+    uint32_t outCnt = 0u;
+    // Entry 0: Main EXE
+    {
+        micant::abi::MicaProcModuleEntry e{};
+        e.baseVa       = target->exeBaseVa;
+        e.sizeOfImage  = target->exeSizeOfImage ? target->exeSizeOfImage : 65536u;
+        e.flags        = 1u;
+        e.entryPointVa = target->entryPointVa;
+        size_t k = 0u;
+        while (target->imageName[k] && k + 1u < sizeof(e.moduleName)) { e.moduleName[k] = target->imageName[k]; ++k; }
+        e.moduleName[k] = '\0';
+        dst[outCnt++] = e;
+    }
+    // Entries 1..N: All loaded DLLs from target->peLoader
+    for (size_t d = 0; d < target->peLoader.getModuleSlotCap() && outCnt < maxSlots; ++d) {
+        const auto* m = target->peLoader.getModule(d);
+        if (!m || !m->inUse) continue;
+        micant::abi::MicaProcModuleEntry e{};
+        e.baseVa       = m->baseVa;
+        e.sizeOfImage  = m->sizeOfImage;
+        e.flags        = 0u;
+        e.entryPointVa = m->entryPointVa;
+        size_t k = 0u;
+        while (m->name[k] && k + 1u < sizeof(e.moduleName)) { e.moduleName[k] = m->name[k]; ++k; }
+        e.moduleName[k] = '\0';
+        dst[outCnt++] = e;
+    }
+    return outCnt;
+}
+
+void HalpFillSysInfo69Telemetry(micant::abi::MicaSysInfo69Telemetry& tel) noexcept {
+    std::memset(&tel, 0, sizeof(tel));
+    tel.magic                 = micant::abi::MICA_SYSINFO69_MAGIC;
+    tel.sysBasicQueries       = __atomic_load_n(&s_sysInfo69Cnt.sysBasicQueries, __ATOMIC_ACQUIRE);
+    tel.sysTimeOfDayQueries   = __atomic_load_n(&s_sysInfo69Cnt.sysTimeOfDayQueries, __ATOMIC_ACQUIRE);
+    tel.sysHandleQueries      = __atomic_load_n(&s_sysInfo69Cnt.sysHandleQueries, __ATOMIC_ACQUIRE);
+    tel.sysPerfCounterQueries = __atomic_load_n(&s_sysInfo69Cnt.sysPerfCounterQueries, __ATOMIC_ACQUIRE);
+    tel.procListQueries       = __atomic_load_n(&s_sysInfo69Cnt.procListQueries, __ATOMIC_ACQUIRE);
+    tel.threadListQueries     = __atomic_load_n(&s_sysInfo69Cnt.threadListQueries, __ATOMIC_ACQUIRE);
+    tel.procVmQueries         = __atomic_load_n(&s_sysInfo69Cnt.procVmQueries, __ATOMIC_ACQUIRE);
+    tel.procModuleQueries     = __atomic_load_n(&s_sysInfo69Cnt.procModuleQueries, __ATOMIC_ACQUIRE);
+    tel.procImageNameQueries  = __atomic_load_n(&s_sysInfo69Cnt.procImageNameQueries, __ATOMIC_ACQUIRE);
+    tel.wdkProcInfoCalls      = micant::km::sys_loader::BareMetalSysDriverLoader::get().getWdkProcInfoCalls();
+    tel.wdkExportCount        = 224u;
+}
+
+
+
+void HalpFillKernelScale74Telemetry(micant::abi::MicaKernelScale74Telemetry& tel) noexcept {
+    std::memset(&tel, 0, sizeof(tel));
+    tel.magic                 = micant::abi::MICA_SCALE74_MAGIC;
+    tel.kernelTuCount         = g_kernelTuCount;
+    tel.singletonParityMask   = g_kernelSingletonParityMask;
+    tel.vadBaseCapacity       = static_cast<uint32_t>(micant::km::mm_baremetal::BareMetalVadTable::BASE_VADS);
+    tel.vadMaxCapacity        = static_cast<uint32_t>(micant::km::mm_baremetal::BareMetalVadTable::MAX_VADS);
+    tel.vadExtPagesActive     = micant::km::mm_baremetal::BareMetalVadTable::getExtPagesActive();
+    tel.vadExtPagesPeak       = micant::km::mm_baremetal::BareMetalVadTable::getExtPagesPeak();
+    tel.vadExtPagesAllocTotal = micant::km::mm_baremetal::BareMetalVadTable::getExtPagesAllocTotal();
+    tel.vadExtPagesFreedTotal = micant::km::mm_baremetal::BareMetalVadTable::getExtPagesFreedTotal();
+    tel.procMaxSlots          = static_cast<uint32_t>(micant::km::ps_baremetal::BareMetalCr3ProcessManager::MAX_PROCS);
+    tel.fileHandleMaxSlots    = static_cast<uint32_t>(MAX_KERNEL_FILE_HANDLES);
+    tel.sectionMaxSlots       = static_cast<uint32_t>(micant::km::section_baremetal::BareMetalSectionManager::MAX_SECTIONS);
+    tel.sectionMaxPages       = static_cast<uint32_t>(micant::km::section_baremetal::BareMetalSectionManager::MAX_SECTION_PAGES);
+    tel.sectionMaxHandles     = static_cast<uint32_t>(micant::km::section_baremetal::BareMetalSectionManager::MAX_SECTION_HANDLES);
+    tel.sectionMaxViews       = static_cast<uint32_t>(micant::km::section_baremetal::BareMetalSectionManager::MAX_SECTION_VIEWS);
+    tel.poolDynSlabsMax       = static_cast<uint32_t>(micant::km::mm_baremetal::BareMetalHmbKernelPool::MAX_DYN_SLABS);
+    tel.poolBigMaxBytes       = static_cast<uint32_t>(micant::km::mm_baremetal::BareMetalHmbKernelPool::MAX_BIG_BYTES);
+    tel.wdkScaleCalls         = micant::km::sys_loader::BareMetalSysDriverLoader::get().getWdkScaleCalls();
+    tel.wdkExportCount        = 224u;
+}
+
+KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {
+    return HalpCaptureLocalSingletons74();
+}
+
+} // namespace micant::kernel

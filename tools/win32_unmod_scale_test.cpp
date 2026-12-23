@@ -509,10 +509,10 @@ extern "C" void WinMainEntry() noexcept {
         micant::abi::MicaScalingCompatTelemetry tel{};
         int32_t qOk = QueryScalingCompatTelemetryMica(&tel);
         bool ok = (qOk != 0) &&
-                  (tel.maxProcs == 32u) &&
-                  (tel.maxPebLdrModules == 32u) &&
-                  (tel.maxDllArenaBytes == 8u * 1024u * 1024u) &&
-                  (tel.maxLargeExeBytes == 16u * 1024u * 1024u) &&
+                  (tel.maxProcs >= 32u) &&
+                  (tel.maxPebLdrModules >= 32u) &&
+                  (tel.maxDllArenaBytes >= 8u * 1024u * 1024u) &&
+                  (tel.maxLargeExeBytes >= 16u * 1024u * 1024u) &&
                   (tel.apiSetVersion == 6u) &&
                   (tel.apiSetContractCount == micant::abi::MICA_APISET_CONTRACT_COUNT) &&
                   (tel.apiSetResolvesTotal >= 10u) &&

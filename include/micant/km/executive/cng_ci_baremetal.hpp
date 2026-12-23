@@ -49,7 +49,7 @@ using namespace micant::abi;
 
 // Static 64 KiB DMA scratch buffer for chunked Ring-0 NTFS CI file streaming
 // (avoids large stack frames under -mno-stack-arg-probe!)
-alignas(4096) static uint8_t s_ciFileStreamBuf[65536];
+alignas(4096) inline uint8_t s_ciFileStreamBuf[65536];
 
 // ============================================================================
 // Constant-Time Helpers & Secure Zeroing

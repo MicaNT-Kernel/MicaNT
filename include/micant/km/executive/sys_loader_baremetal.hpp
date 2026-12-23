@@ -44,7 +44,7 @@
 namespace micant::km::sys_loader {
 
 // Scratch raw file buffer for loading .sys images from NTFS (128 KiB, page-aligned)
-alignas(4096) static uint8_t s_sysRawBuf[131072];
+alignas(4096) inline uint8_t s_sysRawBuf[131072];
 
 struct LoadedSysDriver {
     bool                       inUse{false};
@@ -221,6 +221,7 @@ private:
     volatile uint32_t             m_wdkProcEnvCalls{0};
     volatile uint32_t             m_wdkRpcEvtCalls{0};
     volatile uint32_t             m_wdkRegStrCalls{0};
+    volatile uint32_t             m_wdkScaleCalls{0};
     uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
@@ -2953,6 +2954,118 @@ private:
         ansiString->maximumLength = 0u;
     }
 
+    // Milestone 74: 8 New Authentic NT WDK Exports (216 -> 224!):
+    // ExAllocatePoolZero, ExQueryPoolBlockSize, MmAllocatePagesForMdlEx,
+    // MmFreePagesFromMdl, MmGetSystemAddressForMdlSafe,
+    // KeQueryInterruptTimePrecise, KeQueryTotalCycleTimeThread, RtlNumberOfSetBitsUlongPtr
+    static void* kExAllocatePoolZero(uint32_t /*poolType*/, size_t bytes, uint32_t tag) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkScaleCalls, 1u, __ATOMIC_RELAXED);
+        void* p = mm_baremetal::BareMetalHmbKernelPool::get().allocate(bytes, tag);
+        if (p) {
+            uint32_t act = static_cast<uint32_t>(mm_baremetal::BareMetalHmbKernelPool::get().getActiveSlots());
+            if (act > self.m_auditPeakPool) self.m_auditPeakPool = act;
+        }
+        return p;
+    }
+
+    static size_t kExQueryPoolBlockSize(void* poolBlock, uint8_t* quotaCharged) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkScaleCalls, 1u, __ATOMIC_RELAXED);
+        if (quotaCharged) *quotaCharged = 0u;
+        return mm_baremetal::BareMetalHmbKernelPool::get().queryBlockSize(poolBlock);
+    }
+
+    static micant::abi::MicaWdkMdl* kMmAllocatePagesForMdlEx(
+        uint64_t /*lowAddress*/,
+        uint64_t /*highAddress*/,
+        uint64_t /*skipBytes*/,
+        size_t totalBytes,
+        uint32_t /*cacheType*/,
+        uint32_t /*flags*/
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkScaleCalls, 1u, __ATOMIC_RELAXED);
+        if (totalBytes == 0u) return nullptr;
+        size_t pages = (totalBytes + 4095u) >> 12;
+        if (pages == 0u || pages > 8u) return nullptr;
+        auto* mdl = static_cast<micant::abi::MicaWdkMdl*>(
+            mm_baremetal::BareMetalHmbKernelPool::get().allocate(sizeof(micant::abi::MicaWdkMdl), 0x4D50644Du /*'MdPM'*/)
+        );
+        if (!mdl) return nullptr;
+        uint64_t phys = mm_baremetal::BareMetalPfnAllocator::get().allocateContiguousPages(pages);
+        if (phys == 0ULL) {
+            mm_baremetal::BareMetalHmbKernelPool::get().free(mdl);
+            return nullptr;
+        }
+        std::memset(reinterpret_cast<void*>(phys), 0, pages * 4096u);
+        std::memset(mdl, 0, sizeof(*mdl));
+        mdl->magic      = 0x4D444C36u;
+        mdl->flags      = 0x12u; // MDL_PAGES_ALLOCATED | MDL_MAPPED_TO_SYSTEM_VA
+        mdl->startVa    = phys;
+        mdl->byteOffset = 0u;
+        mdl->byteCount  = static_cast<uint32_t>(pages * 4096u);
+        mdl->pageCount  = static_cast<uint32_t>(pages);
+        for (size_t i = 0; i < pages; ++i) {
+            mdl->pfnArray[i] = phys + (i * 4096u);
+        }
+        __atomic_fetch_add(&self.m_mdlsAllocated, 1u, __ATOMIC_RELAXED);
+        return mdl;
+    }
+
+    static void kMmFreePagesFromMdl(micant::abi::MicaWdkMdl* mdl) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkScaleCalls, 1u, __ATOMIC_RELAXED);
+        if (!mdl || mdl->magic != 0x4D444C36u) return;
+        if ((mdl->flags & 0x10u) != 0u && mdl->pfnArray[0] != 0ULL && mdl->pageCount > 0u) {
+            mm_baremetal::BareMetalPfnAllocator::get().freeContiguousPages(mdl->pfnArray[0], mdl->pageCount);
+            mdl->flags &= ~0x10u;
+            mdl->startVa = 0ULL;
+            mdl->pageCount = 0u;
+            for (size_t i = 0; i < 8u; ++i) mdl->pfnArray[i] = 0ULL;
+        }
+    }
+
+    static void* kMmGetSystemAddressForMdlSafe(micant::abi::MicaWdkMdl* mdl, uint32_t /*priority*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkScaleCalls, 1u, __ATOMIC_RELAXED);
+        if (!mdl || mdl->magic != 0x4D444C36u || mdl->startVa == 0ULL) return nullptr;
+        return reinterpret_cast<void*>(mdl->startVa + mdl->byteOffset);
+    }
+
+    static uint64_t kKeQueryInterruptTimePrecise(uint64_t* qpcTimeStamp) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkScaleCalls, 1u, __ATOMIC_RELAXED);
+        uint64_t freq = 0ULL;
+        uint64_t qpc  = kKeQueryPerformanceCounter(&freq);
+        if (qpcTimeStamp) *qpcTimeStamp = qpc;
+        if (freq == 0ULL) return qpc;
+        // Convert QPC ticks to 100-ns interrupt time units without 64-bit overflow
+        uint64_t sec = qpc / freq;
+        uint64_t rem = qpc % freq;
+        return sec * 10000000ULL + (rem * 10000000ULL) / freq;
+    }
+
+    static uint64_t kKeQueryTotalCycleTimeThread(void* /*thread*/, uint64_t* cycleTime) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkScaleCalls, 1u, __ATOMIC_RELAXED);
+        uint64_t tsc = kKeQuerySystemTime();
+        if (cycleTime) *cycleTime = tsc;
+        return tsc;
+    }
+
+    static size_t kRtlNumberOfSetBitsUlongPtr(uint64_t target) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkScaleCalls, 1u, __ATOMIC_RELAXED);
+#if defined(__GNUC__) || defined(__clang__)
+        return static_cast<size_t>(__builtin_popcountll(target));
+#else
+        size_t cnt = 0u;
+        while (target) { target &= (target - 1ULL); ++cnt; }
+        return cnt;
+#endif
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -3171,6 +3284,14 @@ private:
         if (equalExact(funcName, "RtlAnsiStringToUnicodeString"))   return reinterpret_cast<uint64_t>(&kRtlAnsiStringToUnicodeString);
         if (equalExact(funcName, "RtlUnicodeStringToAnsiString"))   return reinterpret_cast<uint64_t>(&kRtlUnicodeStringToAnsiString);
         if (equalExact(funcName, "RtlFreeAnsiString"))              return reinterpret_cast<uint64_t>(&kRtlFreeAnsiString);
+        if (equalExact(funcName, "ExAllocatePoolZero"))             return reinterpret_cast<uint64_t>(&kExAllocatePoolZero);
+        if (equalExact(funcName, "ExQueryPoolBlockSize"))           return reinterpret_cast<uint64_t>(&kExQueryPoolBlockSize);
+        if (equalExact(funcName, "MmAllocatePagesForMdlEx"))        return reinterpret_cast<uint64_t>(&kMmAllocatePagesForMdlEx);
+        if (equalExact(funcName, "MmFreePagesFromMdl"))             return reinterpret_cast<uint64_t>(&kMmFreePagesFromMdl);
+        if (equalExact(funcName, "MmGetSystemAddressForMdlSafe"))   return reinterpret_cast<uint64_t>(&kMmGetSystemAddressForMdlSafe);
+        if (equalExact(funcName, "KeQueryInterruptTimePrecise"))    return reinterpret_cast<uint64_t>(&kKeQueryInterruptTimePrecise);
+        if (equalExact(funcName, "KeQueryTotalCycleTimeThread"))    return reinterpret_cast<uint64_t>(&kKeQueryTotalCycleTimeThread);
+        if (equalExact(funcName, "RtlNumberOfSetBitsUlongPtr"))     return reinterpret_cast<uint64_t>(&kRtlNumberOfSetBitsUlongPtr);
         return 0;
     }
 
@@ -3409,6 +3530,7 @@ public:
     [[nodiscard]] uint32_t getWdkProcEnvCalls() const noexcept { return __atomic_load_n(&m_wdkProcEnvCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkRpcEvtCalls() const noexcept  { return __atomic_load_n(&m_wdkRpcEvtCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkRegStrCalls() const noexcept  { return __atomic_load_n(&m_wdkRegStrCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkScaleCalls() const noexcept   { return __atomic_load_n(&m_wdkScaleCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

@@ -24,8 +24,8 @@ namespace micant::km::sspi_baremetal {
 
 class BareMetalSspiEngine {
 public:
-    static constexpr size_t MAX_CREDS = 32;
-    static constexpr size_t MAX_CTXS  = 32;
+    static constexpr size_t MAX_CREDS = 64;
+    static constexpr size_t MAX_CTXS  = 64;
 
 private:
     struct SspiSpinLock {

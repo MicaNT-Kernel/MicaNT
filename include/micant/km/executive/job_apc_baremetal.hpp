@@ -110,8 +110,8 @@ struct JobApcScopedLock {
 class BareMetalJobManager {
 public:
     static constexpr size_t MAX_JOBS        = 16;
-    static constexpr size_t MAX_JOB_HANDLES = 32;
-    static constexpr size_t MAX_JOB_MEMBERS = 32;
+    static constexpr size_t MAX_JOB_HANDLES = 64;
+    static constexpr size_t MAX_JOB_MEMBERS = 64;
 
 private:
     struct JobObject {
@@ -821,7 +821,7 @@ public:
 
 class BareMetalApcManager {
 public:
-    static constexpr size_t MAX_APC_THREADS = 32;
+    static constexpr size_t MAX_APC_THREADS = 64;
     static constexpr size_t APC_QUEUE_CAP   = 16;
 
 private:

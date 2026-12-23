@@ -43,23 +43,23 @@
 
 namespace micant::km::cpu_sec_baremetal {
 
-inline constexpr size_t KPTI_MAX_PROCESS_SLOTS = 32;
+inline constexpr size_t KPTI_MAX_PROCESS_SLOTS = 64;
 
 // Dedicated 4 KiB Ring-0 secret page: Present (P=1, RW-NX) in kernelCr3,
 // UNMAPPED (P=0 NOT PRESENT) in EVERY Ring-3 KPTI userCr3!
-alignas(4096) static uint8_t s_kptiSecretPage[4096]{};
+alignas(4096) inline uint8_t s_kptiSecretPage[4096]{};
 
 // Static zero-PFN KPTI shadow page-table hierarchy (consumes 0 dynamic PFNs!)
-alignas(4096) static uint64_t s_kptiUserPdpt0[512]{};
-alignas(4096) static uint64_t s_kptiUserPd0[512]{};
-alignas(4096) static uint64_t s_kptiUserPt0[512]{};
+alignas(4096) inline uint64_t s_kptiUserPdpt0[512]{};
+alignas(4096) inline uint64_t s_kptiUserPd0[512]{};
+alignas(4096) inline uint64_t s_kptiUserPt0[512]{};
 
-alignas(4096) static uint64_t s_kptiShadowPdpt496[512]{};
-alignas(4096) static uint64_t s_kptiShadowPd496[8][512]{};
-alignas(4096) static uint64_t s_kptiSecretShadowPt[512]{};
+alignas(4096) inline uint64_t s_kptiShadowPdpt496[512]{};
+alignas(4096) inline uint64_t s_kptiShadowPd496[8][512]{};
+alignas(4096) inline uint64_t s_kptiSecretShadowPt[512]{};
 
 // Per-process shadow User PML4s (one 4 KiB page per process slot, 0 dynamic PFNs!)
-alignas(4096) static uint64_t s_kptiUserPml4[KPTI_MAX_PROCESS_SLOTS][512]{};
+alignas(4096) inline uint64_t s_kptiUserPml4[KPTI_MAX_PROCESS_SLOTS][512]{};
 
 class BareMetalCpuSecurityEngine {
 public:

@@ -243,7 +243,7 @@ struct Cr3ProcessSlot {
 };
 
 // Scratch kernel buffer for raw EXE DMA reads during NtCreateUserProcess (512 KB)
-alignas(4096) static uint8_t s_mpExeRawBuf[524288];
+alignas(4096) inline uint8_t s_mpExeRawBuf[524288];
 
 // ============================================================================
 // 3. Bare-Metal Per-Process CR3 & Preemptive Scheduler Manager
@@ -251,7 +251,7 @@ alignas(4096) static uint8_t s_mpExeRawBuf[524288];
 
 class BareMetalCr3ProcessManager {
 public:
-    static constexpr size_t MAX_PROCS     = 32;
+    static constexpr size_t MAX_PROCS     = 64;
     static constexpr size_t MAX_SMP_CORES = 16;
 
 private:
@@ -294,7 +294,7 @@ private:
     uint64_t       m_groupAffinitySwitches{0};
 
     struct ExitHistoryEntry { uint32_t pid{0}; uint32_t exitCode{0}; };
-    static constexpr size_t MAX_EXIT_HISTORY = 32;
+    static constexpr size_t MAX_EXIT_HISTORY = 64;
     ExitHistoryEntry m_exitHistory[MAX_EXIT_HISTORY]{};
     size_t           m_exitHistoryHead{0};
 
@@ -808,6 +808,7 @@ public:
         m_exitHistoryHead = 0;
         for (size_t i = 0; i < MAX_EXIT_HISTORY; ++i) m_exitHistory[i] = ExitHistoryEntry{};
         for (size_t i = 0; i < MAX_PROCS; ++i) {
+            m_procs[i].vadTable.releaseExtPages();
             m_procs[i] = Cr3ProcessSlot{};
         }
     }
@@ -1651,6 +1652,7 @@ public:
                 if (oldCr3 != 0) {
                     m_totalPagesReclaimed += mm_baremetal::BareMetalPaging::destroyProcessPml4(oldCr3);
                 }
+                m_procs[freeSlot].vadTable.releaseExtPages();
                 m_totalSlotsRecycled++;
             }
         }
@@ -1960,6 +1962,7 @@ public:
                 unlockSchedIrqRestore(fRec);
                 if (oldWowPdpt0 != 0) reclaimWow64LowMemory(oldWowPdpt0);
                 if (oldCr3 != 0) m_totalPagesReclaimed += mm_baremetal::BareMetalPaging::destroyProcessPml4(oldCr3);
+                m_procs[freeSlot].vadTable.releaseExtPages();
                 m_totalSlotsRecycled++;
             }
         }
@@ -3691,6 +3694,7 @@ public:
         if (dyingCr3 != 0) {
             m_totalPagesReclaimed += mm_baremetal::BareMetalPaging::destroyProcessPml4(dyingCr3);
         }
+        target.vadTable.releaseExtPages();
         return true;
     }
 
@@ -3794,6 +3798,7 @@ public:
             if (dyingCr3 != 0) {
                 m_totalPagesReclaimed += mm_baremetal::BareMetalPaging::destroyProcessPml4(dyingCr3);
             }
+            cur.vadTable.releaseExtPages();
             if (dispatchApsFn) dispatchApsFn();
             return false; // Continue running surviving / woken process!
         }
@@ -3813,6 +3818,7 @@ public:
         if (dyingCr3 != 0) {
             m_totalPagesReclaimed += mm_baremetal::BareMetalPaging::destroyProcessPml4(dyingCr3);
         }
+        cur.vadTable.releaseExtPages();
 
         if (apStillRunning) {
             // Keep multi-process executive alive while AP-core CR3 processes finish or bounce!

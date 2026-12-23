@@ -30,10 +30,10 @@ namespace micant::km::section_baremetal {
 
 class BareMetalSectionManager {
 public:
-    static constexpr size_t MAX_SECTIONS        = 16;
-    static constexpr size_t MAX_SECTION_PAGES   = 16; // Up to 64 KiB per section
-    static constexpr size_t MAX_SECTION_HANDLES = 32;
-    static constexpr size_t MAX_SECTION_VIEWS   = 32;
+    static constexpr size_t MAX_SECTIONS        = 64;
+    static constexpr size_t MAX_SECTION_PAGES   = 64; // Up to 256 KiB per section
+    static constexpr size_t MAX_SECTION_HANDLES = 128;
+    static constexpr size_t MAX_SECTION_VIEWS   = 128;
 
     static constexpr uint32_t STATUS_SUCCESS                 = 0x00000000u;
     static constexpr uint32_t STATUS_OBJECT_NAME_EXISTS      = 0x40000000u; // NT_SUCCESS informational!

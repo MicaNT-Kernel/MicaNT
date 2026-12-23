@@ -30,7 +30,7 @@ class BareMetalEventLogEngine {
 public:
     static constexpr size_t MAX_CHANNELS         = 4;
     static constexpr size_t MAX_RECORDS_PER_CHAN = 64;
-    static constexpr size_t MAX_HANDLES          = 64;
+    static constexpr size_t MAX_HANDLES          = 128;
 
 private:
     struct EvtSpinLock {

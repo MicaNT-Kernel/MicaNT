@@ -40,7 +40,7 @@ namespace micant::km::ob_sync {
 class BareMetalDispatcherManager {
 public:
     static constexpr size_t   MAX_OBJECTS          = 512;
-    static constexpr size_t   MAX_PROC_TABLES      = 32;
+    static constexpr size_t   MAX_PROC_TABLES      = 64;
     static constexpr size_t   L0_INLINE_HANDLES    = 32;
     static constexpr size_t   L1_ENTRIES_PER_PAGE  = 256; // 256 * 16 B == 4096 B (1 PFN frame)
     static constexpr size_t   MAX_L1_PAGES         = 16;  // Up to 16 * 256 = 4,096 L1 slots

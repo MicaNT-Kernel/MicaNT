@@ -220,10 +220,10 @@ inline constexpr size_t NUM_RX_DESC = 64;
 inline constexpr size_t NUM_TX_DESC = 64;
 inline constexpr size_t RX_BUFFER_SIZE = 2048;
 
-alignas(128) static I210RxDesc s_rxRing[NUM_RX_DESC];
-alignas(128) static I210TxDesc s_txRing[NUM_TX_DESC];
-alignas(4096) static uint8_t   s_rxBuffers[NUM_RX_DESC][RX_BUFFER_SIZE];
-alignas(4096) static uint8_t   s_txBuffers[NUM_TX_DESC][RX_BUFFER_SIZE];
+alignas(128) inline I210RxDesc s_rxRing[NUM_RX_DESC];
+alignas(128) inline I210TxDesc s_txRing[NUM_TX_DESC];
+alignas(4096) inline uint8_t   s_rxBuffers[NUM_RX_DESC][RX_BUFFER_SIZE];
+alignas(4096) inline uint8_t   s_txBuffers[NUM_TX_DESC][RX_BUFFER_SIZE];
 
 
 static inline uint16_t htons(uint16_t v) noexcept {

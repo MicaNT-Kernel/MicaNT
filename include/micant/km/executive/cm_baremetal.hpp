@@ -164,7 +164,7 @@ struct CmCallbackSlot {
 };
 
 // Scratch 32 KB hive read/write buffer in kernel BSS
-alignas(4096) static uint8_t s_hiveIoBuf[MAX_HIVE_BYTES];
+alignas(4096) inline uint8_t s_hiveIoBuf[MAX_HIVE_BYTES];
 
 class BareMetalConfigManager {
 public:

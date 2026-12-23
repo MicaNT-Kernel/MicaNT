@@ -157,10 +157,10 @@ static_assert(offsetof(KpcrBareMetal64, savedReturnRsp) == 0x48);
 static_assert(offsetof(KpcrBareMetal64, savedGprs) == 0x50);
 
 // Dedicated 16 KB stacks + disjoint 8 KB IST1 (#DF), IST2 (NMI), IST3 (#MC) stacks for up to 16 hardware cores
-alignas(4096) static uint8_t s_apKernelStacks[MAX_HW_CORES][16384]{};
-alignas(4096) static uint8_t s_apIst1Stacks[MAX_HW_CORES][8192]{};
-alignas(4096) static uint8_t s_apIst2Stacks[MAX_HW_CORES][8192]{};
-alignas(4096) static uint8_t s_apIst3Stacks[MAX_HW_CORES][8192]{};
+alignas(4096) inline uint8_t s_apKernelStacks[MAX_HW_CORES][16384]{};
+alignas(4096) inline uint8_t s_apIst1Stacks[MAX_HW_CORES][8192]{};
+alignas(4096) inline uint8_t s_apIst2Stacks[MAX_HW_CORES][8192]{};
+alignas(4096) inline uint8_t s_apIst3Stacks[MAX_HW_CORES][8192]{};
 
 // ============================================================================
 // 2b. Hardware Multi-Core Ring-3 Worker Thread Descriptor
