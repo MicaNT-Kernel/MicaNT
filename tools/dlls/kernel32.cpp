@@ -40,6 +40,7 @@
 #include "micant/shared/abi/rpc_evtlog.hpp"
 #include "micant/shared/abi/sspi_ole.hpp"
 #include "micant/shared/abi/kernel_scale74.hpp"
+#include "micant/shared/abi/net_wts.hpp"
 
 extern "C" {
 
@@ -335,6 +336,8 @@ __declspec(dllimport) uint64_t NtQueryProcEnv71Telemetry(micant::abi::MicaProcEn
 __declspec(dllimport) uint64_t NtQueryRpcEvt72Telemetry(micant::abi::MicaRpcEvt72Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQuerySspiOle73Telemetry(micant::abi::MicaSspiOle73Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryKernelScale74Telemetry(micant::abi::MicaKernelScale74Telemetry* outTel, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtNetWtsOpMica(micant::abi::MicaNetWtsOpReq* req, uint32_t reqLen) noexcept;
+__declspec(dllimport) uint64_t NtQueryNetWts75Telemetry(micant::abi::MicaNetWts75Telemetry* outTel, uint32_t outLen) noexcept;
 
 static void K32EnsureCwdInit() noexcept;
 static void K32WideToAsciiPath(const wchar_t* src, char* dst, size_t dstCap) noexcept;
@@ -8499,6 +8502,19 @@ __declspec(dllexport) int32_t QuerySspiOle73TelemetryMica(micant::abi::MicaSspiO
 __declspec(dllexport) int32_t QueryKernelScale74TelemetryMica(micant::abi::MicaKernelScale74Telemetry* outTel) noexcept {
     if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
     uint64_t st = NtQueryKernelScale74Telemetry(outTel, sizeof(micant::abi::MicaKernelScale74Telemetry));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) uint32_t WTSGetActiveConsoleSessionId() noexcept {
+    K32SetLastErrorRaw(0u);
+    return 1u; // Canonical Windows NT Interactive Console Session 1
+}
+
+__declspec(dllexport) int32_t QueryNetWts75TelemetryMica(micant::abi::MicaNetWts75Telemetry* outTel) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryNetWts75Telemetry(outTel, sizeof(micant::abi::MicaNetWts75Telemetry));
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;

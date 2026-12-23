@@ -680,6 +680,36 @@ static uint64_t KiApSyscallDispatchImpl(
         frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         return 0;
     }
+    if (ssn == 0x106) { // Milestone 75: NtNetWtsOpMica from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaNetWtsOpReq)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaNetWtsOpReq req{};
+        if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }
+        req.name[sizeof(req.name) - 1]   = '\0';
+        req.text1[sizeof(req.text1) - 1] = '\0';
+        req.text2[sizeof(req.text2) - 1] = '\0';
+        uint8_t kOut[2048]{};
+        uint32_t outCap = (req.outBufBytes <= sizeof(kOut)) ? req.outBufBytes : static_cast<uint32_t>(sizeof(kOut));
+        uint32_t outBytes = 0u;
+        uint32_t st = HalpExecuteNetWtsOp75(apPid, true, req, (req.outBufVa != 0ULL) ? kOut : nullptr, outCap, outBytes);
+        if (req.outBufVa != 0ULL && outBytes > 0u && outBytes <= outCap) {
+            if (!ApCopyToUser(th, ownerProc, req.outBufVa, kOut, outBytes)) { frame->rax = 0xC0000005ULL; return 0; }
+        }
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? static_cast<uint64_t>(st) : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0x107) { // Milestone 75: NtQueryNetWts75Telemetry from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaNetWts75Telemetry)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaNetWts75Telemetry tel{};
+        HalpFillNetWts75Telemetry(tel);
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
     if (ssn == 0x67 && !isCr3Proc) { // Milestone 72: Multi-Core AP NtAlpcCreatePort
         micant::abi::MicaAlpcCreatePortReq req{};
         if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }

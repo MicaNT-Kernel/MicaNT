@@ -1286,7 +1286,203 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x106) { // NtNetWtsOpMica (Milestone 75, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaNetWtsOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaNetWtsOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.name[sizeof(req.name) - 1]   = '\0';
+        req.text1[sizeof(req.text1) - 1] = '\0';
+        req.text2[sizeof(req.text2) - 1] = '\0';
+        uint32_t callerPid = 4u;
+        if (const auto* cp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().getCurrentProcess()) {
+            callerPid = cp->pid;
+        }
+        uint8_t kOut[2048]{};
+        uint32_t outCap = (req.outBufBytes <= sizeof(kOut)) ? req.outBufBytes : static_cast<uint32_t>(sizeof(kOut));
+        uint32_t outBytes = 0u;
+        uint32_t st = HalpExecuteNetWtsOp75(callerPid, false, req, (req.outBufVa != 0ULL) ? kOut : nullptr, outCap, outBytes);
+        if (req.outBufVa != 0ULL && outBytes > 0u && outBytes <= outCap) {
+            if (!micant::km::smap::copyToUser(req.outBufVa, kOut, outBytes)) return 0xC0000005ULL;
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x107) { // NtQueryNetWts75Telemetry (Milestone 75, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaNetWts75Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaNetWts75Telemetry tel{};
+        HalpFillNetWts75Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
+}
+
+uint32_t HalpExecuteNetWtsOp75(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaNetWtsOpReq& req,
+    uint8_t* kOut, uint32_t outCap, uint32_t& outBytes
+) noexcept {
+    auto& nw = micant::km::net_wts_baremetal::BareMetalNetWtsEngine::get();
+    if (isAp) nw.recordApCall();
+    outBytes = 0u;
+
+    auto countLiveSessionProcs = [&](uint32_t& s0, uint32_t& s1) noexcept {
+        s0 = 2u; // Idle (0) + System (4)
+        s1 = 0u;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        for (size_t i = 0; i < micant::km::ps_baremetal::BareMetalCr3ProcessManager::MAX_PROCS; ++i) {
+            const auto* sl = mp.getSlot(i);
+            if (!sl || !sl->inUse || sl->state == micant::km::ps_baremetal::Cr3ProcState::Terminated ||
+                sl->state == micant::km::ps_baremetal::Cr3ProcState::Free) continue;
+            if (micant::km::net_wts_baremetal::BareMetalNetWtsEngine::sessionIdForPid(sl->pid) == 0u) ++s0;
+            else ++s1;
+        }
+    };
+
+    switch (req.op) {
+        case micant::abi::MICA_NW_OP_WTS_OPEN_SERVER: {
+            uint64_t h = 0ULL;
+            req.status = nw.openWtsServer(callerPid, req.name, h);
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_NW_OP_WTS_CLOSE_SERVER: {
+            req.status = nw.closeWtsServer(callerPid, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_NW_OP_WTS_ENUM_SESSIONS: {
+            uint32_t s0 = 0u, s1 = 0u;
+            countLiveSessionProcs(s0, s1);
+            uint32_t maxRecs = (kOut != nullptr) ? (outCap / sizeof(micant::abi::MicaWtsSessionRecord)) : 0u;
+            uint32_t cnt = 0u, tot = 0u;
+            req.status = nw.enumSessions(
+                reinterpret_cast<micant::abi::MicaWtsSessionRecord*>(kOut), maxRecs, s0, s1, cnt, tot);
+            req.outCount   = cnt;
+            req.totalCount = tot;
+            outBytes       = cnt * static_cast<uint32_t>(sizeof(micant::abi::MicaWtsSessionRecord));
+            return 0u;
+        }
+        case micant::abi::MICA_NW_OP_WTS_QUERY_SESSION: {
+            uint32_t s0 = 0u, s1 = 0u;
+            countLiveSessionProcs(s0, s1);
+            if (!kOut || outCap < sizeof(micant::abi::MicaWtsSessionRecord)) {
+                req.status = 122u;
+                return 0u;
+            }
+            micant::abi::MicaWtsSessionRecord rec{};
+            req.status = nw.querySession(callerPid, req.param1, s0, s1, rec);
+            if (req.status == 0u) {
+                std::memcpy(kOut, &rec, sizeof(rec));
+                outBytes = static_cast<uint32_t>(sizeof(rec));
+                req.outCount = 1u;
+            }
+            return 0u;
+        }
+        case micant::abi::MICA_NW_OP_WTS_PID_TO_SESSION: {
+            uint32_t targetPid = req.param1;
+            bool exists = (targetPid == 0u || targetPid == 4u);
+            if (!exists) {
+                const auto* sl = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().findProcessByPid(targetPid);
+                exists = (sl != nullptr && sl->inUse && sl->state != micant::km::ps_baremetal::Cr3ProcState::Free);
+            }
+            if (!exists) {
+                req.status = 87u; // ERROR_INVALID_PARAMETER
+            } else {
+                req.outCount = micant::km::net_wts_baremetal::BareMetalNetWtsEngine::sessionIdForPid(targetPid);
+                req.status   = 0u;
+            }
+            return 0u;
+        }
+        case micant::abi::MICA_NW_OP_LM_ENUM_USERS: {
+            uint32_t maxRecs = (kOut != nullptr) ? (outCap / sizeof(micant::abi::MicaLmUserRecord)) : 0u;
+            uint32_t cnt = 0u, tot = 0u;
+            req.status = nw.enumUsers(reinterpret_cast<micant::abi::MicaLmUserRecord*>(kOut), maxRecs, cnt, tot);
+            req.outCount = cnt; req.totalCount = tot;
+            outBytes = cnt * static_cast<uint32_t>(sizeof(micant::abi::MicaLmUserRecord));
+            return 0u;
+        }
+        case micant::abi::MICA_NW_OP_LM_GET_USER: {
+            if (!kOut || outCap < sizeof(micant::abi::MicaLmUserRecord)) { req.status = 122u; return 0u; }
+            micant::abi::MicaLmUserRecord rec{};
+            req.status = nw.getUser(req.name, rec);
+            if (req.status == 0u) { std::memcpy(kOut, &rec, sizeof(rec)); outBytes = sizeof(rec); req.outCount = 1u; }
+            return 0u;
+        }
+        case micant::abi::MICA_NW_OP_LM_ADD_USER: {
+            req.status = nw.addUser(req.name, req.text1, req.text2, req.param1, req.param2);
+            return 0u;
+        }
+        case micant::abi::MICA_NW_OP_LM_DEL_USER: {
+            req.status = nw.delUser(req.name);
+            return 0u;
+        }
+        case micant::abi::MICA_NW_OP_LM_ENUM_GROUPS: {
+            uint32_t maxRecs = (kOut != nullptr) ? (outCap / sizeof(micant::abi::MicaLmGroupRecord)) : 0u;
+            uint32_t cnt = 0u, tot = 0u;
+            req.status = nw.enumGroups(reinterpret_cast<micant::abi::MicaLmGroupRecord*>(kOut), maxRecs, cnt, tot);
+            req.outCount = cnt; req.totalCount = tot;
+            outBytes = cnt * static_cast<uint32_t>(sizeof(micant::abi::MicaLmGroupRecord));
+            return 0u;
+        }
+        case micant::abi::MICA_NW_OP_LM_ADD_GROUP: {
+            req.status = nw.addGroup(req.name, req.text1);
+            return 0u;
+        }
+        case micant::abi::MICA_NW_OP_LM_DEL_GROUP: {
+            req.status = nw.delGroup(req.name);
+            return 0u;
+        }
+        case micant::abi::MICA_NW_OP_LM_ENUM_USER_GROUPS: {
+            uint32_t maxRecs = (kOut != nullptr) ? (outCap / sizeof(micant::abi::MicaLmGroupRecord)) : 0u;
+            uint32_t cnt = 0u, tot = 0u;
+            req.status = nw.enumUserGroups(req.name, reinterpret_cast<micant::abi::MicaLmGroupRecord*>(kOut), maxRecs, cnt, tot);
+            req.outCount = cnt; req.totalCount = tot;
+            outBytes = cnt * static_cast<uint32_t>(sizeof(micant::abi::MicaLmGroupRecord));
+            return 0u;
+        }
+        case micant::abi::MICA_NW_OP_LM_ENUM_SHARES: {
+            uint32_t maxRecs = (kOut != nullptr) ? (outCap / sizeof(micant::abi::MicaLmShareRecord)) : 0u;
+            uint32_t cnt = 0u, tot = 0u;
+            req.status = nw.enumShares(reinterpret_cast<micant::abi::MicaLmShareRecord*>(kOut), maxRecs, cnt, tot);
+            req.outCount = cnt; req.totalCount = tot;
+            outBytes = cnt * static_cast<uint32_t>(sizeof(micant::abi::MicaLmShareRecord));
+            return 0u;
+        }
+        case micant::abi::MICA_NW_OP_LM_GET_SHARE: {
+            if (!kOut || outCap < sizeof(micant::abi::MicaLmShareRecord)) { req.status = 122u; return 0u; }
+            micant::abi::MicaLmShareRecord rec{};
+            req.status = nw.getShare(req.name, rec);
+            if (req.status == 0u) { std::memcpy(kOut, &rec, sizeof(rec)); outBytes = sizeof(rec); req.outCount = 1u; }
+            return 0u;
+        }
+        case micant::abi::MICA_NW_OP_LM_ADD_SHARE: {
+            req.status = nw.addShare(req.name, req.text1, req.text2, req.param1, req.param2);
+            return 0u;
+        }
+        case micant::abi::MICA_NW_OP_LM_DEL_SHARE: {
+            req.status = nw.delShare(req.name);
+            return 0u;
+        }
+        case micant::abi::MICA_NW_OP_LM_SERVER_INFO: {
+            if (!kOut || outCap < sizeof(micant::abi::MicaLmServerInfo)) { req.status = 122u; return 0u; }
+            micant::abi::MicaLmServerInfo info{};
+            nw.queryServerInfo(info);
+            std::memcpy(kOut, &info, sizeof(info));
+            outBytes = sizeof(info);
+            req.outCount = 1u;
+            req.status = 0u;
+            return 0u;
+        }
+        default:
+            req.status = 87u;
+            return 0u;
+    }
 }
 
 KernelTuSingletonAddrs SeDbgProbeTuSingletons74() noexcept {

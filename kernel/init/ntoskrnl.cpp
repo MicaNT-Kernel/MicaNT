@@ -1022,6 +1022,7 @@ bool HalpTerminateNonCurrentProcessFull(uint32_t targetPid, uint32_t exitCode, b
     micant::km::scm_baremetal::BareMetalScmEngine::get().cleanupProcess(targetPid);
     micant::km::evtlog_baremetal::BareMetalEventLogEngine::get().cleanupProcess(targetPid);
     micant::km::sspi_baremetal::BareMetalSspiEngine::get().cleanupProcess(targetPid);
+    micant::km::net_wts_baremetal::BareMetalNetWtsEngine::get().cleanupProcess(targetPid);
     {
         uint32_t orphans[16]{};
         size_t orphanCnt = 0;
@@ -1208,7 +1209,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
          ssn == 0xF1 || ssn == 0xF2 || ssn == 0xF3 || ssn == 0xF4 ||
          ssn == 0xF5 || ssn == 0xF6 || ssn == 0xF7 || ssn == 0xF8 ||
          ssn == 0xF9 || ssn == 0xFA || ssn == 0xFB || ssn == 0xFC || ssn == 0xFD || ssn == 0xFE || ssn == 0xFF ||
-         ssn == 0x100 || ssn == 0x101 || ssn == 0x102 || ssn == 0x103 || ssn == 0x104 || ssn == 0x105);
+         ssn == 0x100 || ssn == 0x101 || ssn == 0x102 || ssn == 0x103 || ssn == 0x104 || ssn == 0x105 || ssn == 0x106 || ssn == 0x107);
     {
         auto& mpAcc = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
         if (mpAcc.isActive()) {
@@ -2681,6 +2682,11 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
                 uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
                 return micant::km::evtlog_baremetal::BareMetalEventLogEngine::get().closeHandleDirect(callerPid, arg1);
+            }
+            if (tag == micant::abi::MICA_WTS_SERVER_HANDLE_TAG) {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                return micant::km::net_wts_baremetal::BareMetalNetWtsEngine::get().closeWtsServer(callerPid, arg1) ? 0ULL : 0xC0000008ULL;
             }
             if (tag == micant::abi::MICA_TOKEN_HANDLE_TAG) {
                 auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
@@ -4368,6 +4374,7 @@ uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFrame64* fr
             micant::km::scm_baremetal::BareMetalScmEngine::get().cleanupProcess(dyingPid);
             micant::km::evtlog_baremetal::BareMetalEventLogEngine::get().cleanupProcess(dyingPid);
             micant::km::sspi_baremetal::BareMetalSspiEngine::get().cleanupProcess(dyingPid);
+            micant::km::net_wts_baremetal::BareMetalNetWtsEngine::get().cleanupProcess(dyingPid);
             {
                 uint32_t orphans[16]{};
                 size_t orphanCnt = 0;
@@ -4464,6 +4471,7 @@ uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFrame64* fr
             micant::km::scm_baremetal::BareMetalScmEngine::get().cleanupProcess(dyingPid);
             micant::km::evtlog_baremetal::BareMetalEventLogEngine::get().cleanupProcess(dyingPid);
             micant::km::sspi_baremetal::BareMetalSspiEngine::get().cleanupProcess(dyingPid);
+            micant::km::net_wts_baremetal::BareMetalNetWtsEngine::get().cleanupProcess(dyingPid);
                 {
                     uint32_t orphans[16]{};
                     size_t orphanCnt = 0;
@@ -7487,6 +7495,8 @@ extern "C" micant::NtStatus KiSystemStartup(
             micant::km::evtlog_baremetal::BareMetalEventLogEngine::get().initialize();
             // Milestone 73: Initialize Ring-0 SSPI Engine (Negotiate/NTLM/Schannel over CNG)!
             micant::km::sspi_baremetal::BareMetalSspiEngine::get().initialize();
+            // Milestone 75: Initialize Ring-0 Terminal Services (WTS) & LAN Manager Engine!
+            micant::km::net_wts_baremetal::BareMetalNetWtsEngine::get().initialize();
     KiVerifyModularKernelTUs74();
             sysLdr.setDiag70Sinks(
                 [](uint32_t infoClass, void* buf, uint32_t len, uint32_t* retLen) noexcept -> int32_t {

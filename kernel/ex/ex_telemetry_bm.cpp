@@ -794,7 +794,13 @@ void HalpFillKernelScale74Telemetry(micant::abi::MicaKernelScale74Telemetry& tel
     tel.poolDynSlabsMax       = static_cast<uint32_t>(micant::km::mm_baremetal::BareMetalHmbKernelPool::MAX_DYN_SLABS);
     tel.poolBigMaxBytes       = static_cast<uint32_t>(micant::km::mm_baremetal::BareMetalHmbKernelPool::MAX_BIG_BYTES);
     tel.wdkScaleCalls         = micant::km::sys_loader::BareMetalSysDriverLoader::get().getWdkScaleCalls();
-    tel.wdkExportCount        = 224u;
+    tel.wdkExportCount        = 232u;
+}
+
+void HalpFillNetWts75Telemetry(micant::abi::MicaNetWts75Telemetry& tel) noexcept {
+    micant::km::net_wts_baremetal::BareMetalNetWtsEngine::get().fillTelemetry(
+        tel, micant::km::sys_loader::BareMetalSysDriverLoader::get().getWdkNetWtsCalls()
+    );
 }
 
 KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {

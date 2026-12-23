@@ -257,6 +257,8 @@ def main():
         ("tools/dlls/wevtapi.cpp", "wevtapi.dll"),
         ("tools/dlls/oleaut32.cpp", "oleaut32.dll"),
         ("tools/dlls/secur32.cpp", "secur32.dll"),
+        ("tools/dlls/netapi32.cpp", "netapi32.dll"),
+        ("tools/dlls/wtsapi32.cpp", "wtsapi32.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -474,6 +476,26 @@ def main():
                     cmd.append(str(adv_implib))
                 secur32_implib = repo_root / "build" / "libsecur32.a"
                 cmd.append(f"-Wl,--out-implib,{secur32_implib}")
+            elif name == "netapi32.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                netapi_implib = repo_root / "build" / "libnetapi32.a"
+                cmd.append(f"-Wl,--out-implib,{netapi_implib}")
+            elif name == "wtsapi32.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                wts_implib = repo_root / "build" / "libwtsapi32.a"
+                cmd.append(f"-Wl,--out-implib,{wts_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -1222,6 +1244,35 @@ def main():
         ]
         run_command(cmd_m74, "win32_scale74_test.exe")
         print(f"      {GREEN}Compiled win32_scale74_test.exe ({m74_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT){RESET}")
+
+    # Milestone 75: Unmodified Retail C++23 Admin Binary (NETAPI32+WTSAPI32) + M75 8-Test Suite
+    unmod_nw_src = repo_root / "tools" / "unmod_net_wts_cxx23.cpp"
+    if unmod_nw_src.exists():
+        unmod_nw_out = system32 / "unmod_net_wts_cxx23.exe"
+        cmd_unw = [
+            cxx, "-std=c++23", "-O2", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_nw_src), "-lnetapi32", "-lwtsapi32", "-o", str(unmod_nw_out)
+        ]
+        run_command(cmd_unw, "unmod_net_wts_cxx23.exe (Unmodified Retail C++23 NETAPI32+WTSAPI32)")
+        print(f"      {GREEN}Compiled unmod_net_wts_cxx23.exe ({unmod_nw_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 NETAPI32+WTSAPI32){RESET}")
+
+    netapi32_implib = repo_root / "build" / "libnetapi32.a"
+    wtsapi32_implib = repo_root / "build" / "libwtsapi32.a"
+    m75_src = repo_root / "tools" / "win32_net_wts75_test.cpp"
+    if (kernel32_implib.exists() and netapi32_implib.exists()
+            and wtsapi32_implib.exists() and m75_src.exists()):
+        m75_out = system32 / "win32_net_wts75_test.exe"
+        cmd_m75 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m75_src),
+            str(kernel32_implib), str(netapi32_implib), str(wtsapi32_implib),
+            "-o", str(m75_out)
+        ]
+        run_command(cmd_m75, "win32_net_wts75_test.exe")
+        print(f"      {GREEN}Compiled win32_net_wts75_test.exe ({m75_out.stat().st_size:,} bytes, dynamic KERNEL32+NETAPI32+WTSAPI32 IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

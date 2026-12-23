@@ -57,6 +57,7 @@
 #include "micant/shared/abi/rpc_evtlog.hpp"
 #include "micant/shared/abi/sspi_ole.hpp"
 #include "micant/shared/abi/kernel_scale74.hpp"
+#include "micant/shared/abi/net_wts.hpp"
 
 extern "C" {
 
@@ -4478,6 +4479,23 @@ __declspec(dllexport) uint64_t NtQueryKernelScale74Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaKernelScale74Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x105, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// Milestone 75: Ring-0 Terminal Services (WTS) & LAN Manager Executive (SSN 0x106 & 0x107)
+__declspec(dllexport) uint64_t NtNetWtsOpMica(
+    micant::abi::MicaNetWtsOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaNetWtsOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x106, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryNetWts75Telemetry(
+    micant::abi::MicaNetWts75Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaNetWts75Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x107, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

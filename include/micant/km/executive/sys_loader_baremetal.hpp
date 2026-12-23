@@ -222,6 +222,7 @@ private:
     volatile uint32_t             m_wdkRpcEvtCalls{0};
     volatile uint32_t             m_wdkRegStrCalls{0};
     volatile uint32_t             m_wdkScaleCalls{0};
+    volatile uint32_t             m_wdkNetWtsCalls{0};
     uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
@@ -3066,6 +3067,136 @@ private:
 #endif
     }
 
+    // Milestone 75: 8 New Authentic NT WDK Exports (224 -> 232!):
+    // ExInitializeRundownProtection, ExAcquireRundownProtection, ExReleaseRundownProtection,
+    // ExWaitForRundownProtectionRelease, ExReInitializeRundownProtection,
+    // RtlCopyUnicodeString, RtlUpcaseUnicodeString, RtlCreateUnicodeString
+    static void kExInitializeRundownProtection(micant::abi::MicaExRundownRef* runRef) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkNetWtsCalls, 1u, __ATOMIC_RELAXED);
+        if (!runRef) return;
+        __atomic_store_n(&runRef->count, 0ULL, __ATOMIC_RELEASE);
+    }
+
+    static uint8_t kExAcquireRundownProtection(micant::abi::MicaExRundownRef* runRef) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkNetWtsCalls, 1u, __ATOMIC_RELAXED);
+        if (!runRef) return 0u;
+        uint64_t cur = __atomic_load_n(&runRef->count, __ATOMIC_ACQUIRE);
+        for (;;) {
+            if ((cur & 1ULL) != 0ULL) return 0u; // Rundown active -> reject!
+            if (__atomic_compare_exchange_n(&runRef->count, &cur, cur + 2ULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                return 1u;
+            }
+        }
+    }
+
+    static void kExReleaseRundownProtection(micant::abi::MicaExRundownRef* runRef) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkNetWtsCalls, 1u, __ATOMIC_RELAXED);
+        if (!runRef) return;
+        uint64_t cur = __atomic_load_n(&runRef->count, __ATOMIC_ACQUIRE);
+        while ((cur >> 1) > 0ULL) {
+            if (__atomic_compare_exchange_n(&runRef->count, &cur, cur - 2ULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                return;
+            }
+        }
+    }
+
+    static void kExWaitForRundownProtectionRelease(micant::abi::MicaExRundownRef* runRef) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkNetWtsCalls, 1u, __ATOMIC_RELAXED);
+        if (!runRef) return;
+        __atomic_fetch_or(&runRef->count, 1ULL, __ATOMIC_ACQ_REL);
+        for (uint32_t spin = 0u; spin < 100000000u; ++spin) {
+            if ((__atomic_load_n(&runRef->count, __ATOMIC_ACQUIRE) >> 1) == 0ULL) break;
+#if defined(__x86_64__)
+            __asm__ __volatile__("pause" ::: "memory");
+#endif
+        }
+    }
+
+    static void kExReInitializeRundownProtection(micant::abi::MicaExRundownRef* runRef) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkNetWtsCalls, 1u, __ATOMIC_RELAXED);
+        if (!runRef) return;
+        __atomic_store_n(&runRef->count, 0ULL, __ATOMIC_RELEASE);
+    }
+
+    static void kRtlCopyUnicodeString(
+        micant::abi::MicaDdkUnicodeString* dest,
+        const micant::abi::MicaDdkUnicodeString* src
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkNetWtsCalls, 1u, __ATOMIC_RELAXED);
+        if (!dest) return;
+        if (!src || !src->buffer || src->length == 0u || !dest->buffer || dest->maximumLength == 0u) {
+            dest->length = 0u;
+            return;
+        }
+        uint16_t copyBytes = (src->length <= dest->maximumLength) ? src->length : dest->maximumLength;
+        copyBytes &= static_cast<uint16_t>(~1u);
+        if (copyBytes > 0u) std::memcpy(dest->buffer, src->buffer, copyBytes);
+        dest->length = copyBytes;
+        if (static_cast<size_t>(copyBytes) + sizeof(uint16_t) <= dest->maximumLength) {
+            dest->buffer[copyBytes / sizeof(uint16_t)] = 0u;
+        }
+    }
+
+    static int32_t kRtlUpcaseUnicodeString(
+        micant::abi::MicaDdkUnicodeString* dest,
+        const micant::abi::MicaDdkUnicodeString* src,
+        uint8_t allocateDest
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkNetWtsCalls, 1u, __ATOMIC_RELAXED);
+        if (!dest || !src) return static_cast<int32_t>(0xC000000Du);
+        size_t nChars = src->length / sizeof(uint16_t);
+        size_t needBytes = (nChars + 1u) * sizeof(uint16_t);
+        if (allocateDest) {
+            auto* buf = static_cast<uint16_t*>(kExAllocatePoolWithTag(0u, needBytes, 0x55707452u /*'RtpU'*/));
+            if (!buf) return static_cast<int32_t>(0xC000009Au);
+            dest->buffer        = buf;
+            dest->maximumLength = static_cast<uint16_t>(needBytes);
+            dest->reserved      = 0u;
+        } else {
+            if (!dest->buffer || dest->maximumLength < src->length) {
+                return static_cast<int32_t>(0xC0000023u);
+            }
+        }
+        for (size_t i = 0u; i < nChars; ++i) {
+            uint16_t ch = src->buffer ? src->buffer[i] : 0u;
+            if (ch >= 'a' && ch <= 'z') ch = static_cast<uint16_t>(ch - ('a' - 'A'));
+            dest->buffer[i] = ch;
+        }
+        dest->length = static_cast<uint16_t>(nChars * sizeof(uint16_t));
+        if (static_cast<size_t>(dest->length) + sizeof(uint16_t) <= dest->maximumLength) {
+            dest->buffer[nChars] = 0u;
+        }
+        return 0;
+    }
+
+    static uint8_t kRtlCreateUnicodeString(
+        micant::abi::MicaDdkUnicodeString* dest,
+        const uint16_t* sourceString
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkNetWtsCalls, 1u, __ATOMIC_RELAXED);
+        if (!dest || !sourceString) return 0u;
+        size_t len = 0u;
+        while (sourceString[len] && len < 16380u) ++len;
+        size_t needBytes = (len + 1u) * sizeof(uint16_t);
+        auto* buf = static_cast<uint16_t*>(kExAllocatePoolWithTag(0u, needBytes, 0x72437452u /*'RtCr'*/));
+        if (!buf) return 0u;
+        for (size_t i = 0u; i < len; ++i) buf[i] = sourceString[i];
+        buf[len] = 0u;
+        dest->length        = static_cast<uint16_t>(len * sizeof(uint16_t));
+        dest->maximumLength = static_cast<uint16_t>(needBytes);
+        dest->reserved      = 0u;
+        dest->buffer        = buf;
+        return 1u;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -3292,6 +3423,14 @@ private:
         if (equalExact(funcName, "KeQueryInterruptTimePrecise"))    return reinterpret_cast<uint64_t>(&kKeQueryInterruptTimePrecise);
         if (equalExact(funcName, "KeQueryTotalCycleTimeThread"))    return reinterpret_cast<uint64_t>(&kKeQueryTotalCycleTimeThread);
         if (equalExact(funcName, "RtlNumberOfSetBitsUlongPtr"))     return reinterpret_cast<uint64_t>(&kRtlNumberOfSetBitsUlongPtr);
+        if (equalExact(funcName, "ExInitializeRundownProtection"))      return reinterpret_cast<uint64_t>(&kExInitializeRundownProtection);
+        if (equalExact(funcName, "ExAcquireRundownProtection"))         return reinterpret_cast<uint64_t>(&kExAcquireRundownProtection);
+        if (equalExact(funcName, "ExReleaseRundownProtection"))         return reinterpret_cast<uint64_t>(&kExReleaseRundownProtection);
+        if (equalExact(funcName, "ExWaitForRundownProtectionRelease"))  return reinterpret_cast<uint64_t>(&kExWaitForRundownProtectionRelease);
+        if (equalExact(funcName, "ExReInitializeRundownProtection"))    return reinterpret_cast<uint64_t>(&kExReInitializeRundownProtection);
+        if (equalExact(funcName, "RtlCopyUnicodeString"))               return reinterpret_cast<uint64_t>(&kRtlCopyUnicodeString);
+        if (equalExact(funcName, "RtlUpcaseUnicodeString"))             return reinterpret_cast<uint64_t>(&kRtlUpcaseUnicodeString);
+        if (equalExact(funcName, "RtlCreateUnicodeString"))             return reinterpret_cast<uint64_t>(&kRtlCreateUnicodeString);
         return 0;
     }
 
@@ -3531,6 +3670,7 @@ public:
     [[nodiscard]] uint32_t getWdkRpcEvtCalls() const noexcept  { return __atomic_load_n(&m_wdkRpcEvtCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkRegStrCalls() const noexcept  { return __atomic_load_n(&m_wdkRegStrCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkScaleCalls() const noexcept   { return __atomic_load_n(&m_wdkScaleCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkNetWtsCalls() const noexcept  { return __atomic_load_n(&m_wdkNetWtsCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }
