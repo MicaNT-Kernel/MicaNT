@@ -1476,6 +1476,35 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x112) { // NtD3d12DWriteOpMica (Milestone 81, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaD3d12DWriteOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaD3d12DWriteOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint8_t kOut[256]{};
+        uint32_t outCap = (req.outBufBytes <= sizeof(kOut)) ? req.outBufBytes : static_cast<uint32_t>(sizeof(kOut));
+        uint32_t outBytes = 0u;
+        uint32_t st = HalpExecuteD3d12DWriteOp81(callerPid, false, req, (req.outBufVa != 0ULL) ? kOut : nullptr, outCap, outBytes);
+        if (req.outBufVa != 0ULL && outBytes > 0u && outBytes <= outCap) {
+            if (!micant::km::smap::copyToUser(req.outBufVa, kOut, outBytes)) return 0xC0000005ULL;
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x113) { // NtQueryD3d12DWrite81Telemetry (Milestone 81, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaD3d12DWrite81Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaD3d12DWrite81Telemetry tel{};
+        HalpFillD3d12DWrite81Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -2124,6 +2153,98 @@ uint32_t HalpExecuteD3dD2dOp80(
                 std::memcpy(kOut, &info, sizeof(info));
                 outBytes = static_cast<uint32_t>(sizeof(info));
             }
+            req.status = 0u;
+            return 0u;
+        }
+        default:
+            req.status = 0x80070057u;
+            return 0u;
+    }
+}
+
+uint32_t HalpExecuteD3d12DWriteOp81(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaD3d12DWriteOpReq& req,
+    uint8_t* kOut, uint32_t outCap, uint32_t& outBytes
+) noexcept {
+    auto& g81 = micant::km::d3d12_dwrite81_baremetal::BareMetalD3d12DWrite81Engine::get();
+    if (isAp) g81.noteApCall();
+    outBytes = 0u;
+
+    switch (req.op) {
+        case micant::abi::MICA_G81_OP_D3D12_DEV_CREATE: {
+            uint64_t h = g81.createDevice(callerPid, req.param1);
+            if (h == 0ULL) { req.status = 0x8007000Eu; return 0u; }
+            req.handle = h;
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_G81_OP_D3D12_DEV_DESTROY: {
+            req.status = g81.destroyDevice(callerPid, req.handle) ? 0u : 0x80070057u;
+            return 0u;
+        }
+        case micant::abi::MICA_G81_OP_D3D12_ALLOC_GPU_VA: {
+            uint64_t va = 0ULL;
+            if (!g81.allocGpuVa(callerPid, req.handle, req.param1, va)) {
+                req.status = 0x80070057u;
+                return 0u;
+            }
+            req.val64  = va;
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_G81_OP_D3D12_EXEC_CMDLISTS: {
+            req.status = g81.recordExecCmdLists(
+                callerPid, req.handle, req.param1, req.param2, req.param3, req.param4, req.crc32
+            ) ? 0u : 0x80070057u;
+            return 0u;
+        }
+        case micant::abi::MICA_G81_OP_D3D12_DEV_QUERY: {
+            micant::abi::MicaD3d12DevInfo info{};
+            if (!g81.queryDevice(callerPid, req.handle, info)) {
+                req.status = 0x80070057u;
+                return 0u;
+            }
+            if (kOut && outCap >= sizeof(info)) {
+                std::memcpy(kOut, &info, sizeof(info));
+                outBytes = static_cast<uint32_t>(sizeof(info));
+            }
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_G81_OP_D3D12_FENCE_CREATE: {
+            uint64_t h = g81.createFence(callerPid, req.val64);
+            if (h == 0ULL) { req.status = 0x8007000Eu; return 0u; }
+            req.handle = h;
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_G81_OP_D3D12_FENCE_DESTROY: {
+            req.status = g81.destroyFence(callerPid, req.handle) ? 0u : 0x80070057u;
+            return 0u;
+        }
+        case micant::abi::MICA_G81_OP_D3D12_FENCE_SIGNAL: {
+            uint64_t cur = 0ULL;
+            if (!g81.signalFence(callerPid, req.handle, req.val64, cur)) {
+                req.status = 0x80070057u;
+                return 0u;
+            }
+            req.val64  = cur;
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_G81_OP_D3D12_FENCE_QUERY: {
+            uint64_t cur = 0ULL;
+            if (!g81.queryFence(callerPid, req.handle, cur)) {
+                req.status = 0x80070057u;
+                return 0u;
+            }
+            req.val64  = cur;
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_G81_OP_DWRITE_LAYOUT_NOTE: {
+            g81.noteDWriteLayout(req.param1);
             req.status = 0u;
             return 0u;
         }

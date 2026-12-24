@@ -269,6 +269,8 @@ def main():
         ("tools/dlls/dxgi.cpp", "dxgi.dll"),
         ("tools/dlls/d3d11.cpp", "d3d11.dll"),
         ("tools/dlls/d2d1.cpp", "d2d1.dll"),
+        ("tools/dlls/dwrite.cpp", "dwrite.dll"),
+        ("tools/dlls/d3d12.cpp", "d3d12.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -606,6 +608,26 @@ def main():
                     cmd.append(str(k32_implib))
                 d2d1_implib = repo_root / "build" / "libd2d1.a"
                 cmd.append(f"-Wl,--out-implib,{d2d1_implib}")
+            elif name == "dwrite.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                dwrite_implib = repo_root / "build" / "libdwrite.a"
+                cmd.append(f"-Wl,--out-implib,{dwrite_implib}")
+            elif name == "d3d12.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                d3d12_implib = repo_root / "build" / "libd3d12.a"
+                cmd.append(f"-Wl,--out-implib,{d3d12_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -1541,6 +1563,35 @@ def main():
         ]
         run_command(cmd_m80, "win32_d3d_d2d80_test.exe")
         print(f"      {GREEN}Compiled win32_d3d_d2d80_test.exe ({m80_out.stat().st_size:,} bytes, dynamic KERNEL32+D3D11+D2D1 IAT){RESET}")
+
+    # Milestone 81: Unmodified Retail C++23 Direct3D 12 + DirectWrite App + M81 8-Test Suite (42 Known DLLs, 280 WDK!)
+    unmod_g81_src = repo_root / "tools" / "unmod_d3d12_dwrite_cxx23.cpp"
+    if unmod_g81_src.exists():
+        unmod_g81_out = system32 / "unmod_d3d12_dwrite_cxx23.exe"
+        cmd_ug81 = [
+            cxx, "-std=c++23", "-O2", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_g81_src), "-ld3d12", "-ldwrite", "-luuid", "-o", str(unmod_g81_out)
+        ]
+        run_command(cmd_ug81, "unmod_d3d12_dwrite_cxx23.exe (Unmodified Retail C++23 D3D12+DWrite)")
+        print(f"      {GREEN}Compiled unmod_d3d12_dwrite_cxx23.exe ({unmod_g81_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 D3D12+DWRITE){RESET}")
+
+    dwrite_implib = repo_root / "build" / "libdwrite.a"
+    d3d12_implib  = repo_root / "build" / "libd3d12.a"
+    m81_src = repo_root / "tools" / "win32_d3d12_dw81_test.cpp"
+    if (kernel32_implib.exists() and dwrite_implib.exists()
+            and d3d12_implib.exists() and m81_src.exists()):
+        m81_out = system32 / "win32_d3d12_dw81_test.exe"
+        cmd_m81 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m81_src),
+            str(kernel32_implib), str(dwrite_implib), str(d3d12_implib),
+            "-o", str(m81_out)
+        ]
+        run_command(cmd_m81, "win32_d3d12_dw81_test.exe")
+        print(f"      {GREEN}Compiled win32_d3d12_dw81_test.exe ({m81_out.stat().st_size:,} bytes, dynamic KERNEL32+DWRITE+D3D12 IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

@@ -839,6 +839,14 @@ void HalpFillD3dD2d80Telemetry(micant::abi::MicaD3dD2d80Telemetry& tel) noexcept
     );
 }
 
+void HalpFillD3d12DWrite81Telemetry(micant::abi::MicaD3d12DWrite81Telemetry& tel) noexcept {
+    micant::km::d3d12_dwrite81_baremetal::BareMetalD3d12DWrite81Engine::get().fillTelemetry(
+        tel,
+        micant::km::sys_loader::BareMetalSysDriverLoader::get().getWdkD3d12DwCalls(),
+        micant::abi::MICA_APISET_CONTRACT_COUNT
+    );
+}
+
 KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
 }
