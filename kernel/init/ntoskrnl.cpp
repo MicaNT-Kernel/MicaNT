@@ -1024,6 +1024,7 @@ bool HalpTerminateNonCurrentProcessFull(uint32_t targetPid, uint32_t exitCode, b
     micant::km::sspi_baremetal::BareMetalSspiEngine::get().cleanupProcess(targetPid);
     micant::km::net_wts_baremetal::BareMetalNetWtsEngine::get().cleanupProcess(targetPid);
     micant::km::pnp_power76_baremetal::BareMetalPnpPower76Engine::get().cleanupProcess(targetPid);
+    micant::km::dns_trust77_baremetal::BareMetalDnsTrust77Engine::get().cleanupProcess(targetPid);
     {
         uint32_t orphans[16]{};
         size_t orphanCnt = 0;
@@ -1210,7 +1211,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
          ssn == 0xF1 || ssn == 0xF2 || ssn == 0xF3 || ssn == 0xF4 ||
          ssn == 0xF5 || ssn == 0xF6 || ssn == 0xF7 || ssn == 0xF8 ||
          ssn == 0xF9 || ssn == 0xFA || ssn == 0xFB || ssn == 0xFC || ssn == 0xFD || ssn == 0xFE || ssn == 0xFF ||
-         ssn == 0x100 || ssn == 0x101 || ssn == 0x102 || ssn == 0x103 || ssn == 0x104 || ssn == 0x105 || ssn == 0x106 || ssn == 0x107 || ssn == 0x108 || ssn == 0x109);
+         ssn == 0x100 || ssn == 0x101 || ssn == 0x102 || ssn == 0x103 || ssn == 0x104 || ssn == 0x105 || ssn == 0x106 || ssn == 0x107 || ssn == 0x108 || ssn == 0x109 || ssn == 0x10A || ssn == 0x10B);
     {
         auto& mpAcc = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
         if (mpAcc.isActive()) {
@@ -2693,6 +2694,11 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
                 uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
                 return micant::km::pnp_power76_baremetal::BareMetalPnpPower76Engine::get().closeDevInfoSet(callerPid, arg1) ? 0ULL : 0xC0000008ULL;
+            }
+            if (tag == micant::abi::MICA_CATADMIN_HANDLE_TAG) {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                return micant::km::dns_trust77_baremetal::BareMetalDnsTrust77Engine::get().releaseCatAdmin(callerPid, arg1) ? 0ULL : 0xC0000008ULL;
             }
             if (tag == micant::abi::MICA_TOKEN_HANDLE_TAG) {
                 auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
@@ -4382,6 +4388,7 @@ uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFrame64* fr
             micant::km::sspi_baremetal::BareMetalSspiEngine::get().cleanupProcess(dyingPid);
             micant::km::net_wts_baremetal::BareMetalNetWtsEngine::get().cleanupProcess(dyingPid);
             micant::km::pnp_power76_baremetal::BareMetalPnpPower76Engine::get().cleanupProcess(dyingPid);
+            micant::km::dns_trust77_baremetal::BareMetalDnsTrust77Engine::get().cleanupProcess(dyingPid);
             {
                 uint32_t orphans[16]{};
                 size_t orphanCnt = 0;
@@ -4480,6 +4487,7 @@ uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFrame64* fr
             micant::km::sspi_baremetal::BareMetalSspiEngine::get().cleanupProcess(dyingPid);
             micant::km::net_wts_baremetal::BareMetalNetWtsEngine::get().cleanupProcess(dyingPid);
             micant::km::pnp_power76_baremetal::BareMetalPnpPower76Engine::get().cleanupProcess(dyingPid);
+            micant::km::dns_trust77_baremetal::BareMetalDnsTrust77Engine::get().cleanupProcess(dyingPid);
                 {
                     uint32_t orphans[16]{};
                     size_t orphanCnt = 0;
@@ -7507,6 +7515,8 @@ extern "C" micant::NtStatus KiSystemStartup(
             micant::km::net_wts_baremetal::BareMetalNetWtsEngine::get().initialize();
             // Milestone 76: Initialize Ring-0 PnP Device/Interface & ACPI Power Scheme Engine!
             micant::km::pnp_power76_baremetal::BareMetalPnpPower76Engine::get().initialize();
+            // Milestone 77: Initialize Ring-0 DNS Resolver Cache & Authenticode/Catalog Engine!
+            micant::km::dns_trust77_baremetal::BareMetalDnsTrust77Engine::get().initialize();
     KiVerifyModularKernelTUs74();
             sysLdr.setDiag70Sinks(
                 [](uint32_t infoClass, void* buf, uint32_t len, uint32_t* retLen) noexcept -> int32_t {

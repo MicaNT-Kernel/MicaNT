@@ -54,6 +54,7 @@
 #include "micant/shared/abi/sysinfo_ext.hpp"
 #include "micant/shared/abi/scm_diag.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
+#include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
 #include "micant/shared/abi/rpc_evtlog.hpp"
 #include "micant/shared/abi/sspi_ole.hpp"
@@ -4513,6 +4514,22 @@ __declspec(dllexport) uint64_t NtQueryPnpPwr76Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaPnpPwr76Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x109, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtDnsTrustOpMica(
+    micant::abi::MicaDnsTrustOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaDnsTrustOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x10A, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryDnsTrust77Telemetry(
+    micant::abi::MicaDnsTrust77Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaDnsTrust77Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x10B, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

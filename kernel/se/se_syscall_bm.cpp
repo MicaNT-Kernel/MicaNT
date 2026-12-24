@@ -1352,6 +1352,39 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x10A) { // NtDnsTrustOpMica (Milestone 77, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaDnsTrustOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaDnsTrustOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.name[sizeof(req.name) - 1]   = '\0';
+        req.extra[sizeof(req.extra) - 1] = '\0';
+        uint32_t callerPid = 4u;
+        if (const auto* cp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().getCurrentProcess()) {
+            callerPid = cp->pid;
+        }
+        uint8_t kOut[4096]{};
+        uint32_t outCap = (req.outBufBytes <= sizeof(kOut)) ? req.outBufBytes : static_cast<uint32_t>(sizeof(kOut));
+        uint32_t outBytes = 0u;
+        uint32_t st = HalpExecuteDnsTrustOp77(callerPid, false, req, (req.outBufVa != 0ULL) ? kOut : nullptr, outCap, outBytes);
+        if (req.outBufVa != 0ULL && outBytes > 0u && outBytes <= outCap) {
+            if (!micant::km::smap::copyToUser(req.outBufVa, kOut, outBytes)) return 0xC0000005ULL;
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x10B) { // NtQueryDnsTrust77Telemetry (Milestone 77, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaDnsTrust77Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaDnsTrust77Telemetry tel{};
+        HalpFillDnsTrust77Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -1607,6 +1640,85 @@ uint32_t HalpExecutePnpPwrOp76(
         }
         case micant::abi::MICA_PP_OP_WRITE_SCHEME_VALUE: {
             req.status = pp.writeSchemeValue(req.guid1, req.param1, req.param2);
+            return 0u;
+        }
+        default:
+            req.status = 87u;
+            return 0u;
+    }
+}
+
+uint32_t HalpExecuteDnsTrustOp77(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaDnsTrustOpReq& req,
+    uint8_t* kOut, uint32_t outCap, uint32_t& outBytes
+) noexcept {
+    auto& dt = micant::km::dns_trust77_baremetal::BareMetalDnsTrust77Engine::get();
+    if (isAp) dt.noteApCall();
+    outBytes = 0u;
+
+    switch (req.op) {
+        case micant::abi::MICA_DT_OP_DNS_QUERY: {
+            uint32_t maxRecs = (kOut != nullptr) ? (outCap / sizeof(micant::abi::MicaDnsRecordEntry)) : 0u;
+            uint32_t cnt = 0u, tot = 0u;
+            req.status = dt.dnsQuery(
+                req.name, static_cast<uint16_t>(req.param1),
+                reinterpret_cast<micant::abi::MicaDnsRecordEntry*>(kOut), maxRecs, cnt, tot);
+            req.outCount   = cnt;
+            req.totalCount = tot;
+            outBytes       = cnt * static_cast<uint32_t>(sizeof(micant::abi::MicaDnsRecordEntry));
+            return 0u;
+        }
+        case micant::abi::MICA_DT_OP_DNS_CACHE_LIST: {
+            uint32_t maxRecs = (kOut != nullptr) ? (outCap / sizeof(micant::abi::MicaDnsRecordEntry)) : 0u;
+            uint32_t cnt = 0u, tot = 0u;
+            req.status = dt.dnsCacheList(
+                reinterpret_cast<micant::abi::MicaDnsRecordEntry*>(kOut), maxRecs, cnt, tot);
+            req.outCount   = cnt;
+            req.totalCount = tot;
+            outBytes       = cnt * static_cast<uint32_t>(sizeof(micant::abi::MicaDnsRecordEntry));
+            return 0u;
+        }
+        case micant::abi::MICA_DT_OP_DNS_CACHE_FLUSH: {
+            req.outCount = dt.dnsCacheFlush(nullptr);
+            req.status   = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_DT_OP_DNS_CACHE_FLUSH_ENTRY: {
+            req.outCount = dt.dnsCacheFlush(req.name);
+            req.status   = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_DT_OP_DNS_CACHE_ADD: {
+            req.status = dt.dnsCacheAdd(req.name, static_cast<uint16_t>(req.param1), req.param2, req.flags, req.extra);
+            return 0u;
+        }
+        case micant::abi::MICA_DT_OP_CAT_ACQUIRE: {
+            uint64_t h = dt.acquireCatAdmin(callerPid);
+            if (h == 0ULL) { req.status = 8u; return 0u; }
+            req.handle = h;
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_DT_OP_CAT_RELEASE: {
+            req.status = dt.releaseCatAdmin(callerPid, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_DT_OP_CAT_ENUM_BY_HASH: {
+            char catPath[128]{};
+            req.status = dt.enumCatalogByHash(callerPid, req.handle, req.hash32, req.hashLen, catPath, sizeof(catPath));
+            if (req.status == 0u && kOut && outCap > 0u) {
+                size_t len = 0u;
+                while (catPath[len] && len + 1u < outCap) { kOut[len] = static_cast<uint8_t>(catPath[len]); ++len; }
+                kOut[len] = 0u;
+                outBytes = static_cast<uint32_t>(len + 1u);
+                req.outCount = 1u;
+            }
+            return 0u;
+        }
+        case micant::abi::MICA_DT_OP_WIN_VERIFY_FILE: {
+            req.status  = dt.verifyFileTrust(req.name, req.hash32);
+            req.hashLen = 32u;
             return 0u;
         }
         default:

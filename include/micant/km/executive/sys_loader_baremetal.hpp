@@ -39,6 +39,7 @@
 #include "micant/km/executive/wow64_baremetal.hpp"
 #include "micant/km/executive/win32k_baremetal.hpp"
 #include "micant/km/executive/pnp_power76_baremetal.hpp"
+#include "micant/km/executive/dns_trust77_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 
@@ -225,6 +226,7 @@ private:
     volatile uint32_t             m_wdkScaleCalls{0};
     volatile uint32_t             m_wdkNetWtsCalls{0};
     volatile uint32_t             m_wdkPnpPwrCalls{0};
+    volatile uint32_t             m_wdkDnsTrustCalls{0};
     uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
@@ -3395,6 +3397,132 @@ private:
         return 1u;
     }
 
+    // ------------------------------------------------------------------------
+    // Milestone 77: Landmark 248-Export WDK Guarded Mutex, Kernel Semaphore &
+    //               IPv4 Address Format/Parse Exports
+    // ------------------------------------------------------------------------
+
+    static void kKeInitializeGuardedMutex(micant::abi::MicaKGuardedMutex* mutex) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkDnsTrustCalls, 1u, __ATOMIC_RELAXED);
+        if (!mutex) return;
+        std::memset(mutex, 0, sizeof(*mutex));
+        mutex->count = 1;
+    }
+
+    static void kKeAcquireGuardedMutex(micant::abi::MicaKGuardedMutex* mutex) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkDnsTrustCalls, 1u, __ATOMIC_RELAXED);
+        if (!mutex) return;
+        while (__atomic_exchange_n(&mutex->lockWord, 1u, __ATOMIC_ACQUIRE) != 0u) {
+            __atomic_add_fetch(&mutex->contention, 1u, __ATOMIC_RELAXED);
+#if defined(__x86_64__)
+            __asm__ __volatile__("pause" ::: "memory");
+#endif
+        }
+        mutex->count = 0;
+        mutex->specialApcDisable += 1u;
+        mutex->ownerTid = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(kPsGetCurrentThreadId()));
+    }
+
+    static void kKeReleaseGuardedMutex(micant::abi::MicaKGuardedMutex* mutex) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkDnsTrustCalls, 1u, __ATOMIC_RELAXED);
+        if (!mutex) return;
+        if (mutex->specialApcDisable > 0u) mutex->specialApcDisable -= 1u;
+        mutex->ownerTid = 0u;
+        mutex->count    = 1;
+        __atomic_store_n(&mutex->lockWord, 0u, __ATOMIC_RELEASE);
+    }
+
+    static uint8_t kKeTryToAcquireGuardedMutex(micant::abi::MicaKGuardedMutex* mutex) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkDnsTrustCalls, 1u, __ATOMIC_RELAXED);
+        if (!mutex) return 0u;
+        if (__atomic_exchange_n(&mutex->lockWord, 1u, __ATOMIC_ACQUIRE) != 0u) {
+            return 0u;
+        }
+        mutex->count = 0;
+        mutex->specialApcDisable += 1u;
+        mutex->ownerTid = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(kPsGetCurrentThreadId()));
+        return 1u;
+    }
+
+    static int32_t kKeReadStateSemaphore(const micant::abi::MicaKSemaphore* sem) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkDnsTrustCalls, 1u, __ATOMIC_RELAXED);
+        if (!sem) return 0;
+        return __atomic_load_n(&sem->signalState, __ATOMIC_ACQUIRE);
+    }
+
+    static char* kRtlIpv4AddressToStringA(const uint32_t* addr, char* outStr) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkDnsTrustCalls, 1u, __ATOMIC_RELAXED);
+        if (!addr || !outStr) return outStr;
+        const auto* b = reinterpret_cast<const uint8_t*>(addr);
+        char* p = outStr;
+        for (int i = 0; i < 4; ++i) {
+            if (i > 0) *p++ = '.';
+            uint8_t v = b[i];
+            if (v >= 100u) { *p++ = static_cast<char>('0' + (v / 100u)); v = static_cast<uint8_t>(v % 100u); *p++ = static_cast<char>('0' + (v / 10u)); *p++ = static_cast<char>('0' + (v % 10u)); }
+            else if (v >= 10u) { *p++ = static_cast<char>('0' + (v / 10u)); *p++ = static_cast<char>('0' + (v % 10u)); }
+            else { *p++ = static_cast<char>('0' + v); }
+        }
+        *p = '\0';
+        return p;
+    }
+
+    static uint16_t* kRtlIpv4AddressToStringW(const uint32_t* addr, uint16_t* outStr) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkDnsTrustCalls, 1u, __ATOMIC_RELAXED);
+        if (!addr || !outStr) return outStr;
+        const auto* b = reinterpret_cast<const uint8_t*>(addr);
+        uint16_t* p = outStr;
+        for (int i = 0; i < 4; ++i) {
+            if (i > 0) *p++ = static_cast<uint16_t>('.');
+            uint8_t v = b[i];
+            if (v >= 100u) { *p++ = static_cast<uint16_t>('0' + (v / 100u)); v = static_cast<uint8_t>(v % 100u); *p++ = static_cast<uint16_t>('0' + (v / 10u)); *p++ = static_cast<uint16_t>('0' + (v % 10u)); }
+            else if (v >= 10u) { *p++ = static_cast<uint16_t>('0' + (v / 10u)); *p++ = static_cast<uint16_t>('0' + (v % 10u)); }
+            else { *p++ = static_cast<uint16_t>('0' + v); }
+        }
+        *p = 0u;
+        return p;
+    }
+
+    static int32_t kRtlIpv4StringToAddressA(
+        const char* s,
+        uint8_t strict,
+        const char** terminator,
+        uint32_t* outAddr
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkDnsTrustCalls, 1u, __ATOMIC_RELAXED);
+        if (!s || !outAddr) return static_cast<int32_t>(0xC000000Du);
+        (void)strict;
+        uint8_t octets[4]{};
+        const char* p = s;
+        for (int i = 0; i < 4; ++i) {
+            if (*p < '0' || *p > '9') return static_cast<int32_t>(0xC000000Du);
+            uint32_t v = 0u;
+            uint32_t digits = 0u;
+            while (*p >= '0' && *p <= '9') {
+                v = v * 10u + static_cast<uint32_t>(*p - '0');
+                ++p;
+                ++digits;
+                if (v > 255u || digits > 3u) return static_cast<int32_t>(0xC000000Du);
+            }
+            octets[i] = static_cast<uint8_t>(v);
+            if (i < 3) {
+                if (*p != '.') return static_cast<int32_t>(0xC000000Du);
+                ++p;
+            }
+        }
+        if (terminator) *terminator = p;
+        else if (*p != '\0') return static_cast<int32_t>(0xC000000Du);
+        std::memcpy(outAddr, octets, 4u);
+        return 0;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -3637,6 +3765,14 @@ private:
         if (equalExact(funcName, "PoUnregisterPowerSettingCallback"))   return reinterpret_cast<uint64_t>(&kPoUnregisterPowerSettingCallback);
         if (equalExact(funcName, "PoSetSystemState"))                   return reinterpret_cast<uint64_t>(&kPoSetSystemState);
         if (equalExact(funcName, "RtlEqualUnicodeString"))              return reinterpret_cast<uint64_t>(&kRtlEqualUnicodeString);
+        if (equalExact(funcName, "KeInitializeGuardedMutex"))           return reinterpret_cast<uint64_t>(&kKeInitializeGuardedMutex);
+        if (equalExact(funcName, "KeAcquireGuardedMutex"))              return reinterpret_cast<uint64_t>(&kKeAcquireGuardedMutex);
+        if (equalExact(funcName, "KeReleaseGuardedMutex"))              return reinterpret_cast<uint64_t>(&kKeReleaseGuardedMutex);
+        if (equalExact(funcName, "KeTryToAcquireGuardedMutex"))         return reinterpret_cast<uint64_t>(&kKeTryToAcquireGuardedMutex);
+        if (equalExact(funcName, "KeReadStateSemaphore"))               return reinterpret_cast<uint64_t>(&kKeReadStateSemaphore);
+        if (equalExact(funcName, "RtlIpv4AddressToStringA"))            return reinterpret_cast<uint64_t>(&kRtlIpv4AddressToStringA);
+        if (equalExact(funcName, "RtlIpv4AddressToStringW"))            return reinterpret_cast<uint64_t>(&kRtlIpv4AddressToStringW);
+        if (equalExact(funcName, "RtlIpv4StringToAddressA"))            return reinterpret_cast<uint64_t>(&kRtlIpv4StringToAddressA);
         return 0;
     }
 
@@ -3878,6 +4014,7 @@ public:
     [[nodiscard]] uint32_t getWdkScaleCalls() const noexcept   { return __atomic_load_n(&m_wdkScaleCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkNetWtsCalls() const noexcept  { return __atomic_load_n(&m_wdkNetWtsCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkPnpPwrCalls() const noexcept  { return __atomic_load_n(&m_wdkPnpPwrCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkDnsTrustCalls() const noexcept { return __atomic_load_n(&m_wdkDnsTrustCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

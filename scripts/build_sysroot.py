@@ -261,6 +261,8 @@ def main():
         ("tools/dlls/wtsapi32.cpp", "wtsapi32.dll"),
         ("tools/dlls/setupapi.cpp", "setupapi.dll"),
         ("tools/dlls/powrprof.cpp", "powrprof.dll"),
+        ("tools/dlls/dnsapi.cpp", "dnsapi.dll"),
+        ("tools/dlls/wintrust.cpp", "wintrust.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -518,6 +520,26 @@ def main():
                     cmd.append(str(k32_implib))
                 powrprof_implib = repo_root / "build" / "libpowrprof.a"
                 cmd.append(f"-Wl,--out-implib,{powrprof_implib}")
+            elif name == "dnsapi.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                dnsapi_implib = repo_root / "build" / "libdnsapi.a"
+                cmd.append(f"-Wl,--out-implib,{dnsapi_implib}")
+            elif name == "wintrust.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                wintrust_implib = repo_root / "build" / "libwintrust.a"
+                cmd.append(f"-Wl,--out-implib,{wintrust_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -1324,6 +1346,35 @@ def main():
         ]
         run_command(cmd_m76, "win32_pnp_pwr76_test.exe")
         print(f"      {GREEN}Compiled win32_pnp_pwr76_test.exe ({m76_out.stat().st_size:,} bytes, dynamic KERNEL32+SETUPAPI+POWRPROF IAT){RESET}")
+
+    # Milestone 77: Unmodified Retail C++23 DNS & Authenticode Utility (DNSAPI+WINTRUST) + M77 8-Test Suite
+    unmod_dt_src = repo_root / "tools" / "unmod_dns_trust_cxx23.cpp"
+    if unmod_dt_src.exists():
+        unmod_dt_out = system32 / "unmod_dns_trust_cxx23.exe"
+        cmd_udt = [
+            cxx, "-std=c++23", "-O2", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_dt_src), "-ldnsapi", "-lwintrust", "-o", str(unmod_dt_out)
+        ]
+        run_command(cmd_udt, "unmod_dns_trust_cxx23.exe (Unmodified Retail C++23 DNSAPI+WINTRUST)")
+        print(f"      {GREEN}Compiled unmod_dns_trust_cxx23.exe ({unmod_dt_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 DNSAPI+WINTRUST){RESET}")
+
+    dnsapi_implib   = repo_root / "build" / "libdnsapi.a"
+    wintrust_implib = repo_root / "build" / "libwintrust.a"
+    m77_src = repo_root / "tools" / "win32_dns_trust77_test.cpp"
+    if (kernel32_implib.exists() and dnsapi_implib.exists()
+            and wintrust_implib.exists() and m77_src.exists()):
+        m77_out = system32 / "win32_dns_trust77_test.exe"
+        cmd_m77 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m77_src),
+            str(kernel32_implib), str(dnsapi_implib), str(wintrust_implib),
+            "-o", str(m77_out)
+        ]
+        run_command(cmd_m77, "win32_dns_trust77_test.exe")
+        print(f"      {GREEN}Compiled win32_dns_trust77_test.exe ({m77_out.stat().st_size:,} bytes, dynamic KERNEL32+DNSAPI+WINTRUST IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
