@@ -40,6 +40,7 @@
 #include "micant/km/executive/win32k_baremetal.hpp"
 #include "micant/km/executive/pnp_power76_baremetal.hpp"
 #include "micant/km/executive/dns_trust77_baremetal.hpp"
+#include "micant/km/executive/com_runtime78_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 
@@ -227,6 +228,7 @@ private:
     volatile uint32_t             m_wdkNetWtsCalls{0};
     volatile uint32_t             m_wdkPnpPwrCalls{0};
     volatile uint32_t             m_wdkDnsTrustCalls{0};
+    volatile uint32_t             m_wdkComRtCalls{0};
     uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
@@ -3523,6 +3525,266 @@ private:
         return 0;
     }
 
+    // ------------------------------------------------------------------------
+    // Milestone 78: Landmark 256-Export (2^8) WDK IPv6 (RFC 5952) &
+    //               RTL_BITMAP Kernel Primitives
+    // ------------------------------------------------------------------------
+
+    static char* kRtlIpv6AddressToStringA(const uint8_t* addr16, char* outStr) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkComRtCalls, 1u, __ATOMIC_RELAXED);
+        if (!addr16 || !outStr) return outStr;
+        uint16_t w[8]{};
+        for (int i = 0; i < 8; ++i) {
+            w[i] = static_cast<uint16_t>((static_cast<uint16_t>(addr16[i * 2]) << 8) |
+                                         static_cast<uint16_t>(addr16[i * 2 + 1]));
+        }
+        // RFC 5952: find longest run of >= 2 consecutive zero 16-bit groups
+        int bestStart = -1, bestLen = 0;
+        for (int i = 0; i < 8; ) {
+            if (w[i] != 0u) { ++i; continue; }
+            int j = i;
+            while (j < 8 && w[j] == 0u) ++j;
+            if (j - i >= 2 && (j - i) > bestLen) {
+                bestStart = i;
+                bestLen   = j - i;
+            }
+            i = j;
+        }
+        static constexpr char kHex[] = "0123456789abcdef";
+        char* p = outStr;
+        for (int i = 0; i < 8; ) {
+            if (i == bestStart) {
+                *p++ = ':';
+                *p++ = ':';
+                i += bestLen;
+                continue;
+            }
+            if (i > 0 && !(bestStart >= 0 && i == bestStart + bestLen)) {
+                *p++ = ':';
+            }
+            uint16_t val = w[i++];
+            bool started = false;
+            for (int sh = 12; sh >= 0; sh -= 4) {
+                uint8_t nib = static_cast<uint8_t>((val >> sh) & 0xFu);
+                if (nib != 0u || started || sh == 0) {
+                    *p++ = kHex[nib];
+                    started = true;
+                }
+            }
+        }
+        *p = '\0';
+        return p;
+    }
+
+    static uint16_t* kRtlIpv6AddressToStringW(const uint8_t* addr16, uint16_t* outStr) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkComRtCalls, 1u, __ATOMIC_RELAXED);
+        if (!addr16 || !outStr) return outStr;
+        char tmp[48]{};
+        // Direct call without double-counting inside helper
+        uint16_t w[8]{};
+        for (int i = 0; i < 8; ++i) {
+            w[i] = static_cast<uint16_t>((static_cast<uint16_t>(addr16[i * 2]) << 8) |
+                                         static_cast<uint16_t>(addr16[i * 2 + 1]));
+        }
+        int bestStart = -1, bestLen = 0;
+        for (int i = 0; i < 8; ) {
+            if (w[i] != 0u) { ++i; continue; }
+            int j = i;
+            while (j < 8 && w[j] == 0u) ++j;
+            if (j - i >= 2 && (j - i) > bestLen) { bestStart = i; bestLen = j - i; }
+            i = j;
+        }
+        static constexpr char kHex[] = "0123456789abcdef";
+        size_t pos = 0u;
+        for (int i = 0; i < 8; ) {
+            if (i == bestStart) { tmp[pos++] = ':'; tmp[pos++] = ':'; i += bestLen; continue; }
+            if (i > 0 && !(bestStart >= 0 && i == bestStart + bestLen)) tmp[pos++] = ':';
+            uint16_t val = w[i++];
+            bool started = false;
+            for (int sh = 12; sh >= 0; sh -= 4) {
+                uint8_t nib = static_cast<uint8_t>((val >> sh) & 0xFu);
+                if (nib != 0u || started || sh == 0) { tmp[pos++] = kHex[nib]; started = true; }
+            }
+        }
+        for (size_t k = 0u; k < pos; ++k) outStr[k] = static_cast<uint16_t>(static_cast<uint8_t>(tmp[k]));
+        outStr[pos] = 0u;
+        return outStr + pos;
+    }
+
+    static int32_t kRtlIpv6StringToAddressA(
+        const char* s,
+        const char** terminator,
+        uint8_t* outAddr16
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkComRtCalls, 1u, __ATOMIC_RELAXED);
+        if (!s || !outAddr16 || s[0] == '\0') return static_cast<int32_t>(0xC000000Du);
+        uint16_t left[8]{};
+        uint16_t right[8]{};
+        int leftCnt = 0, rightCnt = 0;
+        bool seenDouble = false;
+        const char* p = s;
+
+        if (p[0] == ':' && p[1] == ':') {
+            seenDouble = true;
+            p += 2;
+        } else if (p[0] == ':') {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+
+        auto hexVal = [](char c) noexcept -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+
+        while (*p != '\0') {
+            int hv = hexVal(*p);
+            if (hv < 0) break;
+            uint32_t val = 0u;
+            int digits = 0;
+            while ((hv = hexVal(*p)) >= 0) {
+                val = (val << 4) | static_cast<uint32_t>(hv);
+                ++p;
+                ++digits;
+                if (digits > 4) return static_cast<int32_t>(0xC000000Du);
+            }
+            if (!seenDouble) {
+                if (leftCnt >= 8) return static_cast<int32_t>(0xC000000Du);
+                left[leftCnt++] = static_cast<uint16_t>(val);
+            } else {
+                if (rightCnt >= 8) return static_cast<int32_t>(0xC000000Du);
+                right[rightCnt++] = static_cast<uint16_t>(val);
+            }
+            if (*p == ':') {
+                if (p[1] == ':') {
+                    if (seenDouble) return static_cast<int32_t>(0xC000000Du);
+                    seenDouble = true;
+                    p += 2;
+                } else {
+                    ++p;
+                    if (hexVal(*p) < 0) return static_cast<int32_t>(0xC000000Du);
+                }
+            } else {
+                break;
+            }
+        }
+
+        if (seenDouble) {
+            if (leftCnt + rightCnt >= 8) return static_cast<int32_t>(0xC000000Du);
+        } else {
+            if (leftCnt != 8) return static_cast<int32_t>(0xC000000Du);
+        }
+        if (terminator) *terminator = p;
+        else if (*p != '\0') return static_cast<int32_t>(0xC000000Du);
+
+        uint16_t full[8]{};
+        for (int i = 0; i < leftCnt; ++i) full[i] = left[i];
+        int rightStart = 8 - rightCnt;
+        for (int i = 0; i < rightCnt; ++i) full[rightStart + i] = right[i];
+        for (int i = 0; i < 8; ++i) {
+            outAddr16[i * 2]     = static_cast<uint8_t>((full[i] >> 8) & 0xFFu);
+            outAddr16[i * 2 + 1] = static_cast<uint8_t>(full[i] & 0xFFu);
+        }
+        return 0;
+    }
+
+    static void kRtlInitializeBitMap(
+        micant::abi::MicaRtlBitMap* bitMapHeader,
+        uint32_t* bitMapBuffer,
+        uint32_t sizeOfBitMap
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkComRtCalls, 1u, __ATOMIC_RELAXED);
+        if (!bitMapHeader) return;
+        bitMapHeader->sizeOfBitMap = sizeOfBitMap;
+        bitMapHeader->pad0         = 0u;
+        bitMapHeader->buffer       = bitMapBuffer;
+    }
+
+    static void kRtlSetBits(
+        micant::abi::MicaRtlBitMap* bitMapHeader,
+        uint32_t startingIndex,
+        uint32_t numberToSet
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkComRtCalls, 1u, __ATOMIC_RELAXED);
+        if (!bitMapHeader || !bitMapHeader->buffer || numberToSet == 0u) return;
+        for (uint32_t i = 0u; i < numberToSet; ++i) {
+            uint32_t bit = startingIndex + i;
+            if (bit >= bitMapHeader->sizeOfBitMap) break;
+            bitMapHeader->buffer[bit >> 5] |= (1u << (bit & 31u));
+        }
+    }
+
+    static void kRtlClearBits(
+        micant::abi::MicaRtlBitMap* bitMapHeader,
+        uint32_t startingIndex,
+        uint32_t numberToClear
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkComRtCalls, 1u, __ATOMIC_RELAXED);
+        if (!bitMapHeader || !bitMapHeader->buffer || numberToClear == 0u) return;
+        for (uint32_t i = 0u; i < numberToClear; ++i) {
+            uint32_t bit = startingIndex + i;
+            if (bit >= bitMapHeader->sizeOfBitMap) break;
+            bitMapHeader->buffer[bit >> 5] &= ~(1u << (bit & 31u));
+        }
+    }
+
+    static uint32_t kRtlFindClearBitsAndSet(
+        micant::abi::MicaRtlBitMap* bitMapHeader,
+        uint32_t numberToFind,
+        uint32_t hintIndex
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkComRtCalls, 1u, __ATOMIC_RELAXED);
+        if (!bitMapHeader || !bitMapHeader->buffer || numberToFind == 0u ||
+            numberToFind > bitMapHeader->sizeOfBitMap) {
+            return 0xFFFFFFFFu;
+        }
+        uint32_t total = bitMapHeader->sizeOfBitMap;
+        uint32_t startHint = (hintIndex < total) ? hintIndex : 0u;
+        auto scanRange = [&](uint32_t from, uint32_t to) noexcept -> uint32_t {
+            uint32_t runStart = from;
+            uint32_t runLen   = 0u;
+            for (uint32_t bit = from; bit < to; ++bit) {
+                bool isSet = ((bitMapHeader->buffer[bit >> 5] >> (bit & 31u)) & 1u) != 0u;
+                if (!isSet) {
+                    if (runLen == 0u) runStart = bit;
+                    if (++runLen == numberToFind) {
+                        for (uint32_t k = 0u; k < numberToFind; ++k) {
+                            uint32_t b = runStart + k;
+                            bitMapHeader->buffer[b >> 5] |= (1u << (b & 31u));
+                        }
+                        return runStart;
+                    }
+                } else {
+                    runLen = 0u;
+                }
+            }
+            return 0xFFFFFFFFu;
+        };
+        uint32_t found = scanRange(startHint, total);
+        if (found != 0xFFFFFFFFu) return found;
+        if (startHint > 0u) return scanRange(0u, total);
+        return 0xFFFFFFFFu;
+    }
+
+    static uint32_t kRtlNumberOfSetBits(const micant::abi::MicaRtlBitMap* bitMapHeader) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkComRtCalls, 1u, __ATOMIC_RELAXED);
+        if (!bitMapHeader || !bitMapHeader->buffer) return 0u;
+        uint32_t cnt = 0u;
+        for (uint32_t bit = 0u; bit < bitMapHeader->sizeOfBitMap; ++bit) {
+            if (((bitMapHeader->buffer[bit >> 5] >> (bit & 31u)) & 1u) != 0u) ++cnt;
+        }
+        return cnt;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -3773,6 +4035,14 @@ private:
         if (equalExact(funcName, "RtlIpv4AddressToStringA"))            return reinterpret_cast<uint64_t>(&kRtlIpv4AddressToStringA);
         if (equalExact(funcName, "RtlIpv4AddressToStringW"))            return reinterpret_cast<uint64_t>(&kRtlIpv4AddressToStringW);
         if (equalExact(funcName, "RtlIpv4StringToAddressA"))            return reinterpret_cast<uint64_t>(&kRtlIpv4StringToAddressA);
+        if (equalExact(funcName, "RtlIpv6AddressToStringA"))            return reinterpret_cast<uint64_t>(&kRtlIpv6AddressToStringA);
+        if (equalExact(funcName, "RtlIpv6AddressToStringW"))            return reinterpret_cast<uint64_t>(&kRtlIpv6AddressToStringW);
+        if (equalExact(funcName, "RtlIpv6StringToAddressA"))            return reinterpret_cast<uint64_t>(&kRtlIpv6StringToAddressA);
+        if (equalExact(funcName, "RtlInitializeBitMap"))                return reinterpret_cast<uint64_t>(&kRtlInitializeBitMap);
+        if (equalExact(funcName, "RtlSetBits"))                         return reinterpret_cast<uint64_t>(&kRtlSetBits);
+        if (equalExact(funcName, "RtlClearBits"))                       return reinterpret_cast<uint64_t>(&kRtlClearBits);
+        if (equalExact(funcName, "RtlFindClearBitsAndSet"))             return reinterpret_cast<uint64_t>(&kRtlFindClearBitsAndSet);
+        if (equalExact(funcName, "RtlNumberOfSetBits"))                 return reinterpret_cast<uint64_t>(&kRtlNumberOfSetBits);
         return 0;
     }
 
@@ -4015,6 +4285,7 @@ public:
     [[nodiscard]] uint32_t getWdkNetWtsCalls() const noexcept  { return __atomic_load_n(&m_wdkNetWtsCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkPnpPwrCalls() const noexcept  { return __atomic_load_n(&m_wdkPnpPwrCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkDnsTrustCalls() const noexcept { return __atomic_load_n(&m_wdkDnsTrustCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkComRtCalls() const noexcept    { return __atomic_load_n(&m_wdkComRtCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

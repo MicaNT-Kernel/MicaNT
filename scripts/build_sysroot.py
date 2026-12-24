@@ -240,7 +240,9 @@ def main():
         ("tools/dlls/winhttp.cpp", "winhttp.dll"),
         ("tools/dlls/winmm.cpp", "winmm.dll"),
         ("tools/dlls/ucrtbase.cpp", "ucrtbase.dll"),
+        ("tools/dlls/msvcrt.cpp", "msvcrt.dll"),
         ("tools/dlls/vcruntime140.cpp", "vcruntime140.dll"),
+        ("tools/dlls/combase.cpp", "combase.dll"),
         ("tools/dlls/ole32.cpp", "ole32.dll"),
         ("tools/dlls/shell32.cpp", "shell32.dll"),
         ("tools/dlls/comctl32.cpp", "comctl32.dll"),
@@ -349,6 +351,16 @@ def main():
                     cmd.append(str(k32_implib))
                 ucrt_implib = repo_root / "build" / "libucrtbase.a"
                 cmd.append(f"-Wl,--out-implib,{ucrt_implib}")
+            elif name == "msvcrt.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ucrt_implib = repo_root / "build" / "libucrtbase.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ucrt_implib.exists():
+                    cmd.append(str(ucrt_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                msvcrt_implib = repo_root / "build" / "libmsvcrt.a"
+                cmd.append(f"-Wl,--out-implib,{msvcrt_implib}")
             elif name == "vcruntime140.dll":
                 ntdll_implib = repo_root / "build" / "libntdll.a"
                 k32_implib = repo_root / "build" / "libkernel32.a"
@@ -358,8 +370,21 @@ def main():
                     cmd.append(str(ntdll_implib))
                 vcr_implib = repo_root / "build" / "libvcruntime140.a"
                 cmd.append(f"-Wl,--out-implib,{vcr_implib}")
-            elif name == "ole32.dll":
+            elif name == "combase.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
                 k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                combase_implib = repo_root / "build" / "libcombase.a"
+                cmd.append(f"-Wl,--out-implib,{combase_implib}")
+            elif name == "ole32.dll":
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
                 if k32_implib.exists():
                     cmd.append(str(k32_implib))
                 ole32_implib = repo_root / "build" / "libole32.a"
@@ -1375,6 +1400,48 @@ def main():
         ]
         run_command(cmd_m77, "win32_dns_trust77_test.exe")
         print(f"      {GREEN}Compiled win32_dns_trust77_test.exe ({m77_out.stat().st_size:,} bytes, dynamic KERNEL32+DNSAPI+WINTRUST IAT){RESET}")
+
+    # Milestone 78: Unmodified Retail Classic MSVCRT C99 + Modern COM/WinRT C++23 + M78 8-Test Suite
+    unmod_com_src = repo_root / "tools" / "unmod_com_winrt_cxx23.cpp"
+    if unmod_com_src.exists():
+        unmod_com_out = system32 / "unmod_com_winrt_cxx23.exe"
+        cmd_ucom = [
+            cxx, "-std=c++23", "-O2", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_com_src), "-lole32", "-lruntimeobject", "-luuid", "-o", str(unmod_com_out)
+        ]
+        run_command(cmd_ucom, "unmod_com_winrt_cxx23.exe (Unmodified Retail C++23 COM+WinRT)")
+        print(f"      {GREEN}Compiled unmod_com_winrt_cxx23.exe ({unmod_com_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 OLE32+WINRT->COMBASE){RESET}")
+
+    unmod_crt_src = repo_root / "tools" / "unmod_msvcrt_c99.c"
+    if unmod_crt_src.exists():
+        cc = shutil.which("clang") or str(Path(cxx).with_name("clang.exe" if sys.platform == "win32" else "clang"))
+        rtlib = subprocess.check_output([cc, "--print-libgcc-file-name"], text=True).strip()
+        unmod_crt_out = system32 / "unmod_msvcrt_c99.exe"
+        cmd_ucrt = [
+            cc, "-O2", "-U_UCRT", str(unmod_crt_src),
+            "-nodefaultlibs", "-lmingw32", rtlib, "-lmingwex", "-lmsvcrt-os", "-lkernel32",
+            "-Wl,-s", "-o", str(unmod_crt_out)
+        ]
+        run_command(cmd_ucrt, "unmod_msvcrt_c99.exe (Unmodified Retail Classic MSVCRT C99)")
+        print(f"      {GREEN}Compiled unmod_msvcrt_c99.exe ({unmod_crt_out.stat().st_size:,} bytes, UNMODIFIED RETAIL CLASSIC MSVCRT.DLL C99){RESET}")
+
+    combase_implib = repo_root / "build" / "libcombase.a"
+    msvcrt_implib  = repo_root / "build" / "libmsvcrt.a"
+    m78_src = repo_root / "tools" / "win32_com_crt78_test.cpp"
+    if (kernel32_implib.exists() and combase_implib.exists()
+            and msvcrt_implib.exists() and m78_src.exists()):
+        m78_out = system32 / "win32_com_crt78_test.exe"
+        cmd_m78 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m78_src),
+            str(kernel32_implib), str(combase_implib), str(msvcrt_implib),
+            "-o", str(m78_out)
+        ]
+        run_command(cmd_m78, "win32_com_crt78_test.exe")
+        print(f"      {GREEN}Compiled win32_com_crt78_test.exe ({m78_out.stat().st_size:,} bytes, dynamic KERNEL32+COMBASE+MSVCRT IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

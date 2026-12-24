@@ -794,7 +794,7 @@ void HalpFillKernelScale74Telemetry(micant::abi::MicaKernelScale74Telemetry& tel
     tel.poolDynSlabsMax       = static_cast<uint32_t>(micant::km::mm_baremetal::BareMetalHmbKernelPool::MAX_DYN_SLABS);
     tel.poolBigMaxBytes       = static_cast<uint32_t>(micant::km::mm_baremetal::BareMetalHmbKernelPool::MAX_BIG_BYTES);
     tel.wdkScaleCalls         = micant::km::sys_loader::BareMetalSysDriverLoader::get().getWdkScaleCalls();
-    tel.wdkExportCount        = 248u;
+    tel.wdkExportCount        = 256u;
 }
 
 void HalpFillNetWts75Telemetry(micant::abi::MicaNetWts75Telemetry& tel) noexcept {
@@ -812,6 +812,14 @@ void HalpFillPnpPwr76Telemetry(micant::abi::MicaPnpPwr76Telemetry& tel) noexcept
 void HalpFillDnsTrust77Telemetry(micant::abi::MicaDnsTrust77Telemetry& tel) noexcept {
     micant::km::dns_trust77_baremetal::BareMetalDnsTrust77Engine::get().fillTelemetry(
         tel, micant::km::sys_loader::BareMetalSysDriverLoader::get().getWdkDnsTrustCalls()
+    );
+}
+
+void HalpFillComRt78Telemetry(micant::abi::MicaComRt78Telemetry& tel) noexcept {
+    micant::km::com_runtime78_baremetal::BareMetalComRuntime78Engine::get().fillTelemetry(
+        tel,
+        micant::km::sys_loader::BareMetalSysDriverLoader::get().getWdkComRtCalls(),
+        micant::abi::MICA_APISET_CONTRACT_COUNT
     );
 }
 

@@ -1385,6 +1385,39 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x10C) { // NtComRuntimeOpMica (Milestone 78, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaComRtOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaComRtOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.classId[sizeof(req.classId) - 1] = '\0';
+        req.extra[sizeof(req.extra) - 1]     = '\0';
+        uint32_t callerPid = 4u;
+        if (const auto* cp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().getCurrentProcess()) {
+            callerPid = cp->pid;
+        }
+        uint8_t kOut[4096]{};
+        uint32_t outCap = (req.outBufBytes <= sizeof(kOut)) ? req.outBufBytes : static_cast<uint32_t>(sizeof(kOut));
+        uint32_t outBytes = 0u;
+        uint32_t st = HalpExecuteComRtOp78(callerPid, false, req, (req.outBufVa != 0ULL) ? kOut : nullptr, outCap, outBytes);
+        if (req.outBufVa != 0ULL && outBytes > 0u && outBytes <= outCap) {
+            if (!micant::km::smap::copyToUser(req.outBufVa, kOut, outBytes)) return 0xC0000005ULL;
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x10D) { // NtQueryComRt78Telemetry (Milestone 78, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaComRt78Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaComRt78Telemetry tel{};
+        HalpFillComRt78Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -1723,6 +1756,80 @@ uint32_t HalpExecuteDnsTrustOp77(
         }
         default:
             req.status = 87u;
+            return 0u;
+    }
+}
+
+uint32_t HalpExecuteComRtOp78(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaComRtOpReq& req,
+    uint8_t* kOut, uint32_t outCap, uint32_t& outBytes
+) noexcept {
+    auto& com = micant::km::com_runtime78_baremetal::BareMetalComRuntime78Engine::get();
+    if (isAp) com.noteApCall();
+    outBytes = 0u;
+
+    switch (req.op) {
+        case micant::abi::MICA_COM_OP_REGISTER_CLASS: {
+            uint32_t cookie = 0u;
+            uint64_t h = com.registerClass(callerPid, req.guid, req.param1, req.flags, req.classId, cookie);
+            if (h == 0ULL) { req.status = 0x8007000Eu; return 0u; } // E_OUTOFMEMORY
+            req.handle = h;
+            req.param2 = cookie;
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_COM_OP_REVOKE_CLASS: {
+            req.status = com.revokeClass(callerPid, req.handle) ? 0u : 0x80070057u;
+            return 0u;
+        }
+        case micant::abi::MICA_COM_OP_QUERY_CLASS: {
+            micant::abi::MicaComClassEntry ent{};
+            bool ok = com.queryClass(&req.guid, req.classId, ent);
+            if (!ok) { req.status = 0x80040154u; return 0u; } // REGDB_E_CLASSNOTREG
+            if (kOut && outCap >= sizeof(ent)) {
+                std::memcpy(kOut, &ent, sizeof(ent));
+                outBytes     = static_cast<uint32_t>(sizeof(ent));
+                req.outCount = 1u;
+            }
+            req.guid   = ent.clsid;
+            req.handle = ent.regHandle;
+            req.param2 = ent.cookie;
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_COM_OP_LIST_CLASSES: {
+            uint32_t maxRecs = (kOut != nullptr) ? (outCap / sizeof(micant::abi::MicaComClassEntry)) : 0u;
+            uint32_t cnt = 0u, tot = 0u;
+            com.listClasses(reinterpret_cast<micant::abi::MicaComClassEntry*>(kOut), maxRecs, cnt, tot);
+            req.outCount   = cnt;
+            req.totalCount = tot;
+            outBytes       = cnt * static_cast<uint32_t>(sizeof(micant::abi::MicaComClassEntry));
+            req.status     = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_COM_OP_GEN_GUID: {
+            com.generateGuid(req.guid);
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_COM_OP_MTA_INC: {
+            req.param2 = com.incMtaUsage();
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_COM_OP_MTA_DEC: {
+            req.param2 = com.decMtaUsage();
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_COM_OP_NOTE_WINRT: {
+            com.noteWinRtOp(req.param1, req.param2);
+            req.status = 0u;
+            return 0u;
+        }
+        default:
+            req.status = 0x80070057u;
             return 0u;
     }
 }

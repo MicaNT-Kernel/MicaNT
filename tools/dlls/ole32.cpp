@@ -18,10 +18,12 @@
 
 #include <cstdint>
 #include <cstddef>
+#include "micant/shared/abi/com_runtime78.hpp"
 
 extern "C" {
 
-__declspec(dllimport) void*   GetProcessHeap() noexcept;
+__declspec(dllimport) uint64_t NtComRuntimeOpMica(micant::abi::MicaComRtOpReq* req, uint32_t reqLen) noexcept;
+__declspec(dllimport) void*    GetProcessHeap() noexcept;
 __declspec(dllimport) void*   HeapAlloc(void* hHeap, uint32_t dwFlags, size_t dwBytes) noexcept;
 __declspec(dllimport) void*   HeapReAlloc(void* hHeap, uint32_t dwFlags, void* lpMem, size_t dwBytes) noexcept;
 __declspec(dllimport) int32_t HeapFree(void* hHeap, uint32_t dwFlags, void* lpMem) noexcept;
@@ -388,6 +390,53 @@ __declspec(dllexport) int32_t CoCreateInstance(
         (void)factory->lpVtbl->Release(factory);
     }
     return createHr;
+}
+
+__declspec(dllexport) int32_t CoGetApartmentType(int32_t* pAptType, int32_t* pAptQualifier) noexcept {
+    if (!pAptType || !pAptQualifier) return HR_E_INVALIDARG;
+    uint32_t* pCount = nullptr;
+    uint32_t* pModel = nullptr;
+    oleGetThreadComState(&pCount, &pModel);
+    if (*pCount == 0u) {
+        *pAptType      = -1;
+        *pAptQualifier = 0;
+        return HR_CO_E_NOTINITIALIZED;
+    }
+    *pAptType      = (*pModel != 0u) ? 0 : 1;
+    *pAptQualifier = 0;
+    return HR_S_OK;
+}
+
+__declspec(dllexport) int32_t CoCreateGuid(void* pguid) noexcept {
+    if (!pguid) return HR_E_INVALIDARG;
+    micant::abi::MicaComRtOpReq req{};
+    req.op = micant::abi::MICA_COM_OP_GEN_GUID;
+    uint64_t st = NtComRuntimeOpMica(&req, sizeof(req));
+    if (static_cast<int32_t>(static_cast<uint32_t>(st)) < 0 || req.status != 0u) return HR_E_INVALIDARG;
+    *static_cast<micant::abi::MicaComGuid16*>(pguid) = req.guid;
+    return HR_S_OK;
+}
+
+__declspec(dllexport) int32_t IIDFromString(const wchar_t* lpsz, void* lpiid) noexcept {
+    return CLSIDFromString(lpsz, lpiid);
+}
+
+__declspec(dllexport) int32_t CoIncrementMTAUsage(void** pCookie) noexcept {
+    if (!pCookie) return HR_E_INVALIDARG;
+    micant::abi::MicaComRtOpReq req{};
+    req.op = micant::abi::MICA_COM_OP_MTA_INC;
+    uint64_t st = NtComRuntimeOpMica(&req, sizeof(req));
+    if (static_cast<int32_t>(static_cast<uint32_t>(st)) < 0 || req.status != 0u) return HR_E_INVALIDARG;
+    *pCookie = reinterpret_cast<void*>(static_cast<uintptr_t>(0x78000000u | req.param2));
+    return HR_S_OK;
+}
+
+__declspec(dllexport) int32_t CoDecrementMTAUsage(void* cookie) noexcept {
+    if (!cookie) return HR_E_INVALIDARG;
+    micant::abi::MicaComRtOpReq req{};
+    req.op = micant::abi::MICA_COM_OP_MTA_DEC;
+    uint64_t st = NtComRuntimeOpMica(&req, sizeof(req));
+    return (static_cast<int32_t>(static_cast<uint32_t>(st)) < 0) ? HR_E_INVALIDARG : static_cast<int32_t>(req.status);
 }
 
 } // extern "C"
