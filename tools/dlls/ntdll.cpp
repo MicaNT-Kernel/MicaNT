@@ -55,6 +55,7 @@
 #include "micant/shared/abi/scm_diag.hpp"
 #include "micant/shared/abi/com_runtime78.hpp"
 #include "micant/shared/abi/dwm_dxgi79.hpp"
+#include "micant/shared/abi/d3d_d2d80.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -4564,6 +4565,22 @@ __declspec(dllexport) uint64_t NtQueryDwmDxgi79Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaDwmDxgi79Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x10F, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtD3dD2dOpMica(
+    micant::abi::MicaD3dD2dOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaD3dD2dOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x110, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryD3dD2d80Telemetry(
+    micant::abi::MicaD3dD2d80Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaD3dD2d80Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x111, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

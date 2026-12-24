@@ -267,6 +267,8 @@ def main():
         ("tools/dlls/wintrust.cpp", "wintrust.dll"),
         ("tools/dlls/dwmapi.cpp", "dwmapi.dll"),
         ("tools/dlls/dxgi.cpp", "dxgi.dll"),
+        ("tools/dlls/d3d11.cpp", "d3d11.dll"),
+        ("tools/dlls/d2d1.cpp", "d2d1.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -584,6 +586,26 @@ def main():
                     cmd.append(str(k32_implib))
                 dxgi_implib = repo_root / "build" / "libdxgi.a"
                 cmd.append(f"-Wl,--out-implib,{dxgi_implib}")
+            elif name == "d3d11.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                d3d11_implib = repo_root / "build" / "libd3d11.a"
+                cmd.append(f"-Wl,--out-implib,{d3d11_implib}")
+            elif name == "d2d1.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                d2d1_implib = repo_root / "build" / "libd2d1.a"
+                cmd.append(f"-Wl,--out-implib,{d2d1_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -1490,6 +1512,35 @@ def main():
         ]
         run_command(cmd_m79, "win32_dwm_dxgi79_test.exe")
         print(f"      {GREEN}Compiled win32_dwm_dxgi79_test.exe ({m79_out.stat().st_size:,} bytes, dynamic KERNEL32+DWMAPI+DXGI IAT){RESET}")
+
+    # Milestone 80: Unmodified Retail C++23 Direct3D 11 + Direct2D App + M80 8-Test Suite (Landmark 40 Known DLLs!)
+    unmod_g80_src = repo_root / "tools" / "unmod_d3d11_d2d1_cxx23.cpp"
+    if unmod_g80_src.exists():
+        unmod_g80_out = system32 / "unmod_d3d11_d2d1_cxx23.exe"
+        cmd_ug80 = [
+            cxx, "-std=c++23", "-O2", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_g80_src), "-ld3d11", "-ld2d1", "-ldxgi", "-luuid", "-o", str(unmod_g80_out)
+        ]
+        run_command(cmd_ug80, "unmod_d3d11_d2d1_cxx23.exe (Unmodified Retail C++23 D3D11+D2D1)")
+        print(f"      {GREEN}Compiled unmod_d3d11_d2d1_cxx23.exe ({unmod_g80_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 D3D11+D2D1){RESET}")
+
+    d3d11_implib = repo_root / "build" / "libd3d11.a"
+    d2d1_implib  = repo_root / "build" / "libd2d1.a"
+    m80_src = repo_root / "tools" / "win32_d3d_d2d80_test.cpp"
+    if (kernel32_implib.exists() and d3d11_implib.exists()
+            and d2d1_implib.exists() and m80_src.exists()):
+        m80_out = system32 / "win32_d3d_d2d80_test.exe"
+        cmd_m80 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m80_src),
+            str(kernel32_implib), str(d3d11_implib), str(d2d1_implib),
+            "-o", str(m80_out)
+        ]
+        run_command(cmd_m80, "win32_d3d_d2d80_test.exe")
+        print(f"      {GREEN}Compiled win32_d3d_d2d80_test.exe ({m80_out.stat().st_size:,} bytes, dynamic KERNEL32+D3D11+D2D1 IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
