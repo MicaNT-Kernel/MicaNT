@@ -91,6 +91,8 @@
 #include "micant/km/executive/dns_trust77_baremetal.hpp"
 #include "micant/shared/abi/com_runtime78.hpp"
 #include "micant/km/executive/com_runtime78_baremetal.hpp"
+#include "micant/shared/abi/dwm_dxgi79.hpp"
+#include "micant/km/executive/dwm_dxgi79_baremetal.hpp"
 #include "micant/km/hal/ioapic_rtc_baremetal.hpp"
 #include "micant/km/hal/hal_pci_dma_baremetal.hpp"
 #include "micant/km/hal/hal_clock_irq_baremetal.hpp"
@@ -537,6 +539,7 @@ void HalpFillNetWts75Telemetry(micant::abi::MicaNetWts75Telemetry& tel) noexcept
 void HalpFillPnpPwr76Telemetry(micant::abi::MicaPnpPwr76Telemetry& tel) noexcept;
 void HalpFillDnsTrust77Telemetry(micant::abi::MicaDnsTrust77Telemetry& tel) noexcept;
 void HalpFillComRt78Telemetry(micant::abi::MicaComRt78Telemetry& tel) noexcept;
+void HalpFillDwmDxgi79Telemetry(micant::abi::MicaDwmDxgi79Telemetry& tel) noexcept;
 uint64_t HalpComputeProcessCommittedBytes(const micant::km::ps_baremetal::Cr3ProcessSlot& sl, bool isCurrent) noexcept;
 void HalpFillSysInfoBasic(micant::abi::MicaSystemBasicInfo& out) noexcept;
 void HalpFillSysInfoTimeOfDay(micant::abi::MicaSystemTimeOfDayInfo& out) noexcept;
@@ -627,6 +630,7 @@ uint32_t HalpExecuteNetWtsOp75(uint32_t callerPid, bool isAp, micant::abi::MicaN
 uint32_t HalpExecutePnpPwrOp76(uint32_t callerPid, bool isAp, micant::abi::MicaPnpPwrOpReq& req, uint8_t* kOut, uint32_t outCap, uint32_t& outBytes) noexcept;
 uint32_t HalpExecuteDnsTrustOp77(uint32_t callerPid, bool isAp, micant::abi::MicaDnsTrustOpReq& req, uint8_t* kOut, uint32_t outCap, uint32_t& outBytes) noexcept;
 uint32_t HalpExecuteComRtOp78(uint32_t callerPid, bool isAp, micant::abi::MicaComRtOpReq& req, uint8_t* kOut, uint32_t outCap, uint32_t& outBytes) noexcept;
+uint32_t HalpExecuteDwmDxgiOp79(uint32_t callerPid, bool isAp, micant::abi::MicaDwmDxgiOpReq& req, uint8_t* kOut, uint32_t outCap, uint32_t& outBytes) noexcept;
 KernelTuSingletonAddrs SeDbgProbeTuSingletons74() noexcept;
 
 } // namespace micant::kernel

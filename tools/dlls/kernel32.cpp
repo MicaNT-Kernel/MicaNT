@@ -44,6 +44,7 @@
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/com_runtime78.hpp"
+#include "micant/shared/abi/dwm_dxgi79.hpp"
 
 extern "C" {
 
@@ -344,6 +345,7 @@ __declspec(dllimport) uint64_t NtQueryNetWts75Telemetry(micant::abi::MicaNetWts7
 __declspec(dllimport) uint64_t NtQueryPnpPwr76Telemetry(micant::abi::MicaPnpPwr76Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryDnsTrust77Telemetry(micant::abi::MicaDnsTrust77Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryComRt78Telemetry(micant::abi::MicaComRt78Telemetry* outTel, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtQueryDwmDxgi79Telemetry(micant::abi::MicaDwmDxgi79Telemetry* outTel, uint32_t outLen) noexcept;
 
 static void K32EnsureCwdInit() noexcept;
 static void K32WideToAsciiPath(const wchar_t* src, char* dst, size_t dstCap) noexcept;
@@ -8545,6 +8547,14 @@ __declspec(dllexport) int32_t QueryDnsTrust77TelemetryMica(micant::abi::MicaDnsT
 __declspec(dllexport) int32_t QueryComRt78TelemetryMica(micant::abi::MicaComRt78Telemetry* outTel) noexcept {
     if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
     uint64_t st = NtQueryComRt78Telemetry(outTel, sizeof(micant::abi::MicaComRt78Telemetry));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryDwmDxgi79TelemetryMica(micant::abi::MicaDwmDxgi79Telemetry* outTel) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryDwmDxgi79Telemetry(outTel, sizeof(micant::abi::MicaDwmDxgi79Telemetry));
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;

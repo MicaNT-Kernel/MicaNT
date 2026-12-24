@@ -1418,6 +1418,35 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x10E) { // NtDwmDxgiOpMica (Milestone 79, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaDwmDxgiOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaDwmDxgiOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint8_t kOut[512]{};
+        uint32_t outCap = (req.outBufBytes <= sizeof(kOut)) ? req.outBufBytes : static_cast<uint32_t>(sizeof(kOut));
+        uint32_t outBytes = 0u;
+        uint32_t st = HalpExecuteDwmDxgiOp79(callerPid, false, req, (req.outBufVa != 0ULL) ? kOut : nullptr, outCap, outBytes);
+        if (req.outBufVa != 0ULL && outBytes > 0u && outBytes <= outCap) {
+            if (!micant::km::smap::copyToUser(req.outBufVa, kOut, outBytes)) return 0xC0000005ULL;
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x10F) { // NtQueryDwmDxgi79Telemetry (Milestone 79, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaDwmDxgi79Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaDwmDxgi79Telemetry tel{};
+        HalpFillDwmDxgi79Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -1826,6 +1855,159 @@ uint32_t HalpExecuteComRtOp78(
         case micant::abi::MICA_COM_OP_NOTE_WINRT: {
             com.noteWinRtOp(req.param1, req.param2);
             req.status = 0u;
+            return 0u;
+        }
+        default:
+            req.status = 0x80070057u;
+            return 0u;
+    }
+}
+
+uint32_t HalpExecuteDwmDxgiOp79(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaDwmDxgiOpReq& req,
+    uint8_t* kOut, uint32_t outCap, uint32_t& outBytes
+) noexcept {
+    auto& dd = micant::km::dwm_dxgi79_baremetal::BareMetalDwmDxgi79Engine::get();
+    if (isAp) dd.noteApCall();
+    outBytes = 0u;
+
+    switch (req.op) {
+        case micant::abi::MICA_DD_OP_DWM_QUERY_ENABLED: {
+            req.val32  = 1u;
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_DD_OP_DWM_SET_ATTR: {
+            req.status = dd.dwmSetAttr(req.hwnd, req.param1, req.val32);
+            return 0u;
+        }
+        case micant::abi::MICA_DD_OP_DWM_GET_ATTR: {
+            req.status = dd.dwmGetAttr(req.hwnd, req.param1, req.val32, req.mLeft, req.mTop, req.mRight, req.mBottom);
+            return 0u;
+        }
+        case micant::abi::MICA_DD_OP_DWM_EXTEND_FRAME: {
+            req.status = dd.dwmExtendFrame(req.hwnd, req.mLeft, req.mRight, req.mTop, req.mBottom);
+            return 0u;
+        }
+        case micant::abi::MICA_DD_OP_DWM_TIMING_FLUSH: {
+            micant::abi::MicaDwmTimingReply rep{};
+            dd.dwmTimingOrFlush(req.param1 != 0u, rep);
+            if (kOut && outCap >= sizeof(rep)) {
+                std::memcpy(kOut, &rep, sizeof(rep));
+                outBytes = static_cast<uint32_t>(sizeof(rep));
+                req.outCount = 1u;
+            }
+            req.val32  = rep.colorizationArgb;
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_DD_OP_DWM_BLUR_BEHIND: {
+            req.status = dd.dwmBlurBehind(req.hwnd, req.val32);
+            return 0u;
+        }
+        case micant::abi::MICA_DD_OP_DWM_THUMB_REGISTER: {
+            uint64_t h = dd.registerThumbnail(callerPid, req.hwnd, req.hwnd2);
+            if (h == 0ULL) { req.status = 0x8007000Eu; return 0u; }
+            req.handle = h;
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_DD_OP_DWM_THUMB_UPDATE: {
+            req.status = dd.updateThumbnail(callerPid, req.handle, req.param1, req.param2,
+                                            req.mLeft, req.mTop, req.mRight, req.mBottom) ? 0u : 0x80070057u;
+            return 0u;
+        }
+        case micant::abi::MICA_DD_OP_DWM_THUMB_QUERY_SZ: {
+            uint32_t w = 0u, h = 0u;
+            if (!dd.queryThumbnailSourceSize(callerPid, req.handle, w, h)) {
+                req.status = 0x80070057u;
+                return 0u;
+            }
+            req.param1 = w;
+            req.param2 = h;
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_DD_OP_DWM_THUMB_UNREG: {
+            req.status = dd.unregisterThumbnail(callerPid, req.handle) ? 0u : 0x80070057u;
+            return 0u;
+        }
+        case micant::abi::MICA_DD_OP_DXGI_QUERY_ADAPTER: {
+            micant::abi::MicaDxgiAdapterInfo info{};
+            dd.queryAdapter(info);
+            if (kOut && outCap >= sizeof(info)) {
+                std::memcpy(kOut, &info, sizeof(info));
+                outBytes = static_cast<uint32_t>(sizeof(info));
+                req.outCount = 1u;
+            }
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_DD_OP_DXGI_QUERY_OUTPUT: {
+            micant::abi::MicaDxgiOutputInfo info{};
+            dd.queryOutput(info);
+            if (kOut && outCap >= sizeof(info)) {
+                std::memcpy(kOut, &info, sizeof(info));
+                outBytes = static_cast<uint32_t>(sizeof(info));
+                req.outCount = 1u;
+            }
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_DD_OP_DXGI_WAIT_VBLANK: {
+            uint64_t ticks = dd.waitForVBlank();
+            req.param1 = static_cast<uint32_t>(ticks);
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_DD_OP_DXGI_SC_CREATE: {
+            uint64_t h = dd.createSwapChain(
+                callerPid, req.hwnd, req.param1, req.param2, req.param3, req.param4,
+                req.val32 & 1u, (req.val32 >> 8) & 0xFFu, static_cast<uint32_t>(req.mLeft)
+            );
+            if (h == 0ULL) { req.status = 0x8007000Eu; return 0u; }
+            req.handle = h;
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_DD_OP_DXGI_SC_PRESENT: {
+            micant::abi::MicaDxgiSwapChainInfo info{};
+            if (!dd.presentSwapChain(callerPid, req.handle, req.param1, info)) {
+                req.status = 0x80070057u;
+                return 0u;
+            }
+            if (kOut && outCap >= sizeof(info)) {
+                std::memcpy(kOut, &info, sizeof(info));
+                outBytes = static_cast<uint32_t>(sizeof(info));
+                req.outCount = 1u;
+            }
+            req.param2 = info.presentCount;
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_DD_OP_DXGI_SC_RESIZE: {
+            req.status = dd.resizeSwapChain(
+                callerPid, req.handle, req.param4, req.param1, req.param2, req.param3, req.val32
+            ) ? 0u : 0x80070057u;
+            return 0u;
+        }
+        case micant::abi::MICA_DD_OP_DXGI_SC_STATS: {
+            micant::abi::MicaDxgiSwapChainInfo info{};
+            if (!dd.querySwapChainStats(callerPid, req.handle, info)) {
+                req.status = 0x80070057u;
+                return 0u;
+            }
+            if (kOut && outCap >= sizeof(info)) {
+                std::memcpy(kOut, &info, sizeof(info));
+                outBytes = static_cast<uint32_t>(sizeof(info));
+                req.outCount = 1u;
+            }
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_DD_OP_DXGI_SC_DESTROY: {
+            req.status = dd.destroySwapChain(callerPid, req.handle) ? 0u : 0x80070057u;
             return 0u;
         }
         default:

@@ -229,6 +229,7 @@ private:
     volatile uint32_t             m_wdkPnpPwrCalls{0};
     volatile uint32_t             m_wdkDnsTrustCalls{0};
     volatile uint32_t             m_wdkComRtCalls{0};
+    volatile uint32_t             m_wdkDwmDxgiCalls{0};
     uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
@@ -3785,6 +3786,172 @@ private:
         return cnt;
     }
 
+    // Milestone 79: 8 New Authentic NT WDK Exports (256 -> 264 Landmark!):
+    // RtlFindClearBits, RtlFindSetBits, RtlFindSetBitsAndClear, RtlAreBitsSet,
+    // RtlAreBitsClear, RtlSetAllBits, RtlClearAllBits, RtlNumberOfClearBits
+    static uint32_t kRtlFindClearBits(
+        const micant::abi::MicaRtlBitMap* bitMapHeader,
+        uint32_t numberToFind,
+        uint32_t hintIndex
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkDwmDxgiCalls, 1u, __ATOMIC_RELAXED);
+        if (!bitMapHeader || !bitMapHeader->buffer || numberToFind == 0u ||
+            numberToFind > bitMapHeader->sizeOfBitMap) {
+            return 0xFFFFFFFFu;
+        }
+        uint32_t total = bitMapHeader->sizeOfBitMap;
+        uint32_t startHint = (hintIndex < total) ? hintIndex : 0u;
+        auto scan = [&](uint32_t from, uint32_t to) noexcept -> uint32_t {
+            uint32_t runStart = from, runLen = 0u;
+            for (uint32_t bit = from; bit < to; ++bit) {
+                if (((bitMapHeader->buffer[bit >> 5] >> (bit & 31u)) & 1u) == 0u) {
+                    if (runLen == 0u) runStart = bit;
+                    if (++runLen == numberToFind) return runStart;
+                } else {
+                    runLen = 0u;
+                }
+            }
+            return 0xFFFFFFFFu;
+        };
+        uint32_t found = scan(startHint, total);
+        if (found != 0xFFFFFFFFu) return found;
+        return (startHint > 0u) ? scan(0u, total) : 0xFFFFFFFFu;
+    }
+
+    static uint32_t kRtlFindSetBits(
+        const micant::abi::MicaRtlBitMap* bitMapHeader,
+        uint32_t numberToFind,
+        uint32_t hintIndex
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkDwmDxgiCalls, 1u, __ATOMIC_RELAXED);
+        if (!bitMapHeader || !bitMapHeader->buffer || numberToFind == 0u ||
+            numberToFind > bitMapHeader->sizeOfBitMap) {
+            return 0xFFFFFFFFu;
+        }
+        uint32_t total = bitMapHeader->sizeOfBitMap;
+        uint32_t startHint = (hintIndex < total) ? hintIndex : 0u;
+        auto scan = [&](uint32_t from, uint32_t to) noexcept -> uint32_t {
+            uint32_t runStart = from, runLen = 0u;
+            for (uint32_t bit = from; bit < to; ++bit) {
+                if (((bitMapHeader->buffer[bit >> 5] >> (bit & 31u)) & 1u) != 0u) {
+                    if (runLen == 0u) runStart = bit;
+                    if (++runLen == numberToFind) return runStart;
+                } else {
+                    runLen = 0u;
+                }
+            }
+            return 0xFFFFFFFFu;
+        };
+        uint32_t found = scan(startHint, total);
+        if (found != 0xFFFFFFFFu) return found;
+        return (startHint > 0u) ? scan(0u, total) : 0xFFFFFFFFu;
+    }
+
+    static uint32_t kRtlFindSetBitsAndClear(
+        micant::abi::MicaRtlBitMap* bitMapHeader,
+        uint32_t numberToFind,
+        uint32_t hintIndex
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkDwmDxgiCalls, 1u, __ATOMIC_RELAXED);
+        if (!bitMapHeader || !bitMapHeader->buffer || numberToFind == 0u ||
+            numberToFind > bitMapHeader->sizeOfBitMap) {
+            return 0xFFFFFFFFu;
+        }
+        uint32_t total = bitMapHeader->sizeOfBitMap;
+        uint32_t startHint = (hintIndex < total) ? hintIndex : 0u;
+        auto scan = [&](uint32_t from, uint32_t to) noexcept -> uint32_t {
+            uint32_t runStart = from, runLen = 0u;
+            for (uint32_t bit = from; bit < to; ++bit) {
+                if (((bitMapHeader->buffer[bit >> 5] >> (bit & 31u)) & 1u) != 0u) {
+                    if (runLen == 0u) runStart = bit;
+                    if (++runLen == numberToFind) {
+                        for (uint32_t k = 0u; k < numberToFind; ++k) {
+                            uint32_t b = runStart + k;
+                            bitMapHeader->buffer[b >> 5] &= ~(1u << (b & 31u));
+                        }
+                        return runStart;
+                    }
+                } else {
+                    runLen = 0u;
+                }
+            }
+            return 0xFFFFFFFFu;
+        };
+        uint32_t found = scan(startHint, total);
+        if (found != 0xFFFFFFFFu) return found;
+        return (startHint > 0u) ? scan(0u, total) : 0xFFFFFFFFu;
+    }
+
+    static uint8_t kRtlAreBitsSet(
+        const micant::abi::MicaRtlBitMap* bitMapHeader,
+        uint32_t startingIndex,
+        uint32_t length
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkDwmDxgiCalls, 1u, __ATOMIC_RELAXED);
+        if (!bitMapHeader || !bitMapHeader->buffer || length == 0u ||
+            startingIndex >= bitMapHeader->sizeOfBitMap ||
+            length > bitMapHeader->sizeOfBitMap - startingIndex) {
+            return 0u;
+        }
+        for (uint32_t i = 0u; i < length; ++i) {
+            uint32_t b = startingIndex + i;
+            if (((bitMapHeader->buffer[b >> 5] >> (b & 31u)) & 1u) == 0u) return 0u;
+        }
+        return 1u;
+    }
+
+    static uint8_t kRtlAreBitsClear(
+        const micant::abi::MicaRtlBitMap* bitMapHeader,
+        uint32_t startingIndex,
+        uint32_t length
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkDwmDxgiCalls, 1u, __ATOMIC_RELAXED);
+        if (!bitMapHeader || !bitMapHeader->buffer || length == 0u ||
+            startingIndex >= bitMapHeader->sizeOfBitMap ||
+            length > bitMapHeader->sizeOfBitMap - startingIndex) {
+            return 0u;
+        }
+        for (uint32_t i = 0u; i < length; ++i) {
+            uint32_t b = startingIndex + i;
+            if (((bitMapHeader->buffer[b >> 5] >> (b & 31u)) & 1u) != 0u) return 0u;
+        }
+        return 1u;
+    }
+
+    static void kRtlSetAllBits(micant::abi::MicaRtlBitMap* bitMapHeader) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkDwmDxgiCalls, 1u, __ATOMIC_RELAXED);
+        if (!bitMapHeader || !bitMapHeader->buffer) return;
+        for (uint32_t b = 0u; b < bitMapHeader->sizeOfBitMap; ++b) {
+            bitMapHeader->buffer[b >> 5] |= (1u << (b & 31u));
+        }
+    }
+
+    static void kRtlClearAllBits(micant::abi::MicaRtlBitMap* bitMapHeader) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkDwmDxgiCalls, 1u, __ATOMIC_RELAXED);
+        if (!bitMapHeader || !bitMapHeader->buffer) return;
+        for (uint32_t b = 0u; b < bitMapHeader->sizeOfBitMap; ++b) {
+            bitMapHeader->buffer[b >> 5] &= ~(1u << (b & 31u));
+        }
+    }
+
+    static uint32_t kRtlNumberOfClearBits(const micant::abi::MicaRtlBitMap* bitMapHeader) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkDwmDxgiCalls, 1u, __ATOMIC_RELAXED);
+        if (!bitMapHeader || !bitMapHeader->buffer) return 0u;
+        uint32_t cnt = 0u;
+        for (uint32_t b = 0u; b < bitMapHeader->sizeOfBitMap; ++b) {
+            if (((bitMapHeader->buffer[b >> 5] >> (b & 31u)) & 1u) == 0u) ++cnt;
+        }
+        return cnt;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -4043,6 +4210,14 @@ private:
         if (equalExact(funcName, "RtlClearBits"))                       return reinterpret_cast<uint64_t>(&kRtlClearBits);
         if (equalExact(funcName, "RtlFindClearBitsAndSet"))             return reinterpret_cast<uint64_t>(&kRtlFindClearBitsAndSet);
         if (equalExact(funcName, "RtlNumberOfSetBits"))                 return reinterpret_cast<uint64_t>(&kRtlNumberOfSetBits);
+        if (equalExact(funcName, "RtlFindClearBits"))                   return reinterpret_cast<uint64_t>(&kRtlFindClearBits);
+        if (equalExact(funcName, "RtlFindSetBits"))                     return reinterpret_cast<uint64_t>(&kRtlFindSetBits);
+        if (equalExact(funcName, "RtlFindSetBitsAndClear"))             return reinterpret_cast<uint64_t>(&kRtlFindSetBitsAndClear);
+        if (equalExact(funcName, "RtlAreBitsSet"))                      return reinterpret_cast<uint64_t>(&kRtlAreBitsSet);
+        if (equalExact(funcName, "RtlAreBitsClear"))                    return reinterpret_cast<uint64_t>(&kRtlAreBitsClear);
+        if (equalExact(funcName, "RtlSetAllBits"))                      return reinterpret_cast<uint64_t>(&kRtlSetAllBits);
+        if (equalExact(funcName, "RtlClearAllBits"))                    return reinterpret_cast<uint64_t>(&kRtlClearAllBits);
+        if (equalExact(funcName, "RtlNumberOfClearBits"))               return reinterpret_cast<uint64_t>(&kRtlNumberOfClearBits);
         return 0;
     }
 
@@ -4286,6 +4461,7 @@ public:
     [[nodiscard]] uint32_t getWdkPnpPwrCalls() const noexcept  { return __atomic_load_n(&m_wdkPnpPwrCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkDnsTrustCalls() const noexcept { return __atomic_load_n(&m_wdkDnsTrustCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkComRtCalls() const noexcept    { return __atomic_load_n(&m_wdkComRtCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkDwmDxgiCalls() const noexcept  { return __atomic_load_n(&m_wdkDwmDxgiCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

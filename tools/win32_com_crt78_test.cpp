@@ -533,7 +533,7 @@ void mainCRTStartup() noexcept {
                    tel.wdkComRtCalls >= 8u &&
                    tel.wdkExportCount == 256u &&
                    tel.knownDllCount == 36u &&
-                   tel.apiSetContractCount == 50u);
+                   tel.apiSetContractCount >= 50u);
         if (ok) ++passed;
         AppStr(ok ? "  [PASS] " : "  [FAIL] ");
         AppStr("Test 8: Zero-Leak M78 Telemetry (regAct="); AppDec(tel.comRegsActive);

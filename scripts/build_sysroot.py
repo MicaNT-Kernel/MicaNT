@@ -265,6 +265,8 @@ def main():
         ("tools/dlls/powrprof.cpp", "powrprof.dll"),
         ("tools/dlls/dnsapi.cpp", "dnsapi.dll"),
         ("tools/dlls/wintrust.cpp", "wintrust.dll"),
+        ("tools/dlls/dwmapi.cpp", "dwmapi.dll"),
+        ("tools/dlls/dxgi.cpp", "dxgi.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -565,6 +567,23 @@ def main():
                     cmd.append(str(k32_implib))
                 wintrust_implib = repo_root / "build" / "libwintrust.a"
                 cmd.append(f"-Wl,--out-implib,{wintrust_implib}")
+            elif name == "dwmapi.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                dwmapi_implib = repo_root / "build" / "libdwmapi.a"
+                cmd.append(f"-Wl,--out-implib,{dwmapi_implib}")
+            elif name == "dxgi.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                dxgi_implib = repo_root / "build" / "libdxgi.a"
+                cmd.append(f"-Wl,--out-implib,{dxgi_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -1442,6 +1461,35 @@ def main():
         ]
         run_command(cmd_m78, "win32_com_crt78_test.exe")
         print(f"      {GREEN}Compiled win32_com_crt78_test.exe ({m78_out.stat().st_size:,} bytes, dynamic KERNEL32+COMBASE+MSVCRT IAT){RESET}")
+
+    # Milestone 79: Unmodified Retail C++23 Desktop DWM+DXGI Utility + M79 8-Test Suite
+    unmod_dd_src = repo_root / "tools" / "unmod_dwm_dxgi_cxx23.cpp"
+    if unmod_dd_src.exists():
+        unmod_dd_out = system32 / "unmod_dwm_dxgi_cxx23.exe"
+        cmd_udd = [
+            cxx, "-std=c++23", "-O2", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_dd_src), "-ldwmapi", "-ldxgi", "-luuid", "-o", str(unmod_dd_out)
+        ]
+        run_command(cmd_udd, "unmod_dwm_dxgi_cxx23.exe (Unmodified Retail C++23 DWMAPI+DXGI)")
+        print(f"      {GREEN}Compiled unmod_dwm_dxgi_cxx23.exe ({unmod_dd_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 DWMAPI+DXGI){RESET}")
+
+    dwmapi_implib = repo_root / "build" / "libdwmapi.a"
+    dxgi_implib   = repo_root / "build" / "libdxgi.a"
+    m79_src = repo_root / "tools" / "win32_dwm_dxgi79_test.cpp"
+    if (kernel32_implib.exists() and dwmapi_implib.exists()
+            and dxgi_implib.exists() and m79_src.exists()):
+        m79_out = system32 / "win32_dwm_dxgi79_test.exe"
+        cmd_m79 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m79_src),
+            str(kernel32_implib), str(dwmapi_implib), str(dxgi_implib),
+            "-o", str(m79_out)
+        ]
+        run_command(cmd_m79, "win32_dwm_dxgi79_test.exe")
+        print(f"      {GREEN}Compiled win32_dwm_dxgi79_test.exe ({m79_out.stat().st_size:,} bytes, dynamic KERNEL32+DWMAPI+DXGI IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
