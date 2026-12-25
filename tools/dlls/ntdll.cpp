@@ -69,6 +69,7 @@
 #include "micant/shared/abi/gl_d3d9_di_img91.hpp"
 #include "micant/shared/abi/mf_msi_tapi_snmp92.hpp"
 #include "micant/shared/abi/d3dc_xml_flt_wfp93.hpp"
+#include "micant/shared/abi/xa2_ldap_odbc_wusb94.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -4985,6 +4986,26 @@ __declspec(dllexport) uint64_t NtQueryM93Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaM93Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x12B, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 94: XAudio2, WLDAP32, ODBC32 & WinUSB — LANDMARK 90 DLLs! (0x12C & 0x12D)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtXa2LdapOdbcWusbOpMica(
+    micant::abi::MicaXa2LdapOdbcWusbOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaXa2LdapOdbcWusbOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x12C, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryM94Telemetry(
+    micant::abi::MicaM94Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaM94Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x12D, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

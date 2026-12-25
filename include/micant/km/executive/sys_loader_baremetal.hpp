@@ -253,6 +253,7 @@ private:
     volatile uint32_t             m_wdkLuidRangeCalls{0};
     volatile uint32_t             m_wdkStrMaskLuidCalls{0};
     volatile uint32_t             m_wdkHashTableCalls{0};
+    volatile uint32_t             m_wdkSecSdIpv6Calls{0};
     uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
@@ -6222,6 +6223,263 @@ private:
         if (enumerator) std::memset(enumerator, 0, sizeof(*enumerator));
     }
 
+    // Milestone 94: Landmark 384-Export Unique WDK (+8 Security Descriptor Self-Relative, ACL/SID & IPv6 Wide):
+    // RtlSubAuthorityCountSid, RtlIdentifierAuthoritySid, RtlValidAcl, RtlGetAce,
+    // RtlLengthSecurityDescriptor, RtlAbsoluteToSelfRelativeSD, RtlSelfRelativeToAbsoluteSD, RtlIpv6StringToAddressW
+    static uint32_t sidByteLenRaw(const void* sid) noexcept {
+        if (!sid) return 0u;
+        const auto* b = static_cast<const uint8_t*>(sid);
+        if (b[0] != 1u || b[1] > 15u) return 0u;
+        return 8u + 4u * static_cast<uint32_t>(b[1]);
+    }
+
+    static uint32_t align4Up(uint32_t n) noexcept { return (n + 3u) & ~3u; }
+
+    static uint8_t* kRtlSubAuthorityCountSid(void* sid) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSecSdIpv6Calls, 1u, __ATOMIC_RELAXED);
+        if (!sid) return nullptr;
+        return static_cast<uint8_t*>(sid) + 1u;
+    }
+
+    static micant::abi::MicaSidIdentifierAuthority* kRtlIdentifierAuthoritySid(void* sid) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSecSdIpv6Calls, 1u, __ATOMIC_RELAXED);
+        if (!sid) return nullptr;
+        return reinterpret_cast<micant::abi::MicaSidIdentifierAuthority*>(static_cast<uint8_t*>(sid) + 2u);
+    }
+
+    static uint8_t kRtlValidAcl(const void* acl) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSecSdIpv6Calls, 1u, __ATOMIC_RELAXED);
+        if (!acl) return 0u;
+        const auto* hdr = static_cast<const micant::abi::MicaAclHeader*>(acl);
+        if ((hdr->aclRevision != 2u && hdr->aclRevision != 4u) ||
+            hdr->aclSize < sizeof(micant::abi::MicaAclHeader)) {
+            return 0u;
+        }
+        const auto* base = static_cast<const uint8_t*>(acl);
+        uint32_t off = sizeof(micant::abi::MicaAclHeader);
+        for (uint16_t i = 0u; i < hdr->aceCount; ++i) {
+            if (off + sizeof(micant::abi::MicaAceHeader) > hdr->aclSize) return 0u;
+            micant::abi::MicaAceHeader ace{};
+            std::memcpy(&ace, base + off, sizeof(ace));
+            if (ace.aceSize < sizeof(micant::abi::MicaAceHeader) || off + ace.aceSize > hdr->aclSize) return 0u;
+            off += ace.aceSize;
+        }
+        return 1u;
+    }
+
+    static int32_t kRtlGetAce(void* acl, uint32_t aceIndex, void** aceOut) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSecSdIpv6Calls, 1u, __ATOMIC_RELAXED);
+        if (!acl || !aceOut) return static_cast<int32_t>(0xC000000Du);
+        *aceOut = nullptr;
+        const auto* hdr = static_cast<const micant::abi::MicaAclHeader*>(acl);
+        if ((hdr->aclRevision != 2u && hdr->aclRevision != 4u) ||
+            hdr->aclSize < sizeof(micant::abi::MicaAclHeader) ||
+            aceIndex >= hdr->aceCount) {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        auto* base = static_cast<uint8_t*>(acl);
+        uint32_t off = sizeof(micant::abi::MicaAclHeader);
+        for (uint32_t i = 0u; i < aceIndex; ++i) {
+            if (off + sizeof(micant::abi::MicaAceHeader) > hdr->aclSize) return static_cast<int32_t>(0xC000000Du);
+            micant::abi::MicaAceHeader ah{};
+            std::memcpy(&ah, base + off, sizeof(ah));
+            if (ah.aceSize < sizeof(micant::abi::MicaAceHeader) || off + ah.aceSize > hdr->aclSize) {
+                return static_cast<int32_t>(0xC000000Du);
+            }
+            off += ah.aceSize;
+        }
+        if (off + sizeof(micant::abi::MicaAceHeader) > hdr->aclSize) return static_cast<int32_t>(0xC000000Du);
+        *aceOut = base + off;
+        return 0;
+    }
+
+    static uint32_t kRtlLengthSecurityDescriptor(const void* sd) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSecSdIpv6Calls, 1u, __ATOMIC_RELAXED);
+        if (!sd) return 0u;
+        const auto* b = static_cast<const uint8_t*>(sd);
+        if (b[0] != micant::abi::MICA_M84_SD_REVISION) return 0u;
+        uint16_t ctrl = 0u;
+        std::memcpy(&ctrl, b + 2u, 2u);
+        uint32_t total = sizeof(micant::abi::MicaSecurityDescriptorRelative);
+        if ((ctrl & micant::abi::MICA_M94_SE_SELF_RELATIVE) != 0u) {
+            const auto* rel = static_cast<const micant::abi::MicaSecurityDescriptorRelative*>(sd);
+            if (rel->owner) total += align4Up(sidByteLenRaw(b + rel->owner));
+            if (rel->group) total += align4Up(sidByteLenRaw(b + rel->group));
+            if (rel->sacl)  total += align4Up(reinterpret_cast<const micant::abi::MicaAclHeader*>(b + rel->sacl)->aclSize);
+            if (rel->dacl)  total += align4Up(reinterpret_cast<const micant::abi::MicaAclHeader*>(b + rel->dacl)->aclSize);
+            return total;
+        }
+        const auto* abs = static_cast<const micant::abi::MicaSecurityDescriptor64*>(sd);
+        if (abs->owner) total += align4Up(sidByteLenRaw(abs->owner));
+        if (abs->group) total += align4Up(sidByteLenRaw(abs->group));
+        if (abs->sacl)  total += align4Up(static_cast<const micant::abi::MicaAclHeader*>(abs->sacl)->aclSize);
+        if (abs->dacl)  total += align4Up(static_cast<const micant::abi::MicaAclHeader*>(abs->dacl)->aclSize);
+        return total;
+    }
+
+    static int32_t kRtlAbsoluteToSelfRelativeSD(
+        const void* absSdRaw, void* selfRelSdRaw, uint32_t* bufLen
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSecSdIpv6Calls, 1u, __ATOMIC_RELAXED);
+        if (!absSdRaw || !bufLen) return static_cast<int32_t>(0xC000000Du);
+        const auto* abs = static_cast<const micant::abi::MicaSecurityDescriptor64*>(absSdRaw);
+        if (abs->revision != micant::abi::MICA_M84_SD_REVISION ||
+            (abs->control & micant::abi::MICA_M94_SE_SELF_RELATIVE) != 0u) {
+            return static_cast<int32_t>(0xC0000079u); // STATUS_INVALID_SECURITY_DESCR
+        }
+        uint32_t oLen = abs->owner ? sidByteLenRaw(abs->owner) : 0u;
+        uint32_t gLen = abs->group ? sidByteLenRaw(abs->group) : 0u;
+        uint32_t sLen = abs->sacl  ? static_cast<const micant::abi::MicaAclHeader*>(abs->sacl)->aclSize : 0u;
+        uint32_t dLen = abs->dacl  ? static_cast<const micant::abi::MicaAclHeader*>(abs->dacl)->aclSize : 0u;
+        uint32_t need = sizeof(micant::abi::MicaSecurityDescriptorRelative) +
+                        align4Up(oLen) + align4Up(gLen) + align4Up(sLen) + align4Up(dLen);
+        if (!selfRelSdRaw || *bufLen < need) {
+            *bufLen = need;
+            return static_cast<int32_t>(0xC0000023u); // STATUS_BUFFER_TOO_SMALL
+        }
+        std::memset(selfRelSdRaw, 0, need);
+        auto* outB = static_cast<uint8_t*>(selfRelSdRaw);
+        auto* rel  = static_cast<micant::abi::MicaSecurityDescriptorRelative*>(selfRelSdRaw);
+        rel->revision = abs->revision;
+        rel->sbz1     = abs->sbz1;
+        rel->control  = static_cast<uint16_t>(abs->control | micant::abi::MICA_M94_SE_SELF_RELATIVE);
+        uint32_t off  = sizeof(micant::abi::MicaSecurityDescriptorRelative);
+        if (oLen) { rel->owner = off; std::memcpy(outB + off, abs->owner, oLen); off += align4Up(oLen); }
+        if (gLen) { rel->group = off; std::memcpy(outB + off, abs->group, gLen); off += align4Up(gLen); }
+        if (sLen) { rel->sacl  = off; std::memcpy(outB + off, abs->sacl,  sLen); off += align4Up(sLen); }
+        if (dLen) { rel->dacl  = off; std::memcpy(outB + off, abs->dacl,  dLen); off += align4Up(dLen); }
+        *bufLen = need;
+        return 0;
+    }
+
+    static int32_t kRtlSelfRelativeToAbsoluteSD(
+        const void* selfRelRaw,
+        void* absSdRaw, uint32_t* absSdSize,
+        void* daclOut, uint32_t* daclSize,
+        void* saclOut, uint32_t* saclSize,
+        void* ownerOut, uint32_t* ownerSize,
+        void* groupOut, uint32_t* groupSize
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSecSdIpv6Calls, 1u, __ATOMIC_RELAXED);
+        if (!selfRelRaw || !absSdSize || !daclSize || !saclSize || !ownerSize || !groupSize) {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        const auto* rel = static_cast<const micant::abi::MicaSecurityDescriptorRelative*>(selfRelRaw);
+        if (rel->revision != micant::abi::MICA_M84_SD_REVISION ||
+            (rel->control & micant::abi::MICA_M94_SE_SELF_RELATIVE) == 0u) {
+            return static_cast<int32_t>(0xC0000079u);
+        }
+        const auto* base = static_cast<const uint8_t*>(selfRelRaw);
+        uint32_t needAbs = sizeof(micant::abi::MicaSecurityDescriptor64);
+        uint32_t needD   = rel->dacl  ? reinterpret_cast<const micant::abi::MicaAclHeader*>(base + rel->dacl)->aclSize : 0u;
+        uint32_t needS   = rel->sacl  ? reinterpret_cast<const micant::abi::MicaAclHeader*>(base + rel->sacl)->aclSize : 0u;
+        uint32_t needO   = rel->owner ? sidByteLenRaw(base + rel->owner) : 0u;
+        uint32_t needG   = rel->group ? sidByteLenRaw(base + rel->group) : 0u;
+
+        bool tooSmall = (!absSdRaw || *absSdSize < needAbs) ||
+                        (needD > 0u && (!daclOut  || *daclSize  < needD)) ||
+                        (needS > 0u && (!saclOut  || *saclSize  < needS)) ||
+                        (needO > 0u && (!ownerOut || *ownerSize < needO)) ||
+                        (needG > 0u && (!groupOut || *groupSize < needG));
+        *absSdSize = needAbs;
+        *daclSize  = needD;
+        *saclSize  = needS;
+        *ownerSize = needO;
+        *groupSize = needG;
+        if (tooSmall) return static_cast<int32_t>(0xC0000023u); // STATUS_BUFFER_TOO_SMALL
+
+        std::memset(absSdRaw, 0, needAbs);
+        auto* abs = static_cast<micant::abi::MicaSecurityDescriptor64*>(absSdRaw);
+        abs->revision = rel->revision;
+        abs->sbz1     = rel->sbz1;
+        abs->control  = static_cast<uint16_t>(rel->control & static_cast<uint16_t>(~micant::abi::MICA_M94_SE_SELF_RELATIVE));
+        if (needO) { std::memcpy(ownerOut, base + rel->owner, needO); abs->owner = ownerOut; }
+        if (needG) { std::memcpy(groupOut, base + rel->group, needG); abs->group = groupOut; }
+        if (needS) { std::memcpy(saclOut,  base + rel->sacl,  needS); abs->sacl  = saclOut;  }
+        if (needD) { std::memcpy(daclOut,  base + rel->dacl,  needD); abs->dacl  = daclOut;  }
+        return 0;
+    }
+
+    static int32_t kRtlIpv6StringToAddressW(
+        const uint16_t* s, const uint16_t** terminator, uint8_t* outAddr16
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSecSdIpv6Calls, 1u, __ATOMIC_RELAXED);
+        if (!s || !outAddr16 || s[0] == 0u) return static_cast<int32_t>(0xC000000Du);
+        uint16_t left[8]{};
+        uint16_t right[8]{};
+        int leftCnt = 0, rightCnt = 0;
+        bool seenDouble = false;
+        const uint16_t* p = s;
+        if (p[0] == ':' && p[1] == ':') {
+            seenDouble = true;
+            p += 2;
+        } else if (p[0] == ':') {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        auto hexVal = [](uint16_t c) noexcept -> int {
+            if (c >= '0' && c <= '9') return static_cast<int>(c - '0');
+            if (c >= 'a' && c <= 'f') return static_cast<int>(c - 'a' + 10);
+            if (c >= 'A' && c <= 'F') return static_cast<int>(c - 'A' + 10);
+            return -1;
+        };
+        while (*p != 0u) {
+            int hv = hexVal(*p);
+            if (hv < 0) break;
+            uint32_t val = 0u;
+            int digits = 0;
+            while (*p != 0u && hexVal(*p) >= 0) {
+                val = (val << 4) | static_cast<uint32_t>(hexVal(*p));
+                ++digits;
+                ++p;
+                if (digits > 4) return static_cast<int32_t>(0xC000000Du);
+            }
+            if (!seenDouble) {
+                if (leftCnt >= 8) return static_cast<int32_t>(0xC000000Du);
+                left[leftCnt++] = static_cast<uint16_t>(val);
+            } else {
+                if (rightCnt >= 8) return static_cast<int32_t>(0xC000000Du);
+                right[rightCnt++] = static_cast<uint16_t>(val);
+            }
+            if (*p == ':') {
+                if (p[1] == ':') {
+                    if (seenDouble) return static_cast<int32_t>(0xC000000Du);
+                    seenDouble = true;
+                    p += 2;
+                    if (*p == 0u || hexVal(*p) < 0) break;
+                } else {
+                    ++p;
+                    if (hexVal(*p) < 0) return static_cast<int32_t>(0xC000000Du);
+                }
+            } else {
+                break;
+            }
+        }
+        uint16_t words[8]{};
+        if (seenDouble) {
+            if (leftCnt + rightCnt > 7) return static_cast<int32_t>(0xC000000Du);
+            for (int i = 0; i < leftCnt; ++i) words[i] = left[i];
+            int z = 8 - leftCnt - rightCnt;
+            for (int i = 0; i < rightCnt; ++i) words[leftCnt + z + i] = right[i];
+        } else {
+            if (leftCnt != 8) return static_cast<int32_t>(0xC000000Du);
+            for (int i = 0; i < 8; ++i) words[i] = left[i];
+        }
+        for (int i = 0; i < 8; ++i) {
+            outAddr16[i * 2]     = static_cast<uint8_t>((words[i] >> 8) & 0xFFu);
+            outAddr16[i * 2 + 1] = static_cast<uint8_t>(words[i] & 0xFFu);
+        }
+        if (terminator) *terminator = p;
+        return 0;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -6600,6 +6858,14 @@ private:
         if (equalExact(funcName, "RtlInitEnumerationHashTable"))        return reinterpret_cast<uint64_t>(&kRtlInitEnumerationHashTable);
         if (equalExact(funcName, "RtlEnumerateEntryHashTable"))         return reinterpret_cast<uint64_t>(&kRtlEnumerateEntryHashTable);
         if (equalExact(funcName, "RtlEndEnumerationHashTable"))         return reinterpret_cast<uint64_t>(&kRtlEndEnumerationHashTable);
+        if (equalExact(funcName, "RtlSubAuthorityCountSid"))            return reinterpret_cast<uint64_t>(&kRtlSubAuthorityCountSid);
+        if (equalExact(funcName, "RtlIdentifierAuthoritySid"))          return reinterpret_cast<uint64_t>(&kRtlIdentifierAuthoritySid);
+        if (equalExact(funcName, "RtlValidAcl"))                        return reinterpret_cast<uint64_t>(&kRtlValidAcl);
+        if (equalExact(funcName, "RtlGetAce"))                          return reinterpret_cast<uint64_t>(&kRtlGetAce);
+        if (equalExact(funcName, "RtlLengthSecurityDescriptor"))        return reinterpret_cast<uint64_t>(&kRtlLengthSecurityDescriptor);
+        if (equalExact(funcName, "RtlAbsoluteToSelfRelativeSD"))        return reinterpret_cast<uint64_t>(&kRtlAbsoluteToSelfRelativeSD);
+        if (equalExact(funcName, "RtlSelfRelativeToAbsoluteSD"))        return reinterpret_cast<uint64_t>(&kRtlSelfRelativeToAbsoluteSD);
+        if (equalExact(funcName, "RtlIpv6StringToAddressW"))            return reinterpret_cast<uint64_t>(&kRtlIpv6StringToAddressW);
         return 0;
     }
 
@@ -6870,6 +7136,7 @@ public:
     [[nodiscard]] uint32_t getWdkLuidRangeCalls() const noexcept   { return __atomic_load_n(&m_wdkLuidRangeCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkStrMaskLuidCalls() const noexcept { return __atomic_load_n(&m_wdkStrMaskLuidCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkHashTableCalls() const noexcept   { return __atomic_load_n(&m_wdkHashTableCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkSecSdIpv6Calls() const noexcept   { return __atomic_load_n(&m_wdkSecSdIpv6Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

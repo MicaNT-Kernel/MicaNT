@@ -315,6 +315,10 @@ def main():
         ("tools/dlls/xmllite.cpp", "xmllite.dll"),
         ("tools/dlls/fltlib.cpp", "fltlib.dll"),
         ("tools/dlls/fwpuclnt.cpp", "fwpuclnt.dll"),
+        ("tools/dlls/xaudio2_9.cpp", "xaudio2_9.dll"),
+        ("tools/dlls/wldap32.cpp", "wldap32.dll"),
+        ("tools/dlls/odbc32.cpp", "odbc32.dll"),
+        ("tools/dlls/winusb.cpp", "winusb.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -1079,6 +1083,43 @@ def main():
                     cmd.append(str(ntdll_implib))
                 fwpuclnt_implib = repo_root / "build" / "libfwpuclnt.a"
                 cmd.append(f"-Wl,--out-implib,{fwpuclnt_implib}")
+            elif name == "xaudio2_9.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                xa2_implib = repo_root / "build" / "libxaudio2_9.a"
+                cmd.append(f"-Wl,--out-implib,{xa2_implib}")
+            elif name == "wldap32.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                wldap_implib = repo_root / "build" / "libwldap32.a"
+                cmd.append(f"-Wl,--out-implib,{wldap_implib}")
+            elif name == "odbc32.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                odbc_implib = repo_root / "build" / "libodbc32.a"
+                cmd.append(f"-Wl,--out-implib,{odbc_implib}")
+            elif name == "winusb.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                winusb_implib = repo_root / "build" / "libwinusb.a"
+                cmd.append(f"-Wl,--out-implib,{winusb_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -2414,6 +2455,37 @@ def main():
         ]
         run_command(cmd_m93, "win32_m93_test.exe")
         print(f"      {GREEN}Compiled win32_m93_test.exe ({m93_out.stat().st_size:,} bytes, dynamic KERNEL32+D3DCOMPILER_47+XMLLITE+FLTLIB+FWPUCLNT IAT){RESET}")
+
+    # Milestone 94: LANDMARK 90 Known DLLs (xaudio2_9/wldap32/odbc32/winusb) + 105 API-Sets + Unmodified Retail C++23 4-DLL Utility + M94 8-Test Suite (Landmark 384 WDK!)
+    unmod_m94_src = repo_root / "tools" / "unmod_m94_cxx23.cpp"
+    if unmod_m94_src.exists():
+        unmod_m94_out = system32 / "unmod_m94_cxx23.exe"
+        cmd_um94 = [
+            cxx, "-std=c++23", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m94_src), "-lxaudio2_9", "-lwldap32", "-lodbc32", "-lwinusb", "-luuid", "-o", str(unmod_m94_out)
+        ]
+        run_command(cmd_um94, "unmod_m94_cxx23.exe (Unmodified Retail C++23 XAUDIO2_9+WLDAP32+ODBC32+WINUSB)")
+        print(f"      {GREEN}Compiled unmod_m94_cxx23.exe ({unmod_m94_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 XAUDIO2_9+WLDAP32+ODBC32+WINUSB){RESET}")
+
+    xa2_implib    = repo_root / "build" / "libxaudio2_9.a"
+    wldap_implib  = repo_root / "build" / "libwldap32.a"
+    odbc_implib   = repo_root / "build" / "libodbc32.a"
+    winusb_implib = repo_root / "build" / "libwinusb.a"
+    m94_src = repo_root / "tools" / "win32_m94_test.cpp"
+    if (kernel32_implib.exists() and xa2_implib.exists() and wldap_implib.exists()
+            and odbc_implib.exists() and winusb_implib.exists() and m94_src.exists()):
+        m94_out = system32 / "win32_m94_test.exe"
+        cmd_m94 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m94_src),
+            str(kernel32_implib), str(xa2_implib), str(wldap_implib), str(odbc_implib), str(winusb_implib),
+            "-o", str(m94_out)
+        ]
+        run_command(cmd_m94, "win32_m94_test.exe")
+        print(f"      {GREEN}Compiled win32_m94_test.exe ({m94_out.stat().st_size:,} bytes, dynamic KERNEL32+XAUDIO2_9+WLDAP32+ODBC32+WINUSB IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

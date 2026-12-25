@@ -1972,6 +1972,30 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x12C) { // NtXa2LdapOdbcWusbOpMica (Milestone 94, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaXa2LdapOdbcWusbOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaXa2LdapOdbcWusbOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.text[sizeof(req.text) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t st = HalpExecuteM94Op(callerPid, false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x12D) { // NtQueryM94Telemetry (Milestone 94, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM94Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaM94Telemetry tel{};
+        HalpFillM94Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -3848,6 +3872,73 @@ uint32_t HalpExecuteM93Op(
         }
         case micant::abi::MICA_M93_OP_WFP_FILTER_DELETE:
             req.status = eng.wfpFilterDelete(callerPid, isAp, req.handle, req.val64) ? 0u : 6u; return 0u;
+        default:
+            req.status = 87u; return 0u;
+    }
+}
+
+uint32_t HalpExecuteM94Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaXa2LdapOdbcWusbOpReq& req
+) noexcept {
+    auto& eng = micant::km::xa2_ldap_odbc_wusb94_baremetal::BareMetalM94Engine::get();
+    switch (req.op) {
+        case micant::abi::MICA_M94_OP_XA2_CREATE_ENGINE: {
+            uint64_t h = eng.xa2CreateEngine(callerPid, isAp);
+            req.handle = h; req.status = h ? 0u : 14u; return 0u;
+        }
+        case micant::abi::MICA_M94_OP_XA2_CLOSE_ENGINE:
+            req.status = eng.xa2CloseEngine(callerPid, isAp, req.handle) ? 0u : 6u; return 0u;
+        case micant::abi::MICA_M94_OP_XA2_SUBMIT_BUFFER: {
+            uint32_t q = 0u;
+            bool ok = eng.xa2SubmitBuffer(callerPid, isAp, req.handle, req.param1, q);
+            req.outVal1 = q; req.status = ok ? 0u : 6u; return 0u;
+        }
+        case micant::abi::MICA_M94_OP_LDAP_INIT: {
+            uint64_t h = eng.ldapInit(callerPid, isAp, req.param1);
+            req.handle = h; req.status = h ? 0u : 14u; return 0u;
+        }
+        case micant::abi::MICA_M94_OP_LDAP_UNBIND:
+            req.status = eng.ldapUnbind(callerPid, isAp, req.handle) ? 0u : 6u; return 0u;
+        case micant::abi::MICA_M94_OP_LDAP_BIND:
+            req.status = eng.ldapBind(callerPid, isAp, req.handle) ? 0u : 6u; return 0u;
+        case micant::abi::MICA_M94_OP_LDAP_SEARCH: {
+            uint32_t cnt = 0u;
+            bool ok = eng.ldapSearch(callerPid, isAp, req.handle, cnt);
+            req.outVal1 = cnt; req.status = ok ? 0u : 6u; return 0u;
+        }
+        case micant::abi::MICA_M94_OP_ODBC_ALLOC_HANDLE: {
+            uint64_t h = eng.odbcAlloc(callerPid, isAp, req.param1);
+            req.handle = h; req.status = h ? 0u : 14u; return 0u;
+        }
+        case micant::abi::MICA_M94_OP_ODBC_FREE_HANDLE:
+            req.status = eng.odbcFree(callerPid, isAp, req.handle) ? 0u : 6u; return 0u;
+        case micant::abi::MICA_M94_OP_ODBC_EXEC_QUERY: {
+            uint32_t cols = 0u;
+            bool ok = eng.odbcExec(callerPid, isAp, req.handle, cols);
+            req.outVal1 = cols; req.status = ok ? 0u : 6u; return 0u;
+        }
+        case micant::abi::MICA_M94_OP_WINUSB_INIT: {
+            uint64_t h = eng.winUsbInit(callerPid, isAp);
+            req.handle = h; req.status = h ? 0u : 14u; return 0u;
+        }
+        case micant::abi::MICA_M94_OP_WINUSB_FREE:
+            req.status = eng.winUsbFree(callerPid, isAp, req.handle) ? 0u : 6u; return 0u;
+        case micant::abi::MICA_M94_OP_WINUSB_CTRL_XFER: {
+            uint32_t outL = 0u;
+            bool ok = eng.winUsbCtrlXfer(callerPid, isAp, req.handle, req.param1, req.payload, outL);
+            req.outVal1 = outL; req.status = ok ? 0u : 6u; return 0u;
+        }
+        case micant::abi::MICA_M94_OP_WINUSB_PIPE_WRITE: {
+            uint32_t wr = 0u;
+            bool ok = eng.winUsbPipeWrite(callerPid, isAp, req.handle, req.payload, req.param1, wr);
+            req.outVal1 = wr; req.status = ok ? 0u : 6u; return 0u;
+        }
+        case micant::abi::MICA_M94_OP_WINUSB_PIPE_READ: {
+            uint32_t rd = 0u;
+            bool ok = eng.winUsbPipeRead(callerPid, isAp, req.handle, req.param1, req.payload, rd);
+            req.outVal1 = rd; req.status = ok ? 0u : 6u; return 0u;
+        }
         default:
             req.status = 87u; return 0u;
     }
