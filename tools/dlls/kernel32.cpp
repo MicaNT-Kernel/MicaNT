@@ -47,6 +47,7 @@
 #include "micant/shared/abi/dwm_dxgi79.hpp"
 #include "micant/shared/abi/d3d_d2d80.hpp"
 #include "micant/shared/abi/d3d12_dwrite81.hpp"
+#include "micant/shared/abi/ktm_wnf_ksp82.hpp"
 
 extern "C" {
 
@@ -350,6 +351,8 @@ __declspec(dllimport) uint64_t NtQueryComRt78Telemetry(micant::abi::MicaComRt78T
 __declspec(dllimport) uint64_t NtQueryDwmDxgi79Telemetry(micant::abi::MicaDwmDxgi79Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryD3dD2d80Telemetry(micant::abi::MicaD3dD2d80Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryD3d12DWrite81Telemetry(micant::abi::MicaD3d12DWrite81Telemetry* outTel, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtKtmWnfKspOpMica(micant::abi::MicaKtmWnfKspOpReq* req, uint32_t reqLen) noexcept;
+__declspec(dllimport) uint64_t NtQueryKtmWnfKsp82Telemetry(micant::abi::MicaKtmWnfKsp82Telemetry* outTel, uint32_t outLen) noexcept;
 
 static void K32EnsureCwdInit() noexcept;
 static void K32WideToAsciiPath(const wchar_t* src, char* dst, size_t dstCap) noexcept;
@@ -456,6 +459,7 @@ static inline uint32_t K32NtStatusToWin32(uint64_t status) noexcept {
         case micant::abi::MICA_STATUS_COMMITMENT_LIMIT:         return 1455u; // ERROR_COMMITMENT_LIMIT
         case micant::abi::MICA_STATUS_DYNAMIC_CODE_BLOCKED:     return micant::abi::MICA_ERROR_DYNAMIC_CODE_BLOCKED; // 1655u
         case micant::abi::MICA_STATUS_CONTROL_FLOW_VIOLATION:   return micant::abi::MICA_ERROR_CONTROL_FLOW_VIOLATION; // 1282u
+        case 0xC0000023u:                                       return 122u;  // STATUS_BUFFER_TOO_SMALL -> ERROR_INSUFFICIENT_BUFFER
         case 0x80000006u:                                       return 18u;   // STATUS_NO_MORE_FILES -> ERROR_NO_MORE_FILES
         case 0xC0000101u:                                       return 145u;  // STATUS_DIRECTORY_NOT_EMPTY -> ERROR_DIR_NOT_EMPTY
         case 0xC0000275u:                                       return 4390u; // STATUS_NOT_A_REPARSE_POINT -> ERROR_NOT_A_REPARSE_POINT
@@ -8576,6 +8580,84 @@ __declspec(dllexport) int32_t QueryD3d12DWrite81TelemetryMica(micant::abi::MicaD
     if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
     uint64_t st = NtQueryD3d12DWrite81Telemetry(outTel, sizeof(micant::abi::MicaD3d12DWrite81Telemetry));
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryKtmWnfKsp82TelemetryMica(micant::abi::MicaKtmWnfKsp82Telemetry* outTel) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryKtmWnfKsp82Telemetry(outTel, sizeof(micant::abi::MicaKtmWnfKsp82Telemetry));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t CreateWnfStateMica(uint32_t scope, uint64_t* inOutStateName) noexcept {
+    if (!inOutStateName) { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaKtmWnfKspOpReq req{};
+    req.op     = micant::abi::MICA_K82_OP_WNF_CREATE;
+    req.param1 = scope;
+    req.val64  = *inOutStateName;
+    uint64_t nt = NtKtmWnfKspOpMica(&req, sizeof(req));
+    if (!NtSucceeded(nt) || req.status != 0u) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(!NtSucceeded(nt) ? nt : req.status));
+        return 0;
+    }
+    *inOutStateName = req.val64;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t UpdateWnfStateMica(
+    uint64_t stateName, const void* data, uint32_t dataLen,
+    uint32_t expectedStamp, int32_t checkStamp, uint32_t* outNewStamp
+) noexcept {
+    micant::abi::MicaKtmWnfKspOpReq req{};
+    req.op         = micant::abi::MICA_K82_OP_WNF_UPDATE;
+    req.val64      = stateName;
+    req.inBufVa    = reinterpret_cast<uint64_t>(data);
+    req.inBufBytes = dataLen;
+    req.param1     = expectedStamp;
+    req.param2     = checkStamp ? 1u : 0u;
+    uint64_t nt = NtKtmWnfKspOpMica(&req, sizeof(req));
+    if (outNewStamp) *outNewStamp = req.param1;
+    if (!NtSucceeded(nt) || req.status != 0u) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(!NtSucceeded(nt) ? nt : req.status));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryWnfStateMica(
+    uint64_t stateName, void* outBuf, uint32_t* inOutBufBytes, uint32_t* outStamp
+) noexcept {
+    if (!inOutBufBytes) { K32SetLastErrorRaw(87u); return 0; }
+    micant::abi::MicaKtmWnfKspOpReq req{};
+    req.op          = micant::abi::MICA_K82_OP_WNF_QUERY;
+    req.val64       = stateName;
+    req.outBufVa    = reinterpret_cast<uint64_t>(outBuf);
+    req.outBufBytes = *inOutBufBytes;
+    uint64_t nt = NtKtmWnfKspOpMica(&req, sizeof(req));
+    if (outStamp) *outStamp = req.param1;
+    *inOutBufBytes = req.outLen;
+    if (!NtSucceeded(nt) || req.status != 0u) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(!NtSucceeded(nt) ? nt : req.status));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t DeleteWnfStateMica(uint64_t stateName, int32_t deleteName) noexcept {
+    micant::abi::MicaKtmWnfKspOpReq req{};
+    req.op    = deleteName ? micant::abi::MICA_K82_OP_WNF_DELETE_NAME : micant::abi::MICA_K82_OP_WNF_DELETE_DATA;
+    req.val64 = stateName;
+    uint64_t nt = NtKtmWnfKspOpMica(&req, sizeof(req));
+    if (!NtSucceeded(nt) || req.status != 0u) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(!NtSucceeded(nt) ? nt : req.status));
+        return 0;
+    }
     K32SetLastErrorRaw(0u);
     return 1;
 }

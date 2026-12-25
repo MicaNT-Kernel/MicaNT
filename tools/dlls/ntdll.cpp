@@ -57,6 +57,7 @@
 #include "micant/shared/abi/dwm_dxgi79.hpp"
 #include "micant/shared/abi/d3d_d2d80.hpp"
 #include "micant/shared/abi/d3d12_dwrite81.hpp"
+#include "micant/shared/abi/ktm_wnf_ksp82.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -4598,6 +4599,109 @@ __declspec(dllexport) uint64_t NtQueryD3d12DWrite81Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaD3d12DWrite81Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x113, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtKtmWnfKspOpMica(
+    micant::abi::MicaKtmWnfKspOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaKtmWnfKspOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x114, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryKtmWnfKsp82Telemetry(
+    micant::abi::MicaKtmWnfKsp82Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaKtmWnfKsp82Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x115, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// Authentic Windows 10/11 Native Windows Notification Facility (WNF) Exports
+__declspec(dllexport) uint32_t NtCreateWnfStateName(
+    uint64_t*   stateName,
+    uint32_t    nameLifetime,
+    uint32_t    dataScope,
+    uint8_t     /*persistData*/,
+    const void* /*typeId*/,
+    uint32_t    /*maxStateSize*/,
+    const void* /*secDesc*/
+) noexcept {
+    if (!stateName) return 0xC000000Du;
+    micant::abi::MicaKtmWnfKspOpReq req{};
+    req.op     = micant::abi::MICA_K82_OP_WNF_CREATE;
+    req.param1 = (nameLifetime >= 2u || dataScope >= 2u) ? micant::abi::MICA_WNF_SCOPE_PROCESS_TEMP : dataScope;
+    req.val64  = *stateName;
+    uint64_t nt = NtSyscall3(0x114, reinterpret_cast<uint64_t>(&req), sizeof(req), 0);
+    if (nt != 0ULL) return static_cast<uint32_t>(nt);
+    if (req.status == 0u) *stateName = req.val64;
+    return req.status;
+}
+
+__declspec(dllexport) uint32_t NtUpdateWnfStateData(
+    const uint64_t* stateName,
+    const void*     buffer,
+    uint32_t        length,
+    const void*     /*typeId*/,
+    const void*     /*explicitScope*/,
+    uint32_t        matchingChangeStamp,
+    uint32_t        checkStamp
+) noexcept {
+    if (!stateName) return 0xC000000Du;
+    micant::abi::MicaKtmWnfKspOpReq req{};
+    req.op         = micant::abi::MICA_K82_OP_WNF_UPDATE;
+    req.val64      = *stateName;
+    req.inBufVa    = reinterpret_cast<uint64_t>(buffer);
+    req.inBufBytes = length;
+    req.param1     = matchingChangeStamp;
+    req.param2     = checkStamp;
+    uint64_t nt = NtSyscall3(0x114, reinterpret_cast<uint64_t>(&req), sizeof(req), 0);
+    if (nt != 0ULL) return static_cast<uint32_t>(nt);
+    return req.status;
+}
+
+__declspec(dllexport) uint32_t NtQueryWnfStateData(
+    const uint64_t* stateName,
+    const void*     /*typeId*/,
+    const void*     /*explicitScope*/,
+    uint32_t*       changeStamp,
+    void*           buffer,
+    uint32_t*       bufferSize
+) noexcept {
+    if (!stateName || !bufferSize) return 0xC000000Du;
+    micant::abi::MicaKtmWnfKspOpReq req{};
+    req.op          = micant::abi::MICA_K82_OP_WNF_QUERY;
+    req.val64       = *stateName;
+    req.outBufVa    = reinterpret_cast<uint64_t>(buffer);
+    req.outBufBytes = *bufferSize;
+    uint64_t nt = NtSyscall3(0x114, reinterpret_cast<uint64_t>(&req), sizeof(req), 0);
+    if (nt != 0ULL) return static_cast<uint32_t>(nt);
+    if (changeStamp) *changeStamp = req.param1;
+    *bufferSize = req.outLen;
+    return req.status;
+}
+
+__declspec(dllexport) uint32_t NtDeleteWnfStateData(
+    const uint64_t* stateName,
+    const void*     /*explicitScope*/
+) noexcept {
+    if (!stateName) return 0xC000000Du;
+    micant::abi::MicaKtmWnfKspOpReq req{};
+    req.op    = micant::abi::MICA_K82_OP_WNF_DELETE_DATA;
+    req.val64 = *stateName;
+    uint64_t nt = NtSyscall3(0x114, reinterpret_cast<uint64_t>(&req), sizeof(req), 0);
+    if (nt != 0ULL) return static_cast<uint32_t>(nt);
+    return req.status;
+}
+
+__declspec(dllexport) uint32_t NtDeleteWnfStateName(const uint64_t* stateName) noexcept {
+    if (!stateName) return 0xC000000Du;
+    micant::abi::MicaKtmWnfKspOpReq req{};
+    req.op    = micant::abi::MICA_K82_OP_WNF_DELETE_NAME;
+    req.val64 = *stateName;
+    uint64_t nt = NtSyscall3(0x114, reinterpret_cast<uint64_t>(&req), sizeof(req), 0);
+    if (nt != 0ULL) return static_cast<uint32_t>(nt);
+    return req.status;
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

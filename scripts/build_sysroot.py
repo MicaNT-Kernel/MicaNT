@@ -271,6 +271,8 @@ def main():
         ("tools/dlls/d2d1.cpp", "d2d1.dll"),
         ("tools/dlls/dwrite.cpp", "dwrite.dll"),
         ("tools/dlls/d3d12.cpp", "d3d12.dll"),
+        ("tools/dlls/ktmw32.cpp", "ktmw32.dll"),
+        ("tools/dlls/ncrypt.cpp", "ncrypt.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -628,6 +630,26 @@ def main():
                     cmd.append(str(k32_implib))
                 d3d12_implib = repo_root / "build" / "libd3d12.a"
                 cmd.append(f"-Wl,--out-implib,{d3d12_implib}")
+            elif name == "ktmw32.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                ktm_implib = repo_root / "build" / "libktmw32.a"
+                cmd.append(f"-Wl,--out-implib,{ktm_implib}")
+            elif name == "ncrypt.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                ncrypt_implib = repo_root / "build" / "libncrypt.a"
+                cmd.append(f"-Wl,--out-implib,{ncrypt_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -1592,6 +1614,35 @@ def main():
         ]
         run_command(cmd_m81, "win32_d3d12_dw81_test.exe")
         print(f"      {GREEN}Compiled win32_d3d12_dw81_test.exe ({m81_out.stat().st_size:,} bytes, dynamic KERNEL32+DWRITE+D3D12 IAT){RESET}")
+
+    # Milestone 82: Unmodified Retail C++23 KTM + CNG KSP App + M82 8-Test Suite (44 Known DLLs, 288 WDK!)
+    unmod_k82_src = repo_root / "tools" / "unmod_ktm_ncrypt_cxx23.cpp"
+    if unmod_k82_src.exists():
+        unmod_k82_out = system32 / "unmod_ktm_ncrypt_cxx23.exe"
+        cmd_uk82 = [
+            cxx, "-std=c++23", "-O2", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_k82_src), "-lktmw32", "-lncrypt", "-o", str(unmod_k82_out)
+        ]
+        run_command(cmd_uk82, "unmod_ktm_ncrypt_cxx23.exe (Unmodified Retail C++23 KTMW32+NCRYPT)")
+        print(f"      {GREEN}Compiled unmod_ktm_ncrypt_cxx23.exe ({unmod_k82_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 KTMW32+NCRYPT){RESET}")
+
+    ktm_implib    = repo_root / "build" / "libktmw32.a"
+    ncrypt_implib = repo_root / "build" / "libncrypt.a"
+    m82_src = repo_root / "tools" / "win32_ktm_wnf_ksp82_test.cpp"
+    if (kernel32_implib.exists() and advapi32_implib.exists()
+            and ktm_implib.exists() and ncrypt_implib.exists() and m82_src.exists()):
+        m82_out = system32 / "win32_ktm_wnf_ksp82_test.exe"
+        cmd_m82 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m82_src),
+            str(kernel32_implib), str(advapi32_implib), str(ktm_implib), str(ncrypt_implib),
+            "-o", str(m82_out)
+        ]
+        run_command(cmd_m82, "win32_ktm_wnf_ksp82_test.exe")
+        print(f"      {GREEN}Compiled win32_ktm_wnf_ksp82_test.exe ({m82_out.stat().st_size:,} bytes, dynamic KERNEL32+ADVAPI32+KTMW32+NCRYPT IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

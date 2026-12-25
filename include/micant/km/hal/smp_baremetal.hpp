@@ -119,7 +119,7 @@ struct alignas(64) KprcbBareMetal64 {
 
 struct alignas(64) KpcrBareMetal64 {
     uint64_t self{0};                       // +0x00: GS:[0x00] self pointer
-    uint64_t kernelStackTop{0};             // +0x08: GS:[0x08] Dedicated 12 KB Ring-0 SYSCALL/IRQ stack top
+    uint64_t kernelStackTop{0};             // +0x08: GS:[0x08] Dedicated 48 KB Ring-0 SYSCALL/IRQ stack top
     uint32_t logicalCoreIdx{0};             // +0x10: 0=BSP, 1..N-1=APs
     uint32_t hardwareApicId{0};             // +0x14: GS:[0x14] Hardware LAPIC ID read on this core
     uint64_t bootTsc{0};                    // +0x18: RDTSC captured on this core at Long Mode entry
@@ -156,8 +156,8 @@ static_assert(offsetof(KpcrBareMetal64, savedReturnRip) == 0x40);
 static_assert(offsetof(KpcrBareMetal64, savedReturnRsp) == 0x48);
 static_assert(offsetof(KpcrBareMetal64, savedGprs) == 0x50);
 
-// Dedicated 16 KB stacks + disjoint 8 KB IST1 (#DF), IST2 (NMI), IST3 (#MC) stacks for up to 16 hardware cores
-alignas(4096) inline uint8_t s_apKernelStacks[MAX_HW_CORES][16384]{};
+// Dedicated 64 KB stacks (16 KB idle + 48 KB SYSCALL/IRQ) + disjoint 8 KB IST1 (#DF), IST2 (NMI), IST3 (#MC) stacks for up to 16 hardware cores
+alignas(4096) inline uint8_t s_apKernelStacks[MAX_HW_CORES][65536]{};
 alignas(4096) inline uint8_t s_apIst1Stacks[MAX_HW_CORES][8192]{};
 alignas(4096) inline uint8_t s_apIst2Stacks[MAX_HW_CORES][8192]{};
 alignas(4096) inline uint8_t s_apIst3Stacks[MAX_HW_CORES][8192]{};
@@ -926,7 +926,7 @@ public:
 
         auto& bsp = m_kpcrs[0];
         bsp.self = reinterpret_cast<uint64_t>(&bsp);
-        bsp.kernelStackTop = reinterpret_cast<uint64_t>(&s_apKernelStacks[0][16384]);
+        bsp.kernelStackTop = reinterpret_cast<uint64_t>(&s_apKernelStacks[0][65536]);
         bsp.hardwareApicId = m_bspApicId;
         bsp.bootTsc = readTsc();
         micant::cpu::cpuWrmsr(micant::cpu::MSR_GS_BASE, bsp.self);
@@ -979,13 +979,13 @@ public:
             auto& ap = m_kpcrs[i];
             uint32_t targetApic = ap.madtApicId;
             ap.self = reinterpret_cast<uint64_t>(&ap);
-            ap.kernelStackTop = reinterpret_cast<uint64_t>(&s_apKernelStacks[i][16384]);
+            ap.kernelStackTop = reinterpret_cast<uint64_t>(&s_apKernelStacks[i][65536]);
             __atomic_store_n(&ap.onlineFlag, 0u, __ATOMIC_RELAXED);
             __atomic_store_n(&ap.pendingThreadSlot, INVALID_THREAD_SLOT, __ATOMIC_RELAXED);
             __atomic_store_n(&ap.activeThreadSlot, INVALID_THREAD_SLOT, __ATOMIC_RELAXED);
 
-            // Disjoint AP stack split: bottom 4 KB = idle/launcher stack, top 12 KB = Ring-3 SYSCALL/IRQ stack!
-            mb->stackTop = reinterpret_cast<uint64_t>(&s_apKernelStacks[i][4096]);
+            // Disjoint AP stack split: bottom 16 KB = idle/launcher stack, top 48 KB = Ring-3 SYSCALL/IRQ stack!
+            mb->stackTop = reinterpret_cast<uint64_t>(&s_apKernelStacks[i][16384]);
             mb->logicalCoreIdx = i;
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
 
@@ -1992,7 +1992,7 @@ public:
                 executeRing3ThreadOnAp(kpcr, pendingSlot);
                 continue;
             }
-            uint64_t queuedSlot = claimNextQueuedThreadForAp(static_cast<uint32_t>(logicalCoreIdx));
+            uint64_t queuedSlot = claimNextQueuedThreadForAp(kpcr.logicalCoreIdx);
             if (queuedSlot != INVALID_THREAD_SLOT) {
                 executeRing3ThreadOnAp(kpcr, queuedSlot);
                 continue;

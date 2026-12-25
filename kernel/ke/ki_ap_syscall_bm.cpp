@@ -294,6 +294,46 @@ extern "C" __attribute__((naked)) void KiApClockInterruptStub() {
 #endif
 }
 
+[[gnu::noinline]] static uint64_t KiApHandleKtmWnfKspOp82(
+    const micant::km::smp_baremetal::SmpThreadSlot* th,
+    const micant::km::ps_baremetal::Cr3ProcessSlot* ownerProc,
+    uint32_t apPid,
+    uint64_t arg1,
+    uint64_t arg2
+) noexcept {
+    if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaKtmWnfKspOpReq)) {
+        return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+    }
+    micant::abi::MicaKtmWnfKspOpReq req{};
+    if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) return 0xC0000005ULL;
+    req.name[sizeof(req.name) - 1]     = '\0';
+    req.subKey[sizeof(req.subKey) - 1] = '\0';
+    uint8_t kIn[512]{};
+    uint32_t inBytes = 0u;
+    if (req.inBufVa != 0ULL && req.inBufBytes > 0u) {
+        if (req.inBufBytes > sizeof(kIn)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        if (!ApCopyFromUser(th, ownerProc, kIn, req.inBufVa, req.inBufBytes)) return 0xC0000005ULL;
+        inBytes = req.inBufBytes;
+    }
+    uint8_t kOut[512]{};
+    uint32_t outCap = (req.outBufBytes <= sizeof(kOut)) ? req.outBufBytes : static_cast<uint32_t>(sizeof(kOut));
+    uint32_t outBytes = 0u;
+    uint32_t st = HalpExecuteKtmWnfKspOp82(
+        apPid, true, req,
+        (inBytes > 0u) ? kIn : nullptr, inBytes,
+        (req.outBufVa != 0ULL) ? kOut : nullptr, outCap, outBytes
+    );
+    micant::km::cng_ci::secureZero(kIn, sizeof(kIn));
+    if (req.outBufVa != 0ULL && outBytes > 0u && outBytes <= outCap) {
+        if (!ApCopyToUser(th, ownerProc, req.outBufVa, kOut, outBytes)) {
+            micant::km::cng_ci::secureZero(kOut, sizeof(kOut));
+            return 0xC0000005ULL;
+        }
+    }
+    micant::km::cng_ci::secureZero(kOut, sizeof(kOut));
+    return ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? static_cast<uint64_t>(st) : 0xC0000005ULL;
+}
+
 static uint64_t KiApSyscallDispatchImpl(
     micant::km::smp_baremetal::KpcrBareMetal64* kpcr,
     micant::km::ps_baremetal::TrapFrame64* frame,
@@ -874,6 +914,20 @@ static uint64_t KiApSyscallDispatchImpl(
         }
         micant::abi::MicaD3d12DWrite81Telemetry tel{};
         HalpFillD3d12DWrite81Telemetry(tel);
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0x114) { // Milestone 82: NtKtmWnfKspOpMica from any AP core (isolated frame)!
+        frame->rax = KiApHandleKtmWnfKspOp82(th, ownerProc, apPid, arg1, arg2);
+        return 0;
+    }
+    if (ssn == 0x115) { // Milestone 82: NtQueryKtmWnfKsp82Telemetry from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaKtmWnfKsp82Telemetry)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaKtmWnfKsp82Telemetry tel{};
+        HalpFillKtmWnfKsp82Telemetry(tel);
         frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         return 0;
     }

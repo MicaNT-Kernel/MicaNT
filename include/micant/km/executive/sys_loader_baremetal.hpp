@@ -132,6 +132,10 @@ public:
     using PsLookupProcSinkFn    = int32_t (*)(uint64_t pid, void** outProcess) noexcept;
     using ZwQuerySysInfoSinkFn  = int32_t (*)(uint32_t infoClass, void* buf, uint32_t len, uint32_t* retLen) noexcept;
     using PsGetExitStatusSinkFn = int32_t (*)(void* process) noexcept;
+    using KtmCreateTxSinkFn     = int32_t (*)(uint64_t* outHandle, const uint8_t* optUow, uint32_t isoLevel, uint32_t isoFlags, uint32_t timeoutMs, const char* desc) noexcept;
+    using KtmCommitTxSinkFn     = int32_t (*)(uint64_t txHandle) noexcept;
+    using KtmRollbackTxSinkFn   = int32_t (*)(uint64_t txHandle) noexcept;
+    using KtmCloseTxSinkFn      = int32_t (*)(uint64_t txHandle) noexcept;
 
 private:
     struct ContigAllocEntry {
@@ -217,6 +221,10 @@ private:
     PsLookupProcSinkFn            m_psLookupProcSink{nullptr};
     ZwQuerySysInfoSinkFn          m_zwQuerySysInfoSink{nullptr};
     PsGetExitStatusSinkFn         m_psGetExitStatusSink{nullptr};
+    KtmCreateTxSinkFn             m_ktmCreateTxSink{nullptr};
+    KtmCommitTxSinkFn             m_ktmCommitTxSink{nullptr};
+    KtmRollbackTxSinkFn           m_ktmRollbackTxSink{nullptr};
+    KtmCloseTxSinkFn              m_ktmCloseTxSink{nullptr};
     micant::abi::MicaBugCheckCallbackRecord* m_bugCheckCallbacks[8]{};
     volatile uint32_t             m_bugCheckRegTotal{0};
     volatile uint32_t             m_bugCheckActive{0};
@@ -232,6 +240,7 @@ private:
     volatile uint32_t             m_wdkDwmDxgiCalls{0};
     volatile uint32_t             m_wdkD3dD2dCalls{0};
     volatile uint32_t             m_wdkD3d12DwCalls{0};
+    volatile uint32_t             m_wdkKtmWnfKspCalls{0};
     uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
@@ -2161,6 +2170,10 @@ private:
             __atomic_add_fetch(&self.m_wdkRegStrCalls, 1u, __ATOMIC_RELAXED);
             return micant::km::cm_baremetal::BareMetalConfigManager::get().closeKey(hv)
                 ? 0 : static_cast<int32_t>(0xC0000008u);
+        }
+        if ((hv & 0xFF000000ULL) == micant::abi::MICA_KTM_TX_HANDLE_TAG && self.m_ktmCloseTxSink) {
+            __atomic_add_fetch(&self.m_wdkKtmWnfKspCalls, 1u, __ATOMIC_RELAXED);
+            return self.m_ktmCloseTxSink(hv);
         }
         if (!self.m_zwCloseSink) return static_cast<int32_t>(0xC000000Du);
         int32_t st = self.m_zwCloseSink(handle);
@@ -4263,6 +4276,188 @@ private:
         return 0;
     }
 
+    // Milestone 82: Landmark 288-Export Unique WDK (+8 FsRtl Wildcard Engine, Kernel Zw*Transaction & RTL_BITMAP Run Scanners):
+    // FsRtlIsNameInExpression, FsRtlDoesNameContainWildCards, FsRtlAreNamesEqual,
+    // ZwCreateTransaction, ZwCommitTransaction, ZwRollbackTransaction,
+    // RtlFindFirstRunClear, RtlFindLongestRunClear
+    static uint8_t kFsRtlDoesNameContainWildCards(const micant::abi::MicaDdkUnicodeString* name) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkKtmWnfKspCalls, 1u, __ATOMIC_RELAXED);
+        if (!name || !name->buffer || name->length == 0u) return 0u;
+        uint32_t n = name->length / 2u;
+        for (uint32_t i = 0u; i < n; ++i) {
+            uint16_t c = name->buffer[i];
+            if (c == u'*' || c == u'?' || c == u'<' || c == u'>' || c == u'"') return 1u;
+        }
+        return 0u;
+    }
+
+    static uint8_t kFsRtlAreNamesEqual(
+        const micant::abi::MicaDdkUnicodeString* name1,
+        const micant::abi::MicaDdkUnicodeString* name2,
+        uint8_t ignoreCase,
+        const uint16_t* /*upcaseTable*/
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkKtmWnfKspCalls, 1u, __ATOMIC_RELAXED);
+        if (!name1 || !name2) return (name1 == name2) ? 1u : 0u;
+        if (name1->length != name2->length) return 0u;
+        uint32_t n = name1->length / 2u;
+        if (n == 0u) return 1u;
+        if (!name1->buffer || !name2->buffer) return 0u;
+        for (uint32_t i = 0u; i < n; ++i) {
+            uint16_t a = name1->buffer[i];
+            uint16_t b = name2->buffer[i];
+            if (ignoreCase) {
+                if (a >= u'a' && a <= u'z') a = static_cast<uint16_t>(a - u'a' + u'A');
+                if (b >= u'a' && b <= u'z') b = static_cast<uint16_t>(b - u'a' + u'A');
+            }
+            if (a != b) return 0u;
+        }
+        return 1u;
+    }
+
+    static uint8_t kFsRtlIsNameInExpression(
+        const micant::abi::MicaDdkUnicodeString* expression,
+        const micant::abi::MicaDdkUnicodeString* name,
+        uint8_t ignoreCase,
+        const uint16_t* /*upcaseTable*/
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkKtmWnfKspCalls, 1u, __ATOMIC_RELAXED);
+        if (!expression || !name) return 0u;
+        uint32_t eLen = expression->length / 2u;
+        uint32_t nLen = name->length / 2u;
+        if (eLen == 0u) return (nLen == 0u) ? 1u : 0u;
+        if (!expression->buffer || (nLen > 0u && !name->buffer)) return 0u;
+
+        auto up = [ignoreCase](uint16_t c) noexcept -> uint16_t {
+            return (ignoreCase && c >= u'a' && c <= u'z') ? static_cast<uint16_t>(c - u'a' + u'A') : c;
+        };
+
+        // Authentic iterative NT wildcard matcher supporting '*', '?', '<' (DOS_STAR), '>' (DOS_QM), '"' (DOS_DOT)
+        uint32_t ei = 0u, ni = 0u;
+        uint32_t starE = 0xFFFFFFFFu, starN = 0u;
+        while (ni < nLen) {
+            if (ei < eLen) {
+                uint16_t ec = expression->buffer[ei];
+                uint16_t nc = name->buffer[ni];
+                if (ec == u'*' || ec == u'<') {
+                    starE = ei++;
+                    starN = ni;
+                    continue;
+                }
+                if (ec == u'?' || (ec == u'>' && nc != u'.') ||
+                    (ec == u'"' && nc == u'.') || (up(ec) == up(nc))) {
+                    ++ei;
+                    ++ni;
+                    continue;
+                }
+                if (ec == u'>' && nc == u'.') {
+                    ++ei; // DOS_QM matches zero chars before '.'
+                    continue;
+                }
+            }
+            if (starE != 0xFFFFFFFFu) {
+                ei = starE + 1u;
+                ni = ++starN;
+                continue;
+            }
+            return 0u;
+        }
+        while (ei < eLen && (expression->buffer[ei] == u'*' || expression->buffer[ei] == u'<' ||
+                             expression->buffer[ei] == u'>' || expression->buffer[ei] == u'"')) {
+            ++ei;
+        }
+        return (ei == eLen) ? 1u : 0u;
+    }
+
+    static int32_t kZwCreateTransaction(
+        void** txHandle,
+        uint32_t /*desiredAccess*/,
+        void* /*objectAttributes*/,
+        const void* uowGuid,
+        void* /*tmHandle*/,
+        uint32_t /*createOptions*/,
+        uint32_t isoLevel,
+        uint32_t isoFlags,
+        const int64_t* /*timeout*/,
+        const micant::abi::MicaDdkUnicodeString* description
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkKtmWnfKspCalls, 1u, __ATOMIC_RELAXED);
+        if (!txHandle || !self.m_ktmCreateTxSink) return static_cast<int32_t>(0xC000000Du);
+        *txHandle = nullptr;
+        char descAscii[64]{};
+        if (description && description->buffer && description->length > 0u) {
+            uint32_t n = description->length / 2u;
+            if (n >= sizeof(descAscii)) n = static_cast<uint32_t>(sizeof(descAscii) - 1u);
+            for (uint32_t i = 0u; i < n; ++i) {
+                uint16_t ch = description->buffer[i];
+                descAscii[i] = (ch < 128u) ? static_cast<char>(ch) : '?';
+            }
+            descAscii[n] = '\0';
+        }
+        uint64_t h = 0ULL;
+        int32_t st = self.m_ktmCreateTxSink(&h, static_cast<const uint8_t*>(uowGuid), isoLevel, isoFlags, 0u, descAscii);
+        if (st == 0) *txHandle = reinterpret_cast<void*>(h);
+        return st;
+    }
+
+    static int32_t kZwCommitTransaction(void* txHandle, uint8_t /*wait*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkKtmWnfKspCalls, 1u, __ATOMIC_RELAXED);
+        if (!self.m_ktmCommitTxSink) return static_cast<int32_t>(0xC000000Du);
+        return self.m_ktmCommitTxSink(reinterpret_cast<uint64_t>(txHandle));
+    }
+
+    static int32_t kZwRollbackTransaction(void* txHandle, uint8_t /*wait*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkKtmWnfKspCalls, 1u, __ATOMIC_RELAXED);
+        if (!self.m_ktmRollbackTxSink) return static_cast<int32_t>(0xC000000Du);
+        return self.m_ktmRollbackTxSink(reinterpret_cast<uint64_t>(txHandle));
+    }
+
+    static uint32_t kRtlFindFirstRunClear(
+        const micant::abi::MicaRtlBitMap* bitMapHeader,
+        uint32_t* startingIndex
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkKtmWnfKspCalls, 1u, __ATOMIC_RELAXED);
+        if (startingIndex) *startingIndex = 0u;
+        if (!bitMapHeader || !bitMapHeader->buffer || bitMapHeader->sizeOfBitMap == 0u) return 0u;
+        uint32_t total = bitMapHeader->sizeOfBitMap;
+        uint32_t i = 0u;
+        while (i < total && ((bitMapHeader->buffer[i >> 5] >> (i & 31u)) & 1u) != 0u) ++i;
+        if (i >= total) return 0u;
+        uint32_t start = i;
+        while (i < total && ((bitMapHeader->buffer[i >> 5] >> (i & 31u)) & 1u) == 0u) ++i;
+        if (startingIndex) *startingIndex = start;
+        return i - start;
+    }
+
+    static uint32_t kRtlFindLongestRunClear(
+        const micant::abi::MicaRtlBitMap* bitMapHeader,
+        uint32_t* startingIndex
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkKtmWnfKspCalls, 1u, __ATOMIC_RELAXED);
+        if (startingIndex) *startingIndex = 0u;
+        if (!bitMapHeader || !bitMapHeader->buffer || bitMapHeader->sizeOfBitMap == 0u) return 0u;
+        uint32_t total = bitMapHeader->sizeOfBitMap;
+        uint32_t bestStart = 0u, bestLen = 0u;
+        uint32_t i = 0u;
+        while (i < total) {
+            while (i < total && ((bitMapHeader->buffer[i >> 5] >> (i & 31u)) & 1u) != 0u) ++i;
+            uint32_t start = i;
+            while (i < total && ((bitMapHeader->buffer[i >> 5] >> (i & 31u)) & 1u) == 0u) ++i;
+            uint32_t len = i - start;
+            if (len > bestLen) { bestLen = len; bestStart = start; }
+        }
+        if (startingIndex) *startingIndex = bestStart;
+        return bestLen;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -4545,6 +4740,14 @@ private:
         if (equalExact(funcName, "RtlUpperString"))                     return reinterpret_cast<uint64_t>(&kRtlUpperString);
         if (equalExact(funcName, "RtlPrefixString"))                    return reinterpret_cast<uint64_t>(&kRtlPrefixString);
         if (equalExact(funcName, "RtlInt64ToUnicodeString"))            return reinterpret_cast<uint64_t>(&kRtlInt64ToUnicodeString);
+        if (equalExact(funcName, "FsRtlIsNameInExpression"))            return reinterpret_cast<uint64_t>(&kFsRtlIsNameInExpression);
+        if (equalExact(funcName, "FsRtlDoesNameContainWildCards"))      return reinterpret_cast<uint64_t>(&kFsRtlDoesNameContainWildCards);
+        if (equalExact(funcName, "FsRtlAreNamesEqual"))                 return reinterpret_cast<uint64_t>(&kFsRtlAreNamesEqual);
+        if (equalExact(funcName, "ZwCreateTransaction"))                return reinterpret_cast<uint64_t>(&kZwCreateTransaction);
+        if (equalExact(funcName, "ZwCommitTransaction"))                return reinterpret_cast<uint64_t>(&kZwCommitTransaction);
+        if (equalExact(funcName, "ZwRollbackTransaction"))              return reinterpret_cast<uint64_t>(&kZwRollbackTransaction);
+        if (equalExact(funcName, "RtlFindFirstRunClear"))               return reinterpret_cast<uint64_t>(&kRtlFindFirstRunClear);
+        if (equalExact(funcName, "RtlFindLongestRunClear"))             return reinterpret_cast<uint64_t>(&kRtlFindLongestRunClear);
         return 0;
     }
 
@@ -4790,7 +4993,20 @@ public:
     [[nodiscard]] uint32_t getWdkComRtCalls() const noexcept    { return __atomic_load_n(&m_wdkComRtCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkDwmDxgiCalls() const noexcept  { return __atomic_load_n(&m_wdkDwmDxgiCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkD3dD2dCalls() const noexcept   { return __atomic_load_n(&m_wdkD3dD2dCalls, __ATOMIC_ACQUIRE); }
+    void setKtm82Sinks(
+        KtmCreateTxSinkFn createFn,
+        KtmCommitTxSinkFn commitFn,
+        KtmRollbackTxSinkFn rollbackFn,
+        KtmCloseTxSinkFn closeFn
+    ) noexcept {
+        m_ktmCreateTxSink   = createFn;
+        m_ktmCommitTxSink   = commitFn;
+        m_ktmRollbackTxSink = rollbackFn;
+        m_ktmCloseTxSink    = closeFn;
+    }
+
     [[nodiscard]] uint32_t getWdkD3d12DwCalls() const noexcept  { return __atomic_load_n(&m_wdkD3d12DwCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkKtmWnfKspCalls() const noexcept { return __atomic_load_n(&m_wdkKtmWnfKspCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

@@ -1505,6 +1505,54 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x114) { // NtKtmWnfKspOpMica (Milestone 82, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaKtmWnfKspOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaKtmWnfKspOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.name[sizeof(req.name) - 1]     = '\0';
+        req.subKey[sizeof(req.subKey) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+
+        uint8_t kIn[512]{};
+        uint32_t inBytes = 0u;
+        if (req.inBufVa != 0ULL && req.inBufBytes > 0u) {
+            if (req.inBufBytes > sizeof(kIn)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            if (!micant::km::smap::copyFromUser(kIn, req.inBufVa, req.inBufBytes)) return 0xC0000005ULL;
+            inBytes = req.inBufBytes;
+        }
+        uint8_t kOut[512]{};
+        uint32_t outCap = (req.outBufBytes <= sizeof(kOut)) ? req.outBufBytes : static_cast<uint32_t>(sizeof(kOut));
+        uint32_t outBytes = 0u;
+        uint32_t st = HalpExecuteKtmWnfKspOp82(
+            callerPid, false, req,
+            (inBytes > 0u) ? kIn : nullptr, inBytes,
+            (req.outBufVa != 0ULL) ? kOut : nullptr, outCap, outBytes
+        );
+        micant::km::cng_ci::secureZero(kIn, sizeof(kIn));
+        if (req.outBufVa != 0ULL && outBytes > 0u && outBytes <= outCap) {
+            if (!micant::km::smap::copyToUser(req.outBufVa, kOut, outBytes)) {
+                micant::km::cng_ci::secureZero(kOut, sizeof(kOut));
+                return 0xC0000005ULL;
+            }
+        }
+        micant::km::cng_ci::secureZero(kOut, sizeof(kOut));
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x115) { // NtQueryKtmWnfKsp82Telemetry (Milestone 82, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaKtmWnfKsp82Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaKtmWnfKsp82Telemetry tel{};
+        HalpFillKtmWnfKsp82Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -2250,6 +2298,193 @@ uint32_t HalpExecuteD3d12DWriteOp81(
         }
         default:
             req.status = 0x80070057u;
+            return 0u;
+    }
+}
+
+uint32_t HalpExecuteKtmWnfKspOp82(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaKtmWnfKspOpReq& req,
+    const uint8_t* kIn, uint32_t inBytes,
+    uint8_t* kOut, uint32_t outCap, uint32_t& outBytes
+) noexcept {
+    auto& k82 = micant::km::ktm_wnf_ksp82_baremetal::BareMetalKtmWnfKsp82Engine::get();
+    if (isAp) k82.noteApCall();
+    outBytes = 0u;
+
+    switch (req.op) {
+        case micant::abi::MICA_K82_OP_TX_CREATE: {
+            uint64_t h = 0ULL;
+            req.status = k82.txCreate(
+                callerPid, 0u, req.guid, req.param1, req.param2, req.param3, req.name, h, req.guid
+            );
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_K82_OP_TX_OBJ_CREATE: {
+            uint64_t h = 0ULL;
+            req.status = k82.txCreate(
+                callerPid, static_cast<uint8_t>(req.param1 ? req.param1 : 1u),
+                req.guid, 0u, 0u, 0u, req.name, h, req.guid
+            );
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_K82_OP_TX_OPEN: {
+            uint64_t h = 0ULL;
+            req.status = k82.txOpenByGuid(callerPid, req.guid, h);
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_K82_OP_TX_COMMIT: {
+            req.status = k82.txCommit(callerPid, req.handle);
+            return 0u;
+        }
+        case micant::abi::MICA_K82_OP_TX_ROLLBACK: {
+            req.status = k82.txRollback(callerPid, req.handle);
+            return 0u;
+        }
+        case micant::abi::MICA_K82_OP_TX_QUERY: {
+            micant::abi::MicaKtmTxInfo info{};
+            char fullDesc[64]{};
+            req.status = k82.txQuery(callerPid, req.handle, info, fullDesc, sizeof(fullDesc));
+            if (req.status == 0u) {
+                std::memcpy(req.guid, info.uowGuid, 16u);
+                std::memcpy(req.name, fullDesc, sizeof(req.name));
+                req.param1 = info.outcome;
+                req.param2 = info.isolationLevel;
+                req.param3 = info.isolationFlags;
+                req.param4 = info.timeoutMs;
+                req.outLen = info.stagedRegOps;
+                if (kOut && outCap >= sizeof(info)) {
+                    std::memcpy(kOut, &info, sizeof(info));
+                    outBytes = static_cast<uint32_t>(sizeof(info));
+                }
+            }
+            return 0u;
+        }
+        case micant::abi::MICA_K82_OP_TX_SET_INFO: {
+            req.status = k82.txSetInfo(callerPid, req.handle, req.param1, req.param2, req.param3, req.name);
+            return 0u;
+        }
+        case micant::abi::MICA_K82_OP_TX_STAGE_REG: {
+            req.status = k82.txStageRegWrite(
+                callerPid, req.handle, req.subKey, req.name, req.param1, kIn, inBytes
+            );
+            return 0u;
+        }
+        case micant::abi::MICA_K82_OP_TX_CLOSE: {
+            req.status = k82.txClose(callerPid, req.handle) ? 0u : 0xC0000008u;
+            return 0u;
+        }
+        case micant::abi::MICA_K82_OP_WNF_CREATE: {
+            uint64_t sn = 0ULL;
+            req.status = k82.wnfCreate(callerPid, req.param1, req.val64, sn);
+            req.val64  = sn;
+            return 0u;
+        }
+        case micant::abi::MICA_K82_OP_WNF_UPDATE: {
+            uint32_t newStamp = 0u;
+            req.status = k82.wnfUpdate(req.val64, kIn, inBytes, req.param1, req.param2 != 0u, newStamp);
+            req.param1 = newStamp;
+            return 0u;
+        }
+        case micant::abi::MICA_K82_OP_WNF_QUERY: {
+            uint32_t stamp = 0u, sz = 0u;
+            req.status = k82.wnfQuery(req.val64, kOut, outCap, stamp, sz);
+            req.param1 = stamp;
+            req.outLen = sz;
+            if (req.status == 0u && kOut && sz <= outCap) outBytes = sz;
+            return 0u;
+        }
+        case micant::abi::MICA_K82_OP_WNF_DELETE_DATA: {
+            uint32_t stamp = 0u;
+            req.status = k82.wnfDeleteData(req.val64, stamp);
+            req.param1 = stamp;
+            return 0u;
+        }
+        case micant::abi::MICA_K82_OP_WNF_DELETE_NAME: {
+            req.status = k82.wnfDeleteName(req.val64);
+            return 0u;
+        }
+        case micant::abi::MICA_K82_OP_KSP_OPEN_PROV: {
+            uint64_t h = 0ULL;
+            req.status = k82.kspOpenProvider(callerPid, h);
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_K82_OP_KSP_CREATE_KEY: {
+            uint64_t hKey = 0ULL;
+            req.status = k82.kspCreateKey(callerPid, req.handle, req.subKey, req.name, req.flags, hKey);
+            req.val64  = hKey;
+            return 0u;
+        }
+        case micant::abi::MICA_K82_OP_KSP_OPEN_KEY: {
+            uint64_t hKey = 0ULL;
+            req.status = k82.kspOpenKey(callerPid, req.handle, req.name, hKey);
+            req.val64  = hKey;
+            return 0u;
+        }
+        case micant::abi::MICA_K82_OP_KSP_FINALIZE_KEY: {
+            req.status = k82.kspFinalizeKey(callerPid, req.handle);
+            return 0u;
+        }
+        case micant::abi::MICA_K82_OP_KSP_DELETE_KEY: {
+            req.status = k82.kspDeleteKey(callerPid, req.handle);
+            return 0u;
+        }
+        case micant::abi::MICA_K82_OP_KSP_FREE_OBJ: {
+            req.status = k82.kspFreeObject(callerPid, req.handle) ? 0u : 0x80090026u;
+            return 0u;
+        }
+        case micant::abi::MICA_K82_OP_KSP_SET_PROP: {
+            req.status = k82.kspSetProperty(callerPid, req.handle, req.subKey, kIn, inBytes);
+            return 0u;
+        }
+        case micant::abi::MICA_K82_OP_KSP_GET_PROP: {
+            uint32_t gotLen = 0u;
+            req.status = k82.kspGetProperty(callerPid, req.handle, req.subKey, kOut, outCap, gotLen);
+            req.outLen = gotLen;
+            if (req.status == 0u && kOut && gotLen <= outCap) outBytes = gotLen;
+            return 0u;
+        }
+        case micant::abi::MICA_K82_OP_KSP_ENCRYPT: {
+            uint32_t gotLen = 0u;
+            req.status = k82.kspEncrypt(callerPid, req.handle, kIn, inBytes, kOut, outCap, gotLen);
+            req.outLen = gotLen;
+            if (req.status == 0u && kOut && gotLen <= outCap) outBytes = gotLen;
+            return 0u;
+        }
+        case micant::abi::MICA_K82_OP_KSP_DECRYPT: {
+            uint32_t gotLen = 0u;
+            req.status = k82.kspDecrypt(callerPid, req.handle, kIn, inBytes, kOut, outCap, gotLen);
+            req.outLen = gotLen;
+            if (req.status == 0u && kOut && gotLen <= outCap) outBytes = gotLen;
+            return 0u;
+        }
+        case micant::abi::MICA_K82_OP_KSP_SIGN_HASH: {
+            uint32_t gotLen = 0u;
+            req.status = k82.kspSignHash(callerPid, req.handle, kIn, inBytes, kOut, outCap, gotLen);
+            req.outLen = gotLen;
+            if (req.status == 0u && kOut && gotLen <= outCap) outBytes = gotLen;
+            return 0u;
+        }
+        case micant::abi::MICA_K82_OP_KSP_VERIFY_SIG: {
+            uint32_t hLen = req.param1;
+            uint32_t sLen = req.param2;
+            if (!kIn || hLen == 0u || hLen > inBytes || sLen > inBytes - hLen) {
+                req.status = 0x80090027u;
+                return 0u;
+            }
+            req.status = k82.kspVerifySignature(callerPid, req.handle, kIn, hLen, kIn + hLen, sLen);
+            return 0u;
+        }
+        case micant::abi::MICA_K82_OP_KSP_ENUM_KEY: {
+            req.status = k82.kspEnumKey(callerPid, req.handle, req.param1, req.name, req.subKey);
+            return 0u;
+        }
+        default:
+            req.status = 0xC000000Du;
             return 0u;
     }
 }
