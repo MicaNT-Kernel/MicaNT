@@ -371,6 +371,10 @@ def main():
         ("tools/dlls/activeds.cpp", "activeds.dll"),
         ("tools/dlls/clusapi.cpp", "clusapi.dll"),
         ("tools/dlls/traffic.cpp", "traffic.dll"),
+        ("tools/dlls/webservices.cpp", "webservices.dll"),
+        ("tools/dlls/compstui.cpp", "compstui.dll"),
+        ("tools/dlls/wsock32.cpp", "wsock32.dll"),
+        ("tools/dlls/mfreadwrite.cpp", "mfreadwrite.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -1593,6 +1597,40 @@ def main():
                     cmd.append(str(ntdll_implib))
                 traffic_implib = repo_root / "build" / "libtraffic.a"
                 cmd.append(f"-Wl,--out-implib,{traffic_implib}")
+            elif name == "webservices.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                webservices_implib = repo_root / "build" / "libwebservices.a"
+                cmd.append(f"-Wl,--out-implib,{webservices_implib}")
+            elif name == "compstui.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                compstui_implib = repo_root / "build" / "libcompstui.a"
+                cmd.append(f"-Wl,--out-implib,{compstui_implib}")
+            elif name == "wsock32.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                wsock32_implib = repo_root / "build" / "libwsock32.a"
+                cmd.append(f"-Wl,--out-implib,{wsock32_implib}")
+            elif name == "mfreadwrite.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                mfreadwrite_implib = repo_root / "build" / "libmfreadwrite.a"
+                cmd.append(f"-Wl,--out-implib,{mfreadwrite_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -3376,6 +3414,38 @@ def main():
         ]
         run_command(cmd_m107, "win32_m107_test.exe")
         print(f"      {GREEN}Compiled win32_m107_test.exe ({m107_out.stat().st_size:,} bytes, dynamic KERNEL32+ACLUI+ACTIVEDS+CLUSAPI+TRAFFIC IAT){RESET}")
+
+    # Milestone 108: 146 Known DLLs (webservices/compstui/wsock32/mfreadwrite) + 161 API-Sets + LANDMARK 496 WDK!
+    unmod_m108_src = repo_root / "tools" / "unmod_m108_cxx23.cpp"
+    if unmod_m108_src.exists():
+        unmod_m108_out = system32 / "unmod_m108_cxx23.exe"
+        cmd_um108 = [
+            cxx, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m108_src), "-lwebservices", "-lcompstui", "-lwsock32", "-lmfreadwrite", "-o", str(unmod_m108_out)
+        ]
+        run_command(cmd_um108, "unmod_m108_cxx23.exe (Unmodified Retail C++23 WEBSERVICES+COMPSTUI+WSOCK32+MFREADWRITE)")
+        print(f"      {GREEN}Compiled unmod_m108_cxx23.exe ({unmod_m108_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 WEBSERVICES+COMPSTUI+WSOCK32+MFREADWRITE){RESET}")
+
+    webservices_implib = repo_root / "build" / "libwebservices.a"
+    compstui_implib    = repo_root / "build" / "libcompstui.a"
+    wsock32_implib     = repo_root / "build" / "libwsock32.a"
+    mfreadwrite_implib = repo_root / "build" / "libmfreadwrite.a"
+    m108_src = repo_root / "tools" / "win32_m108_test.cpp"
+    if (kernel32_implib.exists() and webservices_implib.exists() and compstui_implib.exists()
+            and wsock32_implib.exists() and mfreadwrite_implib.exists() and m108_src.exists()):
+        m108_out = system32 / "win32_m108_test.exe"
+        cmd_m108 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m108_src),
+            str(kernel32_implib), str(webservices_implib), str(compstui_implib),
+            str(wsock32_implib), str(mfreadwrite_implib),
+            "-o", str(m108_out)
+        ]
+        run_command(cmd_m108, "win32_m108_test.exe")
+        print(f"      {GREEN}Compiled win32_m108_test.exe ({m108_out.stat().st_size:,} bytes, dynamic KERNEL32+WEBSERVICES+COMPSTUI+WSOCK32+MFREADWRITE IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

@@ -267,6 +267,8 @@ private:
     volatile uint32_t             m_wdkFragAclMathCalls{0};
     volatile uint32_t             m_wdkLargeIntCalls{0};
     volatile uint32_t             m_wdkMemRandTimeCalls{0};
+    volatile uint32_t             m_wdkSListAlignCalls{0};
+    micant::km::smp_baremetal::TicketSpinLock m_slistLock{};
 
     struct RtlRegKvEntry {
         bool     inUse;
@@ -8502,6 +8504,108 @@ private:
         return 156250u; // Canonical NT 15.625 ms clock tick in 100ns units
     }
 
+    // Milestone 108: LANDMARK 496-Export Unique WDK (+8 Complete Lock-Free SList Executive + Shared Data Alignment)
+    static void kRtlInitializeSListHead(micant::abi::MicaSListHeader* head) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSListAlignCalls, 1u, __ATOMIC_RELAXED);
+        if (!head) return;
+        head->alignment = 0ULL;
+        head->region    = 0ULL;
+    }
+
+    static micant::abi::MicaSListEntry* kRtlFirstEntrySList(const micant::abi::MicaSListHeader* head) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSListAlignCalls, 1u, __ATOMIC_RELAXED);
+        if (!head) return nullptr;
+        return reinterpret_cast<micant::abi::MicaSListEntry*>(head->region);
+    }
+
+    static uint16_t kRtlQueryDepthSList(micant::abi::MicaSListHeader* head) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSListAlignCalls, 1u, __ATOMIC_RELAXED);
+        if (!head) return 0u;
+        return static_cast<uint16_t>(head->alignment & 0xFFFFULL);
+    }
+
+    static micant::abi::MicaSListEntry* kRtlInterlockedPushEntrySList(
+        micant::abi::MicaSListHeader* head, micant::abi::MicaSListEntry* entry
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSListAlignCalls, 1u, __ATOMIC_RELAXED);
+        if (!head || !entry) return nullptr;
+        uint64_t rflags = 0;
+#if defined(__x86_64__)
+        __asm__ __volatile__("pushfq; popq %0; cli" : "=r"(rflags) :: "memory");
+#endif
+        self.m_slistLock.lock();
+        auto* prev = reinterpret_cast<micant::abi::MicaSListEntry*>(head->region);
+        entry->next = prev;
+        head->region = reinterpret_cast<uint64_t>(entry);
+        uint16_t depth = static_cast<uint16_t>((head->alignment & 0xFFFFULL) + 1u);
+        uint16_t seq   = static_cast<uint16_t>(((head->alignment >> 16) & 0xFFFFULL) + 1u);
+        head->alignment = static_cast<uint64_t>(depth) | (static_cast<uint64_t>(seq) << 16);
+        self.m_slistLock.unlock();
+#if defined(__x86_64__)
+        if (rflags & 0x200ULL) __asm__ __volatile__("sti" ::: "memory");
+#endif
+        return prev;
+    }
+
+    static micant::abi::MicaSListEntry* kRtlInterlockedPopEntrySList(micant::abi::MicaSListHeader* head) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSListAlignCalls, 1u, __ATOMIC_RELAXED);
+        if (!head) return nullptr;
+        uint64_t rflags = 0;
+#if defined(__x86_64__)
+        __asm__ __volatile__("pushfq; popq %0; cli" : "=r"(rflags) :: "memory");
+#endif
+        self.m_slistLock.lock();
+        auto* first = reinterpret_cast<micant::abi::MicaSListEntry*>(head->region);
+        if (first) {
+            head->region = reinterpret_cast<uint64_t>(first->next);
+            first->next = nullptr;
+            uint16_t depth = static_cast<uint16_t>(head->alignment & 0xFFFFULL);
+            if (depth > 0u) --depth;
+            uint16_t seq = static_cast<uint16_t>(((head->alignment >> 16) & 0xFFFFULL) + 1u);
+            head->alignment = static_cast<uint64_t>(depth) | (static_cast<uint64_t>(seq) << 16);
+        }
+        self.m_slistLock.unlock();
+#if defined(__x86_64__)
+        if (rflags & 0x200ULL) __asm__ __volatile__("sti" ::: "memory");
+#endif
+        return first;
+    }
+
+    static micant::abi::MicaSListEntry* kRtlInterlockedFlushSList(micant::abi::MicaSListHeader* head) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSListAlignCalls, 1u, __ATOMIC_RELAXED);
+        if (!head) return nullptr;
+        uint64_t rflags = 0;
+#if defined(__x86_64__)
+        __asm__ __volatile__("pushfq; popq %0; cli" : "=r"(rflags) :: "memory");
+#endif
+        self.m_slistLock.lock();
+        auto* first = reinterpret_cast<micant::abi::MicaSListEntry*>(head->region);
+        head->region = 0ULL;
+        uint16_t seq = static_cast<uint16_t>(((head->alignment >> 16) & 0xFFFFULL) + 1u);
+        head->alignment = static_cast<uint64_t>(seq) << 16;
+        self.m_slistLock.unlock();
+#if defined(__x86_64__)
+        if (rflags & 0x200ULL) __asm__ __volatile__("sti" ::: "memory");
+#endif
+        return first;
+    }
+
+    static uint16_t kExQueryDepthSList(micant::abi::MicaSListHeader* head) noexcept {
+        return kRtlQueryDepthSList(head);
+    }
+
+    static uint32_t kKeGetRecommendedSharedDataAlignment() noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSListAlignCalls, 1u, __ATOMIC_RELAXED);
+        return 64u; // Canonical x86-64 L1 cache-line alignment
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -8992,6 +9096,14 @@ private:
         if (equalExact(funcName, "RtlMoveMemory"))                      return reinterpret_cast<uint64_t>(&kRtlMoveMemory);
         if (equalExact(funcName, "RtlRandom"))                          return reinterpret_cast<uint64_t>(&kRtlRandom);
         if (equalExact(funcName, "KeQueryTimeIncrement"))               return reinterpret_cast<uint64_t>(&kKeQueryTimeIncrement);
+        if (equalExact(funcName, "RtlInitializeSListHead"))             return reinterpret_cast<uint64_t>(&kRtlInitializeSListHead);
+        if (equalExact(funcName, "RtlFirstEntrySList"))                 return reinterpret_cast<uint64_t>(&kRtlFirstEntrySList);
+        if (equalExact(funcName, "RtlQueryDepthSList"))                 return reinterpret_cast<uint64_t>(&kRtlQueryDepthSList);
+        if (equalExact(funcName, "RtlInterlockedPushEntrySList"))       return reinterpret_cast<uint64_t>(&kRtlInterlockedPushEntrySList);
+        if (equalExact(funcName, "RtlInterlockedPopEntrySList"))        return reinterpret_cast<uint64_t>(&kRtlInterlockedPopEntrySList);
+        if (equalExact(funcName, "RtlInterlockedFlushSList"))           return reinterpret_cast<uint64_t>(&kRtlInterlockedFlushSList);
+        if (equalExact(funcName, "ExQueryDepthSList"))                  return reinterpret_cast<uint64_t>(&kExQueryDepthSList);
+        if (equalExact(funcName, "KeGetRecommendedSharedDataAlignment")) return reinterpret_cast<uint64_t>(&kKeGetRecommendedSharedDataAlignment);
         return 0;
     }
 
@@ -9276,6 +9388,7 @@ public:
     [[nodiscard]] uint32_t getWdkFragAclMathCalls() const noexcept { return __atomic_load_n(&m_wdkFragAclMathCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkLargeIntCalls() const noexcept { return __atomic_load_n(&m_wdkLargeIntCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkMemRandTimeCalls() const noexcept { return __atomic_load_n(&m_wdkMemRandTimeCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkSListAlignCalls() const noexcept { return __atomic_load_n(&m_wdkSListAlignCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }
