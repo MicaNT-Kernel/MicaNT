@@ -339,6 +339,10 @@ def main():
         ("tools/dlls/cryptui.cpp", "cryptui.dll"),
         ("tools/dlls/t2embed.cpp", "t2embed.dll"),
         ("tools/dlls/faultrep.cpp", "faultrep.dll"),
+        ("tools/dlls/oledlg.cpp", "oledlg.dll"),
+        ("tools/dlls/rtutils.cpp", "rtutils.dll"),
+        ("tools/dlls/mgmtapi.cpp", "mgmtapi.dll"),
+        ("tools/dlls/srclient.cpp", "srclient.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -1301,6 +1305,40 @@ def main():
                     cmd.append(str(ntdll_implib))
                 frep_implib = repo_root / "build" / "libfaultrep.a"
                 cmd.append(f"-Wl,--out-implib,{frep_implib}")
+            elif name == "oledlg.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                oledlg_implib = repo_root / "build" / "liboledlg.a"
+                cmd.append(f"-Wl,--out-implib,{oledlg_implib}")
+            elif name == "rtutils.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                rtutils_implib = repo_root / "build" / "librtutils.a"
+                cmd.append(f"-Wl,--out-implib,{rtutils_implib}")
+            elif name == "mgmtapi.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                mgmtapi_implib = repo_root / "build" / "libmgmtapi.a"
+                cmd.append(f"-Wl,--out-implib,{mgmtapi_implib}")
+            elif name == "srclient.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                srclient_implib = repo_root / "build" / "libsrclient.a"
+                cmd.append(f"-Wl,--out-implib,{srclient_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -2826,6 +2864,38 @@ def main():
         ]
         run_command(cmd_m99, "win32_m99_test.exe")
         print(f"      {GREEN}Compiled win32_m99_test.exe ({m99_out.stat().st_size:,} bytes, dynamic KERNEL32+NTDLL+GDIPLUS+CRYPTUI+T2EMBED+FAULTREP IAT){RESET}")
+
+    # Milestone 100 CENTURY SEAL: 114 Known DLLs (oledlg/rtutils/mgmtapi/srclient) + 129 API-Sets + LANDMARK 432 WDK!
+    unmod_m100_src = repo_root / "tools" / "unmod_m100_cxx23.cpp"
+    if unmod_m100_src.exists():
+        unmod_m100_out = system32 / "unmod_m100_cxx23.exe"
+        cmd_um100 = [
+            cxx, "-std=c++23", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m100_src), "-loledlg", "-lrtutils", "-lmgmtapi", "-lsrclient", "-luuid", "-o", str(unmod_m100_out)
+        ]
+        run_command(cmd_um100, "unmod_m100_cxx23.exe (Unmodified Retail C++23 OLEDLG+RTUTILS+MGMTAPI+SRCLIENT)")
+        print(f"      {GREEN}Compiled unmod_m100_cxx23.exe ({unmod_m100_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 OLEDLG+RTUTILS+MGMTAPI+SRCLIENT){RESET}")
+
+    oledlg_implib   = repo_root / "build" / "liboledlg.a"
+    rtutils_implib  = repo_root / "build" / "librtutils.a"
+    mgmtapi_implib  = repo_root / "build" / "libmgmtapi.a"
+    srclient_implib = repo_root / "build" / "libsrclient.a"
+    m100_src = repo_root / "tools" / "win32_m100_test.cpp"
+    if (kernel32_implib.exists() and oledlg_implib.exists() and rtutils_implib.exists()
+            and mgmtapi_implib.exists() and srclient_implib.exists() and m100_src.exists()):
+        m100_out = system32 / "win32_m100_test.exe"
+        cmd_m100 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m100_src),
+            str(kernel32_implib), str(oledlg_implib), str(rtutils_implib),
+            str(mgmtapi_implib), str(srclient_implib),
+            "-o", str(m100_out)
+        ]
+        run_command(cmd_m100, "win32_m100_test.exe")
+        print(f"      {GREEN}Compiled win32_m100_test.exe ({m100_out.stat().st_size:,} bytes, dynamic KERNEL32+OLEDLG+RTUTILS+MGMTAPI+SRCLIENT IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

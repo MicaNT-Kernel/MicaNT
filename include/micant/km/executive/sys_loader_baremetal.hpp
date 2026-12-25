@@ -259,6 +259,7 @@ private:
     volatile uint32_t             m_wdkNlsCalls{0};
     volatile uint32_t             m_wdkPrefixCalls{0};
     volatile uint32_t             m_wdkPfxCalls{0};
+    volatile uint32_t             m_wdkCpNlsCalls{0};
     uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
@@ -7411,6 +7412,129 @@ private:
         return 0;
     }
 
+    // Milestone 100 CENTURY SEAL: LANDMARK 432-Export Unique WDK (+8 Extended NLS / Custom CP / OEM):
+    // RtlxUnicodeStringToAnsiSize, RtlxAnsiStringToUnicodeSize, RtlxUnicodeStringToOemSize,
+    // RtlxOemStringToUnicodeSize, RtlCustomCPToUnicodeN, RtlUnicodeToCustomCPN,
+    // RtlIsValidOemCharacter, RtlUpcaseUnicodeStringToOemString
+    static uint32_t kRtlxUnicodeStringToAnsiSize(const micant::abi::MicaDdkUnicodeString* uni) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkCpNlsCalls, 1u, __ATOMIC_RELAXED);
+        if (!uni) return 1u;
+        return static_cast<uint32_t>(uni->length >> 1) + 1u;
+    }
+
+    static uint32_t kRtlxAnsiStringToUnicodeSize(const micant::abi::MicaDdkAnsiString* ansi) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkCpNlsCalls, 1u, __ATOMIC_RELAXED);
+        if (!ansi) return 2u;
+        return (static_cast<uint32_t>(ansi->length) + 1u) * 2u;
+    }
+
+    static uint32_t kRtlxUnicodeStringToOemSize(const micant::abi::MicaDdkUnicodeString* uni) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkCpNlsCalls, 1u, __ATOMIC_RELAXED);
+        if (!uni) return 1u;
+        return static_cast<uint32_t>(uni->length >> 1) + 1u;
+    }
+
+    static uint32_t kRtlxOemStringToUnicodeSize(const micant::abi::MicaDdkAnsiString* oem) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkCpNlsCalls, 1u, __ATOMIC_RELAXED);
+        if (!oem) return 2u;
+        return (static_cast<uint32_t>(oem->length) + 1u) * 2u;
+    }
+
+    static int32_t kRtlCustomCPToUnicodeN(
+        micant::abi::MicaCpTableInfo* cp,
+        uint16_t* uniBuf,
+        uint32_t maxBytesInUni,
+        uint32_t* bytesInUni,
+        const char* customStr,
+        uint32_t bytesInCustom
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkCpNlsCalls, 1u, __ATOMIC_RELAXED);
+        if (!uniBuf || !customStr) return static_cast<int32_t>(0xC000000Du);
+        uint32_t maxChars = maxBytesInUni >> 1;
+        uint32_t n = (bytesInCustom < maxChars) ? bytesInCustom : maxChars;
+        for (uint32_t i = 0u; i < n; ++i) {
+            uint8_t b = static_cast<uint8_t>(customStr[i]);
+            uniBuf[i] = (cp && cp->multiByteTable) ? cp->multiByteTable[b] : static_cast<uint16_t>(b);
+        }
+        if (bytesInUni) *bytesInUni = n * 2u;
+        return 0;
+    }
+
+    static int32_t kRtlUnicodeToCustomCPN(
+        micant::abi::MicaCpTableInfo* cp,
+        char* customBuf,
+        uint32_t maxBytesInCustom,
+        uint32_t* bytesInCustom,
+        const uint16_t* uniStr,
+        uint32_t bytesInUni
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkCpNlsCalls, 1u, __ATOMIC_RELAXED);
+        if (!customBuf || !uniStr) return static_cast<int32_t>(0xC000000Du);
+        uint32_t inChars = bytesInUni >> 1;
+        uint32_t n = (inChars < maxBytesInCustom) ? inChars : maxBytesInCustom;
+        uint8_t defCh = (cp && cp->defaultChar != 0u) ? static_cast<uint8_t>(cp->defaultChar & 0xFFu) : static_cast<uint8_t>('?');
+        for (uint32_t i = 0u; i < n; ++i) {
+            uint16_t w = uniStr[i];
+            if (cp && cp->wideCharTable && w < 256u) {
+                customBuf[i] = static_cast<char>(cp->wideCharTable[w]);
+            } else {
+                customBuf[i] = (w < 256u) ? static_cast<char>(w & 0xFFu) : static_cast<char>(defCh);
+            }
+        }
+        if (bytesInCustom) *bytesInCustom = n;
+        return 0;
+    }
+
+    static uint8_t kRtlIsValidOemCharacter(uint16_t* ch) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkCpNlsCalls, 1u, __ATOMIC_RELAXED);
+        if (!ch) return 0u;
+        uint16_t c = *ch;
+        if (c == 0u || c == 0xFFFFu || c == 0xFFFEu || (c >= 0xD800u && c <= 0xDFFFu)) return 0u;
+        if (c > 0x00FFu) return 0u;
+        if (c >= static_cast<uint16_t>('a') && c <= static_cast<uint16_t>('z')) {
+            *ch = static_cast<uint16_t>(c - 32u);
+        }
+        return 1u;
+    }
+
+    static int32_t kRtlUpcaseUnicodeStringToOemString(
+        micant::abi::MicaDdkAnsiString* dst,
+        const micant::abi::MicaDdkUnicodeString* src,
+        uint8_t allocateDestinationString
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkCpNlsCalls, 1u, __ATOMIC_RELAXED);
+        if (!dst || !src) return static_cast<int32_t>(0xC000000Du);
+        uint32_t chars = src->buffer ? static_cast<uint32_t>(src->length >> 1) : 0u;
+        if (chars > 65534u) return static_cast<int32_t>(0xC000000Du);
+        if (allocateDestinationString != 0u) {
+            auto* buf = static_cast<char*>(kExAllocatePoolWithTag(0u, static_cast<size_t>(chars) + 1u, 0x4F454D55u));
+            if (!buf) return static_cast<int32_t>(0xC000009Au);
+            dst->buffer        = buf;
+            dst->maximumLength = static_cast<uint16_t>(chars + 1u);
+            dst->reserved      = 0u;
+        } else {
+            if (!dst->buffer || static_cast<uint32_t>(dst->maximumLength) < chars + 1u) {
+                return static_cast<int32_t>(0xC0000023u);
+            }
+        }
+        for (uint32_t i = 0u; i < chars; ++i) {
+            uint16_t w = src->buffer[i];
+            if (w >= static_cast<uint16_t>('a') && w <= static_cast<uint16_t>('z')) w = static_cast<uint16_t>(w - 32u);
+            dst->buffer[i] = (w < 256u) ? static_cast<char>(w & 0xFFu) : '?';
+        }
+        dst->buffer[chars] = '\0';
+        dst->length = static_cast<uint16_t>(chars);
+        return 0;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -7837,6 +7961,14 @@ private:
         if (equalExact(funcName, "RtlAppendAsciizToString"))            return reinterpret_cast<uint64_t>(&kRtlAppendAsciizToString);
         if (equalExact(funcName, "RtlAppendStringToString"))            return reinterpret_cast<uint64_t>(&kRtlAppendStringToString);
         if (equalExact(funcName, "RtlDuplicateUnicodeString"))          return reinterpret_cast<uint64_t>(&kRtlDuplicateUnicodeString);
+        if (equalExact(funcName, "RtlxUnicodeStringToAnsiSize"))        return reinterpret_cast<uint64_t>(&kRtlxUnicodeStringToAnsiSize);
+        if (equalExact(funcName, "RtlxAnsiStringToUnicodeSize"))        return reinterpret_cast<uint64_t>(&kRtlxAnsiStringToUnicodeSize);
+        if (equalExact(funcName, "RtlxUnicodeStringToOemSize"))         return reinterpret_cast<uint64_t>(&kRtlxUnicodeStringToOemSize);
+        if (equalExact(funcName, "RtlxOemStringToUnicodeSize"))         return reinterpret_cast<uint64_t>(&kRtlxOemStringToUnicodeSize);
+        if (equalExact(funcName, "RtlCustomCPToUnicodeN"))              return reinterpret_cast<uint64_t>(&kRtlCustomCPToUnicodeN);
+        if (equalExact(funcName, "RtlUnicodeToCustomCPN"))              return reinterpret_cast<uint64_t>(&kRtlUnicodeToCustomCPN);
+        if (equalExact(funcName, "RtlIsValidOemCharacter"))             return reinterpret_cast<uint64_t>(&kRtlIsValidOemCharacter);
+        if (equalExact(funcName, "RtlUpcaseUnicodeStringToOemString"))  return reinterpret_cast<uint64_t>(&kRtlUpcaseUnicodeStringToOemString);
         return 0;
     }
 
@@ -8113,6 +8245,7 @@ public:
     [[nodiscard]] uint32_t getWdkNlsCalls() const noexcept         { return __atomic_load_n(&m_wdkNlsCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkPrefixCalls() const noexcept      { return __atomic_load_n(&m_wdkPrefixCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkPfxCalls() const noexcept         { return __atomic_load_n(&m_wdkPfxCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkCpNlsCalls() const noexcept       { return __atomic_load_n(&m_wdkCpNlsCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

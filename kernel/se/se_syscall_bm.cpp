@@ -2116,6 +2116,30 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x138) { // NtOleRtMgmtSrOpMica (Milestone 100 CENTURY SEAL, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaOleRtMgmtSrOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaOleRtMgmtSrOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.text[sizeof(req.text) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t st = HalpExecuteM100Op(callerPid, false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x139) { // NtQueryM100Telemetry (Milestone 100 CENTURY SEAL, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM100Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaM100Telemetry tel{};
+        HalpFillM100Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -4332,6 +4356,59 @@ uint32_t HalpExecuteM99Op(
             eng.frepNoteOp(isAp); req.status = 0u; return 0u;
         default:
             req.status = 87u; return 0xC000000Du;
+    }
+}
+
+uint32_t HalpExecuteM100Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaOleRtMgmtSrOpReq& req
+) noexcept {
+    auto& eng = micant::km::oledlg_rt_mgmt_sr100_baremetal::BareMetalM100Engine::get();
+    switch (req.op) {
+        case micant::abi::MICA_M100_OP_OLEDLG_NOTE:
+            eng.oleDlgNoteOp(isAp); req.statusOut = 0u; return 0u;
+        case micant::abi::MICA_M100_OP_RT_LOG_OPEN:
+        case micant::abi::MICA_M100_OP_RT_TRACE_OPEN: {
+            uint64_t h = eng.rtOpen(callerPid, isAp, req.flags, req.text);
+            req.handle = h; req.result0 = h; req.statusOut = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M100_OP_RT_LOG_CLOSE:
+        case micant::abi::MICA_M100_OP_RT_TRACE_CLOSE: {
+            bool ok = eng.rtClose(callerPid, isAp, req.handle);
+            req.statusOut = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M100_OP_RT_LOG_EVENT:
+            eng.rtNoteEvent(isAp); req.statusOut = 0u; return 0u;
+        case micant::abi::MICA_M100_OP_MGMT_OPEN: {
+            uint64_t h = eng.mgmtOpen(callerPid, isAp, req.arg0, req.text);
+            req.handle = h; req.result0 = h; req.statusOut = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M100_OP_MGMT_CLOSE: {
+            bool ok = eng.mgmtClose(callerPid, isAp, req.handle);
+            req.statusOut = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M100_OP_MGMT_REQUEST:
+            eng.mgmtNoteOp(isAp); req.statusOut = 0u; return 0u;
+        case micant::abi::MICA_M100_OP_SR_SET_RP: {
+            uint64_t seq = eng.srSetRestorePoint(isAp, req.arg0);
+            req.result0 = seq; req.statusOut = 0u; return 0u;
+        }
+        case micant::abi::MICA_M100_OP_SR_REMOVE_RP: {
+            uint32_t err = eng.srRemoveRestorePoint(isAp, req.arg0);
+            req.statusOut = err; return 0u;
+        }
+        case micant::abi::MICA_M100_OP_SR_SET_STATE:
+            eng.srSetEnabled(isAp, req.arg0); req.statusOut = 0u; return 0u;
+        case micant::abi::MICA_M100_OP_SR_OPEN_SNAP: {
+            uint64_t h = eng.srOpenSnapshot(callerPid, isAp, req.flags, req.text);
+            req.handle = h; req.result0 = h; req.statusOut = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M100_OP_SR_CLOSE_SNAP: {
+            bool ok = eng.srCloseSnapshot(callerPid, isAp, req.handle);
+            req.statusOut = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        default:
+            req.statusOut = 87u; return 0xC000000Du;
     }
 }
 

@@ -75,6 +75,7 @@
 #include "micant/shared/abi/rm_slc_sfc_sens97.hpp"
 #include "micant/shared/abi/ese_tdh_dxva_wic98.hpp"
 #include "micant/shared/abi/gdip_cui_t2e_frep99.hpp"
+#include "micant/shared/abi/oledlg_rt_mgmt_sr100.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5111,6 +5112,26 @@ __declspec(dllexport) uint64_t NtQueryM99Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaM99Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x137, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 100 CENTURY SEAL: 114 Known DLLs (oledlg/rtutils/mgmtapi/srclient) + 432 WDK (0x138 & 0x139)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtOleRtMgmtSrOpMica(
+    micant::abi::MicaOleRtMgmtSrOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaOleRtMgmtSrOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x138, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryM100Telemetry(
+    micant::abi::MicaM100Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaM100Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x139, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

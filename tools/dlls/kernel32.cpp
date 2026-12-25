@@ -65,6 +65,7 @@
 #include "micant/shared/abi/rm_slc_sfc_sens97.hpp"
 #include "micant/shared/abi/ese_tdh_dxva_wic98.hpp"
 #include "micant/shared/abi/gdip_cui_t2e_frep99.hpp"
+#include "micant/shared/abi/oledlg_rt_mgmt_sr100.hpp"
 
 extern "C" {
 
@@ -389,6 +390,7 @@ __declspec(dllimport) uint64_t NtQueryM96Telemetry(micant::abi::MicaM96Telemetry
 __declspec(dllimport) uint64_t NtQueryM97Telemetry(micant::abi::MicaM97Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryM98Telemetry(micant::abi::MicaM98Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryM99Telemetry(micant::abi::MicaM99Telemetry* outTel, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtQueryM100Telemetry(micant::abi::MicaM100Telemetry* outTel, uint32_t outLen) noexcept;
 
 static void K32EnsureCwdInit() noexcept;
 static void K32WideToAsciiPath(const wchar_t* src, char* dst, size_t dstCap) noexcept;
@@ -8920,6 +8922,113 @@ __declspec(dllexport) int32_t QueryM99TelemetryMica(
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;
+}
+
+__declspec(dllexport) int32_t QueryM100TelemetryMica(
+    micant::abi::MicaM100Telemetry* outTel
+) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryM100Telemetry(outTel, sizeof(micant::abi::MicaM100Telemetry));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// Milestone 100 CENTURY SEAL: Complete 12-function Win32 kernel32.dll lstr* String Suite
+__declspec(dllexport) int32_t lstrlenA(const char* s) noexcept {
+    if (!s) return 0;
+    int32_t n = 0;
+    while (s[n] != '\0') ++n;
+    return n;
+}
+
+__declspec(dllexport) int32_t lstrlenW(const uint16_t* s) noexcept {
+    if (!s) return 0;
+    int32_t n = 0;
+    while (s[n] != 0u) ++n;
+    return n;
+}
+
+__declspec(dllexport) char* lstrcpyA(char* dst, const char* src) noexcept {
+    if (!dst || !src) return nullptr;
+    size_t i = 0;
+    while ((dst[i] = src[i]) != '\0') ++i;
+    return dst;
+}
+
+__declspec(dllexport) uint16_t* lstrcpyW(uint16_t* dst, const uint16_t* src) noexcept {
+    if (!dst || !src) return nullptr;
+    size_t i = 0;
+    while ((dst[i] = src[i]) != 0u) ++i;
+    return dst;
+}
+
+__declspec(dllexport) char* lstrcpynA(char* dst, const char* src, int32_t maxLen) noexcept {
+    if (!dst || !src || maxLen <= 0) return nullptr;
+    int32_t i = 0;
+    while (i + 1 < maxLen && src[i] != '\0') { dst[i] = src[i]; ++i; }
+    dst[i] = '\0';
+    return dst;
+}
+
+__declspec(dllexport) uint16_t* lstrcpynW(uint16_t* dst, const uint16_t* src, int32_t maxLen) noexcept {
+    if (!dst || !src || maxLen <= 0) return nullptr;
+    int32_t i = 0;
+    while (i + 1 < maxLen && src[i] != 0u) { dst[i] = src[i]; ++i; }
+    dst[i] = 0u;
+    return dst;
+}
+
+__declspec(dllexport) char* lstrcatA(char* dst, const char* src) noexcept {
+    if (!dst || !src) return nullptr;
+    size_t d = 0;
+    while (dst[d] != '\0') ++d;
+    size_t s = 0;
+    while ((dst[d + s] = src[s]) != '\0') ++s;
+    return dst;
+}
+
+__declspec(dllexport) uint16_t* lstrcatW(uint16_t* dst, const uint16_t* src) noexcept {
+    if (!dst || !src) return nullptr;
+    size_t d = 0;
+    while (dst[d] != 0u) ++d;
+    size_t s = 0;
+    while ((dst[d + s] = src[s]) != 0u) ++s;
+    return dst;
+}
+
+__declspec(dllexport) int32_t lstrcmpA(const char* a, const char* b) noexcept {
+    if (a == b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    while (*a && *a == *b) { ++a; ++b; }
+    return static_cast<int32_t>(static_cast<uint8_t>(*a)) - static_cast<int32_t>(static_cast<uint8_t>(*b));
+}
+
+__declspec(dllexport) int32_t lstrcmpW(const uint16_t* a, const uint16_t* b) noexcept {
+    if (a == b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    while (*a && *a == *b) { ++a; ++b; }
+    return static_cast<int32_t>(*a) - static_cast<int32_t>(*b);
+}
+
+__declspec(dllexport) int32_t lstrcmpiA(const char* a, const char* b) noexcept {
+    if (a == b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    auto lo = [](uint8_t c) noexcept -> uint8_t { return (c >= 'A' && c <= 'Z') ? static_cast<uint8_t>(c + 32u) : c; };
+    while (*a && lo(static_cast<uint8_t>(*a)) == lo(static_cast<uint8_t>(*b))) { ++a; ++b; }
+    return static_cast<int32_t>(lo(static_cast<uint8_t>(*a))) - static_cast<int32_t>(lo(static_cast<uint8_t>(*b)));
+}
+
+__declspec(dllexport) int32_t lstrcmpiW(const uint16_t* a, const uint16_t* b) noexcept {
+    if (a == b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    auto lo = [](uint16_t c) noexcept -> uint16_t { return (c >= 'A' && c <= 'Z') ? static_cast<uint16_t>(c + 32u) : c; };
+    while (*a && lo(*a) == lo(*b)) { ++a; ++b; }
+    return static_cast<int32_t>(lo(*a)) - static_cast<int32_t>(lo(*b));
 }
 
 __declspec(dllexport) int32_t WerRegisterMemoryBlock(void* pvAddress, uint32_t dwSize) noexcept {
