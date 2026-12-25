@@ -411,6 +411,10 @@ def main():
         ("tools/dlls/xinput1_1.cpp", "xinput1_1.dll"),
         ("tools/dlls/sfc_os.cpp", "sfc_os.dll"),
         ("tools/dlls/mscat32.cpp", "mscat32.dll"),
+        ("tools/dlls/d3dcompiler_41.cpp", "d3dcompiler_41.dll"),
+        ("tools/dlls/dpnet.cpp", "dpnet.dll"),
+        ("tools/dlls/ntdsbcli.cpp", "ntdsbcli.dll"),
+        ("tools/dlls/wmi.cpp", "wmi.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -1988,6 +1992,43 @@ def main():
                     cmd.append(str(kernel32_implib_d))
                 mscat32_implib = repo_root / "build" / "libmscat32.a"
                 cmd.append(f"-Wl,--out-implib,{mscat32_implib}")
+            elif name == "d3dcompiler_41.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                d3dc41_implib = repo_root / "build" / "libd3dcompiler_41.a"
+                cmd.append(f"-Wl,--out-implib,{d3dc41_implib}")
+            elif name == "dpnet.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                dpnet_implib = repo_root / "build" / "libdpnet.a"
+                cmd.append(f"-Wl,--out-implib,{dpnet_implib}")
+            elif name == "ntdsbcli.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                ntdsbcli_implib = repo_root / "build" / "libntdsbcli.a"
+                cmd.append(f"-Wl,--out-implib,{ntdsbcli_implib}")
+            elif name == "wmi.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                wmi_implib = repo_root / "build" / "libwmi.a"
+                cmd.append(f"-Wl,--out-implib,{wmi_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -4091,6 +4132,38 @@ def main():
         ]
         run_command(cmd_m117, "win32_m117_test.exe")
         print(f"      {GREEN}Compiled win32_m117_test.exe ({m117_out.stat().st_size:,} bytes, dynamic KERNEL32+D3DCOMPILER_42+XINPUT1_1+SFC_OS+MSCAT32 IAT){RESET}")
+
+    # Milestone 118 LANDMARK: 201 API-Sets (200+!) + 186 DLLs (d3dcompiler_41/dpnet/ntdsbcli/wmi) + LANDMARK 576 WDK + 613/613!
+    unmod_m118_src = repo_root / "tools" / "unmod_m118_cxx23.cpp"
+    if unmod_m118_src.exists():
+        unmod_m118_out = system32 / "unmod_m118_cxx23.exe"
+        cmd_um118 = [
+            cxx, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m118_src), "-ld3dcompiler_41", "-ldpnet", "-lntdsbcli", "-lwmi", "-luuid", "-o", str(unmod_m118_out)
+        ]
+        run_command(cmd_um118, "unmod_m118_cxx23.exe (Unmodified Retail C++23 D3DCOMPILER_41+DPNET+NTDSBCLI+WMI)")
+        print(f"      {GREEN}Compiled unmod_m118_cxx23.exe ({unmod_m118_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 D3DCOMPILER_41+DPNET+NTDSBCLI+WMI){RESET}")
+
+    d3dc41_implib   = repo_root / "build" / "libd3dcompiler_41.a"
+    dpnet_implib    = repo_root / "build" / "libdpnet.a"
+    ntdsbcli_implib = repo_root / "build" / "libntdsbcli.a"
+    wmi_implib      = repo_root / "build" / "libwmi.a"
+    m118_src = repo_root / "tools" / "win32_m118_test.cpp"
+    if (kernel32_implib.exists() and d3dc41_implib.exists() and dpnet_implib.exists()
+            and ntdsbcli_implib.exists() and wmi_implib.exists() and m118_src.exists()):
+        m118_out = system32 / "win32_m118_test.exe"
+        cmd_m118 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m118_src),
+            str(kernel32_implib), str(d3dc41_implib), str(dpnet_implib),
+            str(ntdsbcli_implib), str(wmi_implib),
+            "-o", str(m118_out)
+        ]
+        run_command(cmd_m118, "win32_m118_test.exe")
+        print(f"      {GREEN}Compiled win32_m118_test.exe ({m118_out.stat().st_size:,} bytes, dynamic KERNEL32+D3DCOMPILER_41+DPNET+NTDSBCLI+WMI IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

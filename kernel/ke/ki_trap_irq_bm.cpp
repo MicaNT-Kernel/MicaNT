@@ -676,6 +676,7 @@ static uint64_t KiDispatchHardwareExceptionImpl(
             micant::km::m115_baremetal::BareMetalM115Engine::get().cleanupProcess(dyingPid);
             micant::km::m116_baremetal::BareMetalM116Engine::get().cleanupProcess(dyingPid);
             micant::km::m117_baremetal::BareMetalM117Engine::get().cleanupProcess(dyingPid);
+            micant::km::m118_baremetal::BareMetalM118Engine::get().cleanupProcess(dyingPid);
                 {
                     uint32_t orphans[16]{};
                     size_t orphanCnt = 0;

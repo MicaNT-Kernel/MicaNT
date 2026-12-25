@@ -282,6 +282,9 @@ private:
     volatile uint32_t             m_wdk560Calls{0};
     volatile uint32_t             m_wdk568Calls{0};
     bool                          m_pnpNotifySlots[16]{};
+    volatile uint32_t             m_wdk576Calls{0};
+    micant::abi::MicaConfigInfo   m_configInfo{2u, 0u, 0u, 0u, 2u, 1u, 0u, 1u};
+    micant::km::smp_baremetal::TicketSpinLock m_remLockGuard{};
     volatile uint64_t             m_unbiasedInterruptTime{1000000ULL};
     micant::km::smp_baremetal::TicketSpinLock m_slistLock{};
 
@@ -9439,6 +9442,92 @@ private:
         return 0;
     }
 
+    // Milestone 118 LANDMARK: 576-Export Unique WDK (DeviceRegKey, VirtForPhys, ConfigInfo, ProcIndex/Number & RemoveLockEx!)
+    static int32_t kIoOpenDeviceRegistryKey(
+        micant::abi::MicaDeviceObject* devObj, uint32_t /*devInstKeyType*/,
+        uint32_t /*desiredAccess*/, void** devRegKeyHandle
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk576Calls, 1u, __ATOMIC_RELAXED);
+        if (!devObj || !devRegKeyHandle) return static_cast<int32_t>(0xC000000Du);
+        *devRegKeyHandle = reinterpret_cast<void*>(0xFFFFF88057600001ULL);
+        return 0;
+    }
+
+    static void* kMmGetVirtualForPhysical(int64_t physicalAddress) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk576Calls, 1u, __ATOMIC_RELAXED);
+        if (physicalAddress <= 0) return nullptr;
+        return reinterpret_cast<void*>(0xFFFF880000000000ULL + static_cast<uint64_t>(physicalAddress));
+    }
+
+    static micant::abi::MicaConfigInfo* kIoGetConfigurationInformation() noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk576Calls, 1u, __ATOMIC_RELAXED);
+        return &self.m_configInfo;
+    }
+
+    static uint32_t kKeGetProcessorIndexFromNumber(const micant::abi::MicaDdkProcessorNumber* procNum) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk576Calls, 1u, __ATOMIC_RELAXED);
+        if (!procNum || procNum->group != 0u || procNum->number >= 64u) return 0xFFFFFFFFu;
+        return static_cast<uint32_t>(procNum->number);
+    }
+
+    static int32_t kKeGetProcessorNumberFromIndex(uint32_t procIndex, micant::abi::MicaDdkProcessorNumber* procNum) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk576Calls, 1u, __ATOMIC_RELAXED);
+        if (!procNum || procIndex >= 64u) return static_cast<int32_t>(0xC000000Du);
+        procNum->group    = 0u;
+        procNum->number   = static_cast<uint8_t>(procIndex);
+        procNum->reserved = 0u;
+        return 0;
+    }
+
+    static void kIoInitializeRemoveLockEx(
+        micant::abi::MicaIoRemoveLock* lock, uint32_t allocateTag,
+        uint32_t maxLockedMinutes, uint32_t highWatermark, uint32_t remLockSize
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk576Calls, 1u, __ATOMIC_RELAXED);
+        if (!lock || remLockSize < sizeof(micant::abi::MicaIoRemoveLock)) return;
+        lock->removed          = 0u;
+        lock->ioCount          = 1u;
+        lock->allocateTag      = allocateTag;
+        lock->maxLockedMinutes = maxLockedMinutes;
+        lock->lastTag          = 0ULL;
+        lock->highWatermark    = highWatermark;
+    }
+
+    static int32_t kIoAcquireRemoveLockEx(
+        micant::abi::MicaIoRemoveLock* lock, void* tag,
+        const char* /*file*/, uint32_t /*line*/, uint32_t remLockSize
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk576Calls, 1u, __ATOMIC_RELAXED);
+        if (!lock || remLockSize < sizeof(micant::abi::MicaIoRemoveLock)) return static_cast<int32_t>(0xC000000Du);
+        self.m_remLockGuard.lock();
+        if (lock->removed != 0u) {
+            self.m_remLockGuard.unlock();
+            return static_cast<int32_t>(0xC0000056u); // STATUS_DELETE_PENDING
+        }
+        ++lock->ioCount;
+        lock->lastTag = reinterpret_cast<uint64_t>(tag);
+        self.m_remLockGuard.unlock();
+        return 0;
+    }
+
+    static void kIoReleaseRemoveLockEx(
+        micant::abi::MicaIoRemoveLock* lock, void* /*tag*/, uint32_t remLockSize
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk576Calls, 1u, __ATOMIC_RELAXED);
+        if (!lock || remLockSize < sizeof(micant::abi::MicaIoRemoveLock)) return;
+        self.m_remLockGuard.lock();
+        if (lock->ioCount > 0u) --lock->ioCount;
+        self.m_remLockGuard.unlock();
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -10009,6 +10098,14 @@ private:
         if (equalExact(funcName, "KeGetCurrentProcessorIndex"))               return reinterpret_cast<uint64_t>(&kKeGetCurrentProcessorIndex);
         if (equalExact(funcName, "IoRegisterPlugPlayNotification"))           return reinterpret_cast<uint64_t>(&kIoRegisterPlugPlayNotification);
         if (equalExact(funcName, "IoUnregisterPlugPlayNotification"))         return reinterpret_cast<uint64_t>(&kIoUnregisterPlugPlayNotification);
+        if (equalExact(funcName, "IoOpenDeviceRegistryKey"))                  return reinterpret_cast<uint64_t>(&kIoOpenDeviceRegistryKey);
+        if (equalExact(funcName, "MmGetVirtualForPhysical"))                  return reinterpret_cast<uint64_t>(&kMmGetVirtualForPhysical);
+        if (equalExact(funcName, "IoGetConfigurationInformation"))            return reinterpret_cast<uint64_t>(&kIoGetConfigurationInformation);
+        if (equalExact(funcName, "KeGetProcessorIndexFromNumber"))            return reinterpret_cast<uint64_t>(&kKeGetProcessorIndexFromNumber);
+        if (equalExact(funcName, "KeGetProcessorNumberFromIndex"))            return reinterpret_cast<uint64_t>(&kKeGetProcessorNumberFromIndex);
+        if (equalExact(funcName, "IoInitializeRemoveLockEx"))                 return reinterpret_cast<uint64_t>(&kIoInitializeRemoveLockEx);
+        if (equalExact(funcName, "IoAcquireRemoveLockEx"))                    return reinterpret_cast<uint64_t>(&kIoAcquireRemoveLockEx);
+        if (equalExact(funcName, "IoReleaseRemoveLockEx"))                    return reinterpret_cast<uint64_t>(&kIoReleaseRemoveLockEx);
         return 0;
     }
 
@@ -10303,6 +10400,7 @@ public:
     [[nodiscard]] uint32_t getWdk552Calls() const noexcept { return __atomic_load_n(&m_wdk552Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk560Calls() const noexcept { return __atomic_load_n(&m_wdk560Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk568Calls() const noexcept { return __atomic_load_n(&m_wdk568Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk576Calls() const noexcept { return __atomic_load_n(&m_wdk576Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }
