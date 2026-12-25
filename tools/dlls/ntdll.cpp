@@ -96,6 +96,7 @@
 #include "micant/shared/abi/d3dc41_dpnet_ntdsb_wmi118.hpp"
 #include "micant/shared/abi/d3dc40_dsui_rich_bcp119.hpp"
 #include "micant/shared/abi/d3dc39_icmp_vss_iprop120.hpp"
+#include "micant/shared/abi/d3dc38_d3dx9_pst_msft121.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5552,6 +5553,27 @@ __declspec(dllexport) uint64_t NtQueryM120Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaM120Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x161, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 121 MEGA LANDMARK: d3dcompiler_38/d3dx9_43/pstorec/msftedit (198 DLLs)
+//   + 213 API-Sets + #600 UNIQUE WDK EXPORTS!! (0x162 & 0x163)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtD3dc38D3dx9PstMsftOpMica(
+    micant::abi::MicaD3dc38D3dx9PstMsftOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaD3dc38D3dx9PstMsftOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x162, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryM121Telemetry(
+    micant::abi::MicaM121Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaM121Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x163, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

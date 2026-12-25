@@ -2620,6 +2620,30 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x162) { // NtD3dc38D3dx9PstMsftOpMica (Milestone 121 MEGA LANDMARK, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaD3dc38D3dx9PstMsftOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaD3dc38D3dx9PstMsftOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.text[sizeof(req.text) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t st = HalpExecuteM121Op(callerPid, false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x163) { // NtQueryM121Telemetry (Milestone 121 MEGA LANDMARK, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM121Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaM121Telemetry tel{};
+        HalpFillM121Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -5576,6 +5600,15 @@ uint32_t HalpExecuteM120Op(
     if (req.magic != micant::abi::MICA_M120_MAGIC) { req.statusOut = 87u; return 0xC000000Du; }
     return static_cast<uint32_t>(
         micant::km::m120_baremetal::BareMetalM120Engine::get().handleOp(req, callerPid, isAp));
+}
+
+uint32_t HalpExecuteM121Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaD3dc38D3dx9PstMsftOpReq& req
+) noexcept {
+    if (req.magic != micant::abi::MICA_M121_MAGIC) { req.statusOut = 87u; return 0xC000000Du; }
+    return static_cast<uint32_t>(
+        micant::km::m121_baremetal::BareMetalM121Engine::get().handleOp(req, callerPid, isAp));
 }
 
 uint32_t HalpExecutePnpPwrOp76(

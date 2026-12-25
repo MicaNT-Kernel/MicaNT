@@ -288,6 +288,9 @@ private:
     volatile uint32_t             m_wdk584Calls{0};
     volatile uint32_t             m_wdk592Calls{0};
     micant::km::smp_baremetal::TicketSpinLock m_kqueueLock{};
+    volatile uint32_t             m_wdk600Calls{0};
+    volatile uint64_t             m_tickCount{1000ULL};
+    micant::km::smp_baremetal::TicketSpinLock m_shareAccessLock{};
     volatile uint64_t             m_unbiasedInterruptTime{1000000ULL};
     micant::km::smp_baremetal::TicketSpinLock m_slistLock{};
 
@@ -9727,6 +9730,147 @@ private:
         kKeLowerIrql(lockHandle->oldIrql);
     }
 
+    // Milestone 121 MEGA LANDMARK: #600 Unique WDK Exports!
+    // SpinLock Try/Test + TickCount + MmMapIoSpaceEx + Complete Io*ShareAccess!
+    static uint8_t kKeTestSpinLock(uint64_t* spinLock) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk600Calls, 1u, __ATOMIC_RELAXED);
+        if (!spinLock) return 0u;
+        return (__atomic_load_n(spinLock, __ATOMIC_ACQUIRE) == 0ULL) ? 1u : 0u;
+    }
+
+    static uint8_t kKeTryToAcquireSpinLockAtDpcLevel(uint64_t* spinLock) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk600Calls, 1u, __ATOMIC_RELAXED);
+        if (!spinLock) return 0u;
+        uint64_t expected = 0ULL;
+        bool ok = __atomic_compare_exchange_n(spinLock, &expected, 1ULL, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+        return ok ? 1u : 0u;
+    }
+
+    static void kKeQueryTickCount(uint64_t* currentCount) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk600Calls, 1u, __ATOMIC_RELAXED);
+        uint64_t t = __atomic_add_fetch(&self.m_tickCount, 1ULL, __ATOMIC_RELAXED);
+        if (currentCount) *currentCount = t;
+    }
+
+    static void* kMmMapIoSpaceEx(int64_t physicalAddress, size_t numberOfBytes, uint32_t protect) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk600Calls, 1u, __ATOMIC_RELAXED);
+        if (physicalAddress <= 0 || numberOfBytes == 0u || protect == 0u) return nullptr;
+        return reinterpret_cast<void*>(0xFFFF880000000000ULL + static_cast<uint64_t>(physicalAddress));
+    }
+
+    static void kIoSetShareAccess(
+        uint32_t desiredAccess,
+        uint32_t desiredShareAccess,
+        void* /*fileObject*/,
+        micant::abi::MicaShareAccess* shareAccess
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk600Calls, 1u, __ATOMIC_RELAXED);
+        if (!shareAccess) return;
+        const bool wantR  = (desiredAccess & 0x90000001u) != 0u;
+        const bool wantW  = (desiredAccess & 0x50000006u) != 0u;
+        const bool wantD  = (desiredAccess & 0x10010000u) != 0u;
+        const bool shareR = (desiredShareAccess & 0x0001u) != 0u;
+        const bool shareW = (desiredShareAccess & 0x0002u) != 0u;
+        const bool shareD = (desiredShareAccess & 0x0004u) != 0u;
+        self.m_shareAccessLock.lock();
+        if (wantR || wantW || wantD) {
+            shareAccess->openCount    = 1u;
+            shareAccess->readers      = wantR  ? 1u : 0u;
+            shareAccess->writers      = wantW  ? 1u : 0u;
+            shareAccess->deleters     = wantD  ? 1u : 0u;
+            shareAccess->sharedRead   = shareR ? 1u : 0u;
+            shareAccess->sharedWrite  = shareW ? 1u : 0u;
+            shareAccess->sharedDelete = shareD ? 1u : 0u;
+            shareAccess->reserved     = 0u;
+        } else {
+            *shareAccess = micant::abi::MicaShareAccess{};
+        }
+        self.m_shareAccessLock.unlock();
+    }
+
+    static int32_t kIoCheckShareAccess(
+        uint32_t desiredAccess,
+        uint32_t desiredShareAccess,
+        void* /*fileObject*/,
+        micant::abi::MicaShareAccess* shareAccess,
+        uint8_t update
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk600Calls, 1u, __ATOMIC_RELAXED);
+        if (!shareAccess) return static_cast<int32_t>(0xC000000Du);
+        const bool wantR  = (desiredAccess & 0x90000001u) != 0u;
+        const bool wantW  = (desiredAccess & 0x50000006u) != 0u;
+        const bool wantD  = (desiredAccess & 0x10010000u) != 0u;
+        const bool shareR = (desiredShareAccess & 0x0001u) != 0u;
+        const bool shareW = (desiredShareAccess & 0x0002u) != 0u;
+        const bool shareD = (desiredShareAccess & 0x0004u) != 0u;
+        self.m_shareAccessLock.lock();
+        if (wantR || wantW || wantD) {
+            const uint32_t oc = shareAccess->openCount;
+            bool conflict =
+                (wantR && shareAccess->sharedRead   < oc) ||
+                (wantW && shareAccess->sharedWrite  < oc) ||
+                (wantD && shareAccess->sharedDelete < oc) ||
+                (shareAccess->readers  > 0u && !shareR) ||
+                (shareAccess->writers  > 0u && !shareW) ||
+                (shareAccess->deleters > 0u && !shareD);
+            if (conflict) {
+                self.m_shareAccessLock.unlock();
+                return static_cast<int32_t>(0xC0000043u); // STATUS_SHARING_VIOLATION
+            }
+            if (update != 0u) {
+                ++shareAccess->openCount;
+                if (wantR)  ++shareAccess->readers;
+                if (wantW)  ++shareAccess->writers;
+                if (wantD)  ++shareAccess->deleters;
+                if (shareR) ++shareAccess->sharedRead;
+                if (shareW) ++shareAccess->sharedWrite;
+                if (shareD) ++shareAccess->sharedDelete;
+            }
+        }
+        self.m_shareAccessLock.unlock();
+        return 0; // STATUS_SUCCESS
+    }
+
+    static void kIoUpdateShareAccess(void* /*fileObject*/, micant::abi::MicaShareAccess* shareAccess) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk600Calls, 1u, __ATOMIC_RELAXED);
+        if (!shareAccess) return;
+        self.m_shareAccessLock.lock();
+        ++shareAccess->openCount;
+        if (shareAccess->readers > 0u) ++shareAccess->readers;
+        if (shareAccess->sharedRead > 0u) ++shareAccess->sharedRead;
+        self.m_shareAccessLock.unlock();
+    }
+
+    static void kIoRemoveShareAccess(void* /*fileObject*/, micant::abi::MicaShareAccess* shareAccess) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk600Calls, 1u, __ATOMIC_RELAXED);
+        if (!shareAccess) return;
+        self.m_shareAccessLock.lock();
+        if (shareAccess->openCount > 0u) {
+            --shareAccess->openCount;
+            const uint32_t oc = shareAccess->openCount;
+            if (oc == 0u) {
+                shareAccess->readers = shareAccess->writers = shareAccess->deleters = 0u;
+                shareAccess->sharedRead = shareAccess->sharedWrite = shareAccess->sharedDelete = 0u;
+            } else {
+                if (shareAccess->readers      > oc) shareAccess->readers      = oc;
+                if (shareAccess->writers      > oc) shareAccess->writers      = oc;
+                if (shareAccess->deleters     > oc) shareAccess->deleters     = oc;
+                if (shareAccess->sharedRead   > oc) shareAccess->sharedRead   = oc;
+                if (shareAccess->sharedWrite  > oc) shareAccess->sharedWrite  = oc;
+                if (shareAccess->sharedDelete > oc) shareAccess->sharedDelete = oc;
+            }
+        }
+        self.m_shareAccessLock.unlock();
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -10321,6 +10465,14 @@ private:
         if (equalExact(funcName, "KeRundownQueue"))                           return reinterpret_cast<uint64_t>(&kKeRundownQueue);
         if (equalExact(funcName, "KeAcquireInStackQueuedSpinLock"))           return reinterpret_cast<uint64_t>(&kKeAcquireInStackQueuedSpinLock);
         if (equalExact(funcName, "KeReleaseInStackQueuedSpinLock"))           return reinterpret_cast<uint64_t>(&kKeReleaseInStackQueuedSpinLock);
+        if (equalExact(funcName, "KeTestSpinLock"))                           return reinterpret_cast<uint64_t>(&kKeTestSpinLock);
+        if (equalExact(funcName, "KeTryToAcquireSpinLockAtDpcLevel"))         return reinterpret_cast<uint64_t>(&kKeTryToAcquireSpinLockAtDpcLevel);
+        if (equalExact(funcName, "KeQueryTickCount"))                         return reinterpret_cast<uint64_t>(&kKeQueryTickCount);
+        if (equalExact(funcName, "MmMapIoSpaceEx"))                           return reinterpret_cast<uint64_t>(&kMmMapIoSpaceEx);
+        if (equalExact(funcName, "IoSetShareAccess"))                         return reinterpret_cast<uint64_t>(&kIoSetShareAccess);
+        if (equalExact(funcName, "IoCheckShareAccess"))                       return reinterpret_cast<uint64_t>(&kIoCheckShareAccess);
+        if (equalExact(funcName, "IoUpdateShareAccess"))                      return reinterpret_cast<uint64_t>(&kIoUpdateShareAccess);
+        if (equalExact(funcName, "IoRemoveShareAccess"))                      return reinterpret_cast<uint64_t>(&kIoRemoveShareAccess);
         return 0;
     }
 
@@ -10618,6 +10770,7 @@ public:
     [[nodiscard]] uint32_t getWdk576Calls() const noexcept { return __atomic_load_n(&m_wdk576Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk584Calls() const noexcept { return __atomic_load_n(&m_wdk584Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk592Calls() const noexcept { return __atomic_load_n(&m_wdk592Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk600Calls() const noexcept { return __atomic_load_n(&m_wdk600Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

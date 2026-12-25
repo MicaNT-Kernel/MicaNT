@@ -423,6 +423,10 @@ def main():
         ("tools/dlls/icmp.cpp", "icmp.dll"),
         ("tools/dlls/vssapi.cpp", "vssapi.dll"),
         ("tools/dlls/iprop.cpp", "iprop.dll"),
+        ("tools/dlls/d3dcompiler_38.cpp", "d3dcompiler_38.dll"),
+        ("tools/dlls/d3dx9_43.cpp", "d3dx9_43.dll"),
+        ("tools/dlls/pstorec.cpp", "pstorec.dll"),
+        ("tools/dlls/msftedit.cpp", "msftedit.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -2111,6 +2115,46 @@ def main():
                     cmd.append(str(kernel32_implib_d))
                 iprop_implib = repo_root / "build" / "libiprop.a"
                 cmd.append(f"-Wl,--out-implib,{iprop_implib}")
+            elif name == "d3dcompiler_38.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                d3dc38_implib = repo_root / "build" / "libd3dcompiler_38.a"
+                cmd.append(f"-Wl,--out-implib,{d3dc38_implib}")
+            elif name == "d3dx9_43.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                d3dx9_implib = repo_root / "build" / "libd3dx9_43.a"
+                cmd.append(f"-Wl,--out-implib,{d3dx9_implib}")
+            elif name == "pstorec.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                pstorec_implib = repo_root / "build" / "libpstorec.a"
+                cmd.append(f"-Wl,--out-implib,{pstorec_implib}")
+            elif name == "msftedit.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                msftedit_implib = repo_root / "build" / "libmsftedit.a"
+                cmd.append(f"-Wl,--out-implib,{msftedit_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -4310,6 +4354,38 @@ def main():
         ]
         run_command(cmd_m120, "win32_m120_test.exe")
         print(f"      {GREEN}Compiled win32_m120_test.exe ({m120_out.stat().st_size:,} bytes, dynamic KERNEL32+D3DCOMPILER_39+ICMP+VSSAPI+IPROP IAT){RESET}")
+
+    # Milestone 121 MEGA LANDMARK: #600 UNIQUE WDK EXPORTS!! | 198 Known DLLs (d3dcompiler_38/d3dx9_43/pstorec/msftedit) | 213 API-Sets | 637/637!
+    unmod_m121_src = repo_root / "tools" / "unmod_m121_cxx23.cpp"
+    if unmod_m121_src.exists():
+        unmod_m121_out = system32 / "unmod_m121_cxx23.exe"
+        cmd_um121 = [
+            cxx, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m121_src), "-ld3dcompiler_38", "-ld3dx9_43", "-lpstorec", "-lmsftedit", "-luuid", "-o", str(unmod_m121_out)
+        ]
+        run_command(cmd_um121, "unmod_m121_cxx23.exe (Unmodified Retail C++23 D3DCOMPILER_38+D3DX9_43+PSTOREC+MSFTEDIT)")
+        print(f"      {GREEN}Compiled unmod_m121_cxx23.exe ({unmod_m121_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 D3DCOMPILER_38+D3DX9_43+PSTOREC+MSFTEDIT){RESET}")
+
+    d3dc38_implib   = repo_root / "build" / "libd3dcompiler_38.a"
+    d3dx9_implib    = repo_root / "build" / "libd3dx9_43.a"
+    pstorec_implib  = repo_root / "build" / "libpstorec.a"
+    msftedit_implib = repo_root / "build" / "libmsftedit.a"
+    m121_src = repo_root / "tools" / "win32_m121_test.cpp"
+    if (kernel32_implib.exists() and d3dc38_implib.exists() and d3dx9_implib.exists()
+            and pstorec_implib.exists() and msftedit_implib.exists() and m121_src.exists()):
+        m121_out = system32 / "win32_m121_test.exe"
+        cmd_m121 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m121_src),
+            str(kernel32_implib), str(d3dc38_implib), str(d3dx9_implib),
+            str(pstorec_implib), str(msftedit_implib),
+            "-o", str(m121_out)
+        ]
+        run_command(cmd_m121, "win32_m121_test.exe")
+        print(f"      {GREEN}Compiled win32_m121_test.exe ({m121_out.stat().st_size:,} bytes, dynamic KERNEL32+D3DCOMPILER_38+D3DX9_43+PSTOREC+MSFTEDIT IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
