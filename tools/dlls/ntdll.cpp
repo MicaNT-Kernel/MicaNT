@@ -58,6 +58,7 @@
 #include "micant/shared/abi/d3d_d2d80.hpp"
 #include "micant/shared/abi/d3d12_dwrite81.hpp"
 #include "micant/shared/abi/ktm_wnf_ksp82.hpp"
+#include "micant/shared/abi/ioring_vm_theme83.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -4701,6 +4702,78 @@ __declspec(dllexport) uint32_t NtDeleteWnfStateName(const uint64_t* stateName) n
     req.val64 = *stateName;
     uint64_t nt = NtSyscall3(0x114, reinterpret_cast<uint64_t>(&req), sizeof(req), 0);
     if (nt != 0ULL) return static_cast<uint32_t>(nt);
+    return req.status;
+}
+
+// ============================================================================
+// Milestone 83: Windows 11 IoRing, Extended VM Placeholders, ShCore & UxTheme
+//               Native Syscall Gateways (SSN 0x116 & 0x117)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtIoRingVmThemeOpMica(
+    micant::abi::MicaIoRingVmThemeOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaIoRingVmThemeOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x116, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryIoRingVmTheme83Telemetry(
+    micant::abi::MicaIoRingVmTheme83Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaIoRingVmTheme83Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x117, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+__declspec(dllexport) uint32_t NtQueryIoRingCapabilities(
+    micant::abi::MicaIoRingCaps* outCaps,
+    uint32_t capsLen
+) noexcept {
+    if (!outCaps || capsLen < sizeof(micant::abi::MicaIoRingCaps)) return 0xC000000Du;
+    micant::abi::MicaIoRingVmThemeOpReq req{};
+    req.op          = micant::abi::MICA_M83_OP_IORING_QUERY_CAPS;
+    req.outBufVa    = reinterpret_cast<uint64_t>(outCaps);
+    req.outBufBytes = capsLen;
+    uint64_t nt = NtSyscall3(0x116, reinterpret_cast<uint64_t>(&req), sizeof(req), 0);
+    if (nt != 0ULL) return static_cast<uint32_t>(nt);
+    return req.status;
+}
+
+__declspec(dllexport) uint32_t NtCreateIoRing(
+    void** outHandle,
+    uint32_t version,
+    uint32_t sqSize,
+    uint32_t cqSize
+) noexcept {
+    if (!outHandle) return 0xC000000Du;
+    *outHandle = nullptr;
+    micant::abi::MicaIoRingVmThemeOpReq req{};
+    req.op     = micant::abi::MICA_M83_OP_IORING_CREATE;
+    req.param1 = sqSize;
+    req.param2 = cqSize;
+    req.param3 = version;
+    uint64_t nt = NtSyscall3(0x116, reinterpret_cast<uint64_t>(&req), sizeof(req), 0);
+    if (nt != 0ULL) return static_cast<uint32_t>(nt);
+    if (req.status == 0u) *outHandle = reinterpret_cast<void*>(req.handle);
+    return req.status;
+}
+
+__declspec(dllexport) uint32_t NtSubmitIoRing(
+    void* hIoRing,
+    uint32_t waitOps,
+    uint32_t timeoutMs,
+    uint32_t* outSubmitted
+) noexcept {
+    if (!hIoRing) return 0xC0000008u;
+    micant::abi::MicaIoRingVmThemeOpReq req{};
+    req.op     = micant::abi::MICA_M83_OP_IORING_SUBMIT;
+    req.handle = reinterpret_cast<uint64_t>(hIoRing);
+    req.param3 = waitOps;
+    req.param4 = timeoutMs;
+    uint64_t nt = NtSyscall3(0x116, reinterpret_cast<uint64_t>(&req), sizeof(req), 0);
+    if (nt != 0ULL) return static_cast<uint32_t>(nt);
+    if (outSubmitted) *outSubmitted = req.param4;
     return req.status;
 }
 

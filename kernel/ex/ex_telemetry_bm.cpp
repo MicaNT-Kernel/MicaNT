@@ -855,6 +855,14 @@ void HalpFillKtmWnfKsp82Telemetry(micant::abi::MicaKtmWnfKsp82Telemetry& tel) no
     );
 }
 
+void HalpFillIoRingVmTheme83Telemetry(micant::abi::MicaIoRingVmTheme83Telemetry& tel) noexcept {
+    micant::km::ioring_vm_theme83_baremetal::BareMetalIoRingVmTheme83Engine::get().fillTelemetry(
+        tel,
+        micant::km::sys_loader::BareMetalSysDriverLoader::get().getWdkListSidCalls(),
+        micant::abi::MICA_APISET_CONTRACT_COUNT
+    );
+}
+
 KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
 }

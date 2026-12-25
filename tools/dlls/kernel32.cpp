@@ -48,6 +48,7 @@
 #include "micant/shared/abi/d3d_d2d80.hpp"
 #include "micant/shared/abi/d3d12_dwrite81.hpp"
 #include "micant/shared/abi/ktm_wnf_ksp82.hpp"
+#include "micant/shared/abi/ioring_vm_theme83.hpp"
 
 extern "C" {
 
@@ -353,6 +354,8 @@ __declspec(dllimport) uint64_t NtQueryD3dD2d80Telemetry(micant::abi::MicaD3dD2d8
 __declspec(dllimport) uint64_t NtQueryD3d12DWrite81Telemetry(micant::abi::MicaD3d12DWrite81Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtKtmWnfKspOpMica(micant::abi::MicaKtmWnfKspOpReq* req, uint32_t reqLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryKtmWnfKsp82Telemetry(micant::abi::MicaKtmWnfKsp82Telemetry* outTel, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtIoRingVmThemeOpMica(micant::abi::MicaIoRingVmThemeOpReq* req, uint32_t reqLen) noexcept;
+__declspec(dllimport) uint64_t NtQueryIoRingVmTheme83Telemetry(micant::abi::MicaIoRingVmTheme83Telemetry* outTel, uint32_t outLen) noexcept;
 
 static void K32EnsureCwdInit() noexcept;
 static void K32WideToAsciiPath(const wchar_t* src, char* dst, size_t dstCap) noexcept;
@@ -952,6 +955,21 @@ __declspec(dllexport) int32_t VirtualFree(
     size_t dwSize,
     uint32_t dwFreeType
 ) noexcept {
+    // Milestone 83: Route placeholder split (MEM_PRESERVE_PLACEHOLDER) & coalesce (MEM_COALESCE_PLACEHOLDERS) via SSN 0x116!
+    if ((dwFreeType & (micant::abi::MICA_MEM_PRESERVE_PLACEHOLDER | micant::abi::MICA_MEM_COALESCE_PLACEHOLDERS)) != 0u) {
+        micant::abi::MicaIoRingVmThemeOpReq req{};
+        req.op     = micant::abi::MICA_M83_OP_VM_FREE_PLACEHOLDER;
+        req.flags  = dwFreeType;
+        req.val64  = reinterpret_cast<uint64_t>(lpAddress);
+        req.val64B = static_cast<uint64_t>(dwSize);
+        uint64_t nt = NtIoRingVmThemeOpMica(&req, sizeof(req));
+        if (!NtSucceeded(nt) || !NtSucceeded(req.status)) {
+            K32SetLastErrorRaw(K32NtStatusToWin32(!NtSucceeded(nt) ? nt : req.status));
+            return 0;
+        }
+        K32SetLastErrorRaw(0u);
+        return 1;
+    }
     void* base = lpAddress;
     size_t regionSize = dwSize;
     uint64_t st = NtFreeVirtualMemory(GetCurrentProcess(), &base, &regionSize, dwFreeType);
@@ -8660,6 +8678,384 @@ __declspec(dllexport) int32_t DeleteWnfStateMica(uint64_t stateName, int32_t del
     }
     K32SetLastErrorRaw(0u);
     return 1;
+}
+
+// ============================================================================
+// Milestone 83: Windows 11 IoRing & Extended VM Placeholders (0 Direct Syscalls)
+// ============================================================================
+
+struct K32IoRingCreateFlags {
+    uint32_t Required;
+    uint32_t Advisory;
+};
+static_assert(sizeof(K32IoRingCreateFlags) == 8);
+
+struct K32IoRingHandleRef {
+    uint32_t Kind;
+    uint32_t Pad;
+    union {
+        void*    Handle;
+        uint32_t Index;
+    } Handle;
+};
+static_assert(sizeof(K32IoRingHandleRef) == 16);
+
+struct K32IoRingBufferRef {
+    uint32_t Kind;
+    uint32_t Pad;
+    union {
+        void* Address;
+        struct {
+            uint32_t BufferIndex;
+            uint32_t Offset;
+        } IndexAndOffset;
+    } Buffer;
+};
+static_assert(sizeof(K32IoRingBufferRef) == 16);
+
+static inline int32_t K32CallM83Hr(micant::abi::MicaIoRingVmThemeOpReq& req) noexcept {
+    uint64_t nt = NtIoRingVmThemeOpMica(&req, sizeof(req));
+    if (nt != 0ULL) return static_cast<int32_t>(0x80070057u);
+    return static_cast<int32_t>(req.status);
+}
+
+__declspec(dllexport) int32_t QueryIoRingVmTheme83TelemetryMica(
+    micant::abi::MicaIoRingVmTheme83Telemetry* outTel
+) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryIoRingVmTheme83Telemetry(outTel, sizeof(micant::abi::MicaIoRingVmTheme83Telemetry));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryIoRingCapabilities(micant::abi::MicaIoRingCaps* capabilities) noexcept {
+    if (!capabilities) return static_cast<int32_t>(0x80070057u);
+    micant::abi::MicaIoRingVmThemeOpReq req{};
+    req.op          = micant::abi::MICA_M83_OP_IORING_QUERY_CAPS;
+    req.outBufVa    = reinterpret_cast<uint64_t>(capabilities);
+    req.outBufBytes = static_cast<uint32_t>(sizeof(*capabilities));
+    return K32CallM83Hr(req);
+}
+
+__declspec(dllexport) int32_t IsIoRingOpSupported(void* ioRing, uint32_t op) noexcept {
+    if (!ioRing) return 0;
+    return (op <= micant::abi::MICA_IORING_OP_FLUSH) ? 1 : 0;
+}
+
+__declspec(dllexport) int32_t CreateIoRing(
+    uint32_t ioringVersion,
+    K32IoRingCreateFlags flags,
+    uint32_t submissionQueueSize,
+    uint32_t completionQueueSize,
+    void** h
+) noexcept {
+    if (!h) return static_cast<int32_t>(0x80070057u);
+    *h = nullptr;
+    micant::abi::MicaIoRingVmThemeOpReq req{};
+    req.op     = micant::abi::MICA_M83_OP_IORING_CREATE;
+    req.flags  = flags.Required;
+    req.param1 = submissionQueueSize;
+    req.param2 = completionQueueSize;
+    req.param3 = ioringVersion;
+    req.param4 = flags.Advisory;
+    int32_t hr = K32CallM83Hr(req);
+    if (hr == 0) *h = reinterpret_cast<void*>(req.handle);
+    return hr;
+}
+
+__declspec(dllexport) int32_t GetIoRingInfo(void* ioRing, micant::abi::MicaIoRingInfo* info) noexcept {
+    if (!ioRing || !info) return static_cast<int32_t>(0x80070057u);
+    micant::abi::MicaIoRingVmThemeOpReq req{};
+    req.op          = micant::abi::MICA_M83_OP_IORING_GET_INFO;
+    req.handle      = reinterpret_cast<uint64_t>(ioRing);
+    req.outBufVa    = reinterpret_cast<uint64_t>(info);
+    req.outBufBytes = static_cast<uint32_t>(sizeof(*info));
+    return K32CallM83Hr(req);
+}
+
+__declspec(dllexport) int32_t CloseIoRing(void* ioRing) noexcept {
+    if (!ioRing) return static_cast<int32_t>(0x80070006u);
+    micant::abi::MicaIoRingVmThemeOpReq req{};
+    req.op     = micant::abi::MICA_M83_OP_IORING_CLOSE;
+    req.handle = reinterpret_cast<uint64_t>(ioRing);
+    return K32CallM83Hr(req);
+}
+
+__declspec(dllexport) int32_t SetIoRingCompletionEvent(void* ioRing, void* hEvent) noexcept {
+    if (!ioRing) return static_cast<int32_t>(0x80070006u);
+    micant::abi::MicaIoRingVmThemeOpReq req{};
+    req.op     = micant::abi::MICA_M83_OP_IORING_SET_EVENT;
+    req.handle = reinterpret_cast<uint64_t>(ioRing);
+    req.val64B = reinterpret_cast<uint64_t>(hEvent);
+    return K32CallM83Hr(req);
+}
+
+static int32_t K32QueueIoRingSqe(void* ioRing, const micant::abi::MicaIoRingSqeWire& sqe) noexcept {
+    if (!ioRing) return static_cast<int32_t>(0x80070006u);
+    micant::abi::MicaIoRingVmThemeOpReq req{};
+    req.op         = micant::abi::MICA_M83_OP_IORING_QUEUE_SQE;
+    req.handle     = reinterpret_cast<uint64_t>(ioRing);
+    req.inBufVa    = reinterpret_cast<uint64_t>(&sqe);
+    req.inBufBytes = static_cast<uint32_t>(sizeof(sqe));
+    return K32CallM83Hr(req);
+}
+
+__declspec(dllexport) int32_t BuildIoRingRegisterFileHandles(
+    void* ioRing,
+    uint32_t count,
+    void* const* handles,
+    uintptr_t userData
+) noexcept {
+    micant::abi::MicaIoRingSqeWire sqe{};
+    sqe.opCode    = micant::abi::MICA_IORING_OP_REGISTER_FILES;
+    sqe.bufRefVal = reinterpret_cast<uint64_t>(handles);
+    sqe.length    = count;
+    sqe.userData  = static_cast<uint64_t>(userData);
+    return K32QueueIoRingSqe(ioRing, sqe);
+}
+
+__declspec(dllexport) int32_t BuildIoRingRegisterBuffers(
+    void* ioRing,
+    uint32_t count,
+    const void* buffers,
+    uintptr_t userData
+) noexcept {
+    micant::abi::MicaIoRingSqeWire sqe{};
+    sqe.opCode    = micant::abi::MICA_IORING_OP_REGISTER_BUFFERS;
+    sqe.bufRefVal = reinterpret_cast<uint64_t>(buffers);
+    sqe.length    = count;
+    sqe.userData  = static_cast<uint64_t>(userData);
+    return K32QueueIoRingSqe(ioRing, sqe);
+}
+
+__declspec(dllexport) int32_t BuildIoRingReadFile(
+    void* ioRing,
+    K32IoRingHandleRef fileRef,
+    K32IoRingBufferRef dataRef,
+    uint32_t numberOfBytesToRead,
+    uint64_t fileOffset,
+    uintptr_t userData,
+    uint32_t sqeFlags
+) noexcept {
+    micant::abi::MicaIoRingSqeWire sqe{};
+    sqe.opCode      = micant::abi::MICA_IORING_OP_READ;
+    sqe.fileRefKind = fileRef.Kind;
+    sqe.fileRefVal  = (fileRef.Kind == micant::abi::MICA_IORING_REF_REGISTERED)
+        ? static_cast<uint64_t>(fileRef.Handle.Index) : reinterpret_cast<uint64_t>(fileRef.Handle.Handle);
+    sqe.bufRefKind  = dataRef.Kind;
+    sqe.bufOffset   = (dataRef.Kind == micant::abi::MICA_IORING_REF_REGISTERED) ? dataRef.Buffer.IndexAndOffset.Offset : 0u;
+    sqe.bufRefVal   = (dataRef.Kind == micant::abi::MICA_IORING_REF_REGISTERED)
+        ? static_cast<uint64_t>(dataRef.Buffer.IndexAndOffset.BufferIndex) : reinterpret_cast<uint64_t>(dataRef.Buffer.Address);
+    sqe.length      = numberOfBytesToRead;
+    sqe.flags       = sqeFlags;
+    sqe.fileOffset  = fileOffset;
+    sqe.userData    = static_cast<uint64_t>(userData);
+    return K32QueueIoRingSqe(ioRing, sqe);
+}
+
+__declspec(dllexport) int32_t BuildIoRingWriteFile(
+    void* ioRing,
+    K32IoRingHandleRef fileRef,
+    K32IoRingBufferRef bufferRef,
+    uint32_t numberOfBytesToWrite,
+    uint64_t fileOffset,
+    uint32_t writeFlags,
+    uintptr_t userData,
+    uint32_t sqeFlags
+) noexcept {
+    micant::abi::MicaIoRingSqeWire sqe{};
+    sqe.opCode      = micant::abi::MICA_IORING_OP_WRITE;
+    sqe.fileRefKind = fileRef.Kind;
+    sqe.fileRefVal  = (fileRef.Kind == micant::abi::MICA_IORING_REF_REGISTERED)
+        ? static_cast<uint64_t>(fileRef.Handle.Index) : reinterpret_cast<uint64_t>(fileRef.Handle.Handle);
+    sqe.bufRefKind  = bufferRef.Kind;
+    sqe.bufOffset   = (bufferRef.Kind == micant::abi::MICA_IORING_REF_REGISTERED) ? bufferRef.Buffer.IndexAndOffset.Offset : 0u;
+    sqe.bufRefVal   = (bufferRef.Kind == micant::abi::MICA_IORING_REF_REGISTERED)
+        ? static_cast<uint64_t>(bufferRef.Buffer.IndexAndOffset.BufferIndex) : reinterpret_cast<uint64_t>(bufferRef.Buffer.Address);
+    sqe.length      = numberOfBytesToWrite;
+    sqe.flags       = writeFlags | (sqeFlags << 16);
+    sqe.fileOffset  = fileOffset;
+    sqe.userData    = static_cast<uint64_t>(userData);
+    return K32QueueIoRingSqe(ioRing, sqe);
+}
+
+__declspec(dllexport) int32_t BuildIoRingFlushFile(
+    void* ioRing,
+    K32IoRingHandleRef fileRef,
+    uint32_t flushMode,
+    uintptr_t userData,
+    uint32_t sqeFlags
+) noexcept {
+    micant::abi::MicaIoRingSqeWire sqe{};
+    sqe.opCode      = micant::abi::MICA_IORING_OP_FLUSH;
+    sqe.fileRefKind = fileRef.Kind;
+    sqe.fileRefVal  = (fileRef.Kind == micant::abi::MICA_IORING_REF_REGISTERED)
+        ? static_cast<uint64_t>(fileRef.Handle.Index) : reinterpret_cast<uint64_t>(fileRef.Handle.Handle);
+    sqe.flags       = flushMode | (sqeFlags << 16);
+    sqe.userData    = static_cast<uint64_t>(userData);
+    return K32QueueIoRingSqe(ioRing, sqe);
+}
+
+__declspec(dllexport) int32_t BuildIoRingCancelRequest(
+    void* ioRing,
+    K32IoRingHandleRef fileRef,
+    uintptr_t opToCancel,
+    uintptr_t userData
+) noexcept {
+    micant::abi::MicaIoRingSqeWire sqe{};
+    sqe.opCode      = micant::abi::MICA_IORING_OP_CANCEL;
+    sqe.fileRefKind = fileRef.Kind;
+    sqe.fileRefVal  = (fileRef.Kind == micant::abi::MICA_IORING_REF_REGISTERED)
+        ? static_cast<uint64_t>(fileRef.Handle.Index) : reinterpret_cast<uint64_t>(fileRef.Handle.Handle);
+    sqe.fileOffset  = static_cast<uint64_t>(opToCancel);
+    sqe.userData    = static_cast<uint64_t>(userData);
+    return K32QueueIoRingSqe(ioRing, sqe);
+}
+
+__declspec(dllexport) int32_t SubmitIoRing(
+    void* ioRing,
+    uint32_t waitOperations,
+    uint32_t milliseconds,
+    uint32_t* submittedEntries
+) noexcept {
+    if (!ioRing) return static_cast<int32_t>(0x80070006u);
+    micant::abi::MicaIoRingVmThemeOpReq req{};
+    req.op     = micant::abi::MICA_M83_OP_IORING_SUBMIT;
+    req.handle = reinterpret_cast<uint64_t>(ioRing);
+    req.param3 = waitOperations;
+    req.param4 = milliseconds;
+    int32_t hr = K32CallM83Hr(req);
+    if (submittedEntries) *submittedEntries = req.param4;
+    return hr;
+}
+
+__declspec(dllexport) int32_t PopIoRingCompletion(void* ioRing, micant::abi::MicaIoRingCqe* cqe) noexcept {
+    if (!ioRing || !cqe) return static_cast<int32_t>(0x80070057u);
+    micant::abi::MicaIoRingVmThemeOpReq req{};
+    req.op          = micant::abi::MICA_M83_OP_IORING_POP_CQE;
+    req.handle      = reinterpret_cast<uint64_t>(ioRing);
+    req.outBufVa    = reinterpret_cast<uint64_t>(cqe);
+    req.outBufBytes = static_cast<uint32_t>(sizeof(*cqe));
+    return K32CallM83Hr(req);
+}
+
+__declspec(dllexport) void* VirtualAlloc2(
+    void* /*Process*/,
+    void* BaseAddress,
+    size_t Size,
+    uint32_t AllocationType,
+    uint32_t PageProtection,
+    void* /*ExtendedParameters*/,
+    uint32_t /*ParameterCount*/
+) noexcept {
+    micant::abi::MicaIoRingVmThemeOpReq req{};
+    req.op     = micant::abi::MICA_M83_OP_VM_ALLOC2;
+    req.flags  = AllocationType;
+    req.val64  = reinterpret_cast<uint64_t>(BaseAddress);
+    req.val64B = static_cast<uint64_t>(Size);
+    req.param1 = PageProtection;
+    uint64_t nt = NtIoRingVmThemeOpMica(&req, sizeof(req));
+    if (!NtSucceeded(nt) || !NtSucceeded(req.status) || req.val64 == 0ULL) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(!NtSucceeded(nt) ? nt : req.status));
+        return nullptr;
+    }
+    K32SetLastErrorRaw(0u);
+    return reinterpret_cast<void*>(req.val64);
+}
+
+__declspec(dllexport) void* VirtualAlloc2FromApp(
+    void* Process, void* BaseAddress, size_t Size, uint32_t AllocationType,
+    uint32_t PageProtection, void* ExtendedParameters, uint32_t ParameterCount
+) noexcept {
+    return VirtualAlloc2(Process, BaseAddress, Size, AllocationType, PageProtection, ExtendedParameters, ParameterCount);
+}
+
+__declspec(dllexport) void* MapViewOfFile3(
+    void* FileMapping,
+    void* /*Process*/,
+    void* BaseAddress,
+    uint64_t Offset,
+    size_t ViewSize,
+    uint32_t AllocationType,
+    uint32_t PageProtection,
+    void* /*ExtendedParameters*/,
+    uint32_t /*ParameterCount*/
+) noexcept {
+    if (!FileMapping || Offset > 0xFFFFFFFFULL) { K32SetLastErrorRaw(87u); return nullptr; }
+    micant::abi::MicaIoRingVmThemeOpReq req{};
+    req.op     = micant::abi::MICA_M83_OP_VM_MAP_VIEW3;
+    req.flags  = AllocationType;
+    req.handle = reinterpret_cast<uint64_t>(FileMapping);
+    req.val64  = reinterpret_cast<uint64_t>(BaseAddress);
+    req.val64B = static_cast<uint64_t>(ViewSize);
+    req.param1 = PageProtection;
+    req.param3 = static_cast<uint32_t>(Offset);
+    uint64_t nt = NtIoRingVmThemeOpMica(&req, sizeof(req));
+    if (!NtSucceeded(nt) || !NtSucceeded(req.status) || req.val64 == 0ULL) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(!NtSucceeded(nt) ? nt : req.status));
+        return nullptr;
+    }
+    K32SetLastErrorRaw(0u);
+    return reinterpret_cast<void*>(req.val64);
+}
+
+__declspec(dllexport) void* MapViewOfFile3FromApp(
+    void* FileMapping, void* Process, void* BaseAddress, uint64_t Offset,
+    size_t ViewSize, uint32_t AllocationType, uint32_t PageProtection,
+    void* ExtendedParameters, uint32_t ParameterCount
+) noexcept {
+    return MapViewOfFile3(FileMapping, Process, BaseAddress, Offset, ViewSize, AllocationType, PageProtection, ExtendedParameters, ParameterCount);
+}
+
+__declspec(dllexport) uint32_t OfferVirtualMemory(
+    void* VirtualAddress,
+    size_t Size,
+    uint32_t Priority
+) noexcept {
+    if (!VirtualAddress || Size == 0u || Priority == 0u || Priority > 4u) return 87u;
+    micant::abi::MicaIoRingVmThemeOpReq req{};
+    req.op     = micant::abi::MICA_M83_OP_VM_OFFER;
+    req.val64  = reinterpret_cast<uint64_t>(VirtualAddress);
+    req.val64B = static_cast<uint64_t>(Size);
+    req.param2 = Priority;
+    uint64_t nt = NtIoRingVmThemeOpMica(&req, sizeof(req));
+    if (!NtSucceeded(nt) || !NtSucceeded(req.status)) {
+        return K32NtStatusToWin32(!NtSucceeded(nt) ? nt : req.status);
+    }
+    return 0u; // ERROR_SUCCESS
+}
+
+__declspec(dllexport) uint32_t ReclaimVirtualMemory(
+    const void* VirtualAddress,
+    size_t Size
+) noexcept {
+    if (!VirtualAddress || Size == 0u) return 87u;
+    micant::abi::MicaIoRingVmThemeOpReq req{};
+    req.op     = micant::abi::MICA_M83_OP_VM_RECLAIM;
+    req.val64  = reinterpret_cast<uint64_t>(VirtualAddress);
+    req.val64B = static_cast<uint64_t>(Size);
+    uint64_t nt = NtIoRingVmThemeOpMica(&req, sizeof(req));
+    if (!NtSucceeded(nt) || !NtSucceeded(req.status)) {
+        return K32NtStatusToWin32(!NtSucceeded(nt) ? nt : req.status);
+    }
+    return 0u; // ERROR_SUCCESS (pages intact)
+}
+
+__declspec(dllexport) uint32_t DiscardVirtualMemory(
+    void* VirtualAddress,
+    size_t Size
+) noexcept {
+    if (!VirtualAddress || Size == 0u) return 87u;
+    micant::abi::MicaIoRingVmThemeOpReq req{};
+    req.op     = micant::abi::MICA_M83_OP_VM_DISCARD;
+    req.val64  = reinterpret_cast<uint64_t>(VirtualAddress);
+    req.val64B = static_cast<uint64_t>(Size);
+    uint64_t nt = NtIoRingVmThemeOpMica(&req, sizeof(req));
+    if (!NtSucceeded(nt) || !NtSucceeded(req.status)) {
+        return K32NtStatusToWin32(!NtSucceeded(nt) ? nt : req.status);
+    }
+    return 0u; // ERROR_SUCCESS
 }
 
 } // extern "C"

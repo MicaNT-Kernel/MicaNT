@@ -273,6 +273,8 @@ def main():
         ("tools/dlls/d3d12.cpp", "d3d12.dll"),
         ("tools/dlls/ktmw32.cpp", "ktmw32.dll"),
         ("tools/dlls/ncrypt.cpp", "ncrypt.dll"),
+        ("tools/dlls/shcore.cpp", "shcore.dll"),
+        ("tools/dlls/uxtheme.cpp", "uxtheme.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -650,6 +652,23 @@ def main():
                     cmd.append(str(k32_implib))
                 ncrypt_implib = repo_root / "build" / "libncrypt.a"
                 cmd.append(f"-Wl,--out-implib,{ncrypt_implib}")
+            elif name == "shcore.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                shcore_implib = repo_root / "build" / "libshcore.a"
+                cmd.append(f"-Wl,--out-implib,{shcore_implib}")
+            elif name == "uxtheme.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                uxtheme_implib = repo_root / "build" / "libuxtheme.a"
+                cmd.append(f"-Wl,--out-implib,{uxtheme_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -1643,6 +1662,35 @@ def main():
         ]
         run_command(cmd_m82, "win32_ktm_wnf_ksp82_test.exe")
         print(f"      {GREEN}Compiled win32_ktm_wnf_ksp82_test.exe ({m82_out.stat().st_size:,} bytes, dynamic KERNEL32+ADVAPI32+KTMW32+NCRYPT IAT){RESET}")
+
+    # Milestone 83: Unmodified Retail C++23 IoRing + Extended VM + ShCore + UxTheme Utility + M83 8-Test Suite (46 Known DLLs, 296 WDK!)
+    unmod_m83_src = repo_root / "tools" / "unmod_ioring_vm_theme_cxx23.cpp"
+    if unmod_m83_src.exists():
+        unmod_m83_out = system32 / "unmod_ioring_vm_theme_cxx23.exe"
+        cmd_um83 = [
+            cxx, "-std=c++23", "-O2", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m83_src), "-lkernel32", "-lmincore", "-lshcore", "-luxtheme", "-o", str(unmod_m83_out)
+        ]
+        run_command(cmd_um83, "unmod_ioring_vm_theme_cxx23.exe (Unmodified Retail C++23 IoRing+VM+ShCore+UxTheme)")
+        print(f"      {GREEN}Compiled unmod_ioring_vm_theme_cxx23.exe ({unmod_m83_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 IORING+VM+SHCORE+UXTHEME){RESET}")
+
+    shcore_implib  = repo_root / "build" / "libshcore.a"
+    uxtheme_implib = repo_root / "build" / "libuxtheme.a"
+    m83_src = repo_root / "tools" / "win32_ioring_vm_theme83_test.cpp"
+    if (kernel32_implib.exists() and shcore_implib.exists()
+            and uxtheme_implib.exists() and m83_src.exists()):
+        m83_out = system32 / "win32_ioring_vm_theme83_test.exe"
+        cmd_m83 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m83_src),
+            str(kernel32_implib), str(shcore_implib), str(uxtheme_implib),
+            "-o", str(m83_out)
+        ]
+        run_command(cmd_m83, "win32_ioring_vm_theme83_test.exe")
+        print(f"      {GREEN}Compiled win32_ioring_vm_theme83_test.exe ({m83_out.stat().st_size:,} bytes, dynamic KERNEL32+SHCORE+UXTHEME IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

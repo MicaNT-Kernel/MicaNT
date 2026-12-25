@@ -99,6 +99,8 @@
 #include "micant/km/executive/d3d12_dwrite81_baremetal.hpp"
 #include "micant/shared/abi/ktm_wnf_ksp82.hpp"
 #include "micant/km/executive/ktm_wnf_ksp82_baremetal.hpp"
+#include "micant/shared/abi/ioring_vm_theme83.hpp"
+#include "micant/km/executive/ioring_vm_theme83_baremetal.hpp"
 #include "micant/km/hal/ioapic_rtc_baremetal.hpp"
 #include "micant/km/hal/hal_pci_dma_baremetal.hpp"
 #include "micant/km/hal/hal_clock_irq_baremetal.hpp"
@@ -549,6 +551,7 @@ void HalpFillDwmDxgi79Telemetry(micant::abi::MicaDwmDxgi79Telemetry& tel) noexce
 void HalpFillD3dD2d80Telemetry(micant::abi::MicaD3dD2d80Telemetry& tel) noexcept;
 void HalpFillD3d12DWrite81Telemetry(micant::abi::MicaD3d12DWrite81Telemetry& tel) noexcept;
 void HalpFillKtmWnfKsp82Telemetry(micant::abi::MicaKtmWnfKsp82Telemetry& tel) noexcept;
+void HalpFillIoRingVmTheme83Telemetry(micant::abi::MicaIoRingVmTheme83Telemetry& tel) noexcept;
 uint64_t HalpComputeProcessCommittedBytes(const micant::km::ps_baremetal::Cr3ProcessSlot& sl, bool isCurrent) noexcept;
 void HalpFillSysInfoBasic(micant::abi::MicaSystemBasicInfo& out) noexcept;
 void HalpFillSysInfoTimeOfDay(micant::abi::MicaSystemTimeOfDayInfo& out) noexcept;
@@ -643,6 +646,18 @@ uint32_t HalpExecuteDwmDxgiOp79(uint32_t callerPid, bool isAp, micant::abi::Mica
 uint32_t HalpExecuteD3dD2dOp80(uint32_t callerPid, bool isAp, micant::abi::MicaD3dD2dOpReq& req, uint8_t* kOut, uint32_t outCap, uint32_t& outBytes) noexcept;
 uint32_t HalpExecuteD3d12DWriteOp81(uint32_t callerPid, bool isAp, micant::abi::MicaD3d12DWriteOpReq& req, uint8_t* kOut, uint32_t outCap, uint32_t& outBytes) noexcept;
 uint32_t HalpExecuteKtmWnfKspOp82(uint32_t callerPid, bool isAp, micant::abi::MicaKtmWnfKspOpReq& req, const uint8_t* kIn, uint32_t inBytes, uint8_t* kOut, uint32_t outCap, uint32_t& outBytes) noexcept;
+struct UserCopyCtx83 {
+    void* ctx;
+    bool (*readUser)(void* ctx, void* kDst, uint64_t uSrcVa, size_t len) noexcept;
+    bool (*writeUser)(void* ctx, uint64_t uDstVa, const void* kSrc, size_t len) noexcept;
+};
+uint32_t HalpExecuteIoRingVmThemeOp83(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaIoRingVmThemeOpReq& req,
+    const uint8_t* kIn, uint32_t inBytes,
+    uint8_t* kOut, uint32_t outCap, uint32_t& outBytes,
+    const UserCopyCtx83& ucopy
+) noexcept;
 KernelTuSingletonAddrs SeDbgProbeTuSingletons74() noexcept;
 
 } // namespace micant::kernel

@@ -1030,6 +1030,7 @@ bool HalpTerminateNonCurrentProcessFull(uint32_t targetPid, uint32_t exitCode, b
     micant::km::d3d_d2d80_baremetal::BareMetalD3dD2d80Engine::get().cleanupProcess(targetPid);
     micant::km::d3d12_dwrite81_baremetal::BareMetalD3d12DWrite81Engine::get().cleanupProcess(targetPid);
     micant::km::ktm_wnf_ksp82_baremetal::BareMetalKtmWnfKsp82Engine::get().cleanupProcess(targetPid);
+    micant::km::ioring_vm_theme83_baremetal::BareMetalIoRingVmTheme83Engine::get().cleanupProcess(targetPid);
     {
         uint32_t orphans[16]{};
         size_t orphanCnt = 0;
@@ -1216,7 +1217,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
          ssn == 0xF1 || ssn == 0xF2 || ssn == 0xF3 || ssn == 0xF4 ||
          ssn == 0xF5 || ssn == 0xF6 || ssn == 0xF7 || ssn == 0xF8 ||
          ssn == 0xF9 || ssn == 0xFA || ssn == 0xFB || ssn == 0xFC || ssn == 0xFD || ssn == 0xFE || ssn == 0xFF ||
-         ssn == 0x100 || ssn == 0x101 || ssn == 0x102 || ssn == 0x103 || ssn == 0x104 || ssn == 0x105 || ssn == 0x106 || ssn == 0x107 || ssn == 0x108 || ssn == 0x109 || ssn == 0x10A || ssn == 0x10B || ssn == 0x10C || ssn == 0x10D || ssn == 0x10E || ssn == 0x10F || ssn == 0x110 || ssn == 0x111 || ssn == 0x112 || ssn == 0x113 || ssn == 0x114 || ssn == 0x115);
+         ssn == 0x100 || ssn == 0x101 || ssn == 0x102 || ssn == 0x103 || ssn == 0x104 || ssn == 0x105 || ssn == 0x106 || ssn == 0x107 || ssn == 0x108 || ssn == 0x109 || ssn == 0x10A || ssn == 0x10B || ssn == 0x10C || ssn == 0x10D || ssn == 0x10E || ssn == 0x10F || ssn == 0x110 || ssn == 0x111 || ssn == 0x112 || ssn == 0x113 || ssn == 0x114 || ssn == 0x115 || ssn == 0x116 || ssn == 0x117);
     {
         auto& mpAcc = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
         if (mpAcc.isActive()) {
@@ -2749,6 +2750,16 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
                 uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
                 return micant::km::ktm_wnf_ksp82_baremetal::BareMetalKtmWnfKsp82Engine::get().kspFreeObject(callerPid, arg1) ? 0ULL : 0xC0000008ULL;
+            }
+            if (tag == micant::abi::MICA_IORING_HANDLE_TAG) {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                return micant::km::ioring_vm_theme83_baremetal::BareMetalIoRingVmTheme83Engine::get().closeIoRing(callerPid, arg1) ? 0ULL : 0xC0000008ULL;
+            }
+            if (tag == micant::abi::MICA_HTHEME_HANDLE_TAG) {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                return micant::km::ioring_vm_theme83_baremetal::BareMetalIoRingVmTheme83Engine::get().closeTheme(callerPid, arg1) ? 0ULL : 0xC0000008ULL;
             }
             if (tag == micant::abi::MICA_TOKEN_HANDLE_TAG) {
                 auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
@@ -4444,6 +4455,7 @@ uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFrame64* fr
             micant::km::d3d_d2d80_baremetal::BareMetalD3dD2d80Engine::get().cleanupProcess(dyingPid);
             micant::km::d3d12_dwrite81_baremetal::BareMetalD3d12DWrite81Engine::get().cleanupProcess(dyingPid);
             micant::km::ktm_wnf_ksp82_baremetal::BareMetalKtmWnfKsp82Engine::get().cleanupProcess(dyingPid);
+            micant::km::ioring_vm_theme83_baremetal::BareMetalIoRingVmTheme83Engine::get().cleanupProcess(dyingPid);
             {
                 uint32_t orphans[16]{};
                 size_t orphanCnt = 0;
@@ -4548,6 +4560,7 @@ uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFrame64* fr
             micant::km::d3d_d2d80_baremetal::BareMetalD3dD2d80Engine::get().cleanupProcess(dyingPid);
             micant::km::d3d12_dwrite81_baremetal::BareMetalD3d12DWrite81Engine::get().cleanupProcess(dyingPid);
             micant::km::ktm_wnf_ksp82_baremetal::BareMetalKtmWnfKsp82Engine::get().cleanupProcess(dyingPid);
+            micant::km::ioring_vm_theme83_baremetal::BareMetalIoRingVmTheme83Engine::get().cleanupProcess(dyingPid);
                 {
                     uint32_t orphans[16]{};
                     size_t orphanCnt = 0;
@@ -7587,6 +7600,8 @@ extern "C" micant::NtStatus KiSystemStartup(
             micant::km::d3d12_dwrite81_baremetal::BareMetalD3d12DWrite81Engine::get().initialize();
             // Milestone 82: Initialize Ring-0 KTM, WNF & CNG KSP Engine + register Zw*Transaction WDK sinks!
             micant::km::ktm_wnf_ksp82_baremetal::BareMetalKtmWnfKsp82Engine::get().initialize();
+            // Milestone 83: Initialize Ring-0 Windows 11 IoRing, Extended VM Placeholders, UxTheme & ShCore Engine!
+            micant::km::ioring_vm_theme83_baremetal::BareMetalIoRingVmTheme83Engine::get().initialize();
             sysLdr.setKtm82Sinks(
                 [](uint64_t* outH, const uint8_t* optUow, uint32_t isoLvl, uint32_t isoFlg, uint32_t toMs, const char* desc) noexcept -> int32_t {
                     if (!outH) return static_cast<int32_t>(0xC000000Du);

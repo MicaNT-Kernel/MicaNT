@@ -597,6 +597,129 @@ public:
     }
 
     /**
+     * @brief Milestone 83: Map a view of an NT Section Object at an explicit fixed VA,
+     *        supporting MapViewOfFile3(..., MEM_REPLACE_PLACEHOLDER, ...) ring-buffer aliasing!
+     */
+    uint32_t mapViewOfSectionAtVa(
+        uint64_t sectionHandle,
+        uint32_t ownerPid,
+        uint64_t ownerCr3,
+        mm_baremetal::BareMetalVadTable& vadTable,
+        uint64_t fixedBaseVa,
+        uint64_t sectionOffset,
+        uint64_t requestedViewSize,
+        uint32_t win32Protect,
+        bool replacePlaceholder,
+        uint64_t& outBaseVa,
+        uint64_t& outViewSize
+    ) noexcept {
+        if (!replacePlaceholder && fixedBaseVa == 0ULL) {
+            return mapViewOfSection(
+                sectionHandle, ownerPid, ownerCr3, vadTable,
+                sectionOffset, requestedViewSize, win32Protect, outBaseVa, outViewSize
+            );
+        }
+        outBaseVa = 0;
+        outViewSize = 0;
+        if (ownerCr3 == 0 || (sectionOffset & mm_baremetal::PAGE_MASK_4KB) != 0 ||
+            fixedBaseVa == 0ULL || (fixedBaseVa & mm_baremetal::PAGE_MASK_4KB) != 0) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (!isValidSectionProtect(win32Protect)) return STATUS_INVALID_PARAMETER;
+
+        uint64_t flags = lockIrqSave();
+        int hIdx = resolveHandleIdxLocked(sectionHandle);
+        if (hIdx < 0) {
+            unlockIrqRestore(flags);
+            return STATUS_INVALID_HANDLE;
+        }
+        uint32_t secIdx = m_handles[hIdx].sectionIdx;
+        auto& sec = m_sections[secIdx];
+        if (!sec.inUse) {
+            unlockIrqRestore(flags);
+            return STATUS_INVALID_HANDLE;
+        }
+        if (isWriteProtect(win32Protect) && !isWriteProtect(sec.maxProtect)) {
+            unlockIrqRestore(flags);
+            return STATUS_ACCESS_DENIED;
+        }
+        if (isExecProtect(win32Protect) && !isExecProtect(sec.maxProtect)) {
+            unlockIrqRestore(flags);
+            return STATUS_ACCESS_DENIED;
+        }
+
+        uint32_t startPage = static_cast<uint32_t>(sectionOffset / mm_baremetal::PAGE_SIZE_4KB);
+        if (startPage >= sec.pageCount) {
+            unlockIrqRestore(flags);
+            return STATUS_INVALID_PARAMETER;
+        }
+        uint32_t availPages = sec.pageCount - startPage;
+        uint32_t mapPages = availPages;
+        if (requestedViewSize > 0) {
+            uint64_t reqPages = (requestedViewSize + mm_baremetal::PAGE_MASK_4KB) / mm_baremetal::PAGE_SIZE_4KB;
+            if (reqPages == 0 || reqPages > availPages) {
+                unlockIrqRestore(flags);
+                return STATUS_INVALID_PARAMETER;
+            }
+            mapPages = static_cast<uint32_t>(reqPages);
+        }
+
+        size_t freeView = MAX_SECTION_VIEWS;
+        for (size_t i = 0; i < MAX_SECTION_VIEWS; ++i) {
+            if (!m_views[i].inUse) { freeView = i; break; }
+        }
+        if (freeView >= MAX_SECTION_VIEWS) {
+            unlockIrqRestore(flags);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        size_t mappedBytes = static_cast<size_t>(mapPages) * mm_baremetal::PAGE_SIZE_4KB;
+        if (replacePlaceholder) {
+            if (!vadTable.replacePlaceholderForSection(fixedBaseVa, mappedBytes, win32Protect & 0xFFu)) {
+                unlockIrqRestore(flags);
+                return 0xC0000018u; // STATUS_CONFLICTING_ADDRESSES
+            }
+        } else {
+            unlockIrqRestore(flags);
+            return STATUS_INVALID_PARAMETER;
+        }
+
+        uint64_t pteFlags = mm_baremetal::BareMetalPaging::win32ProtectToUserPteFlags(win32Protect)
+                          | mm_baremetal::PTE_SHARED_SECTION;
+
+        for (uint32_t p = 0; p < mapPages; ++p) {
+            uint64_t va   = fixedBaseVa + static_cast<uint64_t>(p) * mm_baremetal::PAGE_SIZE_4KB;
+            uint64_t phys = sec.pagePhys[startPage + p];
+            if (!mm_baremetal::BareMetalPaging::mapVirtualPage(ownerCr3, va, phys, pteFlags)) {
+                for (uint32_t r = 0; r < p; ++r) {
+                    mm_baremetal::BareMetalPaging::unmapVirtualPage(
+                        ownerCr3, fixedBaseVa + static_cast<uint64_t>(r) * mm_baremetal::PAGE_SIZE_4KB, false
+                    );
+                }
+                vadTable.restoreSectionVadToPlaceholder(fixedBaseVa);
+                unlockIrqRestore(flags);
+                return STATUS_NO_MEMORY;
+            }
+        }
+
+        m_views[freeView].inUse       = true;
+        m_views[freeView].sectionIdx  = secIdx;
+        m_views[freeView].ownerPid    = ownerPid;
+        m_views[freeView].ownerCr3    = ownerCr3;
+        m_views[freeView].baseVa      = fixedBaseVa;
+        m_views[freeView].startPage   = startPage;
+        m_views[freeView].mappedPages = mapPages;
+        m_views[freeView].protect     = win32Protect & 0xFFu;
+        sec.viewRefCount++;
+        m_totalMappedViews++;
+
+        outBaseVa   = fixedBaseVa;
+        outViewSize = mappedBytes;
+        unlockIrqRestore(flags);
+        return STATUS_SUCCESS;
+    }
+
+    /**
      * @brief Unmap a section view from the caller's CR3 without prematurely freeing shared PFNs (NtUnmapViewOfSection 0x2A).
      */
     uint32_t unmapViewOfSection(

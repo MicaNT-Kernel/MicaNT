@@ -241,6 +241,7 @@ private:
     volatile uint32_t             m_wdkD3dD2dCalls{0};
     volatile uint32_t             m_wdkD3d12DwCalls{0};
     volatile uint32_t             m_wdkKtmWnfKspCalls{0};
+    volatile uint32_t             m_wdkListSidCalls{0};
     uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
@@ -4458,6 +4459,150 @@ private:
         return bestLen;
     }
 
+    // Milestone 83: Landmark 296-Export Unique WDK (+8 Interlocked List & SID Helpers):
+    // ExInterlockedInsertHeadList, ExInterlockedInsertTailList, ExInterlockedRemoveHeadList,
+    // ExInterlockedPushEntryList, ExInterlockedPopEntryList,
+    // RtlValidSid, RtlLengthSid, RtlEqualSid
+    static uint64_t acquireWdkSpinLockIrq(volatile uint64_t* lock) noexcept {
+        uint64_t flags = 0ULL;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        __asm__ __volatile__("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
+#endif
+        if (lock) {
+            while (__atomic_exchange_n(lock, 1ULL, __ATOMIC_ACQUIRE) != 0ULL) {
+#if defined(__x86_64__)
+                __asm__ __volatile__("pause" ::: "memory");
+#endif
+            }
+        }
+        return flags;
+    }
+
+    static void releaseWdkSpinLockIrq(volatile uint64_t* lock, uint64_t flags) noexcept {
+        if (lock) __atomic_store_n(lock, 0ULL, __ATOMIC_RELEASE);
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        if ((flags & 0x200ULL) != 0ULL) __asm__ __volatile__("sti" ::: "memory");
+#else
+        (void)flags;
+#endif
+    }
+
+    static micant::abi::MicaListEntry* kExInterlockedInsertHeadList(
+        micant::abi::MicaListEntry* listHead,
+        micant::abi::MicaListEntry* listEntry,
+        volatile uint64_t* lock
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkListSidCalls, 1u, __ATOMIC_RELAXED);
+        if (!listHead || !listEntry) return nullptr;
+        uint64_t fl = acquireWdkSpinLockIrq(lock);
+        auto* oldFlink = listHead->flink;
+        listEntry->flink = oldFlink;
+        listEntry->blink = listHead;
+        oldFlink->blink  = listEntry;
+        listHead->flink  = listEntry;
+        releaseWdkSpinLockIrq(lock, fl);
+        return (oldFlink == listHead) ? nullptr : oldFlink;
+    }
+
+    static micant::abi::MicaListEntry* kExInterlockedInsertTailList(
+        micant::abi::MicaListEntry* listHead,
+        micant::abi::MicaListEntry* listEntry,
+        volatile uint64_t* lock
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkListSidCalls, 1u, __ATOMIC_RELAXED);
+        if (!listHead || !listEntry) return nullptr;
+        uint64_t fl = acquireWdkSpinLockIrq(lock);
+        auto* oldBlink = listHead->blink;
+        listEntry->flink = listHead;
+        listEntry->blink = oldBlink;
+        oldBlink->flink  = listEntry;
+        listHead->blink  = listEntry;
+        releaseWdkSpinLockIrq(lock, fl);
+        return (oldBlink == listHead) ? nullptr : oldBlink;
+    }
+
+    static micant::abi::MicaListEntry* kExInterlockedRemoveHeadList(
+        micant::abi::MicaListEntry* listHead,
+        volatile uint64_t* lock
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkListSidCalls, 1u, __ATOMIC_RELAXED);
+        if (!listHead) return nullptr;
+        uint64_t fl = acquireWdkSpinLockIrq(lock);
+        auto* first = listHead->flink;
+        if (first == listHead) {
+            releaseWdkSpinLockIrq(lock, fl);
+            return nullptr;
+        }
+        auto* next = first->flink;
+        listHead->flink = next;
+        next->blink     = listHead;
+        releaseWdkSpinLockIrq(lock, fl);
+        return first;
+    }
+
+    static micant::abi::MicaSingleListEntry* kExInterlockedPushEntryList(
+        micant::abi::MicaSingleListEntry* listHead,
+        micant::abi::MicaSingleListEntry* listEntry,
+        volatile uint64_t* lock
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkListSidCalls, 1u, __ATOMIC_RELAXED);
+        if (!listHead || !listEntry) return nullptr;
+        uint64_t fl = acquireWdkSpinLockIrq(lock);
+        auto* prev = listHead->next;
+        listEntry->next = prev;
+        listHead->next  = listEntry;
+        releaseWdkSpinLockIrq(lock, fl);
+        return prev;
+    }
+
+    static micant::abi::MicaSingleListEntry* kExInterlockedPopEntryList(
+        micant::abi::MicaSingleListEntry* listHead,
+        volatile uint64_t* lock
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkListSidCalls, 1u, __ATOMIC_RELAXED);
+        if (!listHead) return nullptr;
+        uint64_t fl = acquireWdkSpinLockIrq(lock);
+        auto* first = listHead->next;
+        if (first) listHead->next = first->next;
+        releaseWdkSpinLockIrq(lock, fl);
+        return first;
+    }
+
+    static uint8_t kRtlValidSid(const void* sid) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkListSidCalls, 1u, __ATOMIC_RELAXED);
+        if (!sid) return 0u;
+        const auto* b = static_cast<const uint8_t*>(sid);
+        return (b[0] == 1u && b[1] <= 15u) ? 1u : 0u;
+    }
+
+    static uint32_t kRtlLengthSid(const void* sid) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkListSidCalls, 1u, __ATOMIC_RELAXED);
+        if (!sid) return 0u;
+        const auto* b = static_cast<const uint8_t*>(sid);
+        return 8u + 4u * static_cast<uint32_t>(b[1]);
+    }
+
+    static uint8_t kRtlEqualSid(const void* sid1, const void* sid2) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkListSidCalls, 1u, __ATOMIC_RELAXED);
+        if (!sid1 || !sid2) return 0u;
+        const auto* a = static_cast<const uint8_t*>(sid1);
+        const auto* b = static_cast<const uint8_t*>(sid2);
+        if (a[0] != 1u || b[0] != 1u || a[1] > 15u || b[1] > 15u || a[1] != b[1]) return 0u;
+        uint32_t total = 8u + 4u * static_cast<uint32_t>(a[1]);
+        for (uint32_t i = 0u; i < total; ++i) {
+            if (a[i] != b[i]) return 0u;
+        }
+        return 1u;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -4748,6 +4893,14 @@ private:
         if (equalExact(funcName, "ZwRollbackTransaction"))              return reinterpret_cast<uint64_t>(&kZwRollbackTransaction);
         if (equalExact(funcName, "RtlFindFirstRunClear"))               return reinterpret_cast<uint64_t>(&kRtlFindFirstRunClear);
         if (equalExact(funcName, "RtlFindLongestRunClear"))             return reinterpret_cast<uint64_t>(&kRtlFindLongestRunClear);
+        if (equalExact(funcName, "ExInterlockedInsertHeadList"))        return reinterpret_cast<uint64_t>(&kExInterlockedInsertHeadList);
+        if (equalExact(funcName, "ExInterlockedInsertTailList"))        return reinterpret_cast<uint64_t>(&kExInterlockedInsertTailList);
+        if (equalExact(funcName, "ExInterlockedRemoveHeadList"))        return reinterpret_cast<uint64_t>(&kExInterlockedRemoveHeadList);
+        if (equalExact(funcName, "ExInterlockedPushEntryList"))         return reinterpret_cast<uint64_t>(&kExInterlockedPushEntryList);
+        if (equalExact(funcName, "ExInterlockedPopEntryList"))          return reinterpret_cast<uint64_t>(&kExInterlockedPopEntryList);
+        if (equalExact(funcName, "RtlValidSid"))                        return reinterpret_cast<uint64_t>(&kRtlValidSid);
+        if (equalExact(funcName, "RtlLengthSid"))                       return reinterpret_cast<uint64_t>(&kRtlLengthSid);
+        if (equalExact(funcName, "RtlEqualSid"))                        return reinterpret_cast<uint64_t>(&kRtlEqualSid);
         return 0;
     }
 
@@ -5007,6 +5160,7 @@ public:
 
     [[nodiscard]] uint32_t getWdkD3d12DwCalls() const noexcept  { return __atomic_load_n(&m_wdkD3d12DwCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkKtmWnfKspCalls() const noexcept { return __atomic_load_n(&m_wdkKtmWnfKspCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkListSidCalls() const noexcept   { return __atomic_load_n(&m_wdkListSidCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

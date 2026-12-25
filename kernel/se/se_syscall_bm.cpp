@@ -1553,6 +1553,58 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x116) { // NtIoRingVmThemeOpMica (Milestone 83, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaIoRingVmThemeOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaIoRingVmThemeOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.className[sizeof(req.className) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+
+        uint8_t kIn[256]{};
+        uint32_t inBytes = 0u;
+        if (req.inBufVa != 0ULL && req.inBufBytes > 0u) {
+            if (req.inBufBytes > sizeof(kIn)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            if (!micant::km::smap::copyFromUser(kIn, req.inBufVa, req.inBufBytes)) return 0xC0000005ULL;
+            inBytes = req.inBufBytes;
+        }
+        uint8_t kOut[256]{};
+        uint32_t outCap = (req.outBufBytes <= sizeof(kOut)) ? req.outBufBytes : static_cast<uint32_t>(sizeof(kOut));
+        uint32_t outBytes = 0u;
+        UserCopyCtx83 ucopy{
+            nullptr,
+            [](void*, void* kDst, uint64_t uSrcVa, size_t len) noexcept -> bool {
+                return micant::km::smap::copyFromUser(kDst, uSrcVa, len);
+            },
+            [](void*, uint64_t uDstVa, const void* kSrc, size_t len) noexcept -> bool {
+                return micant::km::smap::copyToUser(uDstVa, kSrc, len);
+            }
+        };
+        uint32_t st = HalpExecuteIoRingVmThemeOp83(
+            callerPid, false, req,
+            (inBytes > 0u) ? kIn : nullptr, inBytes,
+            (req.outBufVa != 0ULL) ? kOut : nullptr, outCap, outBytes,
+            ucopy
+        );
+        if (req.outBufVa != 0ULL && outBytes > 0u && outBytes <= outCap) {
+            if (!micant::km::smap::copyToUser(req.outBufVa, kOut, outBytes)) return 0xC0000005ULL;
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x117) { // NtQueryIoRingVmTheme83Telemetry (Milestone 83, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaIoRingVmTheme83Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaIoRingVmTheme83Telemetry tel{};
+        HalpFillIoRingVmTheme83Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -1720,6 +1772,493 @@ uint32_t HalpExecuteNetWtsOp75(
 
 KernelTuSingletonAddrs SeDbgProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
+}
+
+namespace {
+
+static micant::km::smp_baremetal::TicketSpinLock s_ioRingFsLock83{};
+static micant::km::smp_baremetal::TicketSpinLock s_ioRingBounceLock83{};
+static uint8_t s_ioRingBounce83[4096]{};
+
+static uint32_t HalpIoRingReadFile83(
+    uint64_t rawHandle, uint64_t fileOffset, uint8_t* kDst, uint32_t len, uint32_t& outRead
+) noexcept {
+    outRead = 0u;
+    if (!kDst) return 0x80070057u;
+    s_ioRingFsLock83.lock();
+    auto* he = lookupKernelFileHandle(rawHandle);
+    if (!he || he->isDirectory) {
+        s_ioRingFsLock83.unlock();
+        return 0x80070006u; // E_HANDLE
+    }
+    if (len == 0u) {
+        s_ioRingFsLock83.unlock();
+        return 0u;
+    }
+    if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX) {
+        size_t ccRead = 0u;
+        bool ok = micant::km::cc_baremetal::BareMetalCacheManager::get().copyRead(
+            he->ccMapIdx, fileOffset, kDst, len, he->noBuffering, ccRead
+        );
+        s_ioRingFsLock83.unlock();
+        if (!ok) return 0x8007001Fu; // HRESULT_FROM_WIN32(ERROR_GEN_FAILURE)
+        outRead = static_cast<uint32_t>(ccRead);
+        return 0u;
+    }
+    auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
+    size_t total = 0u;
+    if (!ntfs.readFile(he->path, s_ntfsSyscallReadBuf, sizeof(s_ntfsSyscallReadBuf), total)) {
+        s_ioRingFsLock83.unlock();
+        return 0x8007001Fu;
+    }
+    size_t avail = (fileOffset < total) ? (total - static_cast<size_t>(fileOffset)) : 0u;
+    size_t toCopy = (len < avail) ? len : avail;
+    if (toCopy > 0u) std::memcpy(kDst, s_ntfsSyscallReadBuf + fileOffset, toCopy);
+    s_ioRingFsLock83.unlock();
+    outRead = static_cast<uint32_t>(toCopy);
+    return 0u;
+}
+
+static uint32_t HalpIoRingWriteFile83(
+    uint64_t rawHandle, uint64_t fileOffset, const uint8_t* kSrc, uint32_t len, uint32_t& outWritten
+) noexcept {
+    outWritten = 0u;
+    if (!kSrc && len > 0u) return 0x80070057u;
+    s_ioRingFsLock83.lock();
+    auto* he = lookupKernelFileHandle(rawHandle);
+    if (!he || he->isDirectory) {
+        s_ioRingFsLock83.unlock();
+        return 0x80070006u;
+    }
+    if (len == 0u) {
+        s_ioRingFsLock83.unlock();
+        return 0u;
+    }
+    if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX) {
+        size_t ccWritten = 0u;
+        uint64_t newFileSz = he->fileSize;
+        bool ok = micant::km::cc_baremetal::BareMetalCacheManager::get().copyWrite(
+            he->ccMapIdx, fileOffset, kSrc, len, he->writeThrough, he->noBuffering, ccWritten, newFileSz
+        );
+        if (ok) he->fileSize = newFileSz;
+        s_ioRingFsLock83.unlock();
+        if (!ok) return 0x8007001Fu;
+        outWritten = static_cast<uint32_t>(ccWritten);
+        return 0u;
+    }
+    if (fileOffset + len > sizeof(s_ntfsSyscallWriteBuf)) {
+        s_ioRingFsLock83.unlock();
+        return 0x80070057u;
+    }
+    auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
+    size_t existing = 0u;
+    if (he->fileSize > 0u) {
+        ntfs.readFile(he->path, s_ntfsSyscallWriteBuf, sizeof(s_ntfsSyscallWriteBuf), existing);
+    }
+    if (fileOffset > existing) {
+        std::memset(s_ntfsSyscallWriteBuf + existing, 0, static_cast<size_t>(fileOffset) - existing);
+    }
+    std::memcpy(s_ntfsSyscallWriteBuf + fileOffset, kSrc, len);
+    size_t newTotal = static_cast<size_t>(fileOffset) + len;
+    if (existing > newTotal) newTotal = existing;
+    bool ok = ntfs.writeFile(he->path, s_ntfsSyscallWriteBuf, newTotal);
+    if (ok) he->fileSize = newTotal;
+    s_ioRingFsLock83.unlock();
+    if (!ok) return 0x8007001Fu;
+    outWritten = len;
+    return 0u;
+}
+
+static uint32_t HalpIoRingFlushFile83(uint64_t rawHandle) noexcept {
+    s_ioRingFsLock83.lock();
+    auto* he = lookupKernelFileHandle(rawHandle);
+    if (!he || he->isDirectory) {
+        s_ioRingFsLock83.unlock();
+        return 0x80070006u;
+    }
+    bool ok = true;
+    if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX) {
+        ok = micant::km::cc_baremetal::BareMetalCacheManager::get().flushMap(
+            he->ccMapIdx, true, false, false, nullptr
+        );
+    }
+    s_ioRingFsLock83.unlock();
+    return ok ? 0u : 0x8007001Fu;
+}
+
+[[gnu::noinline]] static uint32_t HalpExecuteIoRingSubmit83(
+    uint32_t callerPid,
+    uint64_t hIoRing,
+    uint32_t& outSubmitted,
+    const UserCopyCtx83& ucopy
+) noexcept {
+    auto& eng = micant::km::ioring_vm_theme83_baremetal::BareMetalIoRingVmTheme83Engine::get();
+    micant::abi::MicaIoRingSqeWire sqes[micant::km::ioring_vm_theme83_baremetal::BareMetalIoRingVmTheme83Engine::MAX_SQ_ENTRIES]{};
+    uint32_t count = 0u;
+    uint64_t hCompEvent = 0ULL;
+    uint32_t drHr = eng.drainSqForSubmit(callerPid, hIoRing, sqes, 16u, count, hCompEvent);
+    if (drHr != 0u) return drHr;
+
+    for (uint32_t i = 0u; i < count; ++i) {
+        const auto& s = sqes[i];
+        micant::abi::MicaIoRingCqe cqe{};
+        cqe.userData = s.userData;
+        uint32_t bytesXfer = 0u;
+
+        switch (s.opCode) {
+            case micant::abi::MICA_IORING_OP_NOP:
+                cqe.resultCode  = 0;
+                cqe.information = 0ULL;
+                break;
+
+            case micant::abi::MICA_IORING_OP_REGISTER_FILES: {
+                uint32_t n = s.length;
+                if (n > 8u) {
+                    cqe.resultCode = static_cast<int32_t>(0x80070057u);
+                } else {
+                    uint64_t handles[8]{};
+                    if (n > 0u && (s.bufRefVal == 0ULL || !ucopy.readUser(ucopy.ctx, handles, s.bufRefVal, n * sizeof(uint64_t)))) {
+                        cqe.resultCode = static_cast<int32_t>(0x80070057u);
+                    } else {
+                        cqe.resultCode  = static_cast<int32_t>(eng.registerFiles(callerPid, hIoRing, handles, n));
+                        cqe.information = n;
+                    }
+                }
+                break;
+            }
+
+            case micant::abi::MICA_IORING_OP_REGISTER_BUFFERS: {
+                struct IoRingBufWire { uint64_t addr; uint32_t len; uint32_t pad; };
+                uint32_t n = s.length;
+                if (n > 8u) {
+                    cqe.resultCode = static_cast<int32_t>(0x80070057u);
+                } else {
+                    IoRingBufWire bw[8]{};
+                    if (n > 0u && (s.bufRefVal == 0ULL || !ucopy.readUser(ucopy.ctx, bw, s.bufRefVal, n * sizeof(IoRingBufWire)))) {
+                        cqe.resultCode = static_cast<int32_t>(0x80070057u);
+                    } else {
+                        uint64_t addrs[8]{};
+                        uint32_t lens[8]{};
+                        for (uint32_t k = 0u; k < n; ++k) { addrs[k] = bw[k].addr; lens[k] = bw[k].len; }
+                        cqe.resultCode  = static_cast<int32_t>(eng.registerBuffers(callerPid, hIoRing, addrs, lens, n));
+                        cqe.information = n;
+                    }
+                }
+                break;
+            }
+
+            case micant::abi::MICA_IORING_OP_READ: {
+                uint64_t rawFile = 0ULL, dstVa = 0ULL;
+                uint32_t len = (s.length <= sizeof(s_ioRingBounce83)) ? s.length : static_cast<uint32_t>(sizeof(s_ioRingBounce83));
+                if (!eng.resolveFileRef(callerPid, hIoRing, s.fileRefKind, s.fileRefVal, rawFile)) {
+                    cqe.resultCode = static_cast<int32_t>(0x80070006u);
+                } else if (!eng.resolveBufRef(callerPid, hIoRing, s.bufRefKind, s.bufRefVal, s.bufOffset, len, dstVa)) {
+                    cqe.resultCode = static_cast<int32_t>(0x80070057u);
+                } else {
+                    s_ioRingBounceLock83.lock();
+                    uint32_t got = 0u;
+                    uint32_t hr = HalpIoRingReadFile83(rawFile, s.fileOffset, s_ioRingBounce83, len, got);
+                    if (hr == 0u && got > 0u) {
+                        if (!ucopy.writeUser(ucopy.ctx, dstVa, s_ioRingBounce83, got)) {
+                            hr = 0x800703E6u; // ERROR_NOACCESS
+                            got = 0u;
+                        }
+                    }
+                    s_ioRingBounceLock83.unlock();
+                    cqe.resultCode  = static_cast<int32_t>(hr);
+                    cqe.information = got;
+                    bytesXfer       = got;
+                }
+                break;
+            }
+
+            case micant::abi::MICA_IORING_OP_WRITE: {
+                uint64_t rawFile = 0ULL, srcVa = 0ULL;
+                uint32_t len = (s.length <= sizeof(s_ioRingBounce83)) ? s.length : static_cast<uint32_t>(sizeof(s_ioRingBounce83));
+                if (!eng.resolveFileRef(callerPid, hIoRing, s.fileRefKind, s.fileRefVal, rawFile)) {
+                    cqe.resultCode = static_cast<int32_t>(0x80070006u);
+                } else if (!eng.resolveBufRef(callerPid, hIoRing, s.bufRefKind, s.bufRefVal, s.bufOffset, len, srcVa)) {
+                    cqe.resultCode = static_cast<int32_t>(0x80070057u);
+                } else {
+                    s_ioRingBounceLock83.lock();
+                    uint32_t wrote = 0u;
+                    uint32_t hr = 0u;
+                    if (len > 0u && !ucopy.readUser(ucopy.ctx, s_ioRingBounce83, srcVa, len)) {
+                        hr = 0x800703E6u;
+                    } else {
+                        hr = HalpIoRingWriteFile83(rawFile, s.fileOffset, s_ioRingBounce83, len, wrote);
+                    }
+                    s_ioRingBounceLock83.unlock();
+                    cqe.resultCode  = static_cast<int32_t>(hr);
+                    cqe.information = wrote;
+                    bytesXfer       = wrote;
+                }
+                break;
+            }
+
+            case micant::abi::MICA_IORING_OP_FLUSH: {
+                uint64_t rawFile = 0ULL;
+                if (!eng.resolveFileRef(callerPid, hIoRing, s.fileRefKind, s.fileRefVal, rawFile)) {
+                    cqe.resultCode = static_cast<int32_t>(0x80070006u);
+                } else {
+                    cqe.resultCode  = static_cast<int32_t>(HalpIoRingFlushFile83(rawFile));
+                    cqe.information = 0ULL;
+                }
+                break;
+            }
+
+            case micant::abi::MICA_IORING_OP_CANCEL: {
+                cqe.resultCode  = 0;
+                cqe.information = 0ULL;
+                break;
+            }
+
+            default:
+                cqe.resultCode  = static_cast<int32_t>(0x80070057u);
+                cqe.information = 0ULL;
+                break;
+        }
+        eng.pushCqe(callerPid, hIoRing, cqe, bytesXfer);
+    }
+
+    if (count > 0u && hCompEvent != 0ULL) {
+        HalpSignalOverlappedEvent(callerPid, hCompEvent);
+    }
+    outSubmitted = count;
+    return 0u;
+}
+
+} // anonymous namespace
+
+uint32_t HalpExecuteIoRingVmThemeOp83(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaIoRingVmThemeOpReq& req,
+    const uint8_t* kIn, uint32_t inBytes,
+    uint8_t* kOut, uint32_t outCap, uint32_t& outBytes,
+    const UserCopyCtx83& ucopy
+) noexcept {
+    auto& eng = micant::km::ioring_vm_theme83_baremetal::BareMetalIoRingVmTheme83Engine::get();
+    if (isAp) eng.noteApOp();
+    outBytes = 0u;
+
+    switch (req.op) {
+        case micant::abi::MICA_M83_OP_IORING_QUERY_CAPS: {
+            micant::abi::MicaIoRingCaps caps{};
+            eng.queryCaps(caps);
+            if (kOut && outCap >= sizeof(caps)) {
+                std::memcpy(kOut, &caps, sizeof(caps));
+                outBytes = static_cast<uint32_t>(sizeof(caps));
+            }
+            req.outLen = static_cast<uint32_t>(sizeof(caps));
+            req.status = 0u;
+            return 0u;
+        }
+
+        case micant::abi::MICA_M83_OP_IORING_CREATE: {
+            uint64_t h = 0ULL;
+            req.status = eng.createIoRing(
+                callerPid, req.param3, req.flags, req.param4, req.param1, req.param2, h
+            );
+            req.handle = h;
+            return 0u;
+        }
+
+        case micant::abi::MICA_M83_OP_IORING_GET_INFO: {
+            micant::abi::MicaIoRingInfo info{};
+            req.status = eng.getInfo(callerPid, req.handle, info);
+            if (req.status == 0u && kOut && outCap >= sizeof(info)) {
+                std::memcpy(kOut, &info, sizeof(info));
+                outBytes = static_cast<uint32_t>(sizeof(info));
+            }
+            req.outLen = static_cast<uint32_t>(sizeof(info));
+            return 0u;
+        }
+
+        case micant::abi::MICA_M83_OP_IORING_CLOSE: {
+            req.status = eng.closeIoRing(callerPid, req.handle) ? 0u : 0x80070006u;
+            return 0u;
+        }
+
+        case micant::abi::MICA_M83_OP_IORING_SET_EVENT: {
+            req.status = eng.setCompletionEvent(callerPid, req.handle, req.val64B);
+            return 0u;
+        }
+
+        case micant::abi::MICA_M83_OP_IORING_QUEUE_SQE: {
+            if (!kIn || inBytes < sizeof(micant::abi::MicaIoRingSqeWire)) {
+                req.status = 0x80070057u;
+                return 0u;
+            }
+            micant::abi::MicaIoRingSqeWire sqe{};
+            std::memcpy(&sqe, kIn, sizeof(sqe));
+            req.status = eng.queueSqe(callerPid, req.handle, sqe);
+            return 0u;
+        }
+
+        case micant::abi::MICA_M83_OP_IORING_SUBMIT: {
+            uint32_t submitted = 0u;
+            req.status = HalpExecuteIoRingSubmit83(callerPid, req.handle, submitted, ucopy);
+            req.param4 = submitted;
+            return 0u;
+        }
+
+        case micant::abi::MICA_M83_OP_IORING_POP_CQE: {
+            micant::abi::MicaIoRingCqe cqe{};
+            req.status = eng.popCqe(callerPid, req.handle, cqe);
+            if (req.status == 0u && kOut && outCap >= sizeof(cqe)) {
+                std::memcpy(kOut, &cqe, sizeof(cqe));
+                outBytes = static_cast<uint32_t>(sizeof(cqe));
+            }
+            req.outLen = static_cast<uint32_t>(sizeof(cqe));
+            return 0u;
+        }
+
+        case micant::abi::MICA_M83_OP_VM_ALLOC2: {
+            auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+            auto* proc = mp.findProcessByPidMut(callerPid);
+            if (!proc || proc->cr3Phys == 0ULL) { req.status = 0xC000000Du; return 0u; }
+            uint32_t allocType = req.flags;
+            uint32_t protect   = req.param1;
+            uint64_t baseVa    = req.val64;
+            size_t   regSize   = static_cast<size_t>(req.val64B);
+            micant::NtStatus st = micant::NtStatus::InvalidParameter;
+
+            if ((allocType & micant::abi::MICA_MEM_RESERVE_PLACEHOLDER) != 0u) {
+                s_procVmLock.lock();
+                st = proc->vadTable.reservePlaceholder(baseVa, regSize, baseVa);
+                s_procVmLock.unlock();
+                if (NT_SUCCESS(st)) eng.noteVmPlaceholderCreated();
+            } else if ((allocType & micant::abi::MICA_MEM_REPLACE_PLACEHOLDER) != 0u) {
+                s_procVmLock.lock();
+                st = proc->vadTable.replacePlaceholderPrivate(proc->cr3Phys, baseVa, regSize, allocType, protect);
+                s_procVmLock.unlock();
+                if (NT_SUCCESS(st)) eng.noteVmPlaceholderReplaced();
+            } else {
+                s_procVmLock.lock();
+                st = proc->vadTable.allocateVirtualMemory(proc->cr3Phys, baseVa, regSize, allocType, protect);
+                s_procVmLock.unlock();
+            }
+            req.val64  = baseVa;
+            req.status = static_cast<uint32_t>(st);
+            return 0u;
+        }
+
+        case micant::abi::MICA_M83_OP_VM_FREE_PLACEHOLDER: {
+            auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+            auto* proc = mp.findProcessByPidMut(callerPid);
+            if (!proc || proc->cr3Phys == 0ULL) { req.status = 0xC000000Du; return 0u; }
+            uint32_t freeType = req.flags;
+            uint64_t baseVa   = req.val64;
+            size_t   regSize  = static_cast<size_t>(req.val64B);
+            micant::NtStatus st = micant::NtStatus::InvalidParameter;
+
+            if ((freeType & micant::abi::MICA_MEM_PRESERVE_PLACEHOLDER) != 0u) {
+                s_procVmLock.lock();
+                st = proc->vadTable.splitPlaceholder(baseVa, regSize);
+                s_procVmLock.unlock();
+                if (NT_SUCCESS(st)) eng.noteVmPlaceholderSplit();
+            } else if ((freeType & micant::abi::MICA_MEM_COALESCE_PLACEHOLDERS) != 0u) {
+                s_procVmLock.lock();
+                st = proc->vadTable.coalescePlaceholders(baseVa, regSize);
+                s_procVmLock.unlock();
+                if (NT_SUCCESS(st)) eng.noteVmPlaceholderCoalesced();
+            } else {
+                s_procVmLock.lock();
+                st = proc->vadTable.freeVirtualMemory(proc->cr3Phys, baseVa, regSize, freeType);
+                s_procVmLock.unlock();
+            }
+            req.status = static_cast<uint32_t>(st);
+            return 0u;
+        }
+
+        case micant::abi::MICA_M83_OP_VM_MAP_VIEW3: {
+            auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+            auto* proc = mp.findProcessByPidMut(callerPid);
+            if (!proc || proc->cr3Phys == 0ULL) { req.status = 0xC000000Du; return 0u; }
+            bool replacePh = (req.flags & micant::abi::MICA_MEM_REPLACE_PLACEHOLDER) != 0u;
+            uint64_t outVa = 0ULL, outSz = 0ULL;
+            s_procVmLock.lock();
+            uint32_t st = micant::km::section_baremetal::BareMetalSectionManager::get().mapViewOfSectionAtVa(
+                req.handle, callerPid, proc->cr3Phys, proc->vadTable,
+                req.val64, static_cast<uint64_t>(req.param3), req.val64B,
+                req.param1, replacePh, outVa, outSz
+            );
+            s_procVmLock.unlock();
+            if (st == 0u) {
+                eng.noteVmMapView3();
+                if (replacePh) eng.noteVmPlaceholderReplaced();
+            }
+            req.val64  = outVa;
+            req.val64B = outSz;
+            req.status = st;
+            return 0u;
+        }
+
+        case micant::abi::MICA_M83_OP_VM_OFFER:
+        case micant::abi::MICA_M83_OP_VM_RECLAIM:
+        case micant::abi::MICA_M83_OP_VM_DISCARD: {
+            auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+            auto* proc = mp.findProcessByPidMut(callerPid);
+            if (!proc || proc->cr3Phys == 0ULL) { req.status = 0xC000000Du; return 0u; }
+            uint32_t vmOp = (req.op == micant::abi::MICA_M83_OP_VM_OFFER) ? 1u
+                          : (req.op == micant::abi::MICA_M83_OP_VM_RECLAIM) ? 2u : 3u;
+            uint32_t pagesAffected = 0u;
+            s_procVmLock.lock();
+            micant::NtStatus st = proc->vadTable.offerReclaimDiscardPages(
+                proc->cr3Phys, req.val64, static_cast<size_t>(req.val64B), vmOp, pagesAffected
+            );
+            s_procVmLock.unlock();
+            if (NT_SUCCESS(st)) {
+                if (vmOp == 1u)      eng.noteVmOffered(pagesAffected);
+                else if (vmOp == 2u) eng.noteVmReclaimed(pagesAffected);
+                else                 eng.noteVmDiscarded(pagesAffected);
+            }
+            req.param4 = pagesAffected;
+            req.status = static_cast<uint32_t>(st);
+            return 0u;
+        }
+
+        case micant::abi::MICA_M83_OP_THEME_OPEN: {
+            uint64_t h = 0ULL;
+            req.status = eng.openTheme(callerPid, req.handle, req.className, req.param3, h);
+            req.handle = h;
+            return 0u;
+        }
+
+        case micant::abi::MICA_M83_OP_THEME_CLOSE: {
+            req.status = eng.closeTheme(callerPid, req.handle) ? 0u : 0x80070006u;
+            return 0u;
+        }
+
+        case micant::abi::MICA_M83_OP_THEME_QUERY: {
+            uint32_t val = 0u;
+            req.status = eng.queryTheme(
+                callerPid, req.handle, req.flags, req.param1, req.param2, req.param3, val
+            );
+            req.param4 = val;
+            return 0u;
+        }
+
+        case micant::abi::MICA_M83_OP_THEME_DRAW: {
+            req.status = eng.drawTheme(callerPid, req.handle);
+            return 0u;
+        }
+
+        case micant::abi::MICA_M83_OP_SHCORE_SET_DPI: {
+            req.status = eng.setProcessDpiAwareness(callerPid, req.param1);
+            return 0u;
+        }
+
+        case micant::abi::MICA_M83_OP_SHCORE_GET_DPI: {
+            req.param1 = eng.getProcessDpiAwareness(callerPid);
+            req.status = 0u;
+            return 0u;
+        }
+
+        default:
+            req.status = 0x80070057u;
+            return 0u;
+    }
 }
 
 uint32_t HalpExecutePnpPwrOp76(
