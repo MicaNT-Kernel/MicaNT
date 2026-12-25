@@ -2092,6 +2092,30 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x136) { // NtGdipCuiT2eFrepOpMica (Milestone 99, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaGdipCuiT2eFrepOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaGdipCuiT2eFrepOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.text[sizeof(req.text) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t st = HalpExecuteM99Op(callerPid, false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x137) { // NtQueryM99Telemetry (Milestone 99, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM99Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaM99Telemetry tel{};
+        HalpFillM99Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -4264,6 +4288,48 @@ uint32_t HalpExecuteM98Op(
             eng.wicNoteOp(isAp);
             req.status = 0u; return 0u;
         }
+        default:
+            req.status = 87u; return 0xC000000Du;
+    }
+}
+
+uint32_t HalpExecuteM99Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaGdipCuiT2eFrepOpReq& req
+) noexcept {
+    auto& eng = micant::km::gdip_cui_t2e_frep99_baremetal::BareMetalM99Engine::get();
+    switch (req.op) {
+        case micant::abi::MICA_M99_OP_GDIP_STARTUP: {
+            uint64_t h = eng.gdipStartup(callerPid, isAp, req.param1);
+            req.handle = h; req.status = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M99_OP_GDIP_SHUTDOWN: {
+            bool ok = eng.gdipShutdown(callerPid, isAp, req.handle);
+            req.status = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M99_OP_GDIP_NOTE_OP:
+            eng.gdipNoteOp(isAp); req.status = 0u; return 0u;
+        case micant::abi::MICA_M99_OP_CUI_NOTE_OP:
+            eng.cuiNoteOp(isAp); req.status = 0u; return 0u;
+        case micant::abi::MICA_M99_OP_T2E_LOAD: {
+            uint64_t h = eng.t2eLoad(callerPid, isAp, req.param1, req.text);
+            req.handle = h; req.status = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M99_OP_T2E_DELETE: {
+            bool ok = eng.t2eDelete(callerPid, isAp, req.handle);
+            req.status = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M99_OP_FREP_OPEN: {
+            uint64_t h = eng.frepOpen(callerPid, isAp, req.text);
+            req.handle = h; req.status = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M99_OP_FREP_CLOSE: {
+            bool ok = eng.frepClose(callerPid, isAp, req.handle);
+            req.status = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M99_OP_FREP_ADD_EXCL:
+        case micant::abi::MICA_M99_OP_FREP_REPORT:
+            eng.frepNoteOp(isAp); req.status = 0u; return 0u;
         default:
             req.status = 87u; return 0xC000000Du;
     }

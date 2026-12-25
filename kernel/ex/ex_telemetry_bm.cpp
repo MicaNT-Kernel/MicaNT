@@ -991,6 +991,13 @@ void HalpFillM98Telemetry(micant::abi::MicaM98Telemetry& tel) noexcept {
     );
 }
 
+void HalpFillM99Telemetry(micant::abi::MicaM99Telemetry& tel) noexcept {
+    micant::km::gdip_cui_t2e_frep99_baremetal::BareMetalM99Engine::get().fillTelemetry(
+        tel,
+        micant::km::sys_loader::BareMetalSysDriverLoader::get().getWdkPfxCalls()
+    );
+}
+
 KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
 }

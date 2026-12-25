@@ -258,6 +258,7 @@ private:
     volatile uint32_t             m_wdkNetAddrExCalls{0};
     volatile uint32_t             m_wdkNlsCalls{0};
     volatile uint32_t             m_wdkPrefixCalls{0};
+    volatile uint32_t             m_wdkPfxCalls{0};
     uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
@@ -7252,6 +7253,164 @@ private:
         return 1u;
     }
 
+    // Milestone 99: LANDMARK 424-Export Unique WDK (+8 ANSI PREFIX_TABLE Pfx* & String Helpers!):
+    // PfxInitialize, PfxInsertPrefix, PfxFindPrefix, PfxRemovePrefix, PfxNextPrefix,
+    // RtlAppendAsciizToString, RtlAppendStringToString, RtlDuplicateUnicodeString
+    static bool ansiPfxMatch(const micant::abi::MicaDdkAnsiString* pfx, const micant::abi::MicaDdkAnsiString* full) noexcept {
+        if (!pfx || !full || !pfx->buffer || !full->buffer || pfx->length == 0u || pfx->length > full->length) return false;
+        for (uint16_t i = 0u; i < pfx->length; ++i) {
+            if (toLowerAscii(pfx->buffer[i]) != toLowerAscii(full->buffer[i])) return false;
+        }
+        if (pfx->length == full->length) return true;
+        return (full->buffer[pfx->length] == '\\' || pfx->buffer[pfx->length - 1u] == '\\');
+    }
+
+    static void kPfxInitialize(micant::abi::MicaPrefixTable* table) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkPfxCalls, 1u, __ATOMIC_RELAXED);
+        if (!table) return;
+        table->nodeTypeCode   = 0x0200;
+        table->nameLength     = 0;
+        table->reserved       = 0u;
+        table->nextPrefixTree = nullptr;
+        table->lastNextEntry  = nullptr;
+        table->reserved2      = 0ULL;
+    }
+
+    static uint8_t kPfxInsertPrefix(
+        micant::abi::MicaPrefixTable* table,
+        const micant::abi::MicaDdkAnsiString* prefix,
+        micant::abi::MicaPrefixTableEntry* entry
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkPfxCalls, 1u, __ATOMIC_RELAXED);
+        if (!table || !prefix || !entry || !prefix->buffer) return 0u;
+        for (auto* cur = table->nextPrefixTree; cur != nullptr; cur = cur->nextPrefixTree) {
+            const auto* cp = static_cast<const micant::abi::MicaDdkAnsiString*>(cur->prefix);
+            if (cp && cp->length == prefix->length && ansiPfxMatch(cp, prefix)) return 0u;
+        }
+        entry->nodeTypeCode   = 0x0201;
+        entry->nameLength     = static_cast<int16_t>(prefix->length);
+        entry->reserved       = 0u;
+        entry->prefix         = prefix;
+        entry->prevEntry      = nullptr;
+        entry->nextPrefixTree = table->nextPrefixTree;
+        if (table->nextPrefixTree) table->nextPrefixTree->prevEntry = entry;
+        table->nextPrefixTree = entry;
+        table->nameLength     = static_cast<int16_t>(table->nameLength + 1);
+        return 1u;
+    }
+
+    static micant::abi::MicaPrefixTableEntry* kPfxFindPrefix(
+        micant::abi::MicaPrefixTable* table,
+        const micant::abi::MicaDdkAnsiString* fullName
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkPfxCalls, 1u, __ATOMIC_RELAXED);
+        if (!table || !fullName || !fullName->buffer) return nullptr;
+        micant::abi::MicaPrefixTableEntry* best = nullptr;
+        uint16_t bestLen = 0u;
+        for (auto* cur = table->nextPrefixTree; cur != nullptr; cur = cur->nextPrefixTree) {
+            const auto* cp = static_cast<const micant::abi::MicaDdkAnsiString*>(cur->prefix);
+            if (cp && ansiPfxMatch(cp, fullName) && cp->length >= bestLen) {
+                bestLen = cp->length;
+                best    = cur;
+            }
+        }
+        return best;
+    }
+
+    static void kPfxRemovePrefix(
+        micant::abi::MicaPrefixTable* table,
+        micant::abi::MicaPrefixTableEntry* entry
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkPfxCalls, 1u, __ATOMIC_RELAXED);
+        if (!table || !entry) return;
+        if (entry->prevEntry) entry->prevEntry->nextPrefixTree = entry->nextPrefixTree;
+        else if (table->nextPrefixTree == entry) table->nextPrefixTree = entry->nextPrefixTree;
+        if (entry->nextPrefixTree) entry->nextPrefixTree->prevEntry = entry->prevEntry;
+        if (table->lastNextEntry == entry) table->lastNextEntry = entry->prevEntry;
+        entry->prevEntry = nullptr;
+        entry->nextPrefixTree = nullptr;
+        if (table->nameLength > 0) table->nameLength = static_cast<int16_t>(table->nameLength - 1);
+    }
+
+    static micant::abi::MicaPrefixTableEntry* kPfxNextPrefix(
+        micant::abi::MicaPrefixTable* table,
+        uint8_t restart
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkPfxCalls, 1u, __ATOMIC_RELAXED);
+        if (!table) return nullptr;
+        if (restart != 0u || table->lastNextEntry == nullptr) {
+            table->lastNextEntry = table->nextPrefixTree;
+        } else {
+            table->lastNextEntry = table->lastNextEntry->nextPrefixTree;
+        }
+        return table->lastNextEntry;
+    }
+
+    static int32_t kRtlAppendAsciizToString(micant::abi::MicaDdkAnsiString* dst, const char* src) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkPfxCalls, 1u, __ATOMIC_RELAXED);
+        if (!dst) return static_cast<int32_t>(0xC000000Du);
+        if (!src) return 0;
+        uint32_t slen = 0u;
+        while (src[slen] != '\0' && slen < 65535u) ++slen;
+        if (static_cast<uint32_t>(dst->length) + slen > dst->maximumLength) {
+            return static_cast<int32_t>(0xC0000023u); // STATUS_BUFFER_TOO_SMALL
+        }
+        for (uint32_t i = 0u; i < slen; ++i) dst->buffer[dst->length + i] = src[i];
+        dst->length = static_cast<uint16_t>(dst->length + slen);
+        if (dst->length < dst->maximumLength) dst->buffer[dst->length] = '\0';
+        return 0;
+    }
+
+    static int32_t kRtlAppendStringToString(
+        micant::abi::MicaDdkAnsiString* dst,
+        const micant::abi::MicaDdkAnsiString* src
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkPfxCalls, 1u, __ATOMIC_RELAXED);
+        if (!dst || !src) return static_cast<int32_t>(0xC000000Du);
+        if (src->length == 0u) return 0;
+        if (static_cast<uint32_t>(dst->length) + src->length > dst->maximumLength) {
+            return static_cast<int32_t>(0xC0000023u);
+        }
+        for (uint16_t i = 0u; i < src->length; ++i) dst->buffer[dst->length + i] = src->buffer[i];
+        dst->length = static_cast<uint16_t>(dst->length + src->length);
+        if (dst->length < dst->maximumLength) dst->buffer[dst->length] = '\0';
+        return 0;
+    }
+
+    static int32_t kRtlDuplicateUnicodeString(
+        uint32_t flags,
+        const micant::abi::MicaDdkUnicodeString* src,
+        micant::abi::MicaDdkUnicodeString* dst
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkPfxCalls, 1u, __ATOMIC_RELAXED);
+        if (!dst) return static_cast<int32_t>(0xC000000Du);
+        bool addNul = (flags & 1u) != 0u;
+        uint16_t srcLen = (src && src->buffer) ? src->length : 0u;
+        size_t allocBytes = static_cast<size_t>(srcLen) + (addNul ? 2u : 0u);
+        if (allocBytes == 0u) {
+            dst->length = 0u; dst->maximumLength = 0u; dst->reserved = 0u; dst->buffer = nullptr;
+            return 0;
+        }
+        auto* buf = static_cast<uint16_t*>(kExAllocatePoolWithTag(0u, allocBytes, 0x44555055u));
+        if (!buf) return static_cast<int32_t>(0xC000009Au);
+        uint32_t chars = srcLen >> 1;
+        for (uint32_t i = 0u; i < chars; ++i) buf[i] = src->buffer[i];
+        if (addNul) buf[chars] = 0u;
+        dst->length        = srcLen;
+        dst->maximumLength = static_cast<uint16_t>(allocBytes);
+        dst->reserved      = 0u;
+        dst->buffer        = buf;
+        return 0;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -7670,6 +7829,14 @@ private:
         if (equalExact(funcName, "RtlUnicodeStringToInt64"))            return reinterpret_cast<uint64_t>(&kRtlUnicodeStringToInt64);
         if (equalExact(funcName, "RtlFindCharInUnicodeString"))         return reinterpret_cast<uint64_t>(&kRtlFindCharInUnicodeString);
         if (equalExact(funcName, "RtlCreateUnicodeStringFromAsciiz"))   return reinterpret_cast<uint64_t>(&kRtlCreateUnicodeStringFromAsciiz);
+        if (equalExact(funcName, "PfxInitialize"))                      return reinterpret_cast<uint64_t>(&kPfxInitialize);
+        if (equalExact(funcName, "PfxInsertPrefix"))                    return reinterpret_cast<uint64_t>(&kPfxInsertPrefix);
+        if (equalExact(funcName, "PfxFindPrefix"))                      return reinterpret_cast<uint64_t>(&kPfxFindPrefix);
+        if (equalExact(funcName, "PfxRemovePrefix"))                    return reinterpret_cast<uint64_t>(&kPfxRemovePrefix);
+        if (equalExact(funcName, "PfxNextPrefix"))                      return reinterpret_cast<uint64_t>(&kPfxNextPrefix);
+        if (equalExact(funcName, "RtlAppendAsciizToString"))            return reinterpret_cast<uint64_t>(&kRtlAppendAsciizToString);
+        if (equalExact(funcName, "RtlAppendStringToString"))            return reinterpret_cast<uint64_t>(&kRtlAppendStringToString);
+        if (equalExact(funcName, "RtlDuplicateUnicodeString"))          return reinterpret_cast<uint64_t>(&kRtlDuplicateUnicodeString);
         return 0;
     }
 
@@ -7945,6 +8112,7 @@ public:
     [[nodiscard]] uint32_t getWdkNetAddrExCalls() const noexcept   { return __atomic_load_n(&m_wdkNetAddrExCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkNlsCalls() const noexcept         { return __atomic_load_n(&m_wdkNlsCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkPrefixCalls() const noexcept      { return __atomic_load_n(&m_wdkPrefixCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkPfxCalls() const noexcept         { return __atomic_load_n(&m_wdkPfxCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }
