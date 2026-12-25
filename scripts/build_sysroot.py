@@ -403,6 +403,10 @@ def main():
         ("tools/dlls/uiautomationcore.cpp", "uiautomationcore.dll"),
         ("tools/dlls/dinput.cpp", "dinput.dll"),
         ("tools/dlls/quartz.cpp", "quartz.dll"),
+        ("tools/dlls/d3dxof.cpp", "d3dxof.dll"),
+        ("tools/dlls/cryptsp.cpp", "cryptsp.dll"),
+        ("tools/dlls/d3dcompiler_46.cpp", "d3dcompiler_46.dll"),
+        ("tools/dlls/xinput1_2.cpp", "xinput1_2.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -1906,6 +1910,43 @@ def main():
                     cmd.append(str(ntdll_implib))
                 quartz_implib = repo_root / "build" / "libquartz.a"
                 cmd.append(f"-Wl,--out-implib,{quartz_implib}")
+            elif name == "d3dxof.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                d3dxof_implib = repo_root / "build" / "libd3dxof.a"
+                cmd.append(f"-Wl,--out-implib,{d3dxof_implib}")
+            elif name == "cryptsp.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                cryptsp_implib = repo_root / "build" / "libcryptsp.a"
+                cmd.append(f"-Wl,--out-implib,{cryptsp_implib}")
+            elif name == "d3dcompiler_46.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                d3dc46_implib = repo_root / "build" / "libd3dcompiler_46.a"
+                cmd.append(f"-Wl,--out-implib,{d3dc46_implib}")
+            elif name == "xinput1_2.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                xi2_implib = repo_root / "build" / "libxinput1_2.a"
+                cmd.append(f"-Wl,--out-implib,{xi2_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -3945,6 +3986,38 @@ def main():
         ]
         run_command(cmd_m115, "win32_m115_test.exe")
         print(f"      {GREEN}Compiled win32_m115_test.exe ({m115_out.stat().st_size:,} bytes, dynamic KERNEL32+MI+UIAUTOMATIONCORE+DINPUT+QUARTZ IAT){RESET}")
+
+    # Milestone 116: d3dxof/cryptsp/d3dcompiler_46/xinput1_2 (178 DLLs) + 193 API-Sets + LANDMARK 560 WDK
+    unmod_m116_src = repo_root / "tools" / "unmod_m116_cxx23.cpp"
+    if unmod_m116_src.exists():
+        unmod_m116_out = system32 / "unmod_m116_cxx23.exe"
+        cmd_um116 = [
+            cxx, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m116_src), "-ld3dxof", "-lcryptsp", "-ld3dcompiler_46", "-lxinput1_2", "-lole32", "-luuid", "-o", str(unmod_m116_out)
+        ]
+        run_command(cmd_um116, "unmod_m116_cxx23.exe (Unmodified Retail C++23 D3DXOF+CRYPTSP+D3DCOMPILER_46+XINPUT1_2)")
+        print(f"      {GREEN}Compiled unmod_m116_cxx23.exe ({unmod_m116_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 D3DXOF+CRYPTSP+D3DCOMPILER_46+XINPUT1_2){RESET}")
+
+    d3dxof_implib  = repo_root / "build" / "libd3dxof.a"
+    cryptsp_implib = repo_root / "build" / "libcryptsp.a"
+    d3dc46_implib  = repo_root / "build" / "libd3dcompiler_46.a"
+    xi2_implib     = repo_root / "build" / "libxinput1_2.a"
+    m116_src = repo_root / "tools" / "win32_m116_test.cpp"
+    if (kernel32_implib.exists() and d3dxof_implib.exists() and cryptsp_implib.exists()
+            and d3dc46_implib.exists() and xi2_implib.exists() and m116_src.exists()):
+        m116_out = system32 / "win32_m116_test.exe"
+        cmd_m116 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m116_src),
+            str(kernel32_implib), str(d3dxof_implib), str(cryptsp_implib),
+            str(d3dc46_implib), str(xi2_implib),
+            "-o", str(m116_out)
+        ]
+        run_command(cmd_m116, "win32_m116_test.exe")
+        print(f"      {GREEN}Compiled win32_m116_test.exe ({m116_out.stat().st_size:,} bytes, dynamic KERNEL32+D3DXOF+CRYPTSP+D3DCOMPILER_46+XINPUT1_2 IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

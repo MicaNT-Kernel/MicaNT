@@ -1048,6 +1048,23 @@ extern "C" __attribute__((naked)) void KiApClockInterruptStub() {
     return ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? static_cast<uint64_t>(st) : 0xC0000005ULL;
 }
 
+[[gnu::noinline]] static uint64_t KiApHandleM116Op(
+    const micant::km::smp_baremetal::SmpThreadSlot* th,
+    const micant::km::ps_baremetal::Cr3ProcessSlot* ownerProc,
+    uint32_t apPid,
+    uint64_t arg1,
+    uint64_t arg2
+) noexcept {
+    if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaDxofCspD3dc46Xi2OpReq)) {
+        return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+    }
+    micant::abi::MicaDxofCspD3dc46Xi2OpReq req{};
+    if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) return 0xC0000005ULL;
+    req.text[sizeof(req.text) - 1] = '\0';
+    uint32_t st = HalpExecuteM116Op(apPid, true, req);
+    return ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? static_cast<uint64_t>(st) : 0xC0000005ULL;
+}
+
 static uint64_t KiApSyscallDispatchImpl(
     micant::km::smp_baremetal::KpcrBareMetal64* kpcr,
     micant::km::ps_baremetal::TrapFrame64* frame,
@@ -2104,6 +2121,20 @@ static uint64_t KiApSyscallDispatchImpl(
         }
         micant::abi::MicaM115Telemetry tel{};
         HalpFillM115Telemetry(tel);
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0x158) { // Milestone 116: NtDxofCspD3dc46Xi2OpMica from any AP core!
+        frame->rax = KiApHandleM116Op(th, ownerProc, apPid, arg1, arg2);
+        return 0;
+    }
+    if (ssn == 0x159) { // Milestone 116: NtQueryM116Telemetry from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM116Telemetry)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaM116Telemetry tel{};
+        HalpFillM116Telemetry(tel);
         frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         return 0;
     }
@@ -3259,6 +3290,12 @@ static uint64_t KiApSyscallDispatchImpl(
                 subTag == micant::abi::MICA_UIA_HANDLE_TAG ||
                 subTag == micant::abi::MICA_DINPUT7_HANDLE_TAG) {
                 frame->rax = micant::km::m115_baremetal::BareMetalM115Engine::get().closeTaggedHandle(arg1, apPid, true) ? 0ULL : micant::abi::MICA_STATUS_INVALID_HANDLE;
+                return 0;
+            }
+            if (subTag == micant::abi::MICA_D3DXOF_HANDLE_TAG ||
+                subTag == micant::abi::MICA_CRYPTSP_HANDLE_TAG ||
+                subTag == micant::abi::MICA_CRYPTHASH_HANDLE_TAG) {
+                frame->rax = micant::km::m116_baremetal::BareMetalM116Engine::get().closeTaggedHandle(arg1, apPid, true) ? 0ULL : micant::abi::MICA_STATUS_INVALID_HANDLE;
                 return 0;
             }
             frame->rax = micant::abi::MICA_STATUS_INVALID_HANDLE;

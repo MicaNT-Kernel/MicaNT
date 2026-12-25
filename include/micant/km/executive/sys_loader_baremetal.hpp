@@ -279,6 +279,7 @@ private:
     volatile uint32_t             m_wdk552Calls{0};
     volatile uint32_t             m_pnpInvalidations{0};
     micant::km::smp_baremetal::TicketSpinLock m_cancelSpinLock{};
+    volatile uint32_t             m_wdk560Calls{0};
     volatile uint64_t             m_unbiasedInterruptTime{1000000ULL};
     micant::km::smp_baremetal::TicketSpinLock m_slistLock{};
 
@@ -9274,6 +9275,97 @@ private:
         self.m_cancelSpinLock.unlock();
     }
 
+    // Milestone 116 LANDMARK: 560-Export Unique WDK (MDL Reuse/Partial, Attach/CompletionEx, WorkItemEx & Dispatcher State!)
+    static void kMmPrepareMdlForReuse(micant::abi::MicaWdkMdl* mdl) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk560Calls, 1u, __ATOMIC_RELAXED);
+        if (!mdl) return;
+        mdl->flags      = 0u;
+        mdl->byteOffset = 0u;
+        mdl->byteCount  = 0u;
+        mdl->pageCount  = 0u;
+    }
+
+    static micant::abi::MicaDeviceObject* kIoGetAttachedDeviceReference(micant::abi::MicaDeviceObject* devObj) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk560Calls, 1u, __ATOMIC_RELAXED);
+        return devObj;
+    }
+
+    using IoCompExFn = int32_t (*)(micant::abi::MicaDeviceObject*, micant::abi::MicaIrp*, void*) noexcept;
+
+    static int32_t kIoSetCompletionRoutineEx(
+        micant::abi::MicaDeviceObject* devObj, micant::abi::MicaIrp* irp,
+        IoCompExFn /*compRoutine*/, void* /*context*/,
+        uint8_t invokeOnSuccess, uint8_t invokeOnError, uint8_t invokeOnCancel
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk560Calls, 1u, __ATOMIC_RELAXED);
+        if (!devObj || !irp) return static_cast<int32_t>(0xC000000Du);
+        uint32_t f = 0x00000020u;
+        if (invokeOnSuccess) f |= 0x40u;
+        if (invokeOnError)   f |= 0x80u;
+        if (invokeOnCancel)  f |= 0x100u;
+        irp->flags |= f;
+        return 0;
+    }
+
+    static void kIoBuildPartialMdl(
+        micant::abi::MicaWdkMdl* srcMdl, micant::abi::MicaWdkMdl* dstMdl,
+        void* virtualAddress, uint32_t length
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk560Calls, 1u, __ATOMIC_RELAXED);
+        if (!srcMdl || !dstMdl) return;
+        uint64_t va = reinterpret_cast<uint64_t>(virtualAddress);
+        dstMdl->magic      = 0x4D444C36u;
+        dstMdl->flags      = 0x00000004u; // MDL_PARTIAL
+        dstMdl->startVa    = va & ~0xFFFULL;
+        dstMdl->byteOffset = static_cast<uint32_t>(va & 0xFFFULL);
+        dstMdl->byteCount  = length;
+        dstMdl->pageCount  = (length > 0u) ? ((length + dstMdl->byteOffset + 4095u) / 4096u) : 0u;
+        if (dstMdl->pageCount > 8u) dstMdl->pageCount = 8u;
+    }
+
+    using IoWorkItemExFn = void (*)(void* ioObject, void* context, micant::abi::MicaIoWorkItem* workItem) noexcept;
+
+    static void kIoQueueWorkItemEx(
+        micant::abi::MicaIoWorkItem* workItem, IoWorkItemExFn workerRoutine,
+        uint32_t queueType, void* context
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk560Calls, 1u, __ATOMIC_RELAXED);
+        if (!workItem || !workerRoutine) return;
+        workItem->magic      = 0x57524B49u;
+        workItem->state      = 2u;
+        workItem->queueType  = queueType;
+        workItem->routinePtr = reinterpret_cast<uint64_t>(workerRoutine);
+        workItem->contextPtr = reinterpret_cast<uint64_t>(context);
+        workerRoutine(reinterpret_cast<void*>(workItem->deviceObjectPtr), context, workItem);
+        workItem->state      = 3u;
+    }
+
+    static int32_t kKeReadStateEvent(const micant::abi::MicaKEvent* ev) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk560Calls, 1u, __ATOMIC_RELAXED);
+        return ev ? ev->signalState : 0;
+    }
+
+    static int32_t kKeReadStateMutex(const micant::abi::MicaKMutex* mtx) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk560Calls, 1u, __ATOMIC_RELAXED);
+        return mtx ? mtx->signalState : 0;
+    }
+
+    static void kKeClearEvent(micant::abi::MicaKEvent* ev) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk560Calls, 1u, __ATOMIC_RELAXED);
+        if (!ev) return;
+        lockKObj(&ev->spinLock);
+        ev->signalState = 0;
+        unlockKObj(&ev->spinLock);
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -9828,6 +9920,14 @@ private:
         if (equalExact(funcName, "MmMapLockedPagesSpecifyCache"))             return reinterpret_cast<uint64_t>(&kMmMapLockedPagesSpecifyCache);
         if (equalExact(funcName, "IoAcquireCancelSpinLock"))                  return reinterpret_cast<uint64_t>(&kIoAcquireCancelSpinLock);
         if (equalExact(funcName, "IoReleaseCancelSpinLock"))                  return reinterpret_cast<uint64_t>(&kIoReleaseCancelSpinLock);
+        if (equalExact(funcName, "MmPrepareMdlForReuse"))                     return reinterpret_cast<uint64_t>(&kMmPrepareMdlForReuse);
+        if (equalExact(funcName, "IoGetAttachedDeviceReference"))             return reinterpret_cast<uint64_t>(&kIoGetAttachedDeviceReference);
+        if (equalExact(funcName, "IoSetCompletionRoutineEx"))                 return reinterpret_cast<uint64_t>(&kIoSetCompletionRoutineEx);
+        if (equalExact(funcName, "IoBuildPartialMdl"))                        return reinterpret_cast<uint64_t>(&kIoBuildPartialMdl);
+        if (equalExact(funcName, "IoQueueWorkItemEx"))                        return reinterpret_cast<uint64_t>(&kIoQueueWorkItemEx);
+        if (equalExact(funcName, "KeReadStateEvent"))                         return reinterpret_cast<uint64_t>(&kKeReadStateEvent);
+        if (equalExact(funcName, "KeReadStateMutex"))                         return reinterpret_cast<uint64_t>(&kKeReadStateMutex);
+        if (equalExact(funcName, "KeClearEvent"))                             return reinterpret_cast<uint64_t>(&kKeClearEvent);
         return 0;
     }
 
@@ -10120,6 +10220,7 @@ public:
     [[nodiscard]] uint32_t getWdk536Calls() const noexcept { return __atomic_load_n(&m_wdk536Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk544Calls() const noexcept { return __atomic_load_n(&m_wdk544Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk552Calls() const noexcept { return __atomic_load_n(&m_wdk552Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk560Calls() const noexcept { return __atomic_load_n(&m_wdk560Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }
