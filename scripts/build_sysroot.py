@@ -435,6 +435,10 @@ def main():
         ("tools/dlls/computestorage.cpp", "computestorage.dll"),
         ("tools/dlls/winhvplatform.cpp", "winhvplatform.dll"),
         ("tools/dlls/webauthn.cpp", "webauthn.dll"),
+        ("tools/dlls/d3dx9_40.cpp", "d3dx9_40.dll"),
+        ("tools/dlls/winhvemulation.cpp", "winhvemulation.dll"),
+        ("tools/dlls/msdrm.cpp", "msdrm.dll"),
+        ("tools/dlls/dismapi.cpp", "dismapi.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -2231,6 +2235,40 @@ def main():
                     cmd.append(str(kernel32_implib_d))
                 webauthn_implib = repo_root / "build" / "libwebauthn.a"
                 cmd.append(f"-Wl,--out-implib,{webauthn_implib}")
+            elif name == "d3dx9_40.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                d3dx940_implib = repo_root / "build" / "libd3dx9_40.a"
+                cmd.append(f"-Wl,--out-implib,{d3dx940_implib}")
+            elif name == "winhvemulation.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                winhvemulation_implib = repo_root / "build" / "libwinhvemulation.a"
+                cmd.append(f"-Wl,--out-implib,{winhvemulation_implib}")
+            elif name == "msdrm.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                msdrm_implib = repo_root / "build" / "libmsdrm.a"
+                cmd.append(f"-Wl,--out-implib,{msdrm_implib}")
+            elif name == "dismapi.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                dismapi_implib = repo_root / "build" / "libdismapi.a"
+                cmd.append(f"-Wl,--out-implib,{dismapi_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -4526,6 +4564,38 @@ def main():
         ]
         run_command(cmd_m123, "win32_m123_test.exe")
         print(f"      {GREEN}Compiled win32_m123_test.exe ({m123_out.stat().st_size:,} bytes, dynamic KERNEL32+D3DX9_41+COMPUTESTORAGE+WINHVPLATFORM+WEBAUTHN IAT){RESET}")
+
+    # Milestone 124 LANDMARK: #210 Known DLLs (d3dx9_40/winhvemulation/msdrm/dismapi) | 225 API-Sets | 624 WDK | 661/661!
+    unmod_m124_src = repo_root / "tools" / "unmod_m124_cxx23.cpp"
+    if unmod_m124_src.exists():
+        unmod_m124_out = system32 / "unmod_m124_cxx23.exe"
+        cmd_um124 = [
+            cxx, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m124_src), "-ld3dx9_40", "-lwinhvemulation", "-lmsdrm", "-ldismapi", "-luuid", "-o", str(unmod_m124_out)
+        ]
+        run_command(cmd_um124, "unmod_m124_cxx23.exe (Unmodified Retail C++23 D3DX9_40+WINHVEMULATION+MSDRM+DISMAPI)")
+        print(f"      {GREEN}Compiled unmod_m124_cxx23.exe ({unmod_m124_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 D3DX9_40+WINHVEMULATION+MSDRM+DISMAPI){RESET}")
+
+    d3dx940_implib        = repo_root / "build" / "libd3dx9_40.a"
+    winhvemulation_implib = repo_root / "build" / "libwinhvemulation.a"
+    msdrm_implib          = repo_root / "build" / "libmsdrm.a"
+    dismapi_implib        = repo_root / "build" / "libdismapi.a"
+    m124_src = repo_root / "tools" / "win32_m124_test.cpp"
+    if (kernel32_implib.exists() and d3dx940_implib.exists() and winhvemulation_implib.exists()
+            and msdrm_implib.exists() and dismapi_implib.exists() and m124_src.exists()):
+        m124_out = system32 / "win32_m124_test.exe"
+        cmd_m124 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m124_src),
+            str(kernel32_implib), str(d3dx940_implib), str(winhvemulation_implib),
+            str(msdrm_implib), str(dismapi_implib),
+            "-o", str(m124_out)
+        ]
+        run_command(cmd_m124, "win32_m124_test.exe")
+        print(f"      {GREEN}Compiled win32_m124_test.exe ({m124_out.stat().st_size:,} bytes, dynamic KERNEL32+D3DX9_40+WINHVEMULATION+MSDRM+DISMAPI IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

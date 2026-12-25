@@ -304,6 +304,11 @@ private:
         uint16_t chars[16];
     };
     DosNameOutBlock               m_dosNameOut{};
+    volatile uint32_t             m_wdk624Calls{0};
+    alignas(16) uint8_t           m_pagedLookasideSlab[8][256]{};
+    bool                          m_pagedLookasideInUse[8]{};
+    volatile uint32_t             m_targetDevChanges{0};
+    micant::abi::MicaDeviceObject* m_deviceToVerify{nullptr};
     volatile uint64_t             m_unbiasedInterruptTime{1000000ULL};
     micant::km::smp_baremetal::TicketSpinLock m_slistLock{};
 
@@ -10080,6 +10085,99 @@ private:
         self.m_dmaLock.unlock();
     }
 
+    // Milestone 124 LANDMARK: 624-Export Unique WDK (PagedLookaside Ops + DeviceInterfaceRegKey + TargetDeviceChange + VerifyDevice!)
+    static void kExDeletePagedLookasideList(micant::abi::MicaPagedLookaside* lookaside) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk624Calls, 1u, __ATOMIC_RELAXED);
+        if (!lookaside) return;
+        self.m_dmaLock.lock();
+        lookaside->magic       = 0u;
+        lookaside->activeCount = 0u;
+        self.m_dmaLock.unlock();
+    }
+
+    static void* kExAllocateFromPagedLookasideList(micant::abi::MicaPagedLookaside* lookaside) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk624Calls, 1u, __ATOMIC_RELAXED);
+        if (!lookaside || lookaside->magic != 0x504C414Cu || lookaside->size == 0u || lookaside->size > 256u) {
+            return nullptr;
+        }
+        void* out = nullptr;
+        self.m_dmaLock.lock();
+        for (size_t i = 0; i < 8u; ++i) {
+            if (!self.m_pagedLookasideInUse[i]) {
+                self.m_pagedLookasideInUse[i] = true;
+                for (size_t b = 0; b < lookaside->size; ++b) self.m_pagedLookasideSlab[i][b] = 0u;
+                ++lookaside->totalAllocs;
+                ++lookaside->activeCount;
+                out = self.m_pagedLookasideSlab[i];
+                break;
+            }
+        }
+        self.m_dmaLock.unlock();
+        return out;
+    }
+
+    static void kExFreeToPagedLookasideList(micant::abi::MicaPagedLookaside* lookaside, void* entry) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk624Calls, 1u, __ATOMIC_RELAXED);
+        if (!lookaside || !entry) return;
+        self.m_dmaLock.lock();
+        for (size_t i = 0; i < 8u; ++i) {
+            if (self.m_pagedLookasideInUse[i] && self.m_pagedLookasideSlab[i] == entry) {
+                self.m_pagedLookasideInUse[i] = false;
+                ++lookaside->totalFrees;
+                if (lookaside->activeCount > 0u) --lookaside->activeCount;
+                break;
+            }
+        }
+        self.m_dmaLock.unlock();
+    }
+
+    static int32_t kIoOpenDeviceInterfaceRegistryKey(
+        const micant::abi::MicaDdkUnicodeString* symLinkName, uint32_t /*desiredAccess*/, void** regKeyHandle
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk624Calls, 1u, __ATOMIC_RELAXED);
+        if (!symLinkName || symLinkName->length == 0u || !regKeyHandle) return static_cast<int32_t>(0xC000000Du);
+        *regKeyHandle = reinterpret_cast<void*>(0x000000004B524547ULL); // 'KREG' synthetic interface key handle
+        return 0;
+    }
+
+    static int32_t kIoReportTargetDeviceChange(void* pdo, void* notificationStructure) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk624Calls, 1u, __ATOMIC_RELAXED);
+        if (!pdo || !notificationStructure) return static_cast<int32_t>(0xC000000Du);
+        __atomic_add_fetch(&self.m_targetDevChanges, 1u, __ATOMIC_RELAXED);
+        return 0;
+    }
+
+    static void kIoSetHardErrorOrVerifyDevice(micant::abi::MicaIrp* irp, micant::abi::MicaDeviceObject* devObj) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk624Calls, 1u, __ATOMIC_RELAXED);
+        if (!irp) return;
+        self.m_dmaLock.lock();
+        self.m_deviceToVerify = devObj;
+        self.m_dmaLock.unlock();
+    }
+
+    static micant::abi::MicaDeviceObject* kIoGetDeviceToVerify(void* /*thread*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk624Calls, 1u, __ATOMIC_RELAXED);
+        self.m_dmaLock.lock();
+        auto* d = self.m_deviceToVerify;
+        self.m_dmaLock.unlock();
+        return d;
+    }
+
+    static void kIoSetDeviceToVerify(void* /*thread*/, micant::abi::MicaDeviceObject* devObj) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk624Calls, 1u, __ATOMIC_RELAXED);
+        self.m_dmaLock.lock();
+        self.m_deviceToVerify = devObj;
+        self.m_dmaLock.unlock();
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -10698,6 +10796,14 @@ private:
         if (equalExact(funcName, "MmFreeContiguousMemorySpecifyCache"))       return reinterpret_cast<uint64_t>(&kMmFreeContiguousMemorySpecifyCache);
         if (equalExact(funcName, "MmBuildMdlForNonPagedPool"))                return reinterpret_cast<uint64_t>(&kMmBuildMdlForNonPagedPool);
         if (equalExact(funcName, "ExInitializePagedLookasideList"))           return reinterpret_cast<uint64_t>(&kExInitializePagedLookasideList);
+        if (equalExact(funcName, "ExDeletePagedLookasideList"))               return reinterpret_cast<uint64_t>(&kExDeletePagedLookasideList);
+        if (equalExact(funcName, "ExAllocateFromPagedLookasideList"))         return reinterpret_cast<uint64_t>(&kExAllocateFromPagedLookasideList);
+        if (equalExact(funcName, "ExFreeToPagedLookasideList"))               return reinterpret_cast<uint64_t>(&kExFreeToPagedLookasideList);
+        if (equalExact(funcName, "IoOpenDeviceInterfaceRegistryKey"))         return reinterpret_cast<uint64_t>(&kIoOpenDeviceInterfaceRegistryKey);
+        if (equalExact(funcName, "IoReportTargetDeviceChange"))               return reinterpret_cast<uint64_t>(&kIoReportTargetDeviceChange);
+        if (equalExact(funcName, "IoSetHardErrorOrVerifyDevice"))             return reinterpret_cast<uint64_t>(&kIoSetHardErrorOrVerifyDevice);
+        if (equalExact(funcName, "IoGetDeviceToVerify"))                      return reinterpret_cast<uint64_t>(&kIoGetDeviceToVerify);
+        if (equalExact(funcName, "IoSetDeviceToVerify"))                      return reinterpret_cast<uint64_t>(&kIoSetDeviceToVerify);
         return 0;
     }
 
@@ -10998,6 +11104,7 @@ public:
     [[nodiscard]] uint32_t getWdk600Calls() const noexcept { return __atomic_load_n(&m_wdk600Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk608Calls() const noexcept { return __atomic_load_n(&m_wdk608Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk616Calls() const noexcept { return __atomic_load_n(&m_wdk616Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk624Calls() const noexcept { return __atomic_load_n(&m_wdk624Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }
