@@ -94,6 +94,7 @@
 #include "micant/shared/abi/dxof_csp_d3dc46_xi2_116.hpp"
 #include "micant/shared/abi/d3dc42_xi1_sfc_cat117.hpp"
 #include "micant/shared/abi/d3dc41_dpnet_ntdsb_wmi118.hpp"
+#include "micant/shared/abi/d3dc40_dsui_rich_bcp119.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5510,6 +5511,26 @@ __declspec(dllexport) uint64_t NtQueryM118Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaM118Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x15D, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 119 LANDMARK #190 DLLs: d3dcompiler_40/dsuiext/riched20/odbcbcp + 205 API-Sets + 584 WDK (0x15E & 0x15F)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtD3dc40DsuiRichBcpOpMica(
+    micant::abi::MicaD3dc40DsuiRichBcpOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaD3dc40DsuiRichBcpOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x15E, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryM119Telemetry(
+    micant::abi::MicaM119Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaM119Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x15F, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

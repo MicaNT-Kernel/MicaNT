@@ -415,6 +415,10 @@ def main():
         ("tools/dlls/dpnet.cpp", "dpnet.dll"),
         ("tools/dlls/ntdsbcli.cpp", "ntdsbcli.dll"),
         ("tools/dlls/wmi.cpp", "wmi.dll"),
+        ("tools/dlls/d3dcompiler_40.cpp", "d3dcompiler_40.dll"),
+        ("tools/dlls/dsuiext.cpp", "dsuiext.dll"),
+        ("tools/dlls/riched20.cpp", "riched20.dll"),
+        ("tools/dlls/odbcbcp.cpp", "odbcbcp.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -2029,6 +2033,40 @@ def main():
                     cmd.append(str(ntdll_implib))
                 wmi_implib = repo_root / "build" / "libwmi.a"
                 cmd.append(f"-Wl,--out-implib,{wmi_implib}")
+            elif name == "d3dcompiler_40.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                d3dc40_implib = repo_root / "build" / "libd3dcompiler_40.a"
+                cmd.append(f"-Wl,--out-implib,{d3dc40_implib}")
+            elif name == "dsuiext.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                dsuiext_implib = repo_root / "build" / "libdsuiext.a"
+                cmd.append(f"-Wl,--out-implib,{dsuiext_implib}")
+            elif name == "riched20.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                riched20_implib = repo_root / "build" / "libriched20.a"
+                cmd.append(f"-Wl,--out-implib,{riched20_implib}")
+            elif name == "odbcbcp.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                odbcbcp_implib = repo_root / "build" / "libodbcbcp.a"
+                cmd.append(f"-Wl,--out-implib,{odbcbcp_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -4164,6 +4202,38 @@ def main():
         ]
         run_command(cmd_m118, "win32_m118_test.exe")
         print(f"      {GREEN}Compiled win32_m118_test.exe ({m118_out.stat().st_size:,} bytes, dynamic KERNEL32+D3DCOMPILER_41+DPNET+NTDSBCLI+WMI IAT){RESET}")
+
+    # Milestone 119 LANDMARK: #190 Known DLLs (d3dcompiler_40/dsuiext/riched20/odbcbcp) + 205 API-Sets + LANDMARK 584 WDK + 621/621!
+    unmod_m119_src = repo_root / "tools" / "unmod_m119_cxx23.cpp"
+    if unmod_m119_src.exists():
+        unmod_m119_out = system32 / "unmod_m119_cxx23.exe"
+        cmd_um119 = [
+            cxx, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m119_src), "-ld3dcompiler_40", "-ldsuiext", "-lriched20", "-lodbcbcp", "-luuid", "-o", str(unmod_m119_out)
+        ]
+        run_command(cmd_um119, "unmod_m119_cxx23.exe (Unmodified Retail C++23 D3DCOMPILER_40+DSUIEXT+RICHED20+ODBCBCP)")
+        print(f"      {GREEN}Compiled unmod_m119_cxx23.exe ({unmod_m119_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 D3DCOMPILER_40+DSUIEXT+RICHED20+ODBCBCP){RESET}")
+
+    d3dc40_implib   = repo_root / "build" / "libd3dcompiler_40.a"
+    dsuiext_implib  = repo_root / "build" / "libdsuiext.a"
+    riched20_implib = repo_root / "build" / "libriched20.a"
+    odbcbcp_implib  = repo_root / "build" / "libodbcbcp.a"
+    m119_src = repo_root / "tools" / "win32_m119_test.cpp"
+    if (kernel32_implib.exists() and d3dc40_implib.exists() and dsuiext_implib.exists()
+            and riched20_implib.exists() and odbcbcp_implib.exists() and m119_src.exists()):
+        m119_out = system32 / "win32_m119_test.exe"
+        cmd_m119 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m119_src),
+            str(kernel32_implib), str(d3dc40_implib), str(dsuiext_implib),
+            str(riched20_implib), str(odbcbcp_implib),
+            "-o", str(m119_out)
+        ]
+        run_command(cmd_m119, "win32_m119_test.exe")
+        print(f"      {GREEN}Compiled win32_m119_test.exe ({m119_out.stat().st_size:,} bytes, dynamic KERNEL32+D3DCOMPILER_40+DSUIEXT+RICHED20+ODBCBCP IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

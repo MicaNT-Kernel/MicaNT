@@ -285,6 +285,7 @@ private:
     volatile uint32_t             m_wdk576Calls{0};
     micant::abi::MicaConfigInfo   m_configInfo{2u, 0u, 0u, 0u, 2u, 1u, 0u, 1u};
     micant::km::smp_baremetal::TicketSpinLock m_remLockGuard{};
+    volatile uint32_t             m_wdk584Calls{0};
     volatile uint64_t             m_unbiasedInterruptTime{1000000ULL};
     micant::km::smp_baremetal::TicketSpinLock m_slistLock{};
 
@@ -9528,6 +9529,95 @@ private:
         self.m_remLockGuard.unlock();
     }
 
+    // Milestone 119 LANDMARK: 584-Export Unique WDK (RemoveLockAndWait, ControllerObj, InterruptTime, Delay & WaitMultiple!)
+    static void kIoReleaseRemoveLockAndWaitEx(
+        micant::abi::MicaIoRemoveLock* lock, void* tag, uint32_t remLockSize
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk584Calls, 1u, __ATOMIC_RELAXED);
+        if (!lock || remLockSize < sizeof(micant::abi::MicaIoRemoveLock)) return;
+        self.m_remLockGuard.lock();
+        lock->removed = 1u;
+        lock->lastTag = reinterpret_cast<uint64_t>(tag);
+        lock->ioCount = 0u;
+        self.m_remLockGuard.unlock();
+    }
+
+    static micant::abi::MicaControllerObject* kIoCreateController(uint32_t size) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk584Calls, 1u, __ATOMIC_RELAXED);
+        size_t total = sizeof(micant::abi::MicaControllerObject) + static_cast<size_t>(size);
+        auto* raw = static_cast<uint8_t*>(kExAllocatePool2(0x40ULL, total, 0x4C544349u));
+        if (!raw) return nullptr;
+        auto* ctrl = reinterpret_cast<micant::abi::MicaControllerObject*>(raw);
+        ctrl->type                = 0x0011u;
+        ctrl->size                = static_cast<uint16_t>(sizeof(micant::abi::MicaControllerObject));
+        ctrl->busy                = 0u;
+        ctrl->extSize             = size;
+        ctrl->reserved            = 0u;
+        ctrl->controllerExtension = (size > 0u) ? reinterpret_cast<uint64_t>(raw + sizeof(micant::abi::MicaControllerObject)) : 0ULL;
+        ctrl->lastDeviceObj       = 0ULL;
+        ctrl->lastContext         = 0ULL;
+        ctrl->allocCount          = 0ULL;
+        return ctrl;
+    }
+
+    static void kIoDeleteController(micant::abi::MicaControllerObject* ctrl) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk584Calls, 1u, __ATOMIC_RELAXED);
+        if (ctrl) kExFreePool(ctrl);
+    }
+
+    using IoControllerExecFn = uint32_t (*)(micant::abi::MicaDeviceObject*, micant::abi::MicaIrp*, void*, void*) noexcept;
+
+    static void kIoAllocateController(
+        micant::abi::MicaControllerObject* ctrl, micant::abi::MicaDeviceObject* devObj,
+        IoControllerExecFn execRoutine, void* context
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk584Calls, 1u, __ATOMIC_RELAXED);
+        if (!ctrl || !execRoutine) return;
+        ctrl->busy          = 1u;
+        ctrl->lastDeviceObj = reinterpret_cast<uint64_t>(devObj);
+        ctrl->lastContext   = reinterpret_cast<uint64_t>(context);
+        ++ctrl->allocCount;
+        uint32_t action = execRoutine(devObj, nullptr, nullptr, context);
+        if (action == 1u) ctrl->busy = 0u; // DeallocateObject
+    }
+
+    static void kIoFreeController(micant::abi::MicaControllerObject* ctrl) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk584Calls, 1u, __ATOMIC_RELAXED);
+        if (ctrl) ctrl->busy = 0u;
+    }
+
+    static uint64_t kKeQueryInterruptTime() noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk584Calls, 1u, __ATOMIC_RELAXED);
+        return __atomic_add_fetch(&self.m_unbiasedInterruptTime, 10000ULL, __ATOMIC_RELAXED);
+    }
+
+    static int32_t kKeDelayExecutionThread(uint8_t /*waitMode*/, uint8_t /*alertable*/, const int64_t* interval) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk584Calls, 1u, __ATOMIC_RELAXED);
+        if (!interval) return static_cast<int32_t>(0xC000000Du);
+        __atomic_add_fetch(&self.m_unbiasedInterruptTime, 1000ULL, __ATOMIC_RELAXED);
+        return 0;
+    }
+
+    static int32_t kKeWaitForMultipleObjects(
+        uint32_t count, void* objects[], uint32_t /*waitType*/, uint32_t /*waitReason*/,
+        uint8_t /*waitMode*/, uint8_t /*alertable*/, const int64_t* /*timeout*/, void* /*waitBlockArray*/
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk584Calls, 1u, __ATOMIC_RELAXED);
+        if (count == 0u || count > 64u || !objects) return static_cast<int32_t>(0xC000000Du);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!objects[i]) return static_cast<int32_t>(0xC000000Du);
+        }
+        return 0; // STATUS_WAIT_0
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -10106,6 +10196,14 @@ private:
         if (equalExact(funcName, "IoInitializeRemoveLockEx"))                 return reinterpret_cast<uint64_t>(&kIoInitializeRemoveLockEx);
         if (equalExact(funcName, "IoAcquireRemoveLockEx"))                    return reinterpret_cast<uint64_t>(&kIoAcquireRemoveLockEx);
         if (equalExact(funcName, "IoReleaseRemoveLockEx"))                    return reinterpret_cast<uint64_t>(&kIoReleaseRemoveLockEx);
+        if (equalExact(funcName, "IoReleaseRemoveLockAndWaitEx"))             return reinterpret_cast<uint64_t>(&kIoReleaseRemoveLockAndWaitEx);
+        if (equalExact(funcName, "IoCreateController"))                       return reinterpret_cast<uint64_t>(&kIoCreateController);
+        if (equalExact(funcName, "IoDeleteController"))                       return reinterpret_cast<uint64_t>(&kIoDeleteController);
+        if (equalExact(funcName, "IoAllocateController"))                     return reinterpret_cast<uint64_t>(&kIoAllocateController);
+        if (equalExact(funcName, "IoFreeController"))                         return reinterpret_cast<uint64_t>(&kIoFreeController);
+        if (equalExact(funcName, "KeQueryInterruptTime"))                     return reinterpret_cast<uint64_t>(&kKeQueryInterruptTime);
+        if (equalExact(funcName, "KeDelayExecutionThread"))                   return reinterpret_cast<uint64_t>(&kKeDelayExecutionThread);
+        if (equalExact(funcName, "KeWaitForMultipleObjects"))                 return reinterpret_cast<uint64_t>(&kKeWaitForMultipleObjects);
         return 0;
     }
 
@@ -10401,6 +10499,7 @@ public:
     [[nodiscard]] uint32_t getWdk560Calls() const noexcept { return __atomic_load_n(&m_wdk560Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk568Calls() const noexcept { return __atomic_load_n(&m_wdk568Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk576Calls() const noexcept { return __atomic_load_n(&m_wdk576Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk584Calls() const noexcept { return __atomic_load_n(&m_wdk584Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }
