@@ -347,6 +347,10 @@ def main():
         ("tools/dlls/wscapi.cpp", "wscapi.dll"),
         ("tools/dlls/davclnt.cpp", "davclnt.dll"),
         ("tools/dlls/cscapi.cpp", "cscapi.dll"),
+        ("tools/dlls/newdev.cpp", "newdev.dll"),
+        ("tools/dlls/loadperf.cpp", "loadperf.dll"),
+        ("tools/dlls/odbccp32.cpp", "odbccp32.dll"),
+        ("tools/dlls/prntvpt.cpp", "prntvpt.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -1374,6 +1378,37 @@ def main():
                     cmd.append(str(ntdll_implib))
                 csc_implib = repo_root / "build" / "libcscapi.a"
                 cmd.append(f"-Wl,--out-implib,{csc_implib}")
+            elif name == "newdev.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                newdev_implib = repo_root / "build" / "libnewdev.a"
+                cmd.append(f"-Wl,--out-implib,{newdev_implib}")
+            elif name == "loadperf.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                loadperf_implib = repo_root / "build" / "libloadperf.a"
+                cmd.append(f"-Wl,--out-implib,{loadperf_implib}")
+            elif name == "odbccp32.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                odbccp_implib = repo_root / "build" / "libodbccp32.a"
+                cmd.append(f"-Wl,--out-implib,{odbccp_implib}")
+            elif name == "prntvpt.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                prntvpt_implib = repo_root / "build" / "libprntvpt.a"
+                cmd.append(f"-Wl,--out-implib,{prntvpt_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -2963,6 +2998,38 @@ def main():
         ]
         run_command(cmd_m101, "win32_m101_test.exe")
         print(f"      {GREEN}Compiled win32_m101_test.exe ({m101_out.stat().st_size:,} bytes, dynamic KERNEL32+TBS+WSCAPI+DAVCLNT+CSCAPI IAT){RESET}")
+
+    # Milestone 102: LANDMARK 122 Known DLLs (newdev/loadperf #120!/odbccp32/prntvpt) + 137 API-Sets + LANDMARK 448 WDK!
+    unmod_m102_src = repo_root / "tools" / "unmod_m102_cxx23.cpp"
+    if unmod_m102_src.exists():
+        unmod_m102_out = system32 / "unmod_m102_cxx23.exe"
+        cmd_um102 = [
+            cxx, "-std=c++23", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m102_src), "-lnewdev", "-lloadperf", "-lodbccp32", "-lprntvpt", "-o", str(unmod_m102_out)
+        ]
+        run_command(cmd_um102, "unmod_m102_cxx23.exe (Unmodified Retail C++23 NEWDEV+LOADPERF+ODBCCP32+PRNTVPT)")
+        print(f"      {GREEN}Compiled unmod_m102_cxx23.exe ({unmod_m102_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 NEWDEV+LOADPERF+ODBCCP32+PRNTVPT){RESET}")
+
+    newdev_implib   = repo_root / "build" / "libnewdev.a"
+    loadperf_implib = repo_root / "build" / "libloadperf.a"
+    odbccp_implib   = repo_root / "build" / "libodbccp32.a"
+    prntvpt_implib  = repo_root / "build" / "libprntvpt.a"
+    m102_src = repo_root / "tools" / "win32_m102_test.cpp"
+    if (kernel32_implib.exists() and newdev_implib.exists() and loadperf_implib.exists()
+            and odbccp_implib.exists() and prntvpt_implib.exists() and m102_src.exists()):
+        m102_out = system32 / "win32_m102_test.exe"
+        cmd_m102 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m102_src),
+            str(kernel32_implib), str(newdev_implib), str(loadperf_implib),
+            str(odbccp_implib), str(prntvpt_implib),
+            "-o", str(m102_out)
+        ]
+        run_command(cmd_m102, "win32_m102_test.exe")
+        print(f"      {GREEN}Compiled win32_m102_test.exe ({m102_out.stat().st_size:,} bytes, dynamic KERNEL32+NEWDEV+LOADPERF+ODBCCP32+PRNTVPT IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

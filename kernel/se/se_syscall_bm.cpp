@@ -2164,6 +2164,30 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x13C) { // NtNdevLperfOdbccPtOpMica (Milestone 102, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaNdevLperfOdbccPtOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaNdevLperfOdbccPtOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.text[sizeof(req.text) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t st = HalpExecuteM102Op(callerPid, false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x13D) { // NtQueryM102Telemetry (Milestone 102, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM102Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaM102Telemetry tel{};
+        HalpFillM102Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -4478,6 +4502,49 @@ uint32_t HalpExecuteM101Op(
             req.result1 = eng.cscSetEnabled(isAp, req.arg0); req.statusOut = 0u; return 0u;
         case micant::abi::MICA_M101_OP_CSC_QUERY:
             req.result1 = eng.cscQuery(isAp); req.statusOut = 0u; return 0u;
+        default:
+            req.statusOut = 87u; return 0xC000000Du;
+    }
+}
+
+uint32_t HalpExecuteM102Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaNdevLperfOdbccPtOpReq& req
+) noexcept {
+    auto& eng = micant::km::ndev_lperf_odbcc_pt102_baremetal::BareMetalM102Engine::get();
+    switch (req.op) {
+        case micant::abi::MICA_M102_OP_NEWDEV_OPEN: {
+            uint64_t h = eng.newDevOpen(callerPid, isAp, req.flags, req.text);
+            req.handle = h; req.result0 = h; req.statusOut = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M102_OP_NEWDEV_CLOSE: {
+            bool ok = eng.newDevClose(callerPid, isAp, req.handle);
+            req.statusOut = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M102_OP_NEWDEV_UPDATE:
+            eng.newDevNoteUpdate(isAp); req.statusOut = 0u; return 0u;
+        case micant::abi::MICA_M102_OP_LPERF_ACQUIRE: {
+            uint64_t h = eng.loadPerfAcquire(callerPid, isAp, req.flags);
+            req.handle = h; req.result0 = h; req.statusOut = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M102_OP_LPERF_RELEASE: {
+            bool ok = eng.loadPerfRelease(callerPid, isAp, req.handle);
+            req.statusOut = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M102_OP_LPERF_NOTE:
+            eng.loadPerfNoteOp(isAp); req.statusOut = 0u; return 0u;
+        case micant::abi::MICA_M102_OP_ODBCC_NOTE:
+            eng.odbcCpNoteOp(isAp); req.statusOut = 0u; return 0u;
+        case micant::abi::MICA_M102_OP_PT_OPEN: {
+            uint64_t h = eng.ptOpen(callerPid, isAp, req.arg0, req.text);
+            req.handle = h; req.result0 = h; req.statusOut = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M102_OP_PT_CLOSE: {
+            bool ok = eng.ptClose(callerPid, isAp, req.handle);
+            req.statusOut = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M102_OP_PT_QUERY:
+            eng.ptNoteOp(isAp); req.statusOut = 0u; return 0u;
         default:
             req.statusOut = 87u; return 0xC000000Du;
     }

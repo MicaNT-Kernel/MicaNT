@@ -261,6 +261,7 @@ private:
     volatile uint32_t             m_wdkPfxCalls{0};
     volatile uint32_t             m_wdkCpNlsCalls{0};
     volatile uint32_t             m_wdkRegAltCalls{0};
+    volatile uint32_t             m_wdkVerOemCalls{0};
 
     struct RtlRegKvEntry {
         bool     inUse;
@@ -7803,6 +7804,160 @@ private:
         return 0;
     }
 
+    // Milestone 102: LANDMARK 448-Export Unique WDK (+8 OEM String, IntPtr, RelSD, CurrentUserKey & OS Version Verify):
+    // RtlFreeOemString, RtlUnicodeStringToOemString, RtlOemStringToUnicodeString, RtlIntPtrToUnicodeString,
+    // RtlCreateSecurityDescriptorRelative, RtlFormatCurrentUserKeyPath, RtlVerifyVersionInfo, VerSetConditionMask
+    static void kRtlFreeOemString(micant::abi::MicaDdkAnsiString* oemStr) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkVerOemCalls, 1u, __ATOMIC_RELAXED);
+        if (!oemStr) return;
+        if (oemStr->buffer) {
+            kExFreePool(oemStr->buffer);
+            oemStr->buffer = nullptr;
+        }
+        oemStr->length = 0u;
+        oemStr->maximumLength = 0u;
+    }
+
+    static int32_t kRtlUnicodeStringToOemString(
+        micant::abi::MicaDdkAnsiString* dst,
+        const micant::abi::MicaDdkUnicodeString* src,
+        uint8_t allocateDestinationString
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkVerOemCalls, 1u, __ATOMIC_RELAXED);
+        if (!dst || !src) return static_cast<int32_t>(0xC000000Du);
+        uint32_t chars = src->buffer ? static_cast<uint32_t>(src->length >> 1) : 0u;
+        if (allocateDestinationString != 0u) {
+            auto* buf = static_cast<char*>(kExAllocatePoolWithTag(0u, static_cast<size_t>(chars) + 1u, 0x4F454D53u));
+            if (!buf) return static_cast<int32_t>(0xC000009Au);
+            dst->buffer = buf; dst->maximumLength = static_cast<uint16_t>(chars + 1u); dst->reserved = 0u;
+        } else {
+            if (!dst->buffer || static_cast<uint32_t>(dst->maximumLength) < chars + 1u) return static_cast<int32_t>(0xC0000023u);
+        }
+        for (uint32_t i = 0u; i < chars; ++i) {
+            uint16_t w = src->buffer[i];
+            dst->buffer[i] = (w < 256u) ? static_cast<char>(w & 0xFFu) : '?';
+        }
+        dst->buffer[chars] = '\0';
+        dst->length = static_cast<uint16_t>(chars);
+        return 0;
+    }
+
+    static int32_t kRtlOemStringToUnicodeString(
+        micant::abi::MicaDdkUnicodeString* dst,
+        const micant::abi::MicaDdkAnsiString* src,
+        uint8_t allocateDestinationString
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkVerOemCalls, 1u, __ATOMIC_RELAXED);
+        if (!dst || !src) return static_cast<int32_t>(0xC000000Du);
+        uint32_t chars = src->buffer ? static_cast<uint32_t>(src->length) : 0u;
+        size_t needBytes = (static_cast<size_t>(chars) + 1u) * 2u;
+        if (allocateDestinationString != 0u) {
+            auto* buf = static_cast<uint16_t*>(kExAllocatePoolWithTag(0u, needBytes, 0x554E494Fu));
+            if (!buf) return static_cast<int32_t>(0xC000009Au);
+            dst->buffer = buf; dst->maximumLength = static_cast<uint16_t>(needBytes); dst->reserved = 0u;
+        } else {
+            if (!dst->buffer || static_cast<size_t>(dst->maximumLength) < needBytes) return static_cast<int32_t>(0xC0000023u);
+        }
+        for (uint32_t i = 0u; i < chars; ++i) dst->buffer[i] = static_cast<uint16_t>(static_cast<uint8_t>(src->buffer[i]));
+        dst->buffer[chars] = 0u;
+        dst->length = static_cast<uint16_t>(chars * 2u);
+        return 0;
+    }
+
+    static int32_t kRtlIntPtrToUnicodeString(
+        uint64_t value,
+        uint32_t base,
+        micant::abi::MicaDdkUnicodeString* str
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkVerOemCalls, 1u, __ATOMIC_RELAXED);
+        if (!str || !str->buffer) return static_cast<int32_t>(0xC000000Du);
+        if (base == 0u) base = 10u;
+        if (base != 2u && base != 8u && base != 10u && base != 16u) return static_cast<int32_t>(0xC000000Du);
+        static constexpr char kDig[] = "0123456789ABCDEF";
+        char tmp[72]{};
+        uint32_t n = 0u;
+        uint64_t v = value;
+        do { tmp[n++] = kDig[v % base]; v /= base; } while (v > 0ULL && n < 70u);
+        if (static_cast<uint32_t>(str->maximumLength) < n * 2u) return static_cast<int32_t>(0xC0000023u);
+        for (uint32_t i = 0u; i < n; ++i) str->buffer[i] = static_cast<uint16_t>(static_cast<uint8_t>(tmp[n - 1u - i]));
+        str->length = static_cast<uint16_t>(n * 2u);
+        if (static_cast<uint32_t>(str->maximumLength) >= (n + 1u) * 2u) str->buffer[n] = 0u;
+        return 0;
+    }
+
+    static int32_t kRtlCreateSecurityDescriptorRelative(void* sdRel, uint32_t revision) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkVerOemCalls, 1u, __ATOMIC_RELAXED);
+        if (!sdRel || revision != 1u) return static_cast<int32_t>(0xC0000058u);
+        auto* p = static_cast<uint8_t*>(sdRel);
+        for (size_t i = 0; i < 20u; ++i) p[i] = 0u;
+        p[0] = 1u;     // Revision = SECURITY_DESCRIPTOR_REVISION
+        p[2] = 0x00u;  // Control low byte
+        p[3] = 0x80u;  // Control = SE_SELF_RELATIVE (0x8000)
+        return 0;
+    }
+
+    static int32_t kRtlFormatCurrentUserKeyPath(micant::abi::MicaDdkUnicodeString* currentUserKeyPath) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkVerOemCalls, 1u, __ATOMIC_RELAXED);
+        if (!currentUserKeyPath) return static_cast<int32_t>(0xC000000Du);
+        static constexpr char kPath[] = "\\Registry\\User\\S-1-5-18";
+        constexpr uint32_t chars = static_cast<uint32_t>(sizeof(kPath) - 1u);
+        constexpr size_t bytes = (chars + 1u) * 2u;
+        auto* buf = static_cast<uint16_t*>(kExAllocatePoolWithTag(0u, bytes, 0x43554B50u));
+        if (!buf) return static_cast<int32_t>(0xC000009Au);
+        for (uint32_t i = 0u; i <= chars; ++i) buf[i] = static_cast<uint16_t>(static_cast<uint8_t>(kPath[i]));
+        currentUserKeyPath->length        = static_cast<uint16_t>(chars * 2u);
+        currentUserKeyPath->maximumLength = static_cast<uint16_t>(bytes);
+        currentUserKeyPath->reserved      = 0u;
+        currentUserKeyPath->buffer        = buf;
+        return 0;
+    }
+
+    static uint64_t kVerSetConditionMask(uint64_t conditionMask, uint32_t typeMask, uint8_t condition) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkVerOemCalls, 1u, __ATOMIC_RELAXED);
+        uint64_t c = static_cast<uint64_t>(condition & 0x7u);
+        for (uint32_t bit = 0u; bit < 8u; ++bit) {
+            if ((typeMask & (1u << bit)) != 0u) {
+                uint32_t shift = bit * 3u;
+                conditionMask = (conditionMask & ~(7ULL << shift)) | (c << shift);
+            }
+        }
+        return conditionMask;
+    }
+
+    static int32_t kRtlVerifyVersionInfo(
+        const micant::abi::MicaRtlOsVersionInfoExW* verInfo,
+        uint32_t typeMask,
+        uint64_t conditionMask
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkVerOemCalls, 1u, __ATOMIC_RELAXED);
+        if (!verInfo || typeMask == 0u) return static_cast<int32_t>(0xC000000Du);
+        auto evalCond = [](uint32_t actual, uint32_t expected, uint32_t cond) noexcept -> bool {
+            switch (cond) {
+                case 1u: return actual == expected; // VER_EQUAL
+                case 2u: return actual >  expected; // VER_GREATER
+                case 3u: return actual >= expected; // VER_GREATER_EQUAL
+                case 4u: return actual <  expected; // VER_LESS
+                case 5u: return actual <= expected; // VER_LESS_EQUAL
+                default: return false;
+            }
+        };
+        // Authentic MicaNT OS version: 10.0.26100, PlatformId=2 (NT), ProductType=1 (Workstation)
+        if ((typeMask & 0x02u) && !evalCond(10u,    verInfo->dwMajorVersion, static_cast<uint32_t>((conditionMask >> 3) & 7u))) return static_cast<int32_t>(0xC0000059u);
+        if ((typeMask & 0x01u) && !evalCond(0u,     verInfo->dwMinorVersion, static_cast<uint32_t>((conditionMask >> 0) & 7u))) return static_cast<int32_t>(0xC0000059u);
+        if ((typeMask & 0x04u) && !evalCond(26100u, verInfo->dwBuildNumber,  static_cast<uint32_t>((conditionMask >> 6) & 7u))) return static_cast<int32_t>(0xC0000059u);
+        if ((typeMask & 0x08u) && !evalCond(2u,     verInfo->dwPlatformId,   static_cast<uint32_t>((conditionMask >> 9) & 7u))) return static_cast<int32_t>(0xC0000059u);
+        if ((typeMask & 0x80u) && !evalCond(1u,     verInfo->wProductType,   static_cast<uint32_t>((conditionMask >> 21) & 7u))) return static_cast<int32_t>(0xC0000059u);
+        return 0;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -8245,6 +8400,14 @@ private:
         if (equalExact(funcName, "RtlAnsiCharToUnicodeChar"))           return reinterpret_cast<uint64_t>(&kRtlAnsiCharToUnicodeChar);
         if (equalExact(funcName, "RtlCompareAltitudes"))                return reinterpret_cast<uint64_t>(&kRtlCompareAltitudes);
         if (equalExact(funcName, "RtlUnicodeStringToCountedOemString")) return reinterpret_cast<uint64_t>(&kRtlUnicodeStringToCountedOemString);
+        if (equalExact(funcName, "RtlFreeOemString"))                   return reinterpret_cast<uint64_t>(&kRtlFreeOemString);
+        if (equalExact(funcName, "RtlUnicodeStringToOemString"))        return reinterpret_cast<uint64_t>(&kRtlUnicodeStringToOemString);
+        if (equalExact(funcName, "RtlOemStringToUnicodeString"))        return reinterpret_cast<uint64_t>(&kRtlOemStringToUnicodeString);
+        if (equalExact(funcName, "RtlIntPtrToUnicodeString"))           return reinterpret_cast<uint64_t>(&kRtlIntPtrToUnicodeString);
+        if (equalExact(funcName, "RtlCreateSecurityDescriptorRelative")) return reinterpret_cast<uint64_t>(&kRtlCreateSecurityDescriptorRelative);
+        if (equalExact(funcName, "RtlFormatCurrentUserKeyPath"))        return reinterpret_cast<uint64_t>(&kRtlFormatCurrentUserKeyPath);
+        if (equalExact(funcName, "RtlVerifyVersionInfo"))               return reinterpret_cast<uint64_t>(&kRtlVerifyVersionInfo);
+        if (equalExact(funcName, "VerSetConditionMask"))                return reinterpret_cast<uint64_t>(&kVerSetConditionMask);
         return 0;
     }
 
@@ -8523,6 +8686,7 @@ public:
     [[nodiscard]] uint32_t getWdkPfxCalls() const noexcept         { return __atomic_load_n(&m_wdkPfxCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkCpNlsCalls() const noexcept       { return __atomic_load_n(&m_wdkCpNlsCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkRegAltCalls() const noexcept      { return __atomic_load_n(&m_wdkRegAltCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkVerOemCalls() const noexcept      { return __atomic_load_n(&m_wdkVerOemCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }
