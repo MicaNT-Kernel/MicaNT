@@ -271,6 +271,7 @@ private:
     volatile uint32_t             m_wdk504LandmarkCalls{0};
     volatile uint32_t             m_wdk512LandmarkCalls{0};
     volatile uint32_t             m_wdk520Calls{0};
+    volatile uint32_t             m_wdk528Calls{0};
     volatile uint64_t             m_unbiasedInterruptTime{1000000ULL};
     micant::km::smp_baremetal::TicketSpinLock m_slistLock{};
 
@@ -8938,6 +8939,117 @@ private:
         return mdl ? reinterpret_cast<void*>(mdl->startVa + static_cast<uint64_t>(mdl->byteOffset)) : nullptr;
     }
 
+    // Milestone 112 LANDMARK: 528-Export Unique WDK (IRP Builder & Stack Location Suite!)
+    static uint16_t kIoSizeOfIrp(int8_t stackSize) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk528Calls, 1u, __ATOMIC_RELAXED);
+        uint32_t sz = static_cast<uint32_t>(sizeof(micant::abi::MicaIrp));
+        if (stackSize > static_cast<int8_t>(micant::abi::MICA_IRP_MAX_STACK_LOCATIONS)) {
+            sz += static_cast<uint32_t>(stackSize - static_cast<int8_t>(micant::abi::MICA_IRP_MAX_STACK_LOCATIONS)) *
+                  static_cast<uint32_t>(sizeof(micant::abi::MicaIoStackFrame));
+        }
+        return static_cast<uint16_t>(sz);
+    }
+
+    static void kIoInitializeIrp(micant::abi::MicaIrp* irp, uint16_t packetSize, int8_t stackSize) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk528Calls, 1u, __ATOMIC_RELAXED);
+        if (!irp) return;
+        std::memset(irp, 0, sizeof(micant::abi::MicaIrp));
+        uint8_t sc = (stackSize > 0 && stackSize <= static_cast<int8_t>(micant::abi::MICA_IRP_MAX_STACK_LOCATIONS))
+                     ? static_cast<uint8_t>(stackSize) : 1u;
+        irp->type            = 6u; // IO_TYPE_IRP
+        irp->size            = (packetSize >= sizeof(micant::abi::MicaIrp)) ? packetSize : static_cast<uint16_t>(sizeof(micant::abi::MicaIrp));
+        irp->stackCount      = sc;
+        irp->currentLocation = static_cast<uint8_t>(sc + 1u);
+    }
+
+    static micant::abi::MicaIoStackFrame* kIoGetCurrentIrpStackLocation(micant::abi::MicaIrp* irp) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk528Calls, 1u, __ATOMIC_RELAXED);
+        return micant::abi::MicaIoGetCurrentIrpStackLocation(irp);
+    }
+
+    static micant::abi::MicaIoStackFrame* kIoGetNextIrpStackLocation(micant::abi::MicaIrp* irp) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk528Calls, 1u, __ATOMIC_RELAXED);
+        return micant::abi::MicaIoGetNextIrpStackLocation(irp);
+    }
+
+    static void kIoSetNextIrpStackLocation(micant::abi::MicaIrp* irp) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk528Calls, 1u, __ATOMIC_RELAXED);
+        if (irp && irp->currentLocation > 1u) {
+            --irp->currentLocation;
+        }
+    }
+
+    static micant::abi::MicaIrp* kIoBuildSynchronousFsdRequest(
+        uint32_t majorFn, micant::abi::MicaDeviceObject* devObj, void* buf, uint32_t len,
+        int64_t* startOff, void* /*evt*/, micant::abi::MicaIoStatusBlock* iosb
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk528Calls, 1u, __ATOMIC_RELAXED);
+        auto* irp = kIoAllocateIrp(2u);
+        if (!irp) return nullptr;
+        irp->flags |= 0x00000001u; // IRP_SYNCHRONOUS_API
+        if (iosb) irp->ioStatus = *iosb;
+        auto* sp = micant::abi::MicaIoGetNextIrpStackLocation(irp);
+        if (sp) {
+            sp->majorFunction = static_cast<uint8_t>(majorFn & 0xFFu);
+            sp->systemBuffer  = buf;
+            sp->inputLength   = len;
+            sp->outputLength  = len;
+            sp->deviceObject  = devObj;
+            sp->arg1          = startOff ? static_cast<uint64_t>(*startOff) : 0ULL;
+        }
+        return irp;
+    }
+
+    static micant::abi::MicaIrp* kIoBuildAsynchronousFsdRequest(
+        uint32_t majorFn, micant::abi::MicaDeviceObject* devObj, void* buf, uint32_t len,
+        int64_t* startOff, micant::abi::MicaIoStatusBlock* iosb
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk528Calls, 1u, __ATOMIC_RELAXED);
+        auto* irp = kIoAllocateIrp(2u);
+        if (!irp) return nullptr;
+        irp->flags |= 0x00000002u; // IRP_ASYNC_FSD
+        if (iosb) irp->ioStatus = *iosb;
+        auto* sp = micant::abi::MicaIoGetNextIrpStackLocation(irp);
+        if (sp) {
+            sp->majorFunction = static_cast<uint8_t>(majorFn & 0xFFu);
+            sp->systemBuffer  = buf;
+            sp->inputLength   = len;
+            sp->outputLength  = len;
+            sp->deviceObject  = devObj;
+            sp->arg1          = startOff ? static_cast<uint64_t>(*startOff) : 0ULL;
+        }
+        return irp;
+    }
+
+    static micant::abi::MicaIrp* kIoBuildDeviceIoControlRequest(
+        uint32_t ioctl, micant::abi::MicaDeviceObject* devObj, void* inBuf, uint32_t inLen,
+        void* outBuf, uint32_t outLen, uint8_t internalDevIoctl, void* /*evt*/, micant::abi::MicaIoStatusBlock* iosb
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk528Calls, 1u, __ATOMIC_RELAXED);
+        auto* irp = kIoAllocateIrp(2u);
+        if (!irp) return nullptr;
+        irp->flags |= 0x00000004u; // IRP_IOCTL_BUILT
+        if (iosb) irp->ioStatus = *iosb;
+        auto* sp = micant::abi::MicaIoGetNextIrpStackLocation(irp);
+        if (sp) {
+            sp->majorFunction = internalDevIoctl ? 15u : 14u; // IRP_MJ_INTERNAL_DEVICE_CONTROL / DEVICE_CONTROL
+            sp->ioControlCode = ioctl;
+            sp->inputLength   = inLen;
+            sp->outputLength  = outLen;
+            sp->systemBuffer  = outBuf ? outBuf : inBuf;
+            sp->deviceObject  = devObj;
+        }
+        return irp;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -9460,6 +9572,14 @@ private:
         if (equalExact(funcName, "MmGetMdlByteCount"))                        return reinterpret_cast<uint64_t>(&kMmGetMdlByteCount);
         if (equalExact(funcName, "MmGetMdlByteOffset"))                       return reinterpret_cast<uint64_t>(&kMmGetMdlByteOffset);
         if (equalExact(funcName, "MmGetMdlVirtualAddress"))                   return reinterpret_cast<uint64_t>(&kMmGetMdlVirtualAddress);
+        if (equalExact(funcName, "IoSizeOfIrp"))                              return reinterpret_cast<uint64_t>(&kIoSizeOfIrp);
+        if (equalExact(funcName, "IoInitializeIrp"))                          return reinterpret_cast<uint64_t>(&kIoInitializeIrp);
+        if (equalExact(funcName, "IoGetCurrentIrpStackLocation"))             return reinterpret_cast<uint64_t>(&kIoGetCurrentIrpStackLocation);
+        if (equalExact(funcName, "IoGetNextIrpStackLocation"))                return reinterpret_cast<uint64_t>(&kIoGetNextIrpStackLocation);
+        if (equalExact(funcName, "IoSetNextIrpStackLocation"))                return reinterpret_cast<uint64_t>(&kIoSetNextIrpStackLocation);
+        if (equalExact(funcName, "IoBuildSynchronousFsdRequest"))             return reinterpret_cast<uint64_t>(&kIoBuildSynchronousFsdRequest);
+        if (equalExact(funcName, "IoBuildAsynchronousFsdRequest"))            return reinterpret_cast<uint64_t>(&kIoBuildAsynchronousFsdRequest);
+        if (equalExact(funcName, "IoBuildDeviceIoControlRequest"))            return reinterpret_cast<uint64_t>(&kIoBuildDeviceIoControlRequest);
         return 0;
     }
 
@@ -9748,6 +9868,7 @@ public:
     [[nodiscard]] uint32_t getWdk504LandmarkCalls() const noexcept { return __atomic_load_n(&m_wdk504LandmarkCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk512LandmarkCalls() const noexcept { return __atomic_load_n(&m_wdk512LandmarkCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk520Calls() const noexcept { return __atomic_load_n(&m_wdk520Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk528Calls() const noexcept { return __atomic_load_n(&m_wdk528Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

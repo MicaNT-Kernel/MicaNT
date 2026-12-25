@@ -2404,6 +2404,30 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x150) { // NtKsDbgAviRnsOpMica (Milestone 112, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaKsDbgAviRnsOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaKsDbgAviRnsOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.text[sizeof(req.text) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t st = HalpExecuteM112Op(callerPid, false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x151) { // NtQueryM112Telemetry (Milestone 112, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM112Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaM112Telemetry tel{};
+        HalpFillM112Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -5208,6 +5232,48 @@ uint32_t HalpExecuteM111Op(
             eng.dpapiNote(isAp); req.statusOut = 0u; return 0u;
         case micant::abi::MICA_M111_OP_DHCP6_NOTE:
             eng.dhcp6Note(isAp); req.statusOut = 0u; return 0u;
+        default:
+            req.statusOut = 87u; return 0xC000000Du;
+    }
+}
+
+uint32_t HalpExecuteM112Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaKsDbgAviRnsOpReq& req
+) noexcept {
+    if (req.magic != micant::abi::MICA_M112_MAGIC) { req.statusOut = 87u; return 0xC000000Du; }
+    auto& eng = micant::km::ks_dbg_avi_rns112_baremetal::BareMetalM112Engine::get();
+    switch (req.op) {
+        case micant::abi::MICA_M112_OP_KS_OPEN: {
+            uint64_t h = eng.ksOpen(callerPid, isAp, req.arg0, req.flags, req.text);
+            req.handle = h; req.result0 = h; req.statusOut = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M112_OP_KS_CLOSE: {
+            bool ok = eng.ksClose(callerPid, isAp, req.handle);
+            req.statusOut = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M112_OP_DBG_OPEN: {
+            uint64_t h = eng.dbgOpen(callerPid, isAp, req.arg0, req.flags, req.text);
+            req.handle = h; req.result0 = h; req.statusOut = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M112_OP_DBG_CLOSE: {
+            bool ok = eng.dbgClose(callerPid, isAp, req.handle);
+            req.statusOut = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M112_OP_DBG_NOTE:
+            eng.dbgNote(isAp); req.statusOut = 0u; return 0u;
+        case micant::abi::MICA_M112_OP_AVI_NOTE:
+            eng.aviNote(isAp); req.statusOut = 0u; return 0u;
+        case micant::abi::MICA_M112_OP_RNS_OPEN: {
+            uint64_t h = eng.rnsOpen(callerPid, isAp, req.arg0, req.flags, req.text);
+            req.handle = h; req.result0 = h; req.statusOut = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M112_OP_RNS_CLOSE: {
+            bool ok = eng.rnsClose(callerPid, isAp, req.handle);
+            req.statusOut = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M112_OP_RNS_NOTE:
+            eng.rnsNote(isAp); req.statusOut = 0u; return 0u;
         default:
             req.statusOut = 87u; return 0xC000000Du;
     }

@@ -387,6 +387,10 @@ def main():
         ("tools/dlls/mprapi.cpp", "mprapi.dll"),
         ("tools/dlls/dpapi.cpp", "dpapi.dll"),
         ("tools/dlls/dhcpcsvc6.cpp", "dhcpcsvc6.dll"),
+        ("tools/dlls/ksuser.cpp", "ksuser.dll"),
+        ("tools/dlls/dbgeng.cpp", "dbgeng.dll"),
+        ("tools/dlls/avifil32.cpp", "avifil32.dll"),
+        ("tools/dlls/rpcns4.cpp", "rpcns4.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -1754,6 +1758,40 @@ def main():
                     cmd.append(str(kernel32_implib_d))
                 dhcpcsvc6_implib = repo_root / "build" / "libdhcpcsvc6.a"
                 cmd.append(f"-Wl,--out-implib,{dhcpcsvc6_implib}")
+            elif name == "ksuser.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                ksuser_implib = repo_root / "build" / "libksuser.a"
+                cmd.append(f"-Wl,--out-implib,{ksuser_implib}")
+            elif name == "dbgeng.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                dbgeng_implib = repo_root / "build" / "libdbgeng.a"
+                cmd.append(f"-Wl,--out-implib,{dbgeng_implib}")
+            elif name == "avifil32.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                avifil32_implib = repo_root / "build" / "libavifil32.a"
+                cmd.append(f"-Wl,--out-implib,{avifil32_implib}")
+            elif name == "rpcns4.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                rpcns4_implib = repo_root / "build" / "librpcns4.a"
+                cmd.append(f"-Wl,--out-implib,{rpcns4_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -3665,6 +3703,38 @@ def main():
         ]
         run_command(cmd_m111, "win32_m111_test.exe")
         print(f"      {GREEN}Compiled win32_m111_test.exe ({m111_out.stat().st_size:,} bytes, dynamic KERNEL32+P2PGRAPH+MPRAPI+DPAPI+DHCPCSVC6 IAT){RESET}")
+
+    # Milestone 112 LANDMARK 162 DLLs (160+!): ksuser/dbgeng#160!/avifil32/rpcns4 + 177 API-Sets + LANDMARK 528 WDK
+    unmod_m112_src = repo_root / "tools" / "unmod_m112_cxx23.cpp"
+    if unmod_m112_src.exists():
+        unmod_m112_out = system32 / "unmod_m112_cxx23.exe"
+        cmd_um112 = [
+            cxx, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m112_src), "-lksuser", "-ldbgeng", "-lavifil32", "-lrpcns4", "-luuid", "-o", str(unmod_m112_out)
+        ]
+        run_command(cmd_um112, "unmod_m112_cxx23.exe (Unmodified Retail C++23 KSUSER+DBGENG#160+AVIFIL32+RPCNS4)")
+        print(f"      {GREEN}Compiled unmod_m112_cxx23.exe ({unmod_m112_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 KSUSER+DBGENG#160+AVIFIL32+RPCNS4){RESET}")
+
+    ksuser_implib   = repo_root / "build" / "libksuser.a"
+    dbgeng_implib   = repo_root / "build" / "libdbgeng.a"
+    avifil32_implib = repo_root / "build" / "libavifil32.a"
+    rpcns4_implib   = repo_root / "build" / "librpcns4.a"
+    m112_src = repo_root / "tools" / "win32_m112_test.cpp"
+    if (kernel32_implib.exists() and ksuser_implib.exists() and dbgeng_implib.exists()
+            and avifil32_implib.exists() and rpcns4_implib.exists() and m112_src.exists()):
+        m112_out = system32 / "win32_m112_test.exe"
+        cmd_m112 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m112_src),
+            str(kernel32_implib), str(ksuser_implib), str(dbgeng_implib),
+            str(avifil32_implib), str(rpcns4_implib),
+            "-o", str(m112_out)
+        ]
+        run_command(cmd_m112, "win32_m112_test.exe")
+        print(f"      {GREEN}Compiled win32_m112_test.exe ({m112_out.stat().st_size:,} bytes, dynamic KERNEL32+KSUSER+DBGENG+AVIFIL32+RPCNS4 IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
