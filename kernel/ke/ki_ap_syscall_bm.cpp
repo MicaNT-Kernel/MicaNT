@@ -2520,6 +2520,16 @@ static uint64_t KiApSyscallDispatchImpl(
         frame->rax = KiApHandleFirmwareOp128(th, ownerProc, arg1, arg2);
         return 0;
     }
+    if (ssn == 0x172) { // Milestone 129: NtQueryHalHardening129 from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaHal129Telemetry)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaHal129Telemetry tel{};
+        HalpFillHal129Telemetry(tel, true);
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
     if (ssn == 0x67 && !isCr3Proc) { // Milestone 72: Multi-Core AP NtAlpcCreatePort
         micant::abi::MicaAlpcCreatePortReq req{};
         if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }

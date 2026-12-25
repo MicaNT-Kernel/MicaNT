@@ -186,6 +186,8 @@
 #include "micant/shared/abi/dx1143_dml_dx1043_cbase127.hpp"
 #include "micant/shared/abi/uefi_hardening128.hpp"
 #include "micant/km/hal/uefi_runtime128_baremetal.hpp"
+#include "micant/shared/abi/hal_hardening129.hpp"
+#include "micant/km/hal/vtd_iommu129_baremetal.hpp"
 #include "micant/km/executive/dx941_hcsst_whp_webauthn123_baremetal.hpp"
 #include "micant/km/executive/dx940_whve_drm_dism124_baremetal.hpp"
 #include "micant/km/executive/dx939_wsl_xapo_x3d125_baremetal.hpp"
@@ -687,6 +689,7 @@ void HalpFillM125Telemetry(micant::abi::MicaM125Telemetry& tel) noexcept;
 void HalpFillM126Telemetry(micant::abi::MicaM126Telemetry& tel) noexcept;
 void HalpFillM127Telemetry(micant::abi::MicaM127Telemetry& tel) noexcept;
 void HalpFillUefi128Telemetry(micant::abi::MicaUefi128Telemetry& tel) noexcept;
+void HalpFillHal129Telemetry(micant::abi::MicaHal129Telemetry& tel, bool isAp) noexcept;
 uint64_t HalpComputeProcessCommittedBytes(const micant::km::ps_baremetal::Cr3ProcessSlot& sl, bool isCurrent) noexcept;
 void HalpFillSysInfoBasic(micant::abi::MicaSystemBasicInfo& out) noexcept;
 void HalpFillSysInfoTimeOfDay(micant::abi::MicaSystemTimeOfDayInfo& out) noexcept;

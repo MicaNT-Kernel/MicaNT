@@ -61,6 +61,15 @@ private:
     bool     m_msixMaskRoundtripOk{false};
     bool     m_msixPbaReadOk{false};
     uint64_t m_msixPbaQword0{0};
+    // Milestone 129: Per-Vector PCIe MSI-X Affinity Routing Hardware Verification
+    uint64_t m_msixFirstTblVa{0};
+    uint32_t m_msixFirstTblInPage{0};
+    uint32_t m_msixFirstTblBytes{0};
+    bool     m_msixAffinityOk{false};
+    uint32_t m_msixTargetApicId{0};
+    uint32_t m_msixProgVector{0};
+    uint32_t m_msixReadbackAddr{0};
+    uint32_t m_msixReadbackData{0};
     micant::abi::MicaPciDeviceDesc m_devices[MAX_PCI_DEVICES]{};
     mutable volatile uint32_t m_lock{0};
 
@@ -308,19 +317,50 @@ public:
                 m_msixActiveTableSize = tblSize;
                 m_msixTableBar        = tblBir;
                 m_msixPbaBar          = pbaBir;
+                m_msixFirstTblVa      = tblVa;
+                m_msixFirstTblInPage  = static_cast<uint32_t>(tblInPage);
+                m_msixFirstTblBytes   = static_cast<uint32_t>(tblBytes);
 
                 // Test vector mask/unmask hardware roundtrip on an UNUSED upper slot (never disrupting active NVMe IV 0/1!)
                 uint32_t testIdx = (tblSize > 2u) ? (tblSize - 1u) : ((tblSize > 1u) ? 1u : 0u);
                 if (testIdx * 16u + 16u <= tblBytes) {
-                    auto* vecCtrl = reinterpret_cast<volatile uint32_t*>(tblVa + tblInPage + testIdx * 16u + 12u);
-                    uint32_t orig = *vecCtrl;
-                    uint32_t flipped = orig ^ 1u;
-                    *vecCtrl = flipped;
+                    auto* entryBase = reinterpret_cast<volatile uint32_t*>(tblVa + tblInPage + testIdx * 16u);
+                    uint32_t origAddrLo = entryBase[0];
+                    uint32_t origAddrHi = entryBase[1];
+                    uint32_t origData   = entryBase[2];
+                    uint32_t origCtrl   = entryBase[3];
+
+                    // Mask roundtrip
+                    uint32_t flipped = origCtrl ^ 1u;
+                    entryBase[3] = flipped;
                     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                    uint32_t rb = *vecCtrl;
-                    *vecCtrl = orig;
+                    uint32_t rb = entryBase[3];
+                    entryBase[3] = origCtrl | 1u; // Keep masked during affinity programming
                     __atomic_thread_fence(__ATOMIC_SEQ_CST);
                     m_msixMaskRoundtripOk = ((rb & 1u) == (flipped & 1u));
+
+                    // Milestone 129: Per-Vector PCIe MSI-X Affinity Programming -> AP Core 2 (APIC ID 2, Vector 0x56)!
+                    constexpr uint32_t kTargetApic = 2u;
+                    constexpr uint32_t kTargetVec  = 0x56u;
+                    uint32_t wantAddrLo = 0xFEE00000u | (kTargetApic << 12);
+                    entryBase[0] = wantAddrLo;
+                    entryBase[1] = 0u;
+                    entryBase[2] = kTargetVec;
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                    uint32_t rbAddr = entryBase[0];
+                    uint32_t rbData = entryBase[2];
+                    m_msixTargetApicId = kTargetApic;
+                    m_msixProgVector   = kTargetVec;
+                    m_msixReadbackAddr = rbAddr;
+                    m_msixReadbackData = rbData;
+                    m_msixAffinityOk   = (rbAddr == wantAddrLo && rbData == kTargetVec);
+
+                    // Restore original MSI-X table slot cleanly
+                    entryBase[0] = origAddrLo;
+                    entryBase[1] = origAddrHi;
+                    entryBase[2] = origData;
+                    entryBase[3] = origCtrl;
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
                 }
                 if (pbaVa != 0ULL) {
                     m_msixPbaQword0 = *reinterpret_cast<const volatile uint64_t*>(pbaVa + pbaInPage);
@@ -418,6 +458,11 @@ public:
     [[nodiscard]] bool     isMsixMaskRoundtripOk() const noexcept { return m_msixMaskRoundtripOk; }
     [[nodiscard]] bool     isMsixPbaReadOk() const noexcept { return m_msixPbaReadOk; }
     [[nodiscard]] uint64_t getMsixPbaQword0() const noexcept { return m_msixPbaQword0; }
+    [[nodiscard]] bool     isMsixAffinityOk() const noexcept { return m_msixAffinityOk; }
+    [[nodiscard]] uint32_t getMsixTargetApicId() const noexcept { return m_msixTargetApicId; }
+    [[nodiscard]] uint32_t getMsixProgVector() const noexcept { return m_msixProgVector; }
+    [[nodiscard]] uint32_t getMsixReadbackAddr() const noexcept { return m_msixReadbackAddr; }
+    [[nodiscard]] uint32_t getMsixReadbackData() const noexcept { return m_msixReadbackData; }
     [[nodiscard]] const micant::abi::MicaPciDeviceDesc* getDevice(size_t idx) const noexcept {
         return (idx < m_deviceCount) ? &m_devices[idx] : nullptr;
     }

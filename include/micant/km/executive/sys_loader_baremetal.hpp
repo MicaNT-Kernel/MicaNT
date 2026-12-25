@@ -44,6 +44,7 @@
 #include "micant/km/executive/cab_mpr_xinput_dsound86_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/hal/uefi_runtime128_baremetal.hpp"
+#include "micant/km/hal/vtd_iommu129_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 
 namespace micant::km::sys_loader {
@@ -316,7 +317,9 @@ private:
     volatile uint32_t             m_wdk640Calls{0};
     volatile uint32_t             m_wdk648Calls{0};
     volatile uint32_t             m_wdk656Calls{0};
+    volatile uint32_t             m_wdk664Calls{0};
     volatile uint64_t             m_lastMmioExPte{0};
+    volatile uint32_t             m_halSysIrqMask{0};
     volatile uint32_t             m_infoHardErrors{0};
     uint64_t                      m_synthEprocessObj{0xFFFFF80000004000ULL};
     volatile uint64_t             m_unbiasedInterruptTime{1000000ULL};
@@ -10561,6 +10564,79 @@ private:
         return 1u;
     }
 
+    // Milestone 129: 664-Export Unique WDK — Deep Hardware HAL, VT-d IOMMU, Interrupt Affinity & WHEA/MCA Exports!
+    static uint8_t kHalTranslateBusAddress(
+        uint32_t /*interfaceType*/,
+        uint32_t /*busNumber*/,
+        int64_t busAddress,
+        uint32_t* addressSpace,
+        int64_t* translatedAddress
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk664Calls, 1u, __ATOMIC_RELAXED);
+        if (!translatedAddress || busAddress < 0) return 0u;
+        if (addressSpace) *addressSpace = 0u; // Memory space
+        *translatedAddress = busAddress;      // 1:1 PCIe BAR -> System Physical Address under VT-d Domain 1
+        return 1u;
+    }
+
+    static uint32_t kHalGetInterruptVector(
+        uint32_t /*interfaceType*/,
+        uint32_t /*busNumber*/,
+        uint32_t busInterruptLevel,
+        uint32_t /*busInterruptVector*/,
+        uint8_t* irql,
+        uint64_t* affinity
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk664Calls, 1u, __ATOMIC_RELAXED);
+        uint32_t vec = 0x50u + (busInterruptLevel & 0x0Fu);
+        if (irql) *irql = static_cast<uint8_t>(vec >> 4);
+        if (affinity) *affinity = 0x0FULL; // All 4 physical cores (APIC 0..3)
+        return vec;
+    }
+
+    static uint8_t kHalEnableSystemInterrupt(uint32_t vector, uint8_t /*irql*/, uint32_t /*interruptMode*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk664Calls, 1u, __ATOMIC_RELAXED);
+        if (vector < 0x20u || vector >= 0xF0u) return 0u;
+        __atomic_fetch_or(&self.m_halSysIrqMask, (1u << (vector & 31u)), __ATOMIC_ACQ_REL);
+        return 1u;
+    }
+
+    static void kHalDisableSystemInterrupt(uint32_t vector, uint8_t /*irql*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk664Calls, 1u, __ATOMIC_RELAXED);
+        if (vector >= 0x20u && vector < 0xF0u) {
+            __atomic_fetch_and(&self.m_halSysIrqMask, ~(1u << (vector & 31u)), __ATOMIC_ACQ_REL);
+        }
+    }
+
+    static micant::abi::MicaDmaAdapter* kHalGetAdapter(const void* /*deviceDescription*/, uint32_t* numberOfMapRegisters) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk664Calls, 1u, __ATOMIC_RELAXED);
+        if (numberOfMapRegisters) *numberOfMapRegisters = 64u;
+        return &self.m_dmaAdapter;
+    }
+
+    static int32_t kWheaReportHwError(const micant::abi::MicaWheaErrorPacket* errorPacket) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk664Calls, 1u, __ATOMIC_RELAXED);
+        return micant::km::vtd_whea129::BareMetalWheaMca129::get().reportHwError(errorPacket);
+    }
+
+    static void* kKeRegisterNmiCallback(micant::km::vtd_whea129::MicaNmiCallbackFn callbackRoutine, void* context) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk664Calls, 1u, __ATOMIC_RELAXED);
+        return micant::km::vtd_whea129::BareMetalWheaMca129::get().registerNmiCallback(callbackRoutine, context);
+    }
+
+    static int32_t kKeDeregisterNmiCallback(void* handle) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk664Calls, 1u, __ATOMIC_RELAXED);
+        return micant::km::vtd_whea129::BareMetalWheaMca129::get().deregisterNmiCallback(handle);
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -11219,6 +11295,14 @@ private:
         if (equalExact(funcName, "HalReturnToFirmware"))                      return reinterpret_cast<uint64_t>(&kHalReturnToFirmware);
         if (equalExact(funcName, "KeFlushWriteBuffer"))                       return reinterpret_cast<uint64_t>(&kKeFlushWriteBuffer);
         if (equalExact(funcName, "KeInvalidateAllCaches"))                    return reinterpret_cast<uint64_t>(&kKeInvalidateAllCaches);
+        if (equalExact(funcName, "HalTranslateBusAddress"))                   return reinterpret_cast<uint64_t>(&kHalTranslateBusAddress);
+        if (equalExact(funcName, "HalGetInterruptVector"))                    return reinterpret_cast<uint64_t>(&kHalGetInterruptVector);
+        if (equalExact(funcName, "HalEnableSystemInterrupt"))                 return reinterpret_cast<uint64_t>(&kHalEnableSystemInterrupt);
+        if (equalExact(funcName, "HalDisableSystemInterrupt"))                return reinterpret_cast<uint64_t>(&kHalDisableSystemInterrupt);
+        if (equalExact(funcName, "HalGetAdapter"))                            return reinterpret_cast<uint64_t>(&kHalGetAdapter);
+        if (equalExact(funcName, "WheaReportHwError"))                        return reinterpret_cast<uint64_t>(&kWheaReportHwError);
+        if (equalExact(funcName, "KeRegisterNmiCallback"))                    return reinterpret_cast<uint64_t>(&kKeRegisterNmiCallback);
+        if (equalExact(funcName, "KeDeregisterNmiCallback"))                  return reinterpret_cast<uint64_t>(&kKeDeregisterNmiCallback);
         return 0;
     }
 
@@ -11524,6 +11608,7 @@ public:
     [[nodiscard]] uint32_t getWdk640Calls() const noexcept { return __atomic_load_n(&m_wdk640Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk648Calls() const noexcept { return __atomic_load_n(&m_wdk648Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk656Calls() const noexcept { return __atomic_load_n(&m_wdk656Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk664Calls() const noexcept { return __atomic_load_n(&m_wdk664Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint64_t getLastMmioExPte() const noexcept { return __atomic_load_n(&m_lastMmioExPte, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 

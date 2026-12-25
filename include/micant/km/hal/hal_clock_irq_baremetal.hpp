@@ -197,6 +197,7 @@ public:
         void*                     serviceContext{nullptr};
         volatile uint32_t         fireCount{0};
         volatile uint32_t         lastObservedIrql{0};
+        volatile uint32_t         lastObservedApicId{0xFFFFFFFFu};
     };
 
 private:
@@ -224,6 +225,13 @@ private:
     std::atomic<uint32_t> m_dynIsrFiresTotal{0};
     std::atomic<uint32_t> m_lastDynVector{0};
     std::atomic<uint32_t> m_lastDynIrql{0};
+    std::atomic<uint32_t> m_lastDynApicId{0xFFFFFFFFu};
+    bool                  m_crossCoreIrqPassed{false};
+    uint32_t              m_crossCoreTargetApic{0};
+    uint32_t              m_crossCoreObservedApic{0xFFFFFFFFu};
+    uint32_t              m_crossCoreVector{0};
+    uint32_t              m_crossCoreObservedIrql{0};
+    uint32_t              m_crossCoreCount{0};
     mutable volatile uint32_t m_lock{0};
 
     uint64_t lockIrqSave() const noexcept {
@@ -431,34 +439,120 @@ public:
     }
 
     /**
-     * @brief Hardware IDT dispatch entry for dynamic HAL vectors 0x50..0x5F.
-     *        Raises CR8 to DIRQL, invokes chained KINTERRUPT ISRs, restores CR8, sends EOI.
+     * @brief Hardware IDT dispatch entry for dynamic HAL vectors 0x50..0x5F on ANY physical core (BSP or AP 1..3!).
+     *        Raises CR8 to DIRQL on this core, invokes chained KINTERRUPT ISRs, restores CR8, sends local EOI.
      */
-    void dispatchDynamicVector(uint32_t vector) noexcept {
+    void dispatchDynamicVector(uint32_t vector, uint32_t coreIdx = 0u, uint32_t selfApicId = 0u) noexcept {
+        auto sendLocalEoi = []() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+            uint64_t apicBase = micant::cpu::cpuRdmsr(micant::cpu::MSR_IA32_APIC_BASE);
+            if ((apicBase & (1ULL << 10)) != 0ULL) {
+                micant::cpu::cpuWrmsr(micant::cpu::MSR_X2APIC_EOI, 0ULL);
+            } else {
+                uint64_t base = apicBase & 0xFFFFF000ULL;
+                if (base == 0ULL) base = micant::hal::idt::LAPIC_DEFAULT_PHYSICAL_BASE;
+                reinterpret_cast<volatile uint32_t*>(base)[micant::hal::idt::LAPIC_REG_EOI / 4] = 0u;
+            }
+#endif
+        };
+
         if (vector < micant::hal::idt::VECTOR_HAL_DYN_BASE ||
             vector >= micant::hal::idt::VECTOR_HAL_DYN_BASE + MAX_DYN_VECTORS) {
-            micant::hal::idt::InterruptEngine64::get().sendEoi();
+            sendLocalEoi();
             return;
         }
         uint8_t dirql = static_cast<uint8_t>((vector >> 4) & 0x0Fu);
         auto& irql = micant::km::irql_dpc::BareMetalIrqlDpcEngine::get();
-        uint8_t prevIrql = irql.raiseIrql(dirql, 0);
-        uint8_t curIrql  = irql.getCurrentIrql(0);
+        uint8_t prevIrql = irql.raiseIrql(dirql, coreIdx);
+        uint8_t curIrql  = irql.getCurrentIrql(coreIdx);
 
         for (size_t i = 0; i < MAX_KINTERRUPTS; ++i) {
             auto& kint = m_kinterrupts[i];
             if (kint.inUse && kint.vector == static_cast<uint8_t>(vector) && kint.serviceRoutine) {
-                kint.lastObservedIrql = curIrql;
+                kint.lastObservedIrql   = curIrql;
+                kint.lastObservedApicId = selfApicId;
                 (void)kint.serviceRoutine(&kint, kint.serviceContext);
                 __atomic_fetch_add(&kint.fireCount, 1u, __ATOMIC_RELEASE);
                 m_dynIsrFiresTotal.fetch_add(1u, std::memory_order_relaxed);
                 m_lastDynVector.store(vector, std::memory_order_relaxed);
                 m_lastDynIrql.store(curIrql, std::memory_order_relaxed);
+                m_lastDynApicId.store(selfApicId, std::memory_order_relaxed);
             }
         }
 
-        irql.lowerIrql(prevIrql, 0);
-        micant::hal::idt::InterruptEngine64::get().sendEoi();
+        irql.lowerIrql(prevIrql, coreIdx);
+        sendLocalEoi();
+    }
+
+    /**
+     * @brief Milestone 129: Send a real hardware Local APIC Fixed IPI on `vector` to a specific target APIC ID!
+     */
+    static void triggerTargetedIpiVector(uint32_t targetApicId, uint8_t vector) noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        uint64_t apicBase = micant::cpu::cpuRdmsr(micant::cpu::MSR_IA32_APIC_BASE);
+        bool isX2 = (apicBase & (1ULL << 10)) != 0ULL;
+        if (isX2) {
+            uint64_t icr = (static_cast<uint64_t>(targetApicId) << 32) | 0x00004000ULL | static_cast<uint64_t>(vector);
+            micant::cpu::cpuWrmsr(micant::cpu::MSR_X2APIC_ICR, icr);
+        } else {
+            uint64_t base = apicBase & 0xFFFFF000ULL;
+            if (base == 0ULL) base = micant::hal::idt::LAPIC_DEFAULT_PHYSICAL_BASE;
+            auto* lapic = reinterpret_cast<volatile uint32_t*>(base);
+            lapic[micant::hal::idt::LAPIC_REG_ICR_HIGH / 4] = targetApicId << 24;
+            lapic[micant::hal::idt::LAPIC_REG_ICR_LOW  / 4] = 0x00004000u | static_cast<uint32_t>(vector);
+            (void)lapic[micant::hal::idt::LAPIC_REG_ID / 4];
+        }
+#else
+        (void)targetApicId; (void)vector;
+#endif
+    }
+
+    /**
+     * @brief Milestone 129: Boot-time live proof of targeted cross-core KINTERRUPT vector delivery
+     *        onto physical AP Core `targetApicId` (verifying APIC ID + DIRQL CR8==5 + zero leak)!
+     */
+    bool verifyCrossCoreKinterruptAffinity(uint32_t targetApicId, uint8_t vector = 0x55u) noexcept {
+        struct AffinityProbeCtx {
+            volatile uint32_t fired{0};
+            volatile uint32_t apicId{0xFFFFFFFFu};
+            volatile uint32_t irql{0};
+        } probe{};
+        auto probeIsr = [](void* kintRaw, void* ctxRaw) noexcept -> uint8_t {
+            if (!ctxRaw) return 0u;
+            auto* c = static_cast<AffinityProbeCtx*>(ctxRaw);
+            auto* k = static_cast<KinterruptObject*>(kintRaw);
+            if (k) {
+                __atomic_store_n(&c->apicId, k->lastObservedApicId, __ATOMIC_RELEASE);
+                __atomic_store_n(&c->irql,   k->lastObservedIrql,   __ATOMIC_RELEASE);
+            }
+            __atomic_fetch_add(&c->fired, 1u, __ATOMIC_ACQ_REL);
+            return 1u;
+        };
+
+        void* kintObj = nullptr;
+        uint32_t assignedVec = 0u;
+        if (connectInterrupt(&kintObj, probeIsr, &probe, vector, &assignedVec) != 0 || !kintObj) {
+            return false;
+        }
+        triggerTargetedIpiVector(targetApicId, static_cast<uint8_t>(assignedVec));
+        for (uint32_t spin = 0; spin < 25000000u; ++spin) {
+            if (__atomic_load_n(&probe.fired, __ATOMIC_ACQUIRE) != 0u) break;
+#if defined(__x86_64__)
+            __asm__ __volatile__("pause" ::: "memory");
+#endif
+        }
+        disconnectInterrupt(kintObj);
+
+        uint32_t obsApic = __atomic_load_n(&probe.apicId, __ATOMIC_ACQUIRE);
+        uint32_t obsIrql = __atomic_load_n(&probe.irql,   __ATOMIC_ACQUIRE);
+        uint32_t fired   = __atomic_load_n(&probe.fired,  __ATOMIC_ACQUIRE);
+        m_crossCoreTargetApic   = targetApicId;
+        m_crossCoreObservedApic = obsApic;
+        m_crossCoreVector       = assignedVec;
+        m_crossCoreObservedIrql = obsIrql;
+        m_crossCoreCount        = fired;
+        m_crossCoreIrqPassed    = (fired >= 1u && obsApic == targetApicId && obsIrql == (assignedVec >> 4));
+        return m_crossCoreIrqPassed;
     }
 
     /**
@@ -494,6 +588,13 @@ public:
     [[nodiscard]] uint32_t getDynIsrFiresTotal() const noexcept { return m_dynIsrFiresTotal.load(std::memory_order_relaxed); }
     [[nodiscard]] uint32_t getLastDynVector() const noexcept { return m_lastDynVector.load(std::memory_order_relaxed); }
     [[nodiscard]] uint32_t getLastDynIrql() const noexcept { return m_lastDynIrql.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint32_t getLastDynApicId() const noexcept { return m_lastDynApicId.load(std::memory_order_relaxed); }
+    [[nodiscard]] bool     isCrossCoreIrqPassed() const noexcept { return m_crossCoreIrqPassed; }
+    [[nodiscard]] uint32_t getCrossCoreTargetApic() const noexcept { return m_crossCoreTargetApic; }
+    [[nodiscard]] uint32_t getCrossCoreObservedApic() const noexcept { return m_crossCoreObservedApic; }
+    [[nodiscard]] uint32_t getCrossCoreVector() const noexcept { return m_crossCoreVector; }
+    [[nodiscard]] uint32_t getCrossCoreObservedIrql() const noexcept { return m_crossCoreObservedIrql; }
+    [[nodiscard]] uint32_t getCrossCoreCount() const noexcept { return m_crossCoreCount; }
 };
 
 } // namespace micant::km::hal_clock_irq

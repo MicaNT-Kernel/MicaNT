@@ -2815,6 +2815,16 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return static_cast<uint64_t>(st);
     }
 
+    if (ssn == 0x172) { // NtQueryHalHardening129 (Milestone 129 Deep Hardware HAL + Live VT-d IOMMU, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaHal129Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaHal129Telemetry tel{};
+        HalpFillHal129Telemetry(tel, false);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 

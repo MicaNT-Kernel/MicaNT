@@ -32,6 +32,7 @@ namespace micant::km::acpi_baremetal {
 
 inline constexpr uint32_t SIG_FACP = 0x50434146u; // "FACP" (FADT)
 inline constexpr uint32_t SIG_DSDT = 0x54445344u; // "DSDT"
+inline constexpr uint32_t SIG_SSDT = 0x54445353u; // "SSDT" (Secondary System Description Table)
 inline constexpr uint32_t SIG_APIC = 0x43495041u; // "APIC" (MADT)
 inline constexpr uint32_t SIG_HPET = 0x54455048u; // "HPET"
 inline constexpr uint32_t SIG_MCFG = 0x4746434Du; // "MCFG"
@@ -191,6 +192,16 @@ private:
     uint32_t m_amlNameOpCount{0};
     bool     m_amlPciRootFound{false};
     char     m_amlPciRootHid[16]{};
+    // Milestone 129: Deep ACPI SSDT + _CRS Resource Descriptor Decoding + PM1a_EN SCI Arming
+    uint32_t m_ssdtCount{0};
+    uint32_t m_crsBlocksDecoded{0};
+    uint32_t m_crsIrqDescs{0};
+    uint32_t m_crsIoDescs{0};
+    uint32_t m_crsMemDescs{0};
+    uint32_t m_crsBusDescs{0};
+    bool     m_pm1aEnArmed{false};
+    uint16_t m_pm1aEnReadback{0};
+    uint16_t m_pm1aStsReadback{0};
     struct SratCpuAffinity {
         uint32_t apicId{0};
         uint32_t proximityDomain{0};
@@ -630,6 +641,7 @@ private:
         m_amlPciRootFound = false;
         std::memset(m_amlPciRootHid, 0, sizeof(m_amlPciRootHid));
         walkAmlBlock(aml, sizeof(AcpiSdtHeaderRaw), len, 0u, false);
+        scanAmlCrsResources(aml, sizeof(AcpiSdtHeaderRaw), len);
         m_amlParsedOk = (m_amlNamespaceObjects > 0u);
 
         uint16_t dummyA = 0, dummyB = 0;
@@ -890,6 +902,87 @@ private:
         m_sratNumaNodes = (nodes > 0) ? nodes : 1u;
     }
 
+    /**
+     * @brief Milestone 129: Decode ACPI 6.x _CRS (Current Resource Settings) Small/Large
+     *        Resource Descriptor buffers inside DSDT/SSDT AML bytecode (IRQ/IO/Mem/Bus).
+     */
+    void scanAmlCrsResources(const uint8_t* aml, size_t start, size_t end) noexcept {
+        if (!aml || start >= end) return;
+        for (size_t i = start; i + 8u < end; ++i) {
+            // Match AML NameOp (0x08) "_CRS" followed by BufferOp (0x11)
+            if (aml[i] != 0x08u || aml[i + 1] != '_' || aml[i + 2] != 'C' ||
+                aml[i + 3] != 'R' || aml[i + 4] != 'S' || aml[i + 5] != 0x11u) {
+                continue;
+            }
+            size_t pos = i + 6u;
+            size_t bufPkgEnd = 0u;
+            if (!readAmlPkgLength(aml, end, pos, bufPkgEnd)) continue;
+            // Skip BufferSize Integer operand (BytePrefix 0x0A, WordPrefix 0x0B, DWordPrefix 0x0C, or Zero/One/Const)
+            if (pos >= bufPkgEnd) continue;
+            uint8_t szOp = aml[pos++];
+            if (szOp == 0x0Au) pos += 1u;
+            else if (szOp == 0x0Bu) pos += 2u;
+            else if (szOp == 0x0Cu) pos += 4u;
+            else if (szOp == 0x0Eu) pos += 8u;
+            if (pos >= bufPkgEnd) continue;
+
+            // Walk ACPI 6.x Resource Data Tags until End Tag (0x79)
+            bool decodedAny = false;
+            size_t r = pos;
+            while (r < bufPkgEnd) {
+                uint8_t tag = aml[r];
+                if ((tag & 0x80u) == 0u) { // Small Resource Data Type
+                    uint8_t itemName = static_cast<uint8_t>((tag >> 3) & 0x0Fu);
+                    uint8_t itemLen  = static_cast<uint8_t>(tag & 0x07u);
+                    if (r + 1u + itemLen > bufPkgEnd) break;
+                    if (itemName == 0x0Fu) { // End Tag (0x79)
+                        break;
+                    }
+                    if (itemName == 0x04u) { // IRQ Format Descriptor (0x22 / 0x23)
+                        m_crsIrqDescs++;
+                        decodedAny = true;
+                    } else if (itemName == 0x08u || itemName == 0x09u) { // I/O Port (0x47) / Fixed I/O (0x4B)
+                        m_crsIoDescs++;
+                        decodedAny = true;
+                    }
+                    r += 1u + itemLen;
+                } else { // Large Resource Data Type
+                    if (r + 3u > bufPkgEnd) break;
+                    uint16_t itemLen = static_cast<uint16_t>(aml[r + 1u]) |
+                                       (static_cast<uint16_t>(aml[r + 2u]) << 8);
+                    if (r + 3u + itemLen > bufPkgEnd) break;
+                    if (tag == 0x86u) { // 32-bit Fixed Memory Range Descriptor
+                        m_crsMemDescs++;
+                        decodedAny = true;
+                    } else if ((tag == 0x87u || tag == 0x88u || tag == 0x8Au) && itemLen >= 4u) {
+                        // DWord / Word / QWord Address Space Descriptor: Resource Type @ byte +3
+                        uint8_t resType = aml[r + 3u];
+                        if (resType == 0u)      m_crsMemDescs++;
+                        else if (resType == 1u) m_crsIoDescs++;
+                        else if (resType == 2u) m_crsBusDescs++;
+                        decodedAny = true;
+                    } else if (tag == 0x89u) { // Extended Interrupt Descriptor
+                        m_crsIrqDescs++;
+                        decodedAny = true;
+                    }
+                    r += 3u + itemLen;
+                }
+            }
+            if (decodedAny) {
+                m_crsBlocksDecoded++;
+            }
+        }
+    }
+
+    void parseSsdt(const AcpiSdtHeaderRaw* hdr) noexcept {
+        if (!hdr || hdr->length <= sizeof(AcpiSdtHeaderRaw) || hdr->length > 1024 * 1024) return;
+        const auto* aml = reinterpret_cast<const uint8_t*>(hdr);
+        m_ssdtCount++;
+        walkAmlBlock(aml, sizeof(AcpiSdtHeaderRaw), hdr->length, 0u, false);
+        scanAmlCrsResources(aml, sizeof(AcpiSdtHeaderRaw), hdr->length);
+        if (m_amlNamespaceObjects > 0u) m_amlParsedOk = true;
+    }
+
     void inspectTable(const AcpiSdtHeaderRaw* hdr) noexcept {
         if (!hdr || hdr->length < sizeof(AcpiSdtHeaderRaw) || hdr->length > 65536) return;
         if (!verifyChecksum(reinterpret_cast<const uint8_t*>(hdr), hdr->length)) return;
@@ -897,6 +990,7 @@ private:
         recordRawTable(hdr->signature, hdr->length, reinterpret_cast<uint64_t>(hdr));
         switch (hdr->signature) {
             case SIG_FACP: parseFadt(hdr); break;
+            case SIG_SSDT: parseSsdt(hdr); break;
             case SIG_APIC: parseMadt(hdr); break;
             case SIG_HPET: parseHpet(hdr); break;
             case SIG_MCFG: parseMcfg(hdr); break;
@@ -930,6 +1024,9 @@ public:
         m_vtdVersionReg = m_vtdGstsReg = 0;
         m_amlParsedOk = m_amlPciRootFound = false;
         m_amlNamespaceObjects = m_amlScopeCount = m_amlDeviceCount = m_amlMethodCount = m_amlNameOpCount = 0;
+        m_ssdtCount = m_crsBlocksDecoded = m_crsIrqDescs = m_crsIoDescs = m_crsMemDescs = m_crsBusDescs = 0;
+        m_pm1aEnArmed = false;
+        m_pm1aEnReadback = m_pm1aStsReadback = 0;
         std::memset(m_amlPciRootHid, 0, sizeof(m_amlPciRootHid));
         m_sratCpuCount = m_sratMemCount = 0;
         m_rawTableCount = 0;
@@ -1148,10 +1245,47 @@ public:
         return (idx < m_dmarDrhdCount) ? m_dmarDrhdPhys[idx] : 0ULL;
     }
     [[nodiscard]] bool     isVtdMmioMapped() const noexcept { return m_vtdMmioMapped; }
+    [[nodiscard]] uint64_t getVtdMmioVa() const noexcept { return m_vtdMmioVa; }
     [[nodiscard]] uint32_t getVtdVersionReg() const noexcept { return m_vtdVersionReg; }
     [[nodiscard]] uint32_t getVtdGstsReg() const noexcept { return m_vtdGstsReg; }
+    void refreshVtdGstsReg() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        if (m_vtdMmioMapped && m_vtdMmioVa != 0ULL) {
+            m_vtdGstsReg = *reinterpret_cast<const volatile uint32_t*>(m_vtdMmioVa + 0x1Cu);
+        }
+#endif
+    }
     [[nodiscard]] uint64_t getVtdCapReg() const noexcept { return m_vtdCapReg; }
     [[nodiscard]] uint64_t getVtdEcapReg() const noexcept { return m_vtdEcapReg; }
+    /**
+     * @brief Milestone 129: Arm ACPI PM1a_EN Power-Button SCI (bit 8 = PWRBTN_EN)
+     *        & verify live hardware ICH9 PM1a register latch!
+     */
+    bool armPm1aSciEvents() noexcept {
+        m_pm1aEnArmed = false;
+        if (m_pm1aEvtPort == 0u || m_pm1aEvtPort >= 0xFFF0u) return false;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        uint16_t stsPort = static_cast<uint16_t>(m_pm1aEvtPort);
+        uint16_t enPort  = static_cast<uint16_t>(m_pm1aEvtPort + 2u);
+        uint16_t sts = inwPort(stsPort);
+        if (sts != 0u) outwPort(stsPort, sts); // Write-1-to-clear pending status
+        uint16_t en = inwPort(enPort);
+        outwPort(enPort, static_cast<uint16_t>(en | 0x0100u)); // Bit 8: PWRBTN_EN
+        m_pm1aEnReadback  = inwPort(enPort);
+        m_pm1aStsReadback = inwPort(stsPort);
+        m_pm1aEnArmed     = ((m_pm1aEnReadback & 0x0100u) != 0u);
+#endif
+        return m_pm1aEnArmed;
+    }
+    [[nodiscard]] uint32_t getSsdtCount() const noexcept { return m_ssdtCount; }
+    [[nodiscard]] uint32_t getCrsBlocksDecoded() const noexcept { return m_crsBlocksDecoded; }
+    [[nodiscard]] uint32_t getCrsIrqDescs() const noexcept { return m_crsIrqDescs; }
+    [[nodiscard]] uint32_t getCrsIoDescs() const noexcept { return m_crsIoDescs; }
+    [[nodiscard]] uint32_t getCrsMemDescs() const noexcept { return m_crsMemDescs; }
+    [[nodiscard]] uint32_t getCrsBusDescs() const noexcept { return m_crsBusDescs; }
+    [[nodiscard]] bool     isPm1aEnArmed() const noexcept { return m_pm1aEnArmed; }
+    [[nodiscard]] uint16_t getPm1aEnReadback() const noexcept { return m_pm1aEnReadback; }
+    [[nodiscard]] uint16_t getPm1aStsReadback() const noexcept { return m_pm1aStsReadback; }
     [[nodiscard]] bool     isAmlParsedOk() const noexcept { return m_amlParsedOk; }
     [[nodiscard]] uint32_t getAmlNamespaceObjects() const noexcept { return m_amlNamespaceObjects; }
     [[nodiscard]] uint32_t getAmlScopeCount() const noexcept { return m_amlScopeCount; }

@@ -1202,6 +1202,94 @@ void HalpFillUefi128Telemetry(micant::abi::MicaUefi128Telemetry& tel) noexcept {
     );
 }
 
+void HalpFillHal129Telemetry(micant::abi::MicaHal129Telemetry& tel, bool isAp) noexcept {
+    static volatile uint32_t s_apHal129Calls = 0u;
+    if (isAp) __atomic_add_fetch(&s_apHal129Calls, 1u, __ATOMIC_RELAXED);
+
+    std::memset(&tel, 0, sizeof(tel));
+    tel.magic = micant::abi::MICA_M129_HAL_MAGIC;
+
+    const auto& vtd    = micant::km::vtd_whea129::BareMetalVtdIommu129::get();
+    const auto& whea   = micant::km::vtd_whea129::BareMetalWheaMca129::get();
+    const auto& pci    = micant::km::hal_pci_dma::BareMetalHalPciEngine::get();
+    const auto& irq    = micant::km::hal_clock_irq::BareMetalHalInterruptController::get();
+    const auto& acpi   = micant::km::acpi_baremetal::BareMetalAcpiHal::get();
+    const auto& uefi   = micant::km::uefi128_baremetal::BareMetalUefiHardening128::get();
+    const auto& smp    = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+    const auto& sysLdr = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+
+    tel.vtdActive               = vtd.isActive() ? 1u : 0u;
+    tel.vtdRtps                 = vtd.isRtps() ? 1u : 0u;
+    tel.vtdTes                  = vtd.isTes() ? 1u : 0u;
+    tel.vtdAwLevels             = vtd.getAwLevels();
+    tel.vtdDomainCount          = vtd.isActive() ? 1u : 0u;
+    tel.vtdMappedGb             = vtd.getMappedGb();
+    tel.vtdContextInvalidations = vtd.getContextInvCount();
+    tel.vtdIotlbInvalidations   = vtd.getIotlbInvCount();
+    tel.vtdGstsBefore           = vtd.getGstsBefore();
+    tel.vtdGstsAfter            = vtd.getGstsAfter();
+    tel.vtdCapReg               = vtd.getCapReg();
+    tel.vtdEcapReg              = vtd.getEcapReg();
+    tel.vtdRootTablePhys        = vtd.getRootTablePhys();
+    tel.vtdSlPml4Phys           = vtd.getSlPml4Phys();
+
+    tel.vtdFaultTestPassed      = vtd.isFaultTestPassed() ? 1u : 0u;
+    tel.vtdFaultBlockedNvme     = vtd.isFaultBlockedNvme() ? 1u : 0u;
+    tel.vtdFaultGuardIntact     = vtd.isFaultGuardIntact() ? 1u : 0u;
+    tel.vtdFaultFrcdValid       = vtd.isFaultFrcdValid() ? 1u : 0u;
+    tel.vtdFaultReason          = vtd.getFaultReason();
+    tel.vtdFaultSourceId        = vtd.getFaultSourceId();
+    tel.vtdRemapReadBackOk      = vtd.isRemapReadBackOk() ? 1u : 0u;
+    tel.vtdFstsBeforeClear      = vtd.getFstsBeforeClear();
+    tel.vtdFstsAfterClear       = vtd.getFstsAfterClear();
+    tel.vtdFaultAddr            = vtd.getFaultAddr();
+
+    tel.msixDevicesEnumerated   = pci.getMsixCapCount();
+    tel.msixAffinityTestPassed  = pci.isMsixAffinityOk() ? 1u : 0u;
+    tel.msixTargetApicId        = pci.getMsixTargetApicId();
+    tel.msixProgrammedVector    = pci.getMsixProgVector();
+    tel.msixReadbackAddr        = pci.getMsixReadbackAddr();
+    tel.msixReadbackData        = pci.getMsixReadbackData();
+    tel.crossCoreIrqPassed      = irq.isCrossCoreIrqPassed() ? 1u : 0u;
+    tel.crossCoreIrqTargetApic  = irq.getCrossCoreTargetApic();
+    tel.crossCoreIrqObservedApic= irq.getCrossCoreObservedApic();
+    tel.crossCoreIrqVector      = irq.getCrossCoreVector();
+    tel.crossCoreIrqObservedIrql= irq.getCrossCoreObservedIrql();
+    tel.crossCoreIrqCount       = irq.getCrossCoreCount();
+
+    tel.acpiSsdtCount           = acpi.getSsdtCount();
+    tel.acpiCrsBlocksDecoded    = acpi.getCrsBlocksDecoded();
+    tel.acpiCrsIrqDescs         = acpi.getCrsIrqDescs();
+    tel.acpiCrsIoDescs          = acpi.getCrsIoDescs();
+    tel.acpiCrsMemDescs         = acpi.getCrsMemDescs();
+    tel.acpiCrsBusDescs         = acpi.getCrsBusDescs();
+    tel.acpiPm1aEvtPort         = acpi.getPm1aEvtPort();
+    tel.acpiPm1aEnArmed         = acpi.isPm1aEnArmed() ? 1u : 0u;
+    tel.acpiPm1aEnReadback      = acpi.getPm1aEnReadback();
+    tel.acpiPm1aStsReadback     = acpi.getPm1aStsReadback();
+    tel.acpiSciGsi              = acpi.getSciIrq();
+    uint32_t rstMask = micant::abi::MICA_HAL_RESET_CF9_KBD;
+    if (uefi.isResetSystemWired()) rstMask |= micant::abi::MICA_HAL_RESET_UEFI_RT;
+    if (acpi.hasResetReg())        rstMask |= micant::abi::MICA_HAL_RESET_ACPI_REG;
+    if (acpi.hasS5())              rstMask |= micant::abi::MICA_HAL_RESET_ACPI_S5;
+    tel.acpiResetFallbackMask   = rstMask;
+
+    tel.mceSupported            = whea.isMceSupported() ? 1u : 0u;
+    tel.mcaSupported            = whea.isMcaSupported() ? 1u : 0u;
+    tel.mceCoresMask            = smp.getMceCoresMask();
+    tel.mcaBankCount            = whea.getMcaBankCount();
+    tel.mcaCtlPresent           = whea.getMcaCtlPresent();
+    tel.mcaBanksCleared         = whea.getMcaBanksCleared();
+    tel.mcgCapMsr               = whea.getMcgCapMsr();
+    tel.mcgStatusMsr            = whea.getMcgStatusMsr();
+    tel.wheaErrorsReported      = whea.getWheaErrorsReported();
+    tel.wheaActiveNmiCallbacks  = whea.getActiveNmiCallbacks();
+    tel.wheaTotalNmiRegs        = whea.getTotalNmiRegs();
+
+    tel.wdk664Calls             = sysLdr.getWdk664Calls();
+    tel.apHal129Calls           = __atomic_load_n(&s_apHal129Calls, __ATOMIC_ACQUIRE);
+}
+
 KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
 }

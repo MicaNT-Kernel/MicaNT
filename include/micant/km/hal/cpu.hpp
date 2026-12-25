@@ -71,7 +71,12 @@ inline constexpr uint32_t MSR_IA32_SPEC_CTRL          = 0x00000048; // IBRS (0),
 inline constexpr uint32_t MSR_IA32_PRED_CMD           = 0x00000049; // IBPB (0)
 inline constexpr uint32_t MSR_IA32_ARCH_CAPABILITIES  = 0x0000010A;
 inline constexpr uint32_t MSR_IA32_FLUSH_CMD          = 0x0000010B; // L1D_FLUSH (0)
+inline constexpr uint32_t MSR_IA32_MCG_CAP            = 0x00000179; // Machine Check Global Capabilities
+inline constexpr uint32_t MSR_IA32_MCG_STATUS         = 0x0000017A; // Machine Check Global Status
+inline constexpr uint32_t MSR_IA32_MCG_CTL            = 0x0000017B; // Machine Check Global Control
 inline constexpr uint32_t MSR_IA32_PAT                = 0x00000277; // Page Attribute Table (8 x 8-bit cache types)
+inline constexpr uint32_t MSR_IA32_MC0_CTL            = 0x00000400; // Machine Check Bank 0 Control (+4*i)
+inline constexpr uint32_t MSR_IA32_MC0_STATUS         = 0x00000401; // Machine Check Bank 0 Status (+4*i)
 inline constexpr uint64_t MICA_IA32_PAT_WC_VALUE      = 0x0007050100070406ULL; // PAT0=WB PAT1=WT PAT2=UC- PAT3=UC PAT4=WC PAT5=WP PAT6=UC- PAT7=UC
 inline constexpr uint32_t MSR_X2APIC_ID               = 0x00000802;
 inline constexpr uint32_t MSR_X2APIC_VERSION          = 0x00000803;
@@ -814,6 +819,43 @@ inline uint64_t readPatMsr() noexcept {
     return hasPatSupport() ? cpuRdmsr(MSR_IA32_PAT) : 0ULL;
 #else
     return 0ULL;
+#endif
+}
+
+/**
+ * @brief Probe CPUID Leaf 1 EDX[7] (MCE) and EDX[14] (MCA) & enable CR4.MCE (bit 6) per core.
+ */
+inline bool hasMceSupport() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint32_t a1 = 1u, b1 = 0u, c1 = 0u, d1 = 0u;
+    __asm__ __volatile__("cpuid" : "+a"(a1), "=b"(b1), "=c"(c1), "=d"(d1));
+    return (d1 & (1u << 7)) != 0u;
+#else
+    return false;
+#endif
+}
+
+inline bool hasMcaSupport() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint32_t a1 = 1u, b1 = 0u, c1 = 0u, d1 = 0u;
+    __asm__ __volatile__("cpuid" : "+a"(a1), "=b"(b1), "=c"(c1), "=d"(d1));
+    return (d1 & (1u << 14)) != 0u;
+#else
+    return false;
+#endif
+}
+
+inline bool enableMceIfSupported() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    if (!hasMceSupport()) return false;
+    uint64_t cr4 = 0ULL;
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    cr4 |= (1ULL << 6); // CR4.MCE
+    __asm__ __volatile__("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    return (cr4 & (1ULL << 6)) != 0ULL;
+#else
+    return false;
 #endif
 }
 

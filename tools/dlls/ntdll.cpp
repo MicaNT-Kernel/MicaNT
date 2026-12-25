@@ -104,6 +104,7 @@
 #include "micant/shared/abi/dx938_mfp_bcprim_xiuap126.hpp"
 #include "micant/shared/abi/dx1143_dml_dx1043_cbase127.hpp"
 #include "micant/shared/abi/uefi_hardening128.hpp"
+#include "micant/shared/abi/hal_hardening129.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5728,6 +5729,19 @@ __declspec(dllexport) uint64_t NtFirmwareEnvAndTableOp128(
 ) noexcept {
     if (!req || reqLen < sizeof(micant::abi::MicaFirmwareOpReq)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x171, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+// ============================================================================
+// Milestone 129: Deep Hardware HAL, Live Intel VT-d IOMMU (GSTS.TES=1),
+//   MSI-X/Cross-Core IRQ Affinity, Deep ACPI _CRS/PM1a & 4-Core MCE/WHEA (0x172)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtQueryHalHardening129(
+    micant::abi::MicaHal129Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaHal129Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x172, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

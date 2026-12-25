@@ -303,6 +303,7 @@ private:
     volatile uint32_t m_x2ApicCoresMask{0};
     volatile uint32_t m_cetCoresMask{0};
     volatile uint32_t m_patWcCoresMask{0};
+    volatile uint32_t m_mceCoresMask{0};
     uint32_t          m_cpuSecurityCaps{0};
     uint32_t          m_extCpuSecurityCaps{0};
     uint64_t          m_archCapabilitiesMsr{0};
@@ -827,6 +828,9 @@ private:
         }
         if (micant::cpu::programPatWriteCombining()) {
             __atomic_fetch_or(&m_patWcCoresMask, bit, __ATOMIC_ACQ_REL);
+        }
+        if (micant::cpu::enableMceIfSupported()) {
+            __atomic_fetch_or(&m_mceCoresMask, bit, __ATOMIC_ACQ_REL);
         }
 #if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
         {
@@ -2147,6 +2151,9 @@ public:
     }
     [[nodiscard]] uint32_t getPatWcCoresMask() const noexcept {
         return __atomic_load_n(&m_patWcCoresMask, __ATOMIC_ACQUIRE);
+    }
+    [[nodiscard]] uint32_t getMceCoresMask() const noexcept {
+        return __atomic_load_n(&m_mceCoresMask, __ATOMIC_ACQUIRE);
     }
     [[nodiscard]] bool     isMadtParsed() const noexcept { return m_madtParsed; }
     [[nodiscard]] bool     isBenchPassed() const noexcept { return m_benchPassed; }

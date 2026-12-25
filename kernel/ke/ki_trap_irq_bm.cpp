@@ -1150,7 +1150,10 @@ extern "C" __attribute__((used)) void KiHalDynamicVectorHandler(uint32_t vector)
     micant::km::smap::clacIfSmap();
     auto& cpuSec = micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get();
     bool kptiFromUser = cpuSec.enterKernelFromUserCr3();
-    micant::km::hal_clock_irq::BareMetalHalInterruptController::get().dispatchDynamicVector(vector);
+    auto& hwSmp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+    uint32_t coreIdx = hwSmp.getCurrentLogicalCoreIdx();
+    uint32_t apicId  = hwSmp.readSelfApicId();
+    micant::km::hal_clock_irq::BareMetalHalInterruptController::get().dispatchDynamicVector(vector, coreIdx, apicId);
     if (kptiFromUser) cpuSec.exitKernelToUserCr3();
 }
 
