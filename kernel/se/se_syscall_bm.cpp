@@ -2188,6 +2188,30 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x13E) { // NtDmoDdDcDciOpMica (Milestone 103, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaDmoDdDcDciOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaDmoDdDcDciOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.text[sizeof(req.text) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t st = HalpExecuteM103Op(callerPid, false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x13F) { // NtQueryM103Telemetry (Milestone 103, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM103Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaM103Telemetry tel{};
+        HalpFillM103Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -4545,6 +4569,51 @@ uint32_t HalpExecuteM102Op(
         }
         case micant::abi::MICA_M102_OP_PT_QUERY:
             eng.ptNoteOp(isAp); req.statusOut = 0u; return 0u;
+        default:
+            req.statusOut = 87u; return 0xC000000Du;
+    }
+}
+
+uint32_t HalpExecuteM103Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaDmoDdDcDciOpReq& req
+) noexcept {
+    auto& eng = micant::km::dmo_dd_dc_dci103_baremetal::BareMetalM103Engine::get();
+    switch (req.op) {
+        case micant::abi::MICA_M103_OP_DMO_NOTE:
+            eng.dmoNoteOp(isAp); req.statusOut = 0u; return 0u;
+        case micant::abi::MICA_M103_OP_DDRAW_OPEN: {
+            uint64_t h = eng.ddrawOpen(callerPid, isAp, req.arg0, req.flags, req.text);
+            req.handle = h; req.result0 = h; req.statusOut = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M103_OP_DDRAW_CLOSE: {
+            bool ok = eng.ddrawClose(callerPid, isAp, req.handle);
+            req.statusOut = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M103_OP_DDRAW_NOTE:
+            eng.ddrawNoteOp(isAp); req.statusOut = 0u; return 0u;
+        case micant::abi::MICA_M103_OP_DCOMP_OPEN: {
+            uint64_t h = eng.dcompOpen(callerPid, isAp, req.arg0, req.flags, req.text);
+            req.handle = h; req.result0 = h; req.statusOut = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M103_OP_DCOMP_CLOSE: {
+            bool ok = eng.dcompClose(callerPid, isAp, req.handle);
+            req.statusOut = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M103_OP_DCOMP_COMMIT: {
+            uint64_t c = eng.dcompCommit(callerPid, isAp, req.handle);
+            req.result0 = c; req.statusOut = 0u; return 0u;
+        }
+        case micant::abi::MICA_M103_OP_DCI_OPEN: {
+            uint64_t h = eng.dciOpen(callerPid, isAp, req.arg0, req.flags, req.text);
+            req.handle = h; req.result0 = h; req.statusOut = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M103_OP_DCI_CLOSE: {
+            bool ok = eng.dciClose(callerPid, isAp, req.handle);
+            req.statusOut = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M103_OP_DCI_NOTE:
+            eng.dciNoteOp(isAp); req.statusOut = 0u; return 0u;
         default:
             req.statusOut = 87u; return 0xC000000Du;
     }

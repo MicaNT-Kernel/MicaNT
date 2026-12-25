@@ -351,6 +351,10 @@ def main():
         ("tools/dlls/loadperf.cpp", "loadperf.dll"),
         ("tools/dlls/odbccp32.cpp", "odbccp32.dll"),
         ("tools/dlls/prntvpt.cpp", "prntvpt.dll"),
+        ("tools/dlls/msdmo.cpp", "msdmo.dll"),
+        ("tools/dlls/ddraw.cpp", "ddraw.dll"),
+        ("tools/dlls/dcomp.cpp", "dcomp.dll"),
+        ("tools/dlls/dciman32.cpp", "dciman32.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -1409,6 +1413,46 @@ def main():
                     cmd.append(str(k32_implib))
                 prntvpt_implib = repo_root / "build" / "libprntvpt.a"
                 cmd.append(f"-Wl,--out-implib,{prntvpt_implib}")
+            elif name == "msdmo.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                msdmo_implib = repo_root / "build" / "libmsdmo.a"
+                cmd.append(f"-Wl,--out-implib,{msdmo_implib}")
+            elif name == "ddraw.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                ddraw_implib = repo_root / "build" / "libddraw.a"
+                cmd.append(f"-Wl,--out-implib,{ddraw_implib}")
+            elif name == "dcomp.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                dcomp_implib = repo_root / "build" / "libdcomp.a"
+                cmd.append(f"-Wl,--out-implib,{dcomp_implib}")
+            elif name == "dciman32.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                dciman_implib = repo_root / "build" / "libdciman32.a"
+                cmd.append(f"-Wl,--out-implib,{dciman_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -3030,6 +3074,38 @@ def main():
         ]
         run_command(cmd_m102, "win32_m102_test.exe")
         print(f"      {GREEN}Compiled win32_m102_test.exe ({m102_out.stat().st_size:,} bytes, dynamic KERNEL32+NEWDEV+LOADPERF+ODBCCP32+PRNTVPT IAT){RESET}")
+
+    # Milestone 103: 126 Known DLLs (msdmo/ddraw/dcomp/dciman32) + 141 API-Sets + LANDMARK 456 WDK!
+    unmod_m103_src = repo_root / "tools" / "unmod_m103_cxx23.cpp"
+    if unmod_m103_src.exists():
+        unmod_m103_out = system32 / "unmod_m103_cxx23.exe"
+        cmd_um103 = [
+            cxx, "-std=c++23", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m103_src), "-lmsdmo", "-lddraw", "-ldcomp", "-ldciman32", "-luuid", "-o", str(unmod_m103_out)
+        ]
+        run_command(cmd_um103, "unmod_m103_cxx23.exe (Unmodified Retail C++23 MSDMO+DDRAW+DCOMP+DCIMAN32)")
+        print(f"      {GREEN}Compiled unmod_m103_cxx23.exe ({unmod_m103_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 MSDMO+DDRAW+DCOMP+DCIMAN32){RESET}")
+
+    msdmo_implib  = repo_root / "build" / "libmsdmo.a"
+    ddraw_implib  = repo_root / "build" / "libddraw.a"
+    dcomp_implib  = repo_root / "build" / "libdcomp.a"
+    dciman_implib = repo_root / "build" / "libdciman32.a"
+    m103_src = repo_root / "tools" / "win32_m103_test.cpp"
+    if (kernel32_implib.exists() and msdmo_implib.exists() and ddraw_implib.exists()
+            and dcomp_implib.exists() and dciman_implib.exists() and m103_src.exists()):
+        m103_out = system32 / "win32_m103_test.exe"
+        cmd_m103 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m103_src),
+            str(kernel32_implib), str(msdmo_implib), str(ddraw_implib),
+            str(dcomp_implib), str(dciman_implib),
+            "-o", str(m103_out)
+        ]
+        run_command(cmd_m103, "win32_m103_test.exe")
+        print(f"      {GREEN}Compiled win32_m103_test.exe ({m103_out.stat().st_size:,} bytes, dynamic KERNEL32+MSDMO+DDRAW+DCOMP+DCIMAN32 IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

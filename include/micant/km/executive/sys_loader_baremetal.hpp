@@ -262,6 +262,7 @@ private:
     volatile uint32_t             m_wdkCpNlsCalls{0};
     volatile uint32_t             m_wdkRegAltCalls{0};
     volatile uint32_t             m_wdkVerOemCalls{0};
+    volatile uint32_t             m_wdkRunOnceSdCalls{0};
 
     struct RtlRegKvEntry {
         bool     inUse;
@@ -7958,6 +7959,176 @@ private:
         return 0;
     }
 
+    // Milestone 103: LANDMARK 456-Export Unique WDK (+8 RTL Run-Once Sync, SD Control/ValidRelative & UTF8 Ex):
+    // RtlRunOnceInitialize, RtlRunOnceBeginInitialize, RtlRunOnceComplete, RtlRunOnceExecuteOnce,
+    // RtlGetControlSecurityDescriptor, RtlSetControlSecurityDescriptor, RtlValidRelativeSecurityDescriptor, RtlInitUTF8StringEx
+    static void kRtlRunOnceInitialize(micant::abi::MicaRtlRunOnce* runOnce) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRunOnceSdCalls, 1u, __ATOMIC_RELAXED);
+        if (runOnce) __atomic_store_n(&runOnce->value, 0ULL, __ATOMIC_RELEASE);
+    }
+
+    static int32_t kRtlRunOnceBeginInitialize(
+        micant::abi::MicaRtlRunOnce* runOnce,
+        uint32_t flags,
+        void** context
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRunOnceSdCalls, 1u, __ATOMIC_RELAXED);
+        if (!runOnce) return static_cast<int32_t>(0xC000000Du);
+        for (;;) {
+            uint64_t val = __atomic_load_n(&runOnce->value, __ATOMIC_ACQUIRE);
+            uint64_t state = val & 3ULL;
+            if (state == 2ULL) {
+                if (context) *context = reinterpret_cast<void*>(val & ~3ULL);
+                return 0; // STATUS_SUCCESS
+            }
+            if ((flags & micant::abi::MICA_RTL_RUN_ONCE_CHECK_ONLY) != 0u) {
+                return static_cast<int32_t>(0xC0000001u); // STATUS_UNSUCCESSFUL
+            }
+            if (state == 0ULL) {
+                uint64_t expected = 0ULL;
+                if (__atomic_compare_exchange_n(&runOnce->value, &expected, 1ULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    return 0x00000103; // STATUS_PENDING
+                }
+                continue;
+            }
+            if ((flags & micant::abi::MICA_RTL_RUN_ONCE_ASYNC) != 0u) {
+                return 0x00000103; // STATUS_PENDING
+            }
+            __asm__ __volatile__("pause" ::: "memory");
+        }
+    }
+
+    static int32_t kRtlRunOnceComplete(
+        micant::abi::MicaRtlRunOnce* runOnce,
+        uint32_t flags,
+        void* context
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRunOnceSdCalls, 1u, __ATOMIC_RELAXED);
+        if (!runOnce) return static_cast<int32_t>(0xC000000Du);
+        if ((flags & micant::abi::MICA_RTL_RUN_ONCE_INIT_FAILED) != 0u) {
+            __atomic_store_n(&runOnce->value, 0ULL, __ATOMIC_RELEASE);
+            return 0;
+        }
+        uint64_t ptrVal = reinterpret_cast<uint64_t>(context);
+        if ((ptrVal & 3ULL) != 0ULL) return static_cast<int32_t>(0xC000000Du);
+        __atomic_store_n(&runOnce->value, ptrVal | 2ULL, __ATOMIC_RELEASE);
+        return 0;
+    }
+
+    static int32_t kRtlRunOnceExecuteOnce(
+        micant::abi::MicaRtlRunOnce* runOnce,
+        micant::abi::MicaRtlRunOnceInitFn initFn,
+        void* parameter,
+        void** context
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRunOnceSdCalls, 1u, __ATOMIC_RELAXED);
+        if (!runOnce || !initFn) return static_cast<int32_t>(0xC000000Du);
+        void* outCtx = nullptr;
+        int32_t st = kRtlRunOnceBeginInitialize(runOnce, 0u, &outCtx);
+        if (st == 0) {
+            if (context) *context = outCtx;
+            return 0;
+        }
+        if (st != 0x00000103) return st;
+        uint32_t ok = initFn(runOnce, parameter, &outCtx);
+        if (ok != 0u) {
+            int32_t cst = kRtlRunOnceComplete(runOnce, 0u, outCtx);
+            if (cst == 0 && context) *context = outCtx;
+            return cst;
+        }
+        (void)kRtlRunOnceComplete(runOnce, micant::abi::MICA_RTL_RUN_ONCE_INIT_FAILED, nullptr);
+        return static_cast<int32_t>(0xC0000001u);
+    }
+
+    static int32_t kRtlGetControlSecurityDescriptor(
+        const void* sd,
+        uint16_t* control,
+        uint32_t* revision
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRunOnceSdCalls, 1u, __ATOMIC_RELAXED);
+        if (!sd || !control || !revision) return static_cast<int32_t>(0xC000000Du);
+        const auto* p = static_cast<const uint8_t*>(sd);
+        if (p[0] != 1u) return static_cast<int32_t>(0xC0000058u);
+        *revision = p[0];
+        *control  = static_cast<uint16_t>(p[2]) | static_cast<uint16_t>(static_cast<uint16_t>(p[3]) << 8);
+        return 0;
+    }
+
+    static int32_t kRtlSetControlSecurityDescriptor(
+        void* sd,
+        uint16_t controlBitsOfInterest,
+        uint16_t controlBitsToSet
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRunOnceSdCalls, 1u, __ATOMIC_RELAXED);
+        if (!sd) return static_cast<int32_t>(0xC000000Du);
+        if ((controlBitsToSet & ~controlBitsOfInterest) != 0u) return static_cast<int32_t>(0xC000000Du);
+        if ((controlBitsOfInterest & 0x8000u) != 0u) return static_cast<int32_t>(0xC000000Du); // Cannot flip SE_SELF_RELATIVE
+        auto* p = static_cast<uint8_t*>(sd);
+        if (p[0] != 1u) return static_cast<int32_t>(0xC0000058u);
+        uint16_t cur = static_cast<uint16_t>(p[2]) | static_cast<uint16_t>(static_cast<uint16_t>(p[3]) << 8);
+        uint16_t upd = static_cast<uint16_t>((cur & ~controlBitsOfInterest) | (controlBitsToSet & controlBitsOfInterest));
+        p[2] = static_cast<uint8_t>(upd & 0xFFu);
+        p[3] = static_cast<uint8_t>((upd >> 8) & 0xFFu);
+        return 0;
+    }
+
+    static uint8_t kRtlValidRelativeSecurityDescriptor(
+        const void* sd,
+        uint32_t sdLen,
+        uint32_t requiredInfo
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRunOnceSdCalls, 1u, __ATOMIC_RELAXED);
+        if (!sd || sdLen < 20u) return 0u;
+        const auto* p = static_cast<const uint8_t*>(sd);
+        if (p[0] != 1u) return 0u;
+        uint16_t ctrl = static_cast<uint16_t>(p[2]) | static_cast<uint16_t>(static_cast<uint16_t>(p[3]) << 8);
+        if ((ctrl & 0x8000u) == 0u) return 0u; // Must have SE_SELF_RELATIVE
+        auto rdU32 = [p](size_t off) noexcept -> uint32_t {
+            return static_cast<uint32_t>(p[off]) |
+                   (static_cast<uint32_t>(p[off + 1]) << 8) |
+                   (static_cast<uint32_t>(p[off + 2]) << 16) |
+                   (static_cast<uint32_t>(p[off + 3]) << 24);
+        };
+        uint32_t offOwner = rdU32(4), offGroup = rdU32(8), offSacl = rdU32(12), offDacl = rdU32(16);
+        auto validOff = [sdLen](uint32_t off) noexcept -> bool {
+            return off == 0u || (off >= 20u && off < sdLen && (off & 3u) == 0u);
+        };
+        if (!validOff(offOwner) || !validOff(offGroup) || !validOff(offSacl) || !validOff(offDacl)) return 0u;
+        if ((requiredInfo & 1u) && offOwner == 0u) return 0u;
+        if ((requiredInfo & 2u) && offGroup == 0u) return 0u;
+        if ((requiredInfo & 4u) && (ctrl & 0x0004u) == 0u) return 0u;
+        return 1u;
+    }
+
+    static int32_t kRtlInitUTF8StringEx(
+        micant::abi::MicaDdkAnsiString* dst,
+        const char* src
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRunOnceSdCalls, 1u, __ATOMIC_RELAXED);
+        if (!dst) return static_cast<int32_t>(0xC000000Du);
+        if (!src) {
+            dst->length = 0u; dst->maximumLength = 0u; dst->buffer = nullptr;
+            return 0;
+        }
+        size_t n = 0u;
+        while (src[n] != '\0') {
+            if (n >= 0xFFFEu) return static_cast<int32_t>(0xC0000106u); // STATUS_NAME_TOO_LONG
+            ++n;
+        }
+        dst->length        = static_cast<uint16_t>(n);
+        dst->maximumLength = static_cast<uint16_t>(n + 1u);
+        dst->buffer        = const_cast<char*>(src);
+        return 0;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -8408,6 +8579,14 @@ private:
         if (equalExact(funcName, "RtlFormatCurrentUserKeyPath"))        return reinterpret_cast<uint64_t>(&kRtlFormatCurrentUserKeyPath);
         if (equalExact(funcName, "RtlVerifyVersionInfo"))               return reinterpret_cast<uint64_t>(&kRtlVerifyVersionInfo);
         if (equalExact(funcName, "VerSetConditionMask"))                return reinterpret_cast<uint64_t>(&kVerSetConditionMask);
+        if (equalExact(funcName, "RtlRunOnceInitialize"))               return reinterpret_cast<uint64_t>(&kRtlRunOnceInitialize);
+        if (equalExact(funcName, "RtlRunOnceBeginInitialize"))          return reinterpret_cast<uint64_t>(&kRtlRunOnceBeginInitialize);
+        if (equalExact(funcName, "RtlRunOnceComplete"))                 return reinterpret_cast<uint64_t>(&kRtlRunOnceComplete);
+        if (equalExact(funcName, "RtlRunOnceExecuteOnce"))              return reinterpret_cast<uint64_t>(&kRtlRunOnceExecuteOnce);
+        if (equalExact(funcName, "RtlGetControlSecurityDescriptor"))    return reinterpret_cast<uint64_t>(&kRtlGetControlSecurityDescriptor);
+        if (equalExact(funcName, "RtlSetControlSecurityDescriptor"))    return reinterpret_cast<uint64_t>(&kRtlSetControlSecurityDescriptor);
+        if (equalExact(funcName, "RtlValidRelativeSecurityDescriptor")) return reinterpret_cast<uint64_t>(&kRtlValidRelativeSecurityDescriptor);
+        if (equalExact(funcName, "RtlInitUTF8StringEx"))                return reinterpret_cast<uint64_t>(&kRtlInitUTF8StringEx);
         return 0;
     }
 
@@ -8687,6 +8866,7 @@ public:
     [[nodiscard]] uint32_t getWdkCpNlsCalls() const noexcept       { return __atomic_load_n(&m_wdkCpNlsCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkRegAltCalls() const noexcept      { return __atomic_load_n(&m_wdkRegAltCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkVerOemCalls() const noexcept      { return __atomic_load_n(&m_wdkVerOemCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkRunOnceSdCalls() const noexcept   { return __atomic_load_n(&m_wdkRunOnceSdCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }
