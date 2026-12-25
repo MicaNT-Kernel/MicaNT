@@ -253,93 +253,26 @@ inline bool deliverExceptionToUserDispatcher(
 
 #if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
 
-extern "C" __attribute__((naked, used)) inline void KiExceptionCommonStub() {
-    __asm__ __volatile__(
-        "pushq %rax\n\t"
-        "pushq %rbx\n\t"
-        "pushq %rcx\n\t"
-        "pushq %rdx\n\t"
-        "pushq %rsi\n\t"
-        "pushq %rdi\n\t"
-        "pushq %rbp\n\t"
-        "pushq %r8\n\t"
-        "pushq %r9\n\t"
-        "pushq %r10\n\t"
-        "pushq %r11\n\t"
-        "pushq %r12\n\t"
-        "pushq %r13\n\t"
-        "pushq %r14\n\t"
-        "pushq %r15\n\t"
-        "movq %rsp, %rbx\n\t"
-        "andq $-16, %rsp\n\t"
-        "subq $512, %rsp\n\t"
-        "fxsave64 (%rsp)\n\t"
-        "movq %rbx, %rcx\n\t"
-        "movq %rsp, %rdx\n\t"
-        "subq $32, %rsp\n\t"
-        "callq KiDispatchHardwareException\n\t"
-        "addq $32, %rsp\n\t"
-        "testq %rax, %rax\n\t"
-        "jnz 2f\n\t"
-        "fxrstor64 (%rsp)\n\t"
-        "movq %rbx, %rsp\n\t"
-        "popq %r15\n\t"
-        "popq %r14\n\t"
-        "popq %r13\n\t"
-        "popq %r12\n\t"
-        "popq %r11\n\t"
-        "popq %r10\n\t"
-        "popq %r9\n\t"
-        "popq %r8\n\t"
-        "popq %rbp\n\t"
-        "popq %rdi\n\t"
-        "popq %rsi\n\t"
-        "popq %rdx\n\t"
-        "popq %rcx\n\t"
-        "popq %rbx\n\t"
-        "popq %rax\n\t"
-        "addq $16, %rsp\n\t"
-        "iretq\n\t"
-        "2:\n\t"
-        "cmpq $2, %rax\n\t"
-        "je 3f\n\t"
-        "jmp KiReturnToKernelFromException\n\t"
-        "3:\n\t"
-        "jmp KiReturnToApIdleFromException\n\t"
-    );
-}
-
-#define MICA_EXC_STUB_NOERR(NAME, VEC) \
-    extern "C" __attribute__((naked, used)) inline void NAME() { \
-        __asm__ __volatile__("pushq $0\n\tpushq $" #VEC "\n\tjmp KiExceptionCommonStub\n\t"); \
-    }
-
-#define MICA_EXC_STUB_ERR(NAME, VEC) \
-    extern "C" __attribute__((naked, used)) inline void NAME() { \
-        __asm__ __volatile__("pushq $" #VEC "\n\tjmp KiExceptionCommonStub\n\t"); \
-    }
-
-MICA_EXC_STUB_NOERR(KiTrap00_DE, 0x00)
-MICA_EXC_STUB_NOERR(KiTrap01_DB, 0x01)
-MICA_EXC_STUB_NOERR(KiTrap02_NMI, 0x02)
-MICA_EXC_STUB_NOERR(KiTrap03_BP, 0x03)
-MICA_EXC_STUB_NOERR(KiTrap04_OF, 0x04)
-MICA_EXC_STUB_NOERR(KiTrap05_BR, 0x05)
-MICA_EXC_STUB_NOERR(KiTrap06_UD, 0x06)
-MICA_EXC_STUB_NOERR(KiTrap07_NM, 0x07)
-MICA_EXC_STUB_ERR  (KiTrap08_DF, 0x08)
-MICA_EXC_STUB_ERR  (KiTrap0A_TS, 0x0A)
-MICA_EXC_STUB_ERR  (KiTrap0B_NP, 0x0B)
-MICA_EXC_STUB_ERR  (KiTrap0C_SS, 0x0C)
-MICA_EXC_STUB_ERR  (KiTrap0D_GP, 0x0D)
-MICA_EXC_STUB_ERR  (KiTrap0E_PF, 0x0E)
-MICA_EXC_STUB_NOERR(KiTrap10_MF, 0x10)
-MICA_EXC_STUB_ERR  (KiTrap11_AC, 0x11)
-MICA_EXC_STUB_NOERR(KiTrap12_MC, 0x12)
-MICA_EXC_STUB_NOERR(KiTrap13_XM, 0x13)
-
-#undef MICA_EXC_STUB_NOERR
-#undef MICA_EXC_STUB_ERR
+// Milestone 130: Defined once inside .kvacode in kernel/ke/ki_trap_irq_bm.cpp for True Minimal-Trampoline KVA Shadow!
+extern "C" void KiExceptionCommonStub();
+extern "C" void KiTrap00_DE();
+extern "C" void KiTrap01_DB();
+extern "C" void KiTrap02_NMI();
+extern "C" void KiTrap03_BP();
+extern "C" void KiTrap04_OF();
+extern "C" void KiTrap05_BR();
+extern "C" void KiTrap06_UD();
+extern "C" void KiTrap07_NM();
+extern "C" void KiTrap08_DF();
+extern "C" void KiTrap0A_TS();
+extern "C" void KiTrap0B_NP();
+extern "C" void KiTrap0C_SS();
+extern "C" void KiTrap0D_GP();
+extern "C" void KiTrap0E_PF();
+extern "C" void KiTrap10_MF();
+extern "C" void KiTrap11_AC();
+extern "C" void KiTrap12_MC();
+extern "C" void KiTrap13_XM();
 
 inline uint32_t installExceptionGates(micant::hal::idt::InterruptEngine64& idt) noexcept {
     constexpr uint16_t kcs = micant::cpu::SELECTOR_KCODE64;

@@ -1338,7 +1338,7 @@ alignas(4096) static uint8_t  s_highHalfBootStack[262144]{}; // Page 0 = Unmappe
 alignas(16)   static uint8_t  s_kernelSigBuffer[256]{};
 alignas(16)   static char     s_bcdIniBuffer[4096]{};
 alignas(4096) static uint8_t  s_bootHiveBuffer[65536]{};
-alignas(4096) static uint8_t  s_bootDriverBuffers[3][65536]{};
+alignas(4096) static uint8_t  s_bootDriverBuffers[3][262144]{};
 
 struct BcdBootConfig {
     bool     loaded{false};

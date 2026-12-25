@@ -258,6 +258,33 @@ extern "C" void KiApSystemStartup64(uint64_t logicalCoreIdx);
 extern "C" void KiApIpiHandler();
 extern "C" void KiApSystemCall64Entry();
 
+struct ApLaunchArgs {
+    uint64_t kpcrAddr;   // +0x00
+    uint64_t tebVa;      // +0x08
+    uint64_t userRsp;    // +0x10
+    uint64_t entryRip;   // +0x18
+    uint64_t arg1Rcx;    // +0x20
+    uint64_t arg2Rdx;    // +0x28
+    uint64_t launchCr3;  // +0x30
+};
+
+struct ApCr3LaunchArgs {
+    uint64_t kpcrAddr;     // +0x00
+    uint64_t tebVa;        // +0x08
+    uint64_t procCr3;      // +0x10
+    uint64_t trapFramePtr; // +0x18
+    uint64_t fxStatePtr;   // +0x20
+    uint64_t fsBase;       // +0x28
+};
+
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+extern "C" void KiKvaLaunchApThreadRing3(const ApLaunchArgs* la) noexcept;
+extern "C" void KiKvaLaunchApProcessRing3(const ApCr3LaunchArgs* la) noexcept;
+#else
+extern "C" inline void KiKvaLaunchApThreadRing3(const ApLaunchArgs*) noexcept {}
+extern "C" inline void KiKvaLaunchApProcessRing3(const ApCr3LaunchArgs*) noexcept {}
+#endif
+
 class BareMetalSmpEngine {
 public:
     struct KernelSystemThreadSlot {
@@ -495,9 +522,13 @@ private:
         micant::cpu::cpuWrmsr(micant::cpu::MSR_GS_BASE, kpcr.self);
         micant::cpu::cpuWrmsr(micant::cpu::MSR_KERNEL_GS_BASE, 0);
 
-        // Program per-AP SYSCALL/SYSRET hardware MSRs
-        uint64_t efer = micant::cpu::cpuRdmsr(micant::cpu::MSR_EFER);
-        micant::cpu::cpuWrmsr(micant::cpu::MSR_EFER, efer | micant::cpu::EFER_SCE | micant::cpu::EFER_NXE);
+        // Program per-AP SYSCALL/EFER hardware MSRs (matching BSP EFER including SVME for KPP parity!)
+        uint64_t efer = micant::cpu::cpuRdmsr(micant::cpu::MSR_EFER) | micant::cpu::EFER_SCE | micant::cpu::EFER_NXE;
+        if (micant::cpu::hasSvmSupport()) {
+            uint64_t vmCr = micant::cpu::cpuRdmsr(micant::cpu::MSR_AMD_VM_CR);
+            if ((vmCr & (1ULL << 4)) == 0ULL) efer |= micant::cpu::EFER_SVME;
+        }
+        micant::cpu::cpuWrmsr(micant::cpu::MSR_EFER, efer);
         uint64_t star = (static_cast<uint64_t>(micant::cpu::KGDT64_R3_CMCODE) << 48) |
                         (static_cast<uint64_t>(micant::cpu::KGDT64_R0_CODE) << 32);
         micant::cpu::cpuWrmsr(micant::cpu::MSR_STAR, star);
@@ -527,69 +558,10 @@ private:
         uint64_t kpcrAddr = kpcr.self;
 
 #if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
-        // Load parent process's hardware KPTI shadow User CR3 (or kernelCr3 if KPTI inactive)!
+        // Load parent process's hardware KPTI shadow User CR3 & IRETQ strictly inside .kvacode!
         uint64_t launchCr3 = m_kptiUserCr3Resolver ? m_kptiUserCr3Resolver(procCr3) : procCr3;
-        __asm__ __volatile__("mov %0, %%cr3" : : "r"(launchCr3) : "memory");
-
-        struct ApLaunchArgs {
-            uint64_t kpcrAddr;   // +0x00
-            uint64_t tebVa;      // +0x08
-            uint64_t userRsp;    // +0x10
-            uint64_t entryRip;   // +0x18
-            uint64_t arg1Rcx;    // +0x20
-            uint64_t arg2Rdx;    // +0x28
-        } la{kpcrAddr, tebVa, userRsp, entryRip, arg1Rcx, arg2Rdx};
-
-        register uint64_t r_la __asm__("r9") = reinterpret_cast<uint64_t>(&la);
-        // Save callee-saved GPRs & return RIP/RSP into private kpcr, load Ring-3 segments,
-        // bind KERNEL_GS_BASE=&kpcr + GS_BASE=tebVa, and IRETQ into Ring 3 (CPL=3)!
-        __asm__ __volatile__(
-            "movq 0x00(%%r9), %%r10\n\t"
-            "movq %%rbx, 0x50(%%r10)\n\t"
-            "movq %%rbp, 0x58(%%r10)\n\t"
-            "movq %%rdi, 0x60(%%r10)\n\t"
-            "movq %%rsi, 0x68(%%r10)\n\t"
-            "movq %%r12, 0x70(%%r10)\n\t"
-            "movq %%r13, 0x78(%%r10)\n\t"
-            "movq %%r14, 0x80(%%r10)\n\t"
-            "movq %%r15, 0x88(%%r10)\n\t"
-            "leaq 1f(%%rip), %%rax\n\t"
-            "movq %%rax, 0x40(%%r10)\n\t"
-            "movq %%rsp, 0x48(%%r10)\n\t"
-            "movw $0x002B, %%ax\n\t"
-            "movw %%ax, %%ds\n\t"
-            "movw %%ax, %%es\n\t"
-            "movw %%ax, %%fs\n\t"
-            "movw %%ax, %%gs\n\t"
-            // MSR_KERNEL_GS_BASE (0xC0000102) = kpcrAddr (for SWAPGS upon SYSCALL!)
-            "movl $0xC0000102, %%ecx\n\t"
-            "movq %%r10, %%rax\n\t"
-            "movq %%r10, %%rdx\n\t"
-            "shrq $32, %%rdx\n\t"
-            "wrmsr\n\t"
-            // MSR_GS_BASE (0xC0000101) = tebVa (Ring-3 per-thread TEB!)
-            "movq 0x08(%%r9), %%r11\n\t"
-            "movl $0xC0000101, %%ecx\n\t"
-            "movq %%r11, %%rax\n\t"
-            "movq %%r11, %%rdx\n\t"
-            "shrq $32, %%rdx\n\t"
-            "wrmsr\n\t"
-            // Build hardware IRETQ frame -> CPL=3 (CS=0x33, SS=0x2B, RFLAGS=0x0202 IF=1!)
-            "pushq $0x002B\n\t"
-            "pushq 0x10(%%r9)\n\t"
-            "pushq $0x0202\n\t"
-            "pushq $0x0033\n\t"
-            "pushq 0x18(%%r9)\n\t"
-            // Pass Win64 ABI args: RCX = lpParameter, RDX = lpStartAddress
-            "movq 0x20(%%r9), %%rcx\n\t"
-            "movq 0x28(%%r9), %%rdx\n\t"
-            "xorq %%rax, %%rax\n\t"
-            "iretq\n\t"
-            "1:\n\t"
-            : "+r"(r_la)
-            :
-            : "rax", "rcx", "rdx", "r8", "r10", "r11", "memory"
-        );
+        ApLaunchArgs la{kpcrAddr, tebVa, userRsp, entryRip, arg1Rcx, arg2Rdx, launchCr3};
+        KiKvaLaunchApThreadRing3(&la);
 #else
         (void)entryRip; (void)arg1Rcx; (void)arg2Rdx; (void)userRsp; (void)tebVa; (void)procCr3; (void)kpcrAddr;
 #endif
@@ -1278,15 +1250,9 @@ public:
     ) noexcept {
         if (procCr3 == 0 || !trapFrame160) return;
 #if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        // Switch hardware CR3 to KPTI shadow User CR3 & IRETQ strictly inside .kvacode!
         uint64_t launchCr3 = m_kptiUserCr3Resolver ? m_kptiUserCr3Resolver(procCr3) : procCr3;
-        struct ApCr3LaunchArgs {
-            uint64_t kpcrAddr;     // +0x00
-            uint64_t tebVa;        // +0x08
-            uint64_t procCr3;      // +0x10
-            uint64_t trapFramePtr; // +0x18
-            uint64_t fxStatePtr;   // +0x20
-            uint64_t fsBase;       // +0x28
-        } la{
+        ApCr3LaunchArgs la{
             kpcr.self,
             tebVa,
             launchCr3,
@@ -1294,87 +1260,7 @@ public:
             fxValid ? reinterpret_cast<uint64_t>(fxState512) : 0ULL,
             fsBase
         };
-
-        register uint64_t r_la __asm__("r9") = reinterpret_cast<uint64_t>(&la);
-        __asm__ __volatile__(
-            "movq 0x00(%%r9), %%r10\n\t"
-            "movq %%rbx, 0x50(%%r10)\n\t"
-            "movq %%rbp, 0x58(%%r10)\n\t"
-            "movq %%rdi, 0x60(%%r10)\n\t"
-            "movq %%rsi, 0x68(%%r10)\n\t"
-            "movq %%r12, 0x70(%%r10)\n\t"
-            "movq %%r13, 0x78(%%r10)\n\t"
-            "movq %%r14, 0x80(%%r10)\n\t"
-            "movq %%r15, 0x88(%%r10)\n\t"
-            "leaq 1f(%%rip), %%rax\n\t"
-            "movq %%rax, 0x40(%%r10)\n\t"
-            "movq %%rsp, 0x48(%%r10)\n\t"
-            // Restore FXSAVE64 XMM state if valid
-            "movq 0x20(%%r9), %%rax\n\t"
-            "testq %%rax, %%rax\n\t"
-            "jz 2f\n\t"
-            "fxrstor64 (%%rax)\n\t"
-            "2:\n\t"
-            // Copy full 20-qword TrapFrame64 onto top of this AP's Ring-3 SYSCALL/IRQ stack!
-            "movq 0x08(%%r10), %%rdi\n\t"
-            "subq $160, %%rdi\n\t"
-            "movq 0x18(%%r9), %%rsi\n\t"
-            "movq $20, %%rcx\n\t"
-            "cld\n\t"
-            "rep movsq\n\t"
-            // Switch hardware CR3 to isolated process PML4!
-            "movq 0x10(%%r9), %%rax\n\t"
-            "movq %%rax, %%cr3\n\t"
-            // Load Ring-3 segment selectors BEFORE programming FS/GS MSRs!
-            "movw $0x002B, %%ax\n\t"
-            "movw %%ax, %%ds\n\t"
-            "movw %%ax, %%es\n\t"
-            "movw %%ax, %%fs\n\t"
-            "movw %%ax, %%gs\n\t"
-            // MSR_FS_BASE = fsBase (TEB32 for WoW64 processes, 0 for native x64!)
-            "movq 0x28(%%r9), %%r11\n\t"
-            "movl $0xC0000100, %%ecx\n\t"
-            "movq %%r11, %%rax\n\t"
-            "movq %%r11, %%rdx\n\t"
-            "shrq $32, %%rdx\n\t"
-            "wrmsr\n\t"
-            // MSR_KERNEL_GS_BASE = kpcrAddr (restored on SWAPGS SYSCALL/IRQ!)
-            "movl $0xC0000102, %%ecx\n\t"
-            "movq %%r10, %%rax\n\t"
-            "movq %%r10, %%rdx\n\t"
-            "shrq $32, %%rdx\n\t"
-            "wrmsr\n\t"
-            // MSR_GS_BASE = tebVa (Ring-3 per-process TEB!)
-            "movq 0x08(%%r9), %%r11\n\t"
-            "movl $0xC0000101, %%ecx\n\t"
-            "movq %%r11, %%rax\n\t"
-            "movq %%r11, %%rdx\n\t"
-            "shrq $32, %%rdx\n\t"
-            "wrmsr\n\t"
-            // Point RSP at copied TrapFrame64 (kernelStackTop - 160), pop all 15 GPRs & IRETQ!
-            "movq 0x08(%%r10), %%rsp\n\t"
-            "subq $160, %%rsp\n\t"
-            "popq %%r15\n\t"
-            "popq %%r14\n\t"
-            "popq %%r13\n\t"
-            "popq %%r12\n\t"
-            "popq %%r11\n\t"
-            "popq %%r10\n\t"
-            "popq %%r9\n\t"
-            "popq %%r8\n\t"
-            "popq %%rbp\n\t"
-            "popq %%rdi\n\t"
-            "popq %%rsi\n\t"
-            "popq %%rdx\n\t"
-            "popq %%rcx\n\t"
-            "popq %%rbx\n\t"
-            "popq %%rax\n\t"
-            "iretq\n\t"
-            "1:\n\t"
-            : "+r"(r_la)
-            :
-            : "rax", "rcx", "rdx", "r8", "r10", "r11", "memory"
-        );
+        KiKvaLaunchApProcessRing3(&la);
 #else
         (void)kpcr; (void)tebVa; (void)fxState512; (void)fxValid; (void)fsBase;
 #endif
@@ -2312,6 +2198,8 @@ public:
         return false;
     }
 
+    [[nodiscard]] uint64_t getKpcrArrayBase() const noexcept { return reinterpret_cast<uint64_t>(&m_kpcrs[0]); }
+    [[nodiscard]] uint64_t getKpcrStride() const noexcept { return sizeof(KpcrBareMetal64); }
     [[nodiscard]] uint32_t getSysThreadsCreated() const noexcept { return __atomic_load_n(&m_sysThreadsCreated, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getSysThreadsCompleted() const noexcept { return __atomic_load_n(&m_sysThreadsCompleted, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getSysThreadsActive() const noexcept { return __atomic_load_n(&m_sysThreadsActive, __ATOMIC_ACQUIRE); }

@@ -205,21 +205,146 @@ static uint64_t KiApClockPreemptHandlerImpl(
     return 0ULL;
 }
 
+// Milestone 130: AP Ring-3 Launch Trampolines strictly inside .kvacode (so mov userCr3 -> iretq runs while .text is P=0!)
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+extern "C" __attribute__((section(".kvacode"), noinline, used, target("no-sse")))
+void KiKvaLaunchApThreadRing3(const micant::km::smp_baremetal::ApLaunchArgs* la) noexcept {
+    register uint64_t r_la __asm__("r9") = reinterpret_cast<uint64_t>(la);
+    __asm__ __volatile__(
+        "movq 0x00(%%r9), %%r10\n\t"
+        "movq %%rbx, 0x50(%%r10)\n\t"
+        "movq %%rbp, 0x58(%%r10)\n\t"
+        "movq %%rdi, 0x60(%%r10)\n\t"
+        "movq %%rsi, 0x68(%%r10)\n\t"
+        "movq %%r12, 0x70(%%r10)\n\t"
+        "movq %%r13, 0x78(%%r10)\n\t"
+        "movq %%r14, 0x80(%%r10)\n\t"
+        "movq %%r15, 0x88(%%r10)\n\t"
+        "leaq 1f(%%rip), %%rax\n\t"
+        "movq %%rax, 0x40(%%r10)\n\t"
+        "movq %%rsp, 0x48(%%r10)\n\t"
+        // Switch CR3 to shadow User CR3 strictly inside .kvacode!
+        "movq 0x30(%%r9), %%rax\n\t"
+        "movq %%rax, %%cr3\n\t"
+        "movw $0x002B, %%ax\n\t"
+        "movw %%ax, %%ds\n\t"
+        "movw %%ax, %%es\n\t"
+        "movw %%ax, %%fs\n\t"
+        "movw %%ax, %%gs\n\t"
+        "movl $0xC0000102, %%ecx\n\t"
+        "movq %%r10, %%rax\n\t"
+        "movq %%r10, %%rdx\n\t"
+        "shrq $32, %%rdx\n\t"
+        "wrmsr\n\t"
+        "movq 0x08(%%r9), %%r11\n\t"
+        "movl $0xC0000101, %%ecx\n\t"
+        "movq %%r11, %%rax\n\t"
+        "movq %%r11, %%rdx\n\t"
+        "shrq $32, %%rdx\n\t"
+        "wrmsr\n\t"
+        "pushq $0x002B\n\t"
+        "pushq 0x10(%%r9)\n\t"
+        "pushq $0x0202\n\t"
+        "pushq $0x0033\n\t"
+        "pushq 0x18(%%r9)\n\t"
+        "movq 0x20(%%r9), %%rcx\n\t"
+        "movq 0x28(%%r9), %%rdx\n\t"
+        "xorq %%rax, %%rax\n\t"
+        "iretq\n\t"
+        "1:\n\t"
+        : "+r"(r_la)
+        :
+        : "rax", "rcx", "rdx", "r8", "r10", "r11", "memory"
+    );
+}
+
+extern "C" __attribute__((section(".kvacode"), noinline, used, target("no-sse")))
+void KiKvaLaunchApProcessRing3(const micant::km::smp_baremetal::ApCr3LaunchArgs* la) noexcept {
+    register uint64_t r_la __asm__("r9") = reinterpret_cast<uint64_t>(la);
+    __asm__ __volatile__(
+        "movq 0x00(%%r9), %%r10\n\t"
+        "movq %%rbx, 0x50(%%r10)\n\t"
+        "movq %%rbp, 0x58(%%r10)\n\t"
+        "movq %%rdi, 0x60(%%r10)\n\t"
+        "movq %%rsi, 0x68(%%r10)\n\t"
+        "movq %%r12, 0x70(%%r10)\n\t"
+        "movq %%r13, 0x78(%%r10)\n\t"
+        "movq %%r14, 0x80(%%r10)\n\t"
+        "movq %%r15, 0x88(%%r10)\n\t"
+        "leaq 1f(%%rip), %%rax\n\t"
+        "movq %%rax, 0x40(%%r10)\n\t"
+        "movq %%rsp, 0x48(%%r10)\n\t"
+        "movq 0x20(%%r9), %%rax\n\t"
+        "testq %%rax, %%rax\n\t"
+        "jz 2f\n\t"
+        "fxrstor64 (%%rax)\n\t"
+        "2:\n\t"
+        "movq 0x08(%%r10), %%rdi\n\t"
+        "subq $160, %%rdi\n\t"
+        "movq 0x18(%%r9), %%rsi\n\t"
+        "movq $20, %%rcx\n\t"
+        "cld\n\t"
+        "rep movsq\n\t"
+        // Switch hardware CR3 to shadow User CR3 strictly inside .kvacode!
+        "movq 0x10(%%r9), %%rax\n\t"
+        "movq %%rax, %%cr3\n\t"
+        "movw $0x002B, %%ax\n\t"
+        "movw %%ax, %%ds\n\t"
+        "movw %%ax, %%es\n\t"
+        "movw %%ax, %%fs\n\t"
+        "movw %%ax, %%gs\n\t"
+        "movq 0x28(%%r9), %%r11\n\t"
+        "movl $0xC0000100, %%ecx\n\t"
+        "movq %%r11, %%rax\n\t"
+        "movq %%r11, %%rdx\n\t"
+        "shrq $32, %%rdx\n\t"
+        "wrmsr\n\t"
+        "movl $0xC0000102, %%ecx\n\t"
+        "movq %%r10, %%rax\n\t"
+        "movq %%r10, %%rdx\n\t"
+        "shrq $32, %%rdx\n\t"
+        "wrmsr\n\t"
+        "movq 0x08(%%r9), %%r11\n\t"
+        "movl $0xC0000101, %%ecx\n\t"
+        "movq %%r11, %%rax\n\t"
+        "movq %%r11, %%rdx\n\t"
+        "shrq $32, %%rdx\n\t"
+        "wrmsr\n\t"
+        "movq 0x08(%%r10), %%rsp\n\t"
+        "subq $160, %%rsp\n\t"
+        "popq %%r15\n\t"
+        "popq %%r14\n\t"
+        "popq %%r13\n\t"
+        "popq %%r12\n\t"
+        "popq %%r11\n\t"
+        "popq %%r10\n\t"
+        "popq %%r9\n\t"
+        "popq %%r8\n\t"
+        "popq %%rbp\n\t"
+        "popq %%rdi\n\t"
+        "popq %%rsi\n\t"
+        "popq %%rdx\n\t"
+        "popq %%rcx\n\t"
+        "popq %%rbx\n\t"
+        "popq %%rax\n\t"
+        "iretq\n\t"
+        "1:\n\t"
+        : "+r"(r_la)
+        :
+        : "rax", "rcx", "rdx", "r8", "r10", "r11", "memory"
+    );
+}
+#endif
+
 extern "C" __attribute__((used)) uint64_t KiApClockPreemptHandler(
     micant::km::smp_baremetal::KpcrBareMetal64* kpcr,
     micant::km::ps_baremetal::TrapFrame64* frame,
     uint8_t* fxBuf
 ) {
-    auto& cpuSec = micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get();
-    bool kptiFromUser = cpuSec.enterKernelFromUserCr3();
-    uint64_t rc = KiApClockPreemptHandlerImpl(kpcr, frame, fxBuf);
-    if (rc == 0ULL && ((frame && ((frame->cs & 3ULL) == 3ULL)) || kptiFromUser)) {
-        cpuSec.exitKernelToUserCr3();
-    }
-    return rc;
+    return KiApClockPreemptHandlerImpl(kpcr, frame, fxBuf);
 }
 
-extern "C" __attribute__((naked)) void KiApClockInterruptStub() {
+extern "C" __attribute__((naked, section(".kvacode"))) void KiApClockInterruptStub() {
 #if defined(__x86_64__)
     __asm__ __volatile__(
         "pushq %rax\n\t"
@@ -245,14 +370,25 @@ extern "C" __attribute__((naked)) void KiApClockInterruptStub() {
         "andq $-16, %rsp\n\t"
         "subq $512, %rsp\n\t"
         "fxsave64 (%rsp)\n\t"
+        "subq $32, %rsp\n\t"
+        "callq KiKvaEnterKernelCr3\n\t"
+        "movq %rax, %r12\n\t"
         "movq %gs:0x00, %rcx\n\t"
         "movq %rbx, %rdx\n\t"
-        "movq %rsp, %r8\n\t"
-        "subq $32, %rsp\n\t"
+        "leaq 32(%rsp), %r8\n\t"
         "callq KiApClockPreemptHandler\n\t"
         "addq $32, %rsp\n\t"
         "testq %rax, %rax\n\t"
         "jnz 3f\n\t"
+        "testq $3, 128(%rbx)\n\t"
+        "jnz 4f\n\t"
+        "testq %r12, %r12\n\t"
+        "jz 5f\n\t"
+        "4:\n\t"
+        "subq $32, %rsp\n\t"
+        "callq KiKvaExitToUserCr3\n\t"
+        "addq $32, %rsp\n\t"
+        "5:\n\t"
         "fxrstor64 (%rsp)\n\t"
         "movq %rbx, %rsp\n\t"
         "testq $3, 128(%rsp)\n\t"
@@ -2530,6 +2666,36 @@ static uint64_t KiApSyscallDispatchImpl(
         frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         return 0;
     }
+    if (ssn == 0x173) { // Milestone 130: NtQueryCpuSecHardening130 from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaCpuSec130Telemetry)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaCpuSec130Telemetry tel{};
+        uint64_t callerCr3 = ownerProc ? ownerProc->cr3Phys : 0ULL;
+        HalpFillCpuSec130Telemetry(tel, apPid, callerCr3, true);
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0x174) { // Milestone 130: NtCpuSecControl130 from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaCpuSec130OpReq)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaCpuSec130OpReq req{};
+        if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) {
+            frame->rax = 0xC0000005ULL;
+            return 0;
+        }
+        uint64_t callerCr3 = ownerProc ? ownerProc->cr3Phys : 0ULL;
+        uint32_t st = HalpExecuteCpuSecOp130(apPid, callerCr3, true, req);
+        if (!ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req))) {
+            frame->rax = 0xC0000005ULL;
+            return 0;
+        }
+        frame->rax = static_cast<uint64_t>(st);
+        return 0;
+    }
     if (ssn == 0x67 && !isCr3Proc) { // Milestone 72: Multi-Core AP NtAlpcCreatePort
         micant::abi::MicaAlpcCreatePortReq req{};
         if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }
@@ -3974,16 +4140,10 @@ extern "C" __attribute__((used)) uint64_t KiApSyscallDispatch(
     micant::km::ps_baremetal::TrapFrame64* frame,
     uint8_t* fxBuf
 ) {
-    auto& cpuSec = micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get();
-    (void)cpuSec.enterKernelFromUserCr3();
-    uint64_t rc = KiApSyscallDispatchImpl(kpcr, frame, fxBuf);
-    if (rc == 0ULL && frame && ((frame->cs & 3ULL) == 3ULL)) {
-        cpuSec.exitKernelToUserCr3();
-    }
-    return rc;
+    return KiApSyscallDispatchImpl(kpcr, frame, fxBuf);
 }
 
-extern "C" __attribute__((naked)) void KiApSystemCall64Entry() {
+extern "C" __attribute__((naked, section(".kvacode"))) void KiApSystemCall64Entry() {
 #if defined(__x86_64__)
     __asm__ __volatile__(
         "swapgs\n\t"
@@ -4013,14 +4173,21 @@ extern "C" __attribute__((naked)) void KiApSystemCall64Entry() {
         "andq $-16, %rsp\n\t"
         "subq $512, %rsp\n\t"
         "fxsave64 (%rsp)\n\t"
+        "subq $32, %rsp\n\t"
+        "callq KiKvaEnterKernelCr3\n\t"
         "movq %gs:0x00, %rcx\n\t"
         "movq %rbx, %rdx\n\t"
-        "movq %rsp, %r8\n\t"
-        "subq $32, %rsp\n\t"
+        "leaq 32(%rsp), %r8\n\t"
         "callq KiApSyscallDispatch\n\t"
         "addq $32, %rsp\n\t"
         "testq %rax, %rax\n\t"
         "jnz 2f\n\t"
+        "testq $3, 128(%rbx)\n\t"
+        "jz 3f\n\t"
+        "subq $32, %rsp\n\t"
+        "callq KiKvaExitToUserCr3\n\t"
+        "addq $32, %rsp\n\t"
+        "3:\n\t"
         "fxrstor64 (%rsp)\n\t"
         "movq %rbx, %rsp\n\t"
         "popq %r15\n\t"

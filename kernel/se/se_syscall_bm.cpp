@@ -2825,7 +2825,101 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x173) { // NtQueryCpuSecHardening130 (Milestone 130 Deep CPU Security 100% Parity, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaCpuSec130Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        const auto* curP = mp.getCurrentProcess();
+        uint32_t callerPid = curP ? curP->pid : 4u;
+        uint64_t callerCr3 = curP ? curP->cr3Phys : 0ULL;
+        micant::abi::MicaCpuSec130Telemetry tel{};
+        HalpFillCpuSec130Telemetry(tel, callerPid, callerCr3, false);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
+    if (ssn == 0x174) { // NtCpuSecControl130 (PKU PTE Protection Key, Speculation Policy, Live SVM VBS Hypercall!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaCpuSec130OpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaCpuSec130OpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        const auto* curP = mp.getCurrentProcess();
+        uint32_t callerPid = curP ? curP->pid : 4u;
+        uint64_t callerCr3 = curP ? curP->cr3Phys : 0ULL;
+        uint32_t st = HalpExecuteCpuSecOp130(callerPid, callerCr3, false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
+}
+
+uint32_t HalpExecuteCpuSecOp130(
+    uint32_t callerPid,
+    uint64_t callerCr3Phys,
+    bool /*isAp*/,
+    micant::abi::MicaCpuSec130OpReq& req
+) noexcept {
+    auto& c130 = micant::km::cpusec130::BareMetalCpuSec130Engine::get();
+    req.status   = 0u;
+    req.outVal64 = 0ULL;
+    req.outAux64 = 0ULL;
+
+    switch (req.op) {
+        case micant::abi::MICA_CPUSEC130_OP_SET_PKEY: {
+            uint64_t rawPte = 0ULL;
+            if (!c130.setUserPageProtectionKey(callerCr3Phys, req.targetVa, req.param2 ? req.param2 : 1u, req.param1, rawPte)) {
+                req.status = 0xC000000Du;
+                return 0xC000000Du;
+            }
+            (void)micant::km::smp_baremetal::BareMetalSmpEngine::get().broadcastTlbShootdownToAps();
+            req.outVal64 = rawPte;
+            req.outAux64 = (rawPte >> 59) & 0xFULL;
+            return 0u;
+        }
+        case micant::abi::MICA_CPUSEC130_OP_QUERY_PKEY: {
+            uint32_t pkey = 0u;
+            uint64_t rawPte = 0ULL;
+            if (!c130.queryUserPageProtectionKey(callerCr3Phys, req.targetVa, pkey, rawPte)) {
+                req.status = 0xC000000Du;
+                return 0xC000000Du;
+            }
+            req.outVal64 = rawPte;
+            req.outAux64 = pkey;
+            return 0u;
+        }
+        case micant::abi::MICA_CPUSEC130_OP_SET_SPEC_POLICY: {
+            if (!c130.setProcessSpecPolicy(callerPid, req.param1)) {
+                req.status = 0xC000009Au;
+                return 0xC000009Au;
+            }
+            req.outAux64 = c130.getProcessSpecPolicy(callerPid);
+            return 0u;
+        }
+        case micant::abi::MICA_CPUSEC130_OP_QUERY_SPEC_POLICY: {
+            req.outAux64 = c130.getProcessSpecPolicy(callerPid);
+            return 0u;
+        }
+        case micant::abi::MICA_CPUSEC130_OP_INVOKE_VBS_HYPERCALL: {
+            uint64_t hostCr3 = 0ULL;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+            __asm__ __volatile__("mov %%cr3, %0" : "=r"(hostCr3));
+#endif
+            uint64_t gRax = 0ULL, exitCode = 0ULL;
+            bool ok = c130.invokeLiveVbsHypercall(hostCr3, gRax, exitCode);
+            req.outVal64 = gRax;
+            req.outAux64 = exitCode;
+            req.param2   = c130.getSvmVmrunCount();
+            req.status   = ok ? 0u : 0xC00000BBu;
+            return req.status;
+        }
+        default:
+            req.status = 0xC000000Du;
+            return 0xC000000Du;
+    }
 }
 
 uint32_t HalpExecuteNetWtsOp75(

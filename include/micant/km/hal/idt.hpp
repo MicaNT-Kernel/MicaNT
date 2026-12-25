@@ -150,6 +150,20 @@ struct SystemTimeAccounting64 {
     uint64_t spuriousInterruptCount{0};
 };
 
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+extern "C" __attribute__((naked, section(".kvacode"))) inline void KiDefaultInterruptStub() {
+    __asm__ __volatile__(
+        "iretq\n\t"
+    );
+}
+
+extern "C" __attribute__((naked, section(".kvacode"))) inline void KiDefaultExceptionWithErrorCodeStub() {
+    __asm__ __volatile__(
+        "addq $8, %rsp\n\t"
+        "iretq\n\t"
+    );
+}
+#else
 extern "C" __attribute__((naked)) inline void KiDefaultInterruptStub() {
 #if defined(__x86_64__)
     __asm__ __volatile__(
@@ -166,6 +180,7 @@ extern "C" __attribute__((naked)) inline void KiDefaultExceptionWithErrorCodeStu
     );
 #endif
 }
+#endif
 
 // ============================================================================
 // 5. Sovereign 64-bit IDT & Interrupt Engine (Unit #97)

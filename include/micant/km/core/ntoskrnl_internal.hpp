@@ -188,6 +188,8 @@
 #include "micant/km/hal/uefi_runtime128_baremetal.hpp"
 #include "micant/shared/abi/hal_hardening129.hpp"
 #include "micant/km/hal/vtd_iommu129_baremetal.hpp"
+#include "micant/shared/abi/cpusec_hardening130.hpp"
+#include "micant/km/hal/cpusec130_baremetal.hpp"
 #include "micant/km/executive/dx941_hcsst_whp_webauthn123_baremetal.hpp"
 #include "micant/km/executive/dx940_whve_drm_dism124_baremetal.hpp"
 #include "micant/km/executive/dx939_wsl_xapo_x3d125_baremetal.hpp"
@@ -690,6 +692,8 @@ void HalpFillM126Telemetry(micant::abi::MicaM126Telemetry& tel) noexcept;
 void HalpFillM127Telemetry(micant::abi::MicaM127Telemetry& tel) noexcept;
 void HalpFillUefi128Telemetry(micant::abi::MicaUefi128Telemetry& tel) noexcept;
 void HalpFillHal129Telemetry(micant::abi::MicaHal129Telemetry& tel, bool isAp) noexcept;
+void HalpFillCpuSec130Telemetry(micant::abi::MicaCpuSec130Telemetry& tel, uint32_t callerPid, uint64_t callerCr3Phys, bool isAp) noexcept;
+uint32_t HalpExecuteCpuSecOp130(uint32_t callerPid, uint64_t callerCr3Phys, bool isAp, micant::abi::MicaCpuSec130OpReq& req) noexcept;
 uint64_t HalpComputeProcessCommittedBytes(const micant::km::ps_baremetal::Cr3ProcessSlot& sl, bool isCurrent) noexcept;
 void HalpFillSysInfoBasic(micant::abi::MicaSystemBasicInfo& out) noexcept;
 void HalpFillSysInfoTimeOfDay(micant::abi::MicaSystemTimeOfDayInfo& out) noexcept;

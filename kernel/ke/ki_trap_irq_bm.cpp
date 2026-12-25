@@ -10,17 +10,196 @@
 
 namespace micant::kernel {
 
-extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFrame64* frame, uint8_t* fxBuf) {
-    auto& cpuSec = micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get();
-    (void)cpuSec.enterKernelFromUserCr3();
-    uint64_t rc = KiSystemCall64TrapHandlerImpl(frame, fxBuf);
-    if (rc == 0ULL && frame && ((frame->cs & 3ULL) == 3ULL)) {
-        cpuSec.exitKernelToUserCr3();
+// ============================================================================
+// Milestone 130: True Minimal-Trampoline .kvadata & .kvacode KVA Shadow Switchers
+//   - g_kvaTrampolineState lives exclusively in .kvadata (mapped in userCr3)
+//   - KiKvaEnterKernelCr3 / KiKvaExitToUserCr3 live exclusively in .kvacode (R-X in userCr3)
+//   - 100% of ntoskrnl.exe .text / .rdata / MZ header remain strictly P=0 in Ring 3!
+// ============================================================================
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+
+extern "C" __attribute__((section(".kvadata"), aligned(64)))
+micant::km::cpu_sec_baremetal::KvaTrampolineState g_kvaTrampolineState{};
+
+extern "C" __attribute__((section(".kvacode"), noinline, used, target("no-sse")))
+uint64_t KiKvaEnterKernelCr3() noexcept {
+    if (__atomic_load_n(&g_kvaTrampolineState.active, __ATOMIC_ACQUIRE) == 0u) return 0ULL;
+    uint64_t curCr3 = 0ULL;
+    __asm__ __volatile__("mov %%cr3, %0" : "=r"(curCr3));
+    uint64_t curPhys = curCr3 & 0x000FFFFFFFFFF000ULL;
+    for (size_t i = 0u; i < micant::km::cpu_sec_baremetal::KPTI_MAX_PROCESS_SLOTS; ++i) {
+        if (__atomic_load_n(&g_kvaTrampolineState.bindings[i].userCr3Phys, __ATOMIC_ACQUIRE) == curPhys) {
+            uint64_t kPhys = __atomic_load_n(&g_kvaTrampolineState.bindings[i].kernelCr3Phys, __ATOMIC_ACQUIRE);
+            if (kPhys != 0ULL) {
+                uint64_t targetCr3 = (__atomic_load_n(&g_kvaTrampolineState.pcideActive, __ATOMIC_RELAXED) != 0u)
+                                     ? (kPhys | 1ULL | (1ULL << 63)) : kPhys;
+                __asm__ __volatile__("mov %0, %%cr3" : : "r"(targetCr3) : "memory");
+                // Inline 32-deep Return Stack Buffer (RSB) stuffing inside .kvacode!
+                __asm__ __volatile__(
+                    "movl $16, %%ecx\n\t"
+                    "1:\n\t"
+                    "call 2f\n\t"
+                    "pause\n\t"
+                    "lfence\n\t"
+                    "jmp 1b\n\t"
+                    "2:\n\t"
+                    "call 3f\n\t"
+                    "pause\n\t"
+                    "lfence\n\t"
+                    "jmp 2b\n\t"
+                    "3:\n\t"
+                    "addq $16, %%rsp\n\t"
+                    "decl %%ecx\n\t"
+                    "jnz 1b\n\t"
+                    "lfence\n\t"
+                    : : : "ecx", "cc", "memory"
+                );
+                __atomic_fetch_add(&g_kvaTrampolineState.rsbStuffsTotal, 1ULL, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&g_kvaTrampolineState.entriesTotal,   1ULL, __ATOMIC_RELAXED);
+                return 1ULL;
+            }
+        }
     }
-    return rc;
+    return 0ULL;
 }
 
-extern "C" __attribute__((naked)) void KiSystemCall64Entry() {
+extern "C" __attribute__((section(".kvacode"), noinline, used, target("no-sse")))
+void KiKvaExitToUserCr3() noexcept {
+    if (__atomic_load_n(&g_kvaTrampolineState.active, __ATOMIC_ACQUIRE) == 0u) return;
+    uint64_t curCr3 = 0ULL;
+    __asm__ __volatile__("mov %%cr3, %0" : "=r"(curCr3));
+    uint64_t curPhys = curCr3 & 0x000FFFFFFFFFF000ULL;
+    for (size_t i = 0u; i < micant::km::cpu_sec_baremetal::KPTI_MAX_PROCESS_SLOTS; ++i) {
+        if (__atomic_load_n(&g_kvaTrampolineState.bindings[i].kernelCr3Phys, __ATOMIC_ACQUIRE) == curPhys) {
+            uint64_t uPhys   = __atomic_load_n(&g_kvaTrampolineState.bindings[i].userCr3Phys, __ATOMIC_ACQUIRE);
+            uint64_t uPml4Va = __atomic_load_n(&g_kvaTrampolineState.bindings[i].userPml4Va,  __ATOMIC_ACQUIRE);
+            if (uPhys != 0ULL && uPml4Va != 0ULL) {
+                const auto* kPml4 = reinterpret_cast<const uint64_t*>(curPhys);
+                auto*       uPml4 = reinterpret_cast<uint64_t*>(uPml4Va);
+                uPml4[1] = kPml4[1];
+                // Execute hardware VERW MDS/TAA/RFDS microarchitectural buffer scrub on EVERY Ring-3 return!
+                uint16_t kds = micant::cpu::SELECTOR_KDATA64;
+                __asm__ __volatile__("verw %0" : : "m"(kds) : "cc", "memory");
+                __atomic_fetch_add(&g_kvaTrampolineState.verwExecTotal, 1ULL, __ATOMIC_RELAXED);
+                if (__atomic_load_n(&g_kvaTrampolineState.hasMdClear, __ATOMIC_RELAXED) != 0u) {
+                    __atomic_fetch_add(&g_kvaTrampolineState.verwMdClearTotal, 1ULL, __ATOMIC_RELAXED);
+                }
+                __atomic_fetch_add(&g_kvaTrampolineState.exitsTotal, 1ULL, __ATOMIC_RELAXED);
+                uint64_t targetCr3 = (__atomic_load_n(&g_kvaTrampolineState.pcideActive, __ATOMIC_RELAXED) != 0u)
+                                     ? (uPhys | 2ULL) : uPhys;
+                __asm__ __volatile__("mov %0, %%cr3" : : "r"(targetCr3) : "memory");
+                return;
+            }
+        }
+    }
+}
+
+extern "C" __attribute__((naked, used, section(".kvacode"))) void KiExceptionCommonStub() {
+    __asm__ __volatile__(
+        "pushq %rax\n\t"
+        "pushq %rbx\n\t"
+        "pushq %rcx\n\t"
+        "pushq %rdx\n\t"
+        "pushq %rsi\n\t"
+        "pushq %rdi\n\t"
+        "pushq %rbp\n\t"
+        "pushq %r8\n\t"
+        "pushq %r9\n\t"
+        "pushq %r10\n\t"
+        "pushq %r11\n\t"
+        "pushq %r12\n\t"
+        "pushq %r13\n\t"
+        "pushq %r14\n\t"
+        "pushq %r15\n\t"
+        "movq %rsp, %rbx\n\t"
+        "andq $-16, %rsp\n\t"
+        "subq $512, %rsp\n\t"
+        "fxsave64 (%rsp)\n\t"
+        "subq $32, %rsp\n\t"
+        "callq KiKvaEnterKernelCr3\n\t"
+        "movq %rax, %r12\n\t"
+        "movq %rbx, %rcx\n\t"
+        "leaq 32(%rsp), %rdx\n\t"
+        "callq KiDispatchHardwareException\n\t"
+        "addq $32, %rsp\n\t"
+        "testq %rax, %rax\n\t"
+        "jnz 2f\n\t"
+        "testq $3, 144(%rbx)\n\t"
+        "jnz 4f\n\t"
+        "testq %r12, %r12\n\t"
+        "jz 5f\n\t"
+        "4:\n\t"
+        "subq $32, %rsp\n\t"
+        "callq KiKvaExitToUserCr3\n\t"
+        "addq $32, %rsp\n\t"
+        "5:\n\t"
+        "fxrstor64 (%rsp)\n\t"
+        "movq %rbx, %rsp\n\t"
+        "popq %r15\n\t"
+        "popq %r14\n\t"
+        "popq %r13\n\t"
+        "popq %r12\n\t"
+        "popq %r11\n\t"
+        "popq %r10\n\t"
+        "popq %r9\n\t"
+        "popq %r8\n\t"
+        "popq %rbp\n\t"
+        "popq %rdi\n\t"
+        "popq %rsi\n\t"
+        "popq %rdx\n\t"
+        "popq %rcx\n\t"
+        "popq %rbx\n\t"
+        "popq %rax\n\t"
+        "addq $16, %rsp\n\t"
+        "iretq\n\t"
+        "2:\n\t"
+        "cmpq $2, %rax\n\t"
+        "je 3f\n\t"
+        "jmp KiReturnToKernelFromException\n\t"
+        "3:\n\t"
+        "jmp KiReturnToApIdleFromException\n\t"
+    );
+}
+
+#define MICA_EXC_STUB_NOERR(NAME, VEC) \
+    extern "C" __attribute__((naked, used, section(".kvacode"))) void NAME() { \
+        __asm__ __volatile__("pushq $0\n\tpushq $" #VEC "\n\tjmp KiExceptionCommonStub\n\t"); \
+    }
+
+#define MICA_EXC_STUB_ERR(NAME, VEC) \
+    extern "C" __attribute__((naked, used, section(".kvacode"))) void NAME() { \
+        __asm__ __volatile__("pushq $" #VEC "\n\tjmp KiExceptionCommonStub\n\t"); \
+    }
+
+MICA_EXC_STUB_NOERR(KiTrap00_DE, 0x00)
+MICA_EXC_STUB_NOERR(KiTrap01_DB, 0x01)
+MICA_EXC_STUB_NOERR(KiTrap02_NMI, 0x02)
+MICA_EXC_STUB_NOERR(KiTrap03_BP, 0x03)
+MICA_EXC_STUB_NOERR(KiTrap04_OF, 0x04)
+MICA_EXC_STUB_NOERR(KiTrap05_BR, 0x05)
+MICA_EXC_STUB_NOERR(KiTrap06_UD, 0x06)
+MICA_EXC_STUB_NOERR(KiTrap07_NM, 0x07)
+MICA_EXC_STUB_ERR  (KiTrap08_DF, 0x08)
+MICA_EXC_STUB_ERR  (KiTrap0A_TS, 0x0A)
+MICA_EXC_STUB_ERR  (KiTrap0B_NP, 0x0B)
+MICA_EXC_STUB_ERR  (KiTrap0C_SS, 0x0C)
+MICA_EXC_STUB_ERR  (KiTrap0D_GP, 0x0D)
+MICA_EXC_STUB_ERR  (KiTrap0E_PF, 0x0E)
+MICA_EXC_STUB_NOERR(KiTrap10_MF, 0x10)
+MICA_EXC_STUB_ERR  (KiTrap11_AC, 0x11)
+MICA_EXC_STUB_NOERR(KiTrap12_MC, 0x12)
+MICA_EXC_STUB_NOERR(KiTrap13_XM, 0x13)
+
+#undef MICA_EXC_STUB_NOERR
+#undef MICA_EXC_STUB_ERR
+
+#endif
+
+extern "C" uint64_t KiSystemCall64TrapHandler(micant::km::ps_baremetal::TrapFrame64* frame, uint8_t* fxBuf) {
+    return KiSystemCall64TrapHandlerImpl(frame, fxBuf);
+}
+
+extern "C" __attribute__((naked, section(".kvacode"))) void KiSystemCall64Entry() {
 #if defined(__x86_64__)
     __asm__ __volatile__(
         "movq %rsp, s_savedUserRsp(%rip)\n\t"
@@ -49,13 +228,20 @@ extern "C" __attribute__((naked)) void KiSystemCall64Entry() {
         "andq $-16, %rsp\n\t"
         "subq $512, %rsp\n\t"
         "fxsave64 (%rsp)\n\t"
-        "movq %rbx, %rcx\n\t"
-        "movq %rsp, %rdx\n\t"
         "subq $32, %rsp\n\t"
+        "callq KiKvaEnterKernelCr3\n\t"
+        "movq %rbx, %rcx\n\t"
+        "leaq 32(%rsp), %rdx\n\t"
         "callq KiSystemCall64TrapHandler\n\t"
         "addq $32, %rsp\n\t"
         "testq %rax, %rax\n\t"
         "jnz 2f\n\t"
+        "testq $3, 128(%rbx)\n\t"
+        "jz 3f\n\t"
+        "subq $32, %rsp\n\t"
+        "callq KiKvaExitToUserCr3\n\t"
+        "addq $32, %rsp\n\t"
+        "3:\n\t"
         "fxrstor64 (%rsp)\n\t"
         "movq %rbx, %rsp\n\t"
         "popq %r15\n\t"
@@ -686,6 +872,7 @@ static uint64_t KiDispatchHardwareExceptionImpl(
         micant::km::m125_baremetal::BareMetalM125Engine::get().cleanupProcess(dyingPid);
         micant::km::m126_baremetal::BareMetalM126Engine::get().cleanupProcess(dyingPid);
         micant::km::m127_baremetal::BareMetalM127Engine::get().cleanupProcess(dyingPid);
+        micant::km::cpusec130::BareMetalCpuSec130Engine::get().cleanupProcess(dyingPid);
                 {
                     uint32_t orphans[16]{};
                     size_t orphanCnt = 0;
@@ -763,13 +950,7 @@ extern "C" uint64_t KiDispatchHardwareException(
     micant::km::exc_baremetal::ExceptionRawFrame64* raw,
     uint8_t* fxBuf
 ) {
-    auto& cpuSec = micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get();
-    bool kptiFromUser = cpuSec.enterKernelFromUserCr3();
-    uint64_t rc = KiDispatchHardwareExceptionImpl(raw, fxBuf);
-    if (rc == 0ULL && ((raw && ((raw->cs & 3ULL) == 3ULL)) || kptiFromUser)) {
-        cpuSec.exitKernelToUserCr3();
-    }
-    return rc;
+    return KiDispatchHardwareExceptionImpl(raw, fxBuf);
 }
 
 extern "C" __attribute__((naked)) void KiPageFaultStub() {
@@ -828,8 +1009,6 @@ extern "C" __attribute__((naked)) void KiPageFaultStub() {
 
 extern "C" void KiClockPreemptHandler(micant::km::ps_baremetal::TrapFrame64* frame, uint8_t* fxBuf) {
     micant::km::smap::clacIfSmap();
-    auto& cpuSec = micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get();
-    bool kptiFromUser = cpuSec.enterKernelFromUserCr3();
     auto& irql = micant::km::irql_dpc::BareMetalIrqlDpcEngine::get();
     uint8_t prevIrql = irql.raiseIrql(micant::abi::MICA_CLOCK_LEVEL, 0);
 
@@ -881,12 +1060,9 @@ extern "C" void KiClockPreemptHandler(micant::km::ps_baremetal::TrapFrame64* fra
         }
         KiDispatchReadyProcessesToIdleAps();
     }
-    if ((frame && ((frame->cs & 3ULL) == 3ULL)) || kptiFromUser) {
-        cpuSec.exitKernelToUserCr3();
-    }
 }
 
-extern "C" __attribute__((naked)) void KiClockInterruptStub() {
+extern "C" __attribute__((naked, section(".kvacode"))) void KiClockInterruptStub() {
 #if defined(__x86_64__)
     __asm__ __volatile__(
         "pushq %rax\n\t"
@@ -908,10 +1084,19 @@ extern "C" __attribute__((naked)) void KiClockInterruptStub() {
         "andq $-16, %rsp\n\t"
         "subq $512, %rsp\n\t"
         "fxsave64 (%rsp)\n\t"
-        "movq %rbx, %rcx\n\t"
-        "movq %rsp, %rdx\n\t"
         "subq $32, %rsp\n\t"
+        "callq KiKvaEnterKernelCr3\n\t"
+        "movq %rax, %r12\n\t"
+        "movq %rbx, %rcx\n\t"
+        "leaq 32(%rsp), %rdx\n\t"
         "callq KiClockPreemptHandler\n\t"
+        "testq $3, 128(%rbx)\n\t"
+        "jnz 1f\n\t"
+        "testq %r12, %r12\n\t"
+        "jz 2f\n\t"
+        "1:\n\t"
+        "callq KiKvaExitToUserCr3\n\t"
+        "2:\n\t"
         "addq $32, %rsp\n\t"
         "fxrstor64 (%rsp)\n\t"
         "movq %rbx, %rsp\n\t"
@@ -937,23 +1122,17 @@ extern "C" __attribute__((naked)) void KiClockInterruptStub() {
 
 extern "C" void KiNvmeMsiHandler() {
     micant::km::smap::clacIfSmap();
-    auto& cpuSec = micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get();
-    bool kptiFromUser = cpuSec.enterKernelFromUserCr3();
     micant::km::nvme_baremetal::BareMetalNvmeController::get().onMsiInterrupt();
     micant::hal::idt::InterruptEngine64::get().sendEoi();
-    if (kptiFromUser) cpuSec.exitKernelToUserCr3();
 }
 
 extern "C" void KiNicMsiHandler() {
     micant::km::smap::clacIfSmap();
-    auto& cpuSec = micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get();
-    bool kptiFromUser = cpuSec.enterKernelFromUserCr3();
     micant::km::e1000_baremetal::BareMetalE1000Engine::get().onMsiInterrupt();
     micant::hal::idt::InterruptEngine64::get().sendEoi();
-    if (kptiFromUser) cpuSec.exitKernelToUserCr3();
 }
 
-extern "C" __attribute__((naked)) void KiNicMsiInterruptStub() {
+extern "C" __attribute__((naked, section(".kvacode"))) void KiNicMsiInterruptStub() {
 #if defined(__x86_64__)
     __asm__ __volatile__(
         "pushq %rax\n\t"
@@ -964,15 +1143,23 @@ extern "C" __attribute__((naked)) void KiNicMsiInterruptStub() {
         "pushq %r10\n\t"
         "pushq %r11\n\t"
         "pushq %rbx\n\t"
+        "pushq %r12\n\t"
         "movq %rsp, %rbx\n\t"
         "andq $-16, %rsp\n\t"
         "subq $512, %rsp\n\t"
         "fxsave64 (%rsp)\n\t"
         "subq $32, %rsp\n\t"
+        "callq KiKvaEnterKernelCr3\n\t"
+        "movq %rax, %r12\n\t"
         "callq KiNicMsiHandler\n\t"
+        "testq %r12, %r12\n\t"
+        "jz 1f\n\t"
+        "callq KiKvaExitToUserCr3\n\t"
+        "1:\n\t"
         "addq $32, %rsp\n\t"
         "fxrstor64 (%rsp)\n\t"
         "movq %rbx, %rsp\n\t"
+        "popq %r12\n\t"
         "popq %rbx\n\t"
         "popq %r11\n\t"
         "popq %r10\n\t"
@@ -986,7 +1173,7 @@ extern "C" __attribute__((naked)) void KiNicMsiInterruptStub() {
 #endif
 }
 
-extern "C" __attribute__((naked)) void KiNvmeMsiInterruptStub() {
+extern "C" __attribute__((naked, section(".kvacode"))) void KiNvmeMsiInterruptStub() {
 #if defined(__x86_64__)
     __asm__ __volatile__(
         "pushq %rax\n\t"
@@ -997,15 +1184,23 @@ extern "C" __attribute__((naked)) void KiNvmeMsiInterruptStub() {
         "pushq %r10\n\t"
         "pushq %r11\n\t"
         "pushq %rbx\n\t"
+        "pushq %r12\n\t"
         "movq %rsp, %rbx\n\t"
         "andq $-16, %rsp\n\t"
         "subq $512, %rsp\n\t"
         "fxsave64 (%rsp)\n\t"
         "subq $32, %rsp\n\t"
+        "callq KiKvaEnterKernelCr3\n\t"
+        "movq %rax, %r12\n\t"
         "callq KiNvmeMsiHandler\n\t"
+        "testq %r12, %r12\n\t"
+        "jz 1f\n\t"
+        "callq KiKvaExitToUserCr3\n\t"
+        "1:\n\t"
         "addq $32, %rsp\n\t"
         "fxrstor64 (%rsp)\n\t"
         "movq %rbx, %rsp\n\t"
+        "popq %r12\n\t"
         "popq %rbx\n\t"
         "popq %r11\n\t"
         "popq %r10\n\t"
@@ -1021,14 +1216,11 @@ extern "C" __attribute__((naked)) void KiNvmeMsiInterruptStub() {
 
 extern "C" void KiRtcIrqHandler() {
     micant::km::smap::clacIfSmap();
-    auto& cpuSec = micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get();
-    bool kptiFromUser = cpuSec.enterKernelFromUserCr3();
     micant::km::hal_ioapic::BareMetalRtcEngine::get().onRtcInterrupt();
     micant::hal::idt::InterruptEngine64::get().sendEoi();
-    if (kptiFromUser) cpuSec.exitKernelToUserCr3();
 }
 
-extern "C" __attribute__((naked)) void KiRtcIrqStub() {
+extern "C" __attribute__((naked, section(".kvacode"))) void KiRtcIrqStub() {
 #if defined(__x86_64__)
     __asm__ __volatile__(
         "pushq %rax\n\t"
@@ -1039,15 +1231,23 @@ extern "C" __attribute__((naked)) void KiRtcIrqStub() {
         "pushq %r10\n\t"
         "pushq %r11\n\t"
         "pushq %rbx\n\t"
+        "pushq %r12\n\t"
         "movq %rsp, %rbx\n\t"
         "andq $-16, %rsp\n\t"
         "subq $512, %rsp\n\t"
         "fxsave64 (%rsp)\n\t"
         "subq $32, %rsp\n\t"
+        "callq KiKvaEnterKernelCr3\n\t"
+        "movq %rax, %r12\n\t"
         "callq KiRtcIrqHandler\n\t"
+        "testq %r12, %r12\n\t"
+        "jz 1f\n\t"
+        "callq KiKvaExitToUserCr3\n\t"
+        "1:\n\t"
         "addq $32, %rsp\n\t"
         "fxrstor64 (%rsp)\n\t"
         "movq %rbx, %rsp\n\t"
+        "popq %r12\n\t"
         "popq %rbx\n\t"
         "popq %r11\n\t"
         "popq %r10\n\t"
@@ -1063,15 +1263,12 @@ extern "C" __attribute__((naked)) void KiRtcIrqStub() {
 
 extern "C" void KiKbdIrqHandler() {
     micant::km::smap::clacIfSmap();
-    auto& cpuSec = micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get();
-    bool kptiFromUser = cpuSec.enterKernelFromUserCr3();
     micant::km::hal_ioapic::BareMetalRtcEngine::get().recordKeyboardIrq();
     micant::hal::idt::InterruptEngine64::get().recordKeyboardInterrupt();
     micant::hal::idt::InterruptEngine64::get().sendEoi();
-    if (kptiFromUser) cpuSec.exitKernelToUserCr3();
 }
 
-extern "C" __attribute__((naked)) void KiKbdIrqStub() {
+extern "C" __attribute__((naked, section(".kvacode"))) void KiKbdIrqStub() {
 #if defined(__x86_64__)
     __asm__ __volatile__(
         "pushq %rax\n\t"
@@ -1082,15 +1279,23 @@ extern "C" __attribute__((naked)) void KiKbdIrqStub() {
         "pushq %r10\n\t"
         "pushq %r11\n\t"
         "pushq %rbx\n\t"
+        "pushq %r12\n\t"
         "movq %rsp, %rbx\n\t"
         "andq $-16, %rsp\n\t"
         "subq $512, %rsp\n\t"
         "fxsave64 (%rsp)\n\t"
         "subq $32, %rsp\n\t"
+        "callq KiKvaEnterKernelCr3\n\t"
+        "movq %rax, %r12\n\t"
         "callq KiKbdIrqHandler\n\t"
+        "testq %r12, %r12\n\t"
+        "jz 1f\n\t"
+        "callq KiKvaExitToUserCr3\n\t"
+        "1:\n\t"
         "addq $32, %rsp\n\t"
         "fxrstor64 (%rsp)\n\t"
         "movq %rbx, %rsp\n\t"
+        "popq %r12\n\t"
         "popq %rbx\n\t"
         "popq %r11\n\t"
         "popq %r10\n\t"
@@ -1106,14 +1311,11 @@ extern "C" __attribute__((naked)) void KiKbdIrqStub() {
 
 extern "C" __attribute__((used)) void KiAcpiSciHandler() {
     micant::km::smap::clacIfSmap();
-    auto& cpuSec = micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get();
-    bool kptiFromUser = cpuSec.enterKernelFromUserCr3();
     micant::km::hal_clock_irq::BareMetalHalInterruptController::get().onAcpiSciInterrupt();
     micant::hal::idt::InterruptEngine64::get().sendEoi();
-    if (kptiFromUser) cpuSec.exitKernelToUserCr3();
 }
 
-extern "C" __attribute__((naked)) void KiAcpiSciStub() {
+extern "C" __attribute__((naked, section(".kvacode"))) void KiAcpiSciStub() {
 #if defined(__x86_64__)
     __asm__ __volatile__(
         "pushq %rax\n\t"
@@ -1124,15 +1326,23 @@ extern "C" __attribute__((naked)) void KiAcpiSciStub() {
         "pushq %r10\n\t"
         "pushq %r11\n\t"
         "pushq %rbx\n\t"
+        "pushq %r12\n\t"
         "movq %rsp, %rbx\n\t"
         "andq $-16, %rsp\n\t"
         "subq $512, %rsp\n\t"
         "fxsave64 (%rsp)\n\t"
         "subq $32, %rsp\n\t"
+        "callq KiKvaEnterKernelCr3\n\t"
+        "movq %rax, %r12\n\t"
         "callq KiAcpiSciHandler\n\t"
+        "testq %r12, %r12\n\t"
+        "jz 1f\n\t"
+        "callq KiKvaExitToUserCr3\n\t"
+        "1:\n\t"
         "addq $32, %rsp\n\t"
         "fxrstor64 (%rsp)\n\t"
         "movq %rbx, %rsp\n\t"
+        "popq %r12\n\t"
         "popq %rbx\n\t"
         "popq %r11\n\t"
         "popq %r10\n\t"
@@ -1148,17 +1358,14 @@ extern "C" __attribute__((naked)) void KiAcpiSciStub() {
 
 extern "C" __attribute__((used)) void KiHalDynamicVectorHandler(uint32_t vector) {
     micant::km::smap::clacIfSmap();
-    auto& cpuSec = micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get();
-    bool kptiFromUser = cpuSec.enterKernelFromUserCr3();
     auto& hwSmp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
     uint32_t coreIdx = hwSmp.getCurrentLogicalCoreIdx();
     uint32_t apicId  = hwSmp.readSelfApicId();
     micant::km::hal_clock_irq::BareMetalHalInterruptController::get().dispatchDynamicVector(vector, coreIdx, apicId);
-    if (kptiFromUser) cpuSec.exitKernelToUserCr3();
 }
 
 #define MICA_DEFINE_HAL_DYN_STUB(NAME, VEC_IMM)                  \
-    extern "C" __attribute__((naked)) void NAME() {              \
+    extern "C" __attribute__((naked, section(".kvacode"))) void NAME() { \
         __asm__ __volatile__(                                    \
             "pushq %%rax\n\t"                                    \
             "pushq %%rcx\n\t"                                    \
@@ -1168,16 +1375,24 @@ extern "C" __attribute__((used)) void KiHalDynamicVectorHandler(uint32_t vector)
             "pushq %%r10\n\t"                                    \
             "pushq %%r11\n\t"                                    \
             "pushq %%rbx\n\t"                                    \
+            "pushq %%r12\n\t"                                    \
             "movq %%rsp, %%rbx\n\t"                              \
             "andq $-16, %%rsp\n\t"                               \
             "subq $512, %%rsp\n\t"                               \
             "fxsave64 (%%rsp)\n\t"                               \
-            "movl $" #VEC_IMM ", %%ecx\n\t"                      \
             "subq $32, %%rsp\n\t"                                \
+            "callq KiKvaEnterKernelCr3\n\t"                      \
+            "movq %%rax, %%r12\n\t"                              \
+            "movl $" #VEC_IMM ", %%ecx\n\t"                      \
             "callq KiHalDynamicVectorHandler\n\t"                \
+            "testq %%r12, %%r12\n\t"                             \
+            "jz 1f\n\t"                                          \
+            "callq KiKvaExitToUserCr3\n\t"                       \
+            "1:\n\t"                                             \
             "addq $32, %%rsp\n\t"                                \
             "fxrstor64 (%%rsp)\n\t"                              \
             "movq %%rbx, %%rsp\n\t"                              \
+            "popq %%r12\n\t"                                     \
             "popq %%rbx\n\t"                                     \
             "popq %%r11\n\t"                                     \
             "popq %%r10\n\t"                                     \
@@ -1213,13 +1428,10 @@ MICA_DEFINE_HAL_DYN_STUB(KiHalDynVec5FStub, 0x5F)
 
 extern "C" __attribute__((used)) void KiApIpiHandler() {
     micant::km::smap::clacIfSmap();
-    auto& cpuSec = micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get();
-    bool kptiFromUser = cpuSec.enterKernelFromUserCr3();
     micant::km::smp_baremetal::BareMetalSmpEngine::get().onApIpiInterrupt();
-    if (kptiFromUser) cpuSec.exitKernelToUserCr3();
 }
 
-extern "C" __attribute__((naked)) void KiApIpiStub() {
+extern "C" __attribute__((naked, section(".kvacode"))) void KiApIpiStub() {
 #if defined(__x86_64__)
     __asm__ __volatile__(
         "pushq %rax\n\t"
@@ -1246,7 +1458,13 @@ extern "C" __attribute__((naked)) void KiApIpiStub() {
         "subq $512, %rsp\n\t"
         "fxsave64 (%rsp)\n\t"
         "subq $32, %rsp\n\t"
+        "callq KiKvaEnterKernelCr3\n\t"
+        "movq %rax, %r12\n\t"
         "callq KiApIpiHandler\n\t"
+        "testq %r12, %r12\n\t"
+        "jz 3f\n\t"
+        "callq KiKvaExitToUserCr3\n\t"
+        "3:\n\t"
         "addq $32, %rsp\n\t"
         "fxrstor64 (%rsp)\n\t"
         "movq %rbx, %rsp\n\t"

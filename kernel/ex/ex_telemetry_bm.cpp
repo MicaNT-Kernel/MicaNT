@@ -1290,6 +1290,93 @@ void HalpFillHal129Telemetry(micant::abi::MicaHal129Telemetry& tel, bool isAp) n
     tel.apHal129Calls           = __atomic_load_n(&s_apHal129Calls, __ATOMIC_ACQUIRE);
 }
 
+void HalpFillCpuSec130Telemetry(
+    micant::abi::MicaCpuSec130Telemetry& tel,
+    uint32_t callerPid,
+    uint64_t callerCr3Phys,
+    bool isAp
+) noexcept {
+    static volatile uint32_t s_apCpuSec130Calls = 0u;
+    if (isAp) __atomic_add_fetch(&s_apCpuSec130Calls, 1u, __ATOMIC_RELAXED);
+
+    std::memset(&tel, 0, sizeof(tel));
+    tel.magic = micant::abi::MICA_M130_CPUSEC_MAGIC;
+
+    const auto& cpuSec = micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get();
+    const auto& c130   = micant::km::cpusec130::BareMetalCpuSec130Engine::get();
+    const auto& smp    = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+    const auto& sysLdr = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+
+    tel.kvaMinimalShadowActive  = cpuSec.isMinimalShadowActive() ? 1u : 0u;
+    tel.kvaCodePages            = cpuSec.getKvaCodePages();
+    tel.kvaDataPages            = cpuSec.getKvaDataPages();
+    tel.kernelTotalImagePages   = cpuSec.getKernelTotalImagePages();
+    tel.userMappedKernelPages   = cpuSec.getUserMappedKernelPages();
+    tel.userUnmappedKernelPages = cpuSec.getUserUnmappedKernelPages();
+    tel.staticShadowPtsUsed     = cpuSec.getStaticShadowPtsUsed();
+    tel.kvaCodeVa               = cpuSec.getKvaCodeVa();
+    tel.kvaDataVa               = cpuSec.getKvaDataVa();
+    tel.probeTextVa             = cpuSec.getProbeTextVa();
+    tel.probeMzHeaderVa         = cpuSec.getProbeMzHeaderVa();
+    tel.probeRdataVa            = cpuSec.getProbeRdataVa();
+    cpuSec.auditMinimalShadow130(
+        callerCr3Phys,
+        tel.probeTextUnmappedInUser,
+        tel.probeMzUnmappedInUser,
+        tel.probeRdataUnmappedInUser,
+        tel.probeKvaCodeMappedInUser
+    );
+    tel.kptiEntriesTotal    = cpuSec.getKptiEntriesTotal();
+    tel.kptiExitsTotal      = cpuSec.getKptiExitsTotal();
+    tel.rsbStuffsTotal      = cpuSec.getRsbStuffsTotal();
+    tel.verwTotalExecutions = cpuSec.getVerwExecTotal();
+
+    tel.pkeCoresMask       = smp.getPkeCoresMask();
+    tel.pkuPteUpdatesTotal = c130.getPkuPteUpdatesTotal();
+
+    tel.svmSupported       = c130.isSvmSupported() ? 1u : 0u;
+    tel.svmEnabled         = c130.isSvmEnabled() ? 1u : 0u;
+    tel.svmNptSupported    = c130.isSvmNptSupported() ? 1u : 0u;
+    tel.svmNptActive       = c130.isSvmNptActive() ? 1u : 0u;
+    tel.svmRevision        = c130.getSvmRevision();
+    tel.svmNasid           = c130.getSvmNasid();
+    tel.svmLiveVmrunPassed = c130.isSvmLiveVmrunPassed() ? 1u : 0u;
+    tel.svmVmrunCount      = c130.getSvmVmrunCount();
+    tel.svmLastExitCode    = c130.getSvmLastExitCode();
+    tel.svmLastGuestRax    = c130.getSvmLastGuestRax();
+    tel.svmGuestRipBefore  = c130.getSvmGuestRipBefore();
+    tel.svmGuestRipAfter   = c130.getSvmGuestRipAfter();
+    tel.svmVmcbPhys        = c130.getSvmVmcbPhys();
+    tel.svmHsavePhys       = c130.getSvmHsavePhys();
+    tel.svmNptCr3Phys      = c130.getSvmNptCr3Phys();
+
+    tel.vmxSupported         = c130.isVmxSupported() ? 1u : 0u;
+    tel.eptBuilderReady      = c130.isEptBuilderReady() ? 1u : 0u;
+    tel.vmxFeatureControlMsr = c130.getVmxFeatureControlMsr();
+    tel.vmxBasicMsr          = c130.getVmxBasicMsr();
+    tel.vmxEptVpidCapMsr     = c130.getVmxEptVpidCapMsr();
+    tel.eptTablePhys         = c130.getEptTablePhys();
+
+    tel.hvciActive            = c130.isHvciActive() ? 1u : 0u;
+    tel.hvciNptWxVerified     = c130.isHvciNptWxVerified() ? 1u : 0u;
+    tel.hvciRwxKernelPages    = c130.getHvciRwxKernelPages();
+    tel.hvciRwxDriverPages    = c130.getHvciRwxDriverPages();
+    tel.hvciProtectedSections = c130.getHvciProtectedSections();
+    tel.hvlFeatureMask        = c130.getHvlFeatureMask(cpuSec.isMinimalShadowActive(), smp.getPkeCoresMask() != 0u);
+
+    tel.pcideCoresMask         = smp.getPcideCoresMask();
+    tel.invpcidSupported       = micant::cpu::hasInvpcidSupport() ? 1u : 0u;
+    tel.specCtrlCoresMask      = smp.getSpecCtrlCoresMask();
+    tel.mdClearSupported       = ((smp.getExtCpuSecurityCaps() & micant::abi::MICA_EXTCAP_MD_CLEAR) != 0u) ? 1u : 0u;
+    tel.cetCoresMask           = smp.getCetCoresMask();
+    tel.callerSpecPolicyFlags  = c130.getProcessSpecPolicy(callerPid);
+    tel.specPolicyUpdatesTotal = c130.getSpecPolicyUpdatesTotal();
+    tel.tlbFullFlushesTotal    = c130.getTlbFullFlushesTotal();
+    tel.ibpbBarriersTotal      = cpuSec.getIbpbBarriersTotal();
+    tel.wdk672Calls            = sysLdr.getWdk672Calls();
+    tel.apCpuSec130Calls       = __atomic_load_n(&s_apCpuSec130Calls, __ATOMIC_ACQUIRE);
+}
+
 KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
 }

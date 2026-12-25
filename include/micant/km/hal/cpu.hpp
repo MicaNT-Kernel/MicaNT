@@ -64,6 +64,14 @@ inline constexpr uint64_t EFER_SCE            = (1ULL << 0);  // System Call Ext
 inline constexpr uint64_t EFER_LME            = (1ULL << 8);  // Long Mode Enable
 inline constexpr uint64_t EFER_LMA            = (1ULL << 10); // Long Mode Active
 inline constexpr uint64_t EFER_NXE            = (1ULL << 11); // No-Execute Enable
+inline constexpr uint64_t EFER_SVME           = (1ULL << 12); // AMD-V Secure Virtual Machine Enable
+
+// Hardware Virtualization MSRs (Intel VT-x VMX & AMD-V SVM)
+inline constexpr uint32_t MSR_IA32_FEATURE_CONTROL    = 0x0000003A;
+inline constexpr uint32_t MSR_IA32_VMX_BASIC          = 0x00000480;
+inline constexpr uint32_t MSR_IA32_VMX_EPT_VPID_CAP   = 0x0000048C;
+inline constexpr uint32_t MSR_AMD_VM_CR               = 0xC0010114;
+inline constexpr uint32_t MSR_AMD_VM_HSAVE_PA         = 0xC0010117;
 
 // Local APIC & x2APIC MSRs (Intel SDM Vol 3A Chap 10)
 inline constexpr uint32_t MSR_IA32_APIC_BASE          = 0x0000001B;
@@ -856,6 +864,85 @@ inline bool enableMceIfSupported() noexcept {
     return (cr4 & (1ULL << 6)) != 0ULL;
 #else
     return false;
+#endif
+}
+
+/**
+ * @brief Milestone 130: Probe AMD-V SVM (CPUID 0x80000001 ECX[2]), SVM Revision/NASID/NP,
+ *        Intel VT-x VMX (CPUID 1 ECX[5]), INVPCID (CPUID 7.0 EBX[10]), & Hardware TLB Flush.
+ */
+inline bool hasSvmSupport() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint32_t maxExt = 0u, b = 0u, c = 0u, d = 0u;
+    __asm__ __volatile__("cpuid" : "=a"(maxExt), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000000u));
+    if (maxExt < 0x8000000Au) return false;
+    uint32_t a1 = 0x80000001u, b1 = 0u, c1 = 0u, d1 = 0u;
+    __asm__ __volatile__("cpuid" : "+a"(a1), "=b"(b1), "=c"(c1), "=d"(d1));
+    return (c1 & (1u << 2)) != 0u;
+#else
+    return false;
+#endif
+}
+
+inline void probeSvmInfo(uint32_t& outRev, uint32_t& outNasid, bool& outNpt) noexcept {
+    outRev = 0u; outNasid = 0u; outNpt = false;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    if (!hasSvmSupport()) return;
+    uint32_t a = 0x8000000Au, b = 0u, c = 0u, d = 0u;
+    __asm__ __volatile__("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d));
+    outRev   = a & 0xFFu;
+    outNasid = b;
+    outNpt   = (d & 1u) != 0u;
+#endif
+}
+
+inline bool hasVmxSupport() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint32_t a1 = 1u, b1 = 0u, c1 = 0u, d1 = 0u;
+    __asm__ __volatile__("cpuid" : "+a"(a1), "=b"(b1), "=c"(c1), "=d"(d1));
+    return (c1 & (1u << 5)) != 0u;
+#else
+    return false;
+#endif
+}
+
+inline bool hasInvpcidSupport() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint32_t maxLeaf = 0u, b0 = 0u, c0 = 0u, d0 = 0u;
+    __asm__ __volatile__("cpuid" : "=a"(maxLeaf), "=b"(b0), "=c"(c0), "=d"(d0) : "a"(0u));
+    if (maxLeaf < 7u) return false;
+    uint32_t a7 = 7u, b7 = 0u, c7 = 0u, d7 = 0u;
+    __asm__ __volatile__("cpuid" : "+a"(a7), "=b"(b7), "=c"(c7), "=d"(d7));
+    return (b7 & (1u << 10)) != 0u;
+#else
+    return false;
+#endif
+}
+
+inline void invpcidRaw(uint64_t type, uint64_t pcid, uint64_t linearAddr) noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    struct { uint64_t pcid; uint64_t addr; } desc{ pcid & 0xFFFULL, linearAddr };
+    __asm__ __volatile__("invpcid %1, %0" : : "r"(type), "m"(desc) : "memory");
+#else
+    (void)type; (void)pcid; (void)linearAddr;
+#endif
+}
+
+inline void flushEntireTbRaw() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    if (hasInvpcidSupport()) {
+        invpcidRaw(2ULL /*All contexts incl. global*/, 0ULL, 0ULL);
+        return;
+    }
+    uint64_t cr4 = 0ULL;
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    if (cr4 & (1ULL << 7)) { // CR4.PGE set -> toggle PGE to flush global + non-global TLB entries
+        uint64_t noPge = cr4 & ~(1ULL << 7);
+        __asm__ __volatile__("mov %0, %%cr4; mov %1, %%cr4" : : "r"(noPge), "r"(cr4) : "memory");
+    } else {
+        uint64_t cr3 = 0ULL;
+        __asm__ __volatile__("mov %%cr3, %0; mov %0, %%cr3" : "=&r"(cr3) :: "memory");
+    }
 #endif
 }
 

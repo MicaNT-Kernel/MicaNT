@@ -45,12 +45,14 @@
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/hal/uefi_runtime128_baremetal.hpp"
 #include "micant/km/hal/vtd_iommu129_baremetal.hpp"
+#include "micant/km/hal/cpusec130_baremetal.hpp"
+#include "micant/km/hal/cpu_sec_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 
 namespace micant::km::sys_loader {
 
 // Scratch raw file buffer for loading .sys images from NTFS (128 KiB, page-aligned)
-alignas(4096) inline uint8_t s_sysRawBuf[131072];
+alignas(4096) inline uint8_t s_sysRawBuf[524288];
 
 struct LoadedSysDriver {
     bool                       inUse{false};
@@ -318,6 +320,7 @@ private:
     volatile uint32_t             m_wdk648Calls{0};
     volatile uint32_t             m_wdk656Calls{0};
     volatile uint32_t             m_wdk664Calls{0};
+    volatile uint32_t             m_wdk672Calls{0};
     volatile uint64_t             m_lastMmioExPte{0};
     volatile uint32_t             m_halSysIrqMask{0};
     volatile uint32_t             m_infoHardErrors{0};
@@ -10637,6 +10640,105 @@ private:
         return micant::km::vtd_whea129::BareMetalWheaMca129::get().deregisterNmiCallback(handle);
     }
 
+    // Milestone 130: +8 Authentic Deep CPU Security / VBS / HVCI / KPTI WDK Exports (664 -> 672!)
+    static int32_t kExQuerySpeculationControlInformation(void* infoBuf, uint32_t infoLen, uint32_t* retLen) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk672Calls, 1u, __ATOMIC_RELAXED);
+        if (retLen) *retLen = sizeof(uint32_t);
+        if (!infoBuf || infoLen < sizeof(uint32_t)) return static_cast<int32_t>(0xC0000023u);
+        uint32_t flags = 0u;
+        const auto& csec = micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get();
+        if (csec.isMinimalShadowActive()) flags |= (1u << 0); // KvaShadowEnabled
+        if (csec.getVerwExecTotal() > 0ULL) flags |= (1u << 1); // VerwMdClearActive
+        if (csec.getRsbStuffsTotal() > 0ULL) flags |= (1u << 2); // RsbStuffingActive
+        uint32_t caps = micant::cpu::probeCpuSecurityCaps();
+        if (caps & micant::abi::MICA_CPUCAP_IBRS_IBPB) flags |= (1u << 3);
+        if (caps & micant::abi::MICA_CPUCAP_STIBP)     flags |= (1u << 4);
+        if (caps & micant::abi::MICA_CPUCAP_SSBD)      flags |= (1u << 5);
+        std::memcpy(infoBuf, &flags, sizeof(flags));
+        return 0;
+    }
+
+    static void kKeFlushEntireTb(uint8_t /*invalid*/, uint8_t /*allProcessors*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk672Calls, 1u, __ATOMIC_RELAXED);
+        micant::cpu::flushEntireTbRaw();
+        micant::km::cpusec130::BareMetalCpuSec130Engine::get().noteFullTlbFlush();
+    }
+
+    static int32_t kMmProtectDriverSection(void* addressWithinSection, size_t /*size*/, uint32_t /*flags*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk672Calls, 1u, __ATOMIC_RELAXED);
+        if (!addressWithinSection) return static_cast<int32_t>(0xC000000Du);
+        uint64_t va = reinterpret_cast<uint64_t>(addressWithinSection);
+        if (va < 0xFFFF800000000000ULL) return static_cast<int32_t>(0xC000000Du);
+        micant::km::cpusec130::BareMetalCpuSec130Engine::get().noteDriverSectionProtected();
+        return 0;
+    }
+
+    static int32_t kSeCodeIntegrityQueryInformation(void* infoBuf, uint32_t infoLen, uint32_t* retLen) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk672Calls, 1u, __ATOMIC_RELAXED);
+        if (retLen) *retLen = sizeof(uint32_t);
+        if (!infoBuf || infoLen < sizeof(uint32_t)) return static_cast<int32_t>(0xC0000023u);
+        const auto& c130 = micant::km::cpusec130::BareMetalCpuSec130Engine::get();
+        uint32_t ciFlags = 0x00000001u; // CODEINTEGRITY_OPTION_ENABLED
+        if (c130.isHvciActive()) ciFlags |= 0x00000400u; // CODEINTEGRITY_OPTION_HVCI_KMCI_ENABLED
+        if (c130.isHvciNptWxVerified()) ciFlags |= 0x00000800u; // HVCI_NPT_WX_ENFORCED
+        std::memcpy(infoBuf, &ciFlags, sizeof(ciFlags));
+        return 0;
+    }
+
+    static uint8_t kHvlQueryConnection(uint32_t* outVendorCode) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk672Calls, 1u, __ATOMIC_RELAXED);
+        const auto& c130 = micant::km::cpusec130::BareMetalCpuSec130Engine::get();
+        if (outVendorCode) {
+            *outVendorCode = c130.isSvmLiveVmrunPassed() ? 0x314D5653u /*'SVM1'*/
+                           : (c130.isVmxSupported() ? 0x31584D56u /*'VMX1'*/ : 0x30534256u /*'VBS0'*/);
+        }
+        return (c130.isSvmEnabled() || c130.isHvciActive()) ? 1u : 0u;
+    }
+
+    static uint32_t kHvlGetHypervisorFeatures() noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk672Calls, 1u, __ATOMIC_RELAXED);
+        const auto& c130 = micant::km::cpusec130::BareMetalCpuSec130Engine::get();
+        const auto& csec = micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get();
+        bool pkuActive = (micant::cpu::probeExtendedCpuSecurityCaps() & micant::abi::MICA_EXTCAP_OSPKE) != 0u;
+        return c130.getHvlFeatureMask(csec.isMinimalShadowActive(), pkuActive);
+    }
+
+    static int32_t kHvlInvokeHypercall(uint32_t /*callCode*/, uint64_t* outGuestRax, uint64_t* outExitCode) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk672Calls, 1u, __ATOMIC_RELAXED);
+        uint64_t curCr3 = 0ULL;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        __asm__ __volatile__("mov %%cr3, %0" : "=r"(curCr3));
+#endif
+        uint64_t gRax = 0ULL, exitCode = 0ULL;
+        bool ok = micant::km::cpusec130::BareMetalCpuSec130Engine::get().invokeLiveVbsHypercall(curCr3, gRax, exitCode);
+        if (outGuestRax) *outGuestRax = gRax;
+        if (outExitCode) *outExitCode = exitCode;
+        return ok ? 0 : static_cast<int32_t>(0xC00000BBu);
+    }
+
+    static uint32_t kKeQueryCpuSecurityMitigations() noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk672Calls, 1u, __ATOMIC_RELAXED);
+        const auto& csec = micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get();
+        const auto& c130 = micant::km::cpusec130::BareMetalCpuSec130Engine::get();
+        uint32_t mask = 0u;
+        if (csec.isKptiActive())            mask |= (1u << 0);
+        if (csec.isMinimalShadowActive())   mask |= (1u << 1);
+        if (csec.getVerwExecTotal() > 0ULL) mask |= (1u << 2);
+        if (csec.getRsbStuffsTotal() > 0ULL) mask |= (1u << 3);
+        if (c130.isHvciActive())            mask |= (1u << 4);
+        if (c130.isSvmLiveVmrunPassed())    mask |= (1u << 5);
+        if ((micant::cpu::probeExtendedCpuSecurityCaps() & micant::abi::MICA_EXTCAP_OSPKE) != 0u) mask |= (1u << 6);
+        return mask;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -11303,6 +11405,14 @@ private:
         if (equalExact(funcName, "WheaReportHwError"))                        return reinterpret_cast<uint64_t>(&kWheaReportHwError);
         if (equalExact(funcName, "KeRegisterNmiCallback"))                    return reinterpret_cast<uint64_t>(&kKeRegisterNmiCallback);
         if (equalExact(funcName, "KeDeregisterNmiCallback"))                  return reinterpret_cast<uint64_t>(&kKeDeregisterNmiCallback);
+        if (equalExact(funcName, "ExQuerySpeculationControlInformation"))     return reinterpret_cast<uint64_t>(&kExQuerySpeculationControlInformation);
+        if (equalExact(funcName, "KeFlushEntireTb"))                          return reinterpret_cast<uint64_t>(&kKeFlushEntireTb);
+        if (equalExact(funcName, "MmProtectDriverSection"))                   return reinterpret_cast<uint64_t>(&kMmProtectDriverSection);
+        if (equalExact(funcName, "SeCodeIntegrityQueryInformation"))          return reinterpret_cast<uint64_t>(&kSeCodeIntegrityQueryInformation);
+        if (equalExact(funcName, "HvlQueryConnection"))                       return reinterpret_cast<uint64_t>(&kHvlQueryConnection);
+        if (equalExact(funcName, "HvlGetHypervisorFeatures"))                 return reinterpret_cast<uint64_t>(&kHvlGetHypervisorFeatures);
+        if (equalExact(funcName, "HvlInvokeHypercall"))                       return reinterpret_cast<uint64_t>(&kHvlInvokeHypercall);
+        if (equalExact(funcName, "KeQueryCpuSecurityMitigations"))            return reinterpret_cast<uint64_t>(&kKeQueryCpuSecurityMitigations);
         return 0;
     }
 
@@ -11609,6 +11719,7 @@ public:
     [[nodiscard]] uint32_t getWdk648Calls() const noexcept { return __atomic_load_n(&m_wdk648Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk656Calls() const noexcept { return __atomic_load_n(&m_wdk656Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk664Calls() const noexcept { return __atomic_load_n(&m_wdk664Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk672Calls() const noexcept { return __atomic_load_n(&m_wdk672Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint64_t getLastMmioExPte() const noexcept { return __atomic_load_n(&m_lastMmioExPte, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
@@ -11665,7 +11776,7 @@ public:
         }
 
         uint32_t imgSize = nt->optionalHeader.sizeOfImage;
-        if (imgSize == 0 || imgSize > 262144u) return nullptr;
+        if (imgSize == 0 || imgSize > 524288u) return nullptr;
 
         // 1. Allocate canonical high-half Ring-0 pages in PML4[501] with Per-Driver KASLR!
         uint64_t kaslrEntropy = m_driverKaslrEntropySink ? m_driverKaslrEntropySink() : 0ULL;

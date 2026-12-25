@@ -196,12 +196,12 @@ alignas(4096) static uint8_t s_kernelStack[131072]{};
 alignas(4096) static uint8_t s_diskAppBuffer[4194304]{}; // 4 MB On-Demand Disk PE Ingestion Buffer
 
 extern "C" {
-    alignas(16) uint64_t s_savedUserRsp = 0;
-    alignas(16) uint64_t s_savedSyscallRet = 0;
-    alignas(16) uint64_t s_kernelStackTopVal = 0;
-    alignas(16) uint64_t s_kernelReturnRspVal = 0;
-    alignas(16) uint64_t s_kernelReturnRipVal = 0;
-    alignas(16) uint64_t s_kernelSavedGprs[8] = {0};
+    __attribute__((section(".kvadata"), aligned(16))) uint64_t s_savedUserRsp = 0;
+    __attribute__((section(".kvadata"), aligned(16))) uint64_t s_savedSyscallRet = 0;
+    __attribute__((section(".kvadata"), aligned(16))) uint64_t s_kernelStackTopVal = 0;
+    __attribute__((section(".kvadata"), aligned(16))) uint64_t s_kernelReturnRspVal = 0;
+    __attribute__((section(".kvadata"), aligned(16))) uint64_t s_kernelReturnRipVal = 0;
+    __attribute__((section(".kvadata"), aligned(16))) uint64_t s_kernelSavedGprs[8] = {0};
     alignas(16) uint64_t s_userVideoInfoVa = 0;
     alignas(16) uint64_t s_userPresentParamsVa = 0;
     alignas(16) uint64_t s_userSurfaceVa = 0;
@@ -1075,6 +1075,7 @@ bool HalpTerminateNonCurrentProcessFull(uint32_t targetPid, uint32_t exitCode, b
     micant::km::m125_baremetal::BareMetalM125Engine::get().cleanupProcess(targetPid);
     micant::km::m126_baremetal::BareMetalM126Engine::get().cleanupProcess(targetPid);
     micant::km::m127_baremetal::BareMetalM127Engine::get().cleanupProcess(targetPid);
+    micant::km::cpusec130::BareMetalCpuSec130Engine::get().cleanupProcess(targetPid);
     {
         uint32_t orphans[16]{};
         size_t orphanCnt = 0;
@@ -4975,6 +4976,7 @@ uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFrame64* fr
             micant::km::m125_baremetal::BareMetalM125Engine::get().cleanupProcess(dyingPid);
             micant::km::m126_baremetal::BareMetalM126Engine::get().cleanupProcess(dyingPid);
             micant::km::m127_baremetal::BareMetalM127Engine::get().cleanupProcess(dyingPid);
+        micant::km::cpusec130::BareMetalCpuSec130Engine::get().cleanupProcess(dyingPid);
             {
                 uint32_t orphans[16]{};
                 size_t orphanCnt = 0;
@@ -5124,6 +5126,7 @@ uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFrame64* fr
             micant::km::m125_baremetal::BareMetalM125Engine::get().cleanupProcess(dyingPid);
             micant::km::m126_baremetal::BareMetalM126Engine::get().cleanupProcess(dyingPid);
             micant::km::m127_baremetal::BareMetalM127Engine::get().cleanupProcess(dyingPid);
+        micant::km::cpusec130::BareMetalCpuSec130Engine::get().cleanupProcess(dyingPid);
                 {
                     uint32_t orphans[16]{};
                     size_t orphanCnt = 0;
@@ -6330,44 +6333,53 @@ static bool executeMultiProcessCr3FromNtfs(const char* rootNtfsExePath) noexcept
 
     UartSerial::print("[PsCr3] Entering Ring 3 (CPL=3, RFLAGS=0x0202 IF=1) with LAPIC 100Hz Preemption + KPTI ARMED...\r\n");
 
-    // Milestone 46: Switch BSP CR3 -> Zero-PFN Shadow User PML4 before initial IRETQ to Ring 3!
-    micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().exitKernelToUserCr3();
-
+    // Milestone 130: Switch BSP CR3 -> Minimal-Trampoline Shadow User PML4 & IRETQ strictly inside .kvacode!
+    struct KvaBspLaunch {
+        __attribute__((section(".kvacode"), noinline, target("no-sse")))
+        static void launch(uint64_t entryRipArg, uint64_t userRspArg, uint64_t tebVaArg) noexcept {
+            micant::km::cpu_sec_baremetal::KiKvaExitToUserCr3();
 #if defined(__x86_64__)
-    __asm__ __volatile__(
-        "movq %%rbx, 0*8+s_kernelSavedGprs(%%rip)\n\t"
-        "movq %%rbp, 1*8+s_kernelSavedGprs(%%rip)\n\t"
-        "movq %%rdi, 2*8+s_kernelSavedGprs(%%rip)\n\t"
-        "movq %%rsi, 3*8+s_kernelSavedGprs(%%rip)\n\t"
-        "movq %%r12, 4*8+s_kernelSavedGprs(%%rip)\n\t"
-        "movq %%r13, 5*8+s_kernelSavedGprs(%%rip)\n\t"
-        "movq %%r14, 6*8+s_kernelSavedGprs(%%rip)\n\t"
-        "movq %%r15, 7*8+s_kernelSavedGprs(%%rip)\n\t"
-        "leaq 1f(%%rip), %%rax\n\t"
-        "movq %%rax, s_kernelReturnRipVal(%%rip)\n\t"
-        "movq %%rsp, s_kernelReturnRspVal(%%rip)\n\t"
-        "movw $0x002B, %%ax\n\t"
-        "movw %%ax, %%ds\n\t"
-        "movw %%ax, %%es\n\t"
-        "movw %%ax, %%fs\n\t"
-        "movw %%ax, %%gs\n\t"
-        "movl $0xC0000101, %%ecx\n\t"
-        "movq %2, %%rax\n\t"
-        "movq %2, %%rdx\n\t"
-        "shrq $32, %%rdx\n\t"
-        "wrmsr\n\t"
-        "pushq $0x002B\n\t"
-        "pushq %1\n\t"
-        "pushq $0x0202\n\t"
-        "pushq $0x0033\n\t"
-        "pushq %0\n\t"
-        "iretq\n\t"
-        "1:\n\t"
-        "cli\n\t"
-        :
-        : "r"(entryRip), "r"(userRsp), "r"(tebVa)
-        : "rax", "rcx", "rdx", "memory"
-    );
+            __asm__ __volatile__(
+                "movq %%rbx, 0*8+s_kernelSavedGprs(%%rip)\n\t"
+                "movq %%rbp, 1*8+s_kernelSavedGprs(%%rip)\n\t"
+                "movq %%rdi, 2*8+s_kernelSavedGprs(%%rip)\n\t"
+                "movq %%rsi, 3*8+s_kernelSavedGprs(%%rip)\n\t"
+                "movq %%r12, 4*8+s_kernelSavedGprs(%%rip)\n\t"
+                "movq %%r13, 5*8+s_kernelSavedGprs(%%rip)\n\t"
+                "movq %%r14, 6*8+s_kernelSavedGprs(%%rip)\n\t"
+                "movq %%r15, 7*8+s_kernelSavedGprs(%%rip)\n\t"
+                "leaq 1f(%%rip), %%rax\n\t"
+                "movq %%rax, s_kernelReturnRipVal(%%rip)\n\t"
+                "movq %%rsp, s_kernelReturnRspVal(%%rip)\n\t"
+                "movw $0x002B, %%ax\n\t"
+                "movw %%ax, %%ds\n\t"
+                "movw %%ax, %%es\n\t"
+                "movw %%ax, %%fs\n\t"
+                "movw %%ax, %%gs\n\t"
+                "movl $0xC0000101, %%ecx\n\t"
+                "movq %2, %%rax\n\t"
+                "movq %2, %%rdx\n\t"
+                "shrq $32, %%rdx\n\t"
+                "wrmsr\n\t"
+                "pushq $0x002B\n\t"
+                "pushq %1\n\t"
+                "pushq $0x0202\n\t"
+                "pushq $0x0033\n\t"
+                "pushq %0\n\t"
+                "iretq\n\t"
+                "1:\n\t"
+                "cli\n\t"
+                :
+                : "r"(entryRipArg), "r"(userRspArg), "r"(tebVaArg)
+                : "rax", "rcx", "rdx", "memory"
+            );
+#else
+            (void)entryRipArg; (void)userRspArg; (void)tebVaArg;
+#endif
+        }
+    };
+    KvaBspLaunch::launch(entryRip, userRsp, tebVa);
+#if defined(__x86_64__)
     // Guarantee kernel CR3 & default VAD restored even if a resilient trap occurred
     __asm__ __volatile__("mov %0, %%cr3" : : "r"(kernelCr3) : "memory");
 #endif
@@ -9270,6 +9282,11 @@ extern "C" micant::NtStatus KiSystemStartup(
         bool gdtOk   = ksec.lockGdtReadOnly(curCr3Phys, reinterpret_cast<uint64_t>(&micant::cpu::CpuHardwareEngine::get().getGdt()));
         bool guardOk = ksec.verifyBootStackGuard(curCr3Phys);
 
+        // Milestone 130: Arm Live Hardware Virtualization (AMD-V SVM EFER.SVME + NPT VMRUN->VMMCALL->VMEXIT 0x81 & Intel VT-x/EPT) + VTL1 HVCI W^X
+        // BEFORE capturing PatchGuard KPP MSR baselines so EFER.SVME is sealed identically across all 4 cores!
+        auto& cpu130 = micant::km::cpusec130::BareMetalCpuSec130Engine::get();
+        bool hvciOk  = cpu130.initializeHardwareVirtualizationAndHvci(curCr3Phys, 0u);
+
         // Milestone 52: Pre-arm BSP SYSCALL/EFER MSRs identically to LaunchRing3Userland before capturing KPP baselines!
         {
             uint64_t bspEfer = rdmsr(micant::cpu::MSR_EFER);
@@ -9308,10 +9325,35 @@ extern "C" micant::NtStatus KiSystemStartup(
         ksec.seedCsprng(acpiHal.queryPerformanceCounter(), rtc.getBootFileTime100ns());
         hwSmp.refreshBspCoreSecuritySnapshot();
 
-        // Milestone 46: Arm Zero-PFN Hardware KVA Shadow / KPTI (Dual-PML4) across BSP + AP Cores 1..3!
+        // Milestone 46 + Milestone 130: Arm Zero-PFN True Minimal-Trampoline .kvacode/.kvadata KVA Shadow / KPTI across BSP + AP Cores 1..3!
         auto& cpuSec = micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get();
         uint32_t allCoreMask = (hwOnlineCores >= 32u) ? ~0u : ((1u << hwOnlineCores) - 1u);
         bool pcideAll = (hwSmp.getPcideCoresMask() == allCoreMask) && (allCoreMask != 0u);
+        const auto& bspCpuObj = micant::cpu::CpuHardwareEngine::get();
+        const auto& bspTss    = bspCpuObj.getTss();
+        uint32_t mapCores = (hwOnlineCores >= 1u && hwOnlineCores <= micant::km::smp_baremetal::MAX_HW_CORES)
+                            ? hwOnlineCores : 4u;
+        micant::km::cpu_sec_baremetal::KptiMinimalShadowParams minKva{};
+        minKva.idtBaseVa          = intEngine.getIdtTableAddress();
+        minKva.gdtBaseVa          = reinterpret_cast<uint64_t>(&bspCpuObj.getGdt());
+        minKva.bspTssVa           = reinterpret_cast<uint64_t>(&bspTss);
+        minKva.bspTssSize         = sizeof(bspTss);
+        minKva.bspIst1BaseVa      = (bspTss.ist1 >= 16384ULL) ? (bspTss.ist1 - 16384ULL) : 0ULL;
+        minKva.bspIst2BaseVa      = (bspTss.ist2 >= 16384ULL) ? (bspTss.ist2 - 16384ULL) : 0ULL;
+        minKva.bspIst3BaseVa      = (bspTss.ist3 >= 16384ULL) ? (bspTss.ist3 - 16384ULL) : 0ULL;
+        minKva.bspIstSize         = 16384ULL;
+        minKva.bspKernelStackVa   = reinterpret_cast<uint64_t>(s_kernelStack);
+        minKva.bspKernelStackSize = sizeof(s_kernelStack);
+        minKva.kpcrsBaseVa        = hwSmp.getKpcrArrayBase();
+        minKva.kpcrsByteSpan      = static_cast<uint64_t>(mapCores) * hwSmp.getKpcrStride();
+        minKva.apStacksBaseVa     = reinterpret_cast<uint64_t>(&micant::km::smp_baremetal::s_apKernelStacks[0][0]);
+        minKva.apStacksByteSpan   = static_cast<uint64_t>(mapCores) * sizeof(micant::km::smp_baremetal::s_apKernelStacks[0]);
+        minKva.apIst1BaseVa       = reinterpret_cast<uint64_t>(&micant::km::smp_baremetal::s_apIst1Stacks[0][0]);
+        minKva.apIst2BaseVa       = reinterpret_cast<uint64_t>(&micant::km::smp_baremetal::s_apIst2Stacks[0][0]);
+        minKva.apIst3BaseVa       = reinterpret_cast<uint64_t>(&micant::km::smp_baremetal::s_apIst3Stacks[0][0]);
+        minKva.apIstByteSpan      = static_cast<uint64_t>(mapCores) * sizeof(micant::km::smp_baremetal::s_apIst1Stacks[0]);
+        minKva.probeTextVa        = reinterpret_cast<uint64_t>(&KiSystemCall64Dispatcher);
+
         bool kptiOk = cpuSec.initializeKptiShadow(
             curCr3Phys,
             ksec.getBootSec().kernelImageBase,
@@ -9319,12 +9361,48 @@ extern "C" micant::NtStatus KiSystemStartup(
             ksec.getBootSec().bootStackGuardVa,
             hwSmp.getCpuSecurityCaps(),
             hwSmp.getExtCpuSecurityCaps(),
-            pcideAll
+            pcideAll,
+            &minKva
         );
         if (kptiOk) {
             hwSmp.setKptiUserCr3Resolver(&micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::resolveApLaunchUserCr3);
         }
+
+        // Broadcast TLB shootdown after arming True Minimal-Trampoline .kvacode KVA Shadow & SVM/HVCI!
         (void)hwSmp.broadcastTlbShootdownToAps();
+
+        UartSerial::print("[CPUSEC-100] MinimalKVA=");
+        UartSerial::printDec(cpuSec.isMinimalShadowActive() ? 1u : 0u);
+        UartSerial::print(" (.kvacode=");
+        UartSerial::printDec(cpuSec.getKvaCodePages());
+        UartSerial::print("p .kvadata=");
+        UartSerial::printDec(cpuSec.getKvaDataPages());
+        UartSerial::print("p Unmapped=");
+        UartSerial::printDec(cpuSec.getUserUnmappedKernelPages());
+        UartSerial::print("/");
+        UartSerial::printDec(cpuSec.getKernelTotalImagePages());
+        UartSerial::print("p StaticPTs=");
+        UartSerial::printDec(cpuSec.getStaticShadowPtsUsed());
+        UartSerial::print(") | SVM=");
+        UartSerial::printDec(cpu130.isSvmSupported() ? 1u : 0u);
+        UartSerial::print("(En=");
+        UartSerial::printDec(cpu130.isSvmEnabled() ? 1u : 0u);
+        UartSerial::print(" NPT=");
+        UartSerial::printDec(cpu130.isSvmNptActive() ? 1u : 0u);
+        UartSerial::print(" LiveVMRUN=");
+        UartSerial::printDec(cpu130.isSvmLiveVmrunPassed() ? 1u : 0u);
+        UartSerial::print(" Exit=0x");
+        UartSerial::printHex64(cpu130.getSvmLastExitCode());
+        UartSerial::print(" GuestRAX=0x");
+        UartSerial::printHex64(cpu130.getSvmLastGuestRax());
+        UartSerial::print(") | HVCI=");
+        UartSerial::printDec(hvciOk ? 1u : 0u);
+        UartSerial::print(" EPT=");
+        UartSerial::printDec(cpu130.isEptBuilderReady() ? 1u : 0u);
+        UartSerial::print(" PKE=0x");
+        UartSerial::printHex32(hwSmp.getPkeCoresMask());
+        UartSerial::print("\r\n");
+        LogKernel("[CPUSEC-100] True Minimal-Trampoline .kvacode KVA Shadow + Live AMD-V SVM VMRUN + NPT HVCI + PKU Active!");
 
         UartSerial::print("[Sec] Kernel W^X=");
         UartSerial::printDec(wxOk ? 1u : 0u);

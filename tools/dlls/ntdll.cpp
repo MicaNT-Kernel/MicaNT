@@ -105,6 +105,7 @@
 #include "micant/shared/abi/dx1143_dml_dx1043_cbase127.hpp"
 #include "micant/shared/abi/uefi_hardening128.hpp"
 #include "micant/shared/abi/hal_hardening129.hpp"
+#include "micant/shared/abi/cpusec_hardening130.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5742,6 +5743,28 @@ __declspec(dllexport) uint64_t NtQueryHalHardening129(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaHal129Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x172, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 130: Deep CPU Security 100% Parity (Minimal .kvacode KVA Shadow,
+//   Hardware PKU PTE Enforcement, Live AMD-V SVM VMRUN/NPT HVCI & Spec Policy)
+//   SSNs 0x173 & 0x174
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtQueryCpuSecHardening130(
+    micant::abi::MicaCpuSec130Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaCpuSec130Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x173, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtCpuSecControl130(
+    micant::abi::MicaCpuSec130OpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaCpuSec130OpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x174, reinterpret_cast<uint64_t>(req), reqLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

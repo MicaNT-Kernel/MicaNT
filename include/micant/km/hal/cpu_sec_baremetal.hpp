@@ -1,31 +1,39 @@
 // ============================================================================
-// MicaNT: Sovereign Freestanding Hardware KVA Shadow / KPTI, Speculative
-//         Execution Mitigations & CPU Security Enforcement Engine
+// MicaNT: Sovereign Freestanding Hardware KVA Shadow / KPTI (.kvacode/.kvadata
+//         True Minimal-Trampoline Shadow), Speculative Execution Mitigations
+//         & CPU Security Enforcement Engine
 // (include/micant/km/hal/cpu_sec_baremetal.hpp)
 //
 // Description:
 //   Pure -ffreestanding -nostdlib ISO C++23 Ring-0 CPU security module compiled
 //   directly into ntoskrnl.exe:
-//     1. True Hardware KVA Shadow / KPTI (Meltdown CVE-2017-5754 Mitigation):
+//     1. True Minimal-Trampoline Hardware KVA Shadow / KPTI (Milestone 130):
 //        - Dual-PML4 per process (`kernelCr3Phys` <-> `userCr3Phys`) using
 //          zero dynamic PFNs (static page-table hierarchy -> invariant FreePFN)
-//        - Shadow `userCr3Phys` completely unmaps (P=0):
-//            * All low physical RAM in PML4[0] except KUSER_SHARED_DATA @ 0x7FFE0000
+//        - Shadow `userCr3Phys` maps ONLY:
+//            * PML4[0]: KUSER_SHARED_DATA @ 0x7FFE0000 (or WoW64 <4 GiB PDPT0)
+//            * PML4[1]: Process private Ring-3 address space (0x00000080'...)
+//            * PML4[496]: ONLY the minimal 4 KiB pages required for CPU Ring-3
+//              <-> Ring-0 hardware entry/exit:
+//                - .kvacode (minimal syscall/IRQ/exception/launch trampolines, R-X)
+//                - .kvadata (KVA CR3 binding table & entry scratch, RW-NX)
+//                - RO-IDT (4 KiB, R--NX) & RO-GDT (4 KiB, R--NX)
+//                - BSP TSS + BSP/AP kernel/IST stacks + active cores' KPCRs
+//        - UNMAPS (P=0 NOT PRESENT in Ring 3 `userCr3`):
+//            * 100% of ntoskrnl.exe `.text`, `.rdata`, `.pdata`, PE/MZ header,
+//              and general kernel executive `.data`/`.bss` (>90% of ntoskrnl.exe!)
 //            * Entire 256 MiB Dynamic PFN Pool (0xFFFFF800'08000000..0x18000000)
 //            * Dedicated 4 KiB KPTI Secret Canary Page (s_kptiSecretPage)
-//            * PML4[500] Kernel MMIO (NVMe, AHCI, HPET, I/O APIC, PCIe ECAM)
-//            * PML4[501] Ring-0 .sys Kernel Drivers
-//            * PML4[502] UEFI Runtime Firmware
-//            * PML4[510] HAL High-Half Alias
-//        - Lock-free CR3 switch across BSP & AP Cores 1..3 on SYSCALL, IRQs,
-//          and all 18 Hardware Exceptions, with optional CR4.PCIDE (PCID 1/2)
+//            * PML4[500] Kernel MMIO, PML4[501] .sys Drivers, PML4[502] UEFI RT,
+//              PML4[510] HAL High-Half Alias
 //     2. Speculative Execution & Microarchitectural Side-Channel Defenses:
-//        - 32-deep Return Stack Buffer (RSB) stuffing on Ring-3 -> Ring-0 entry
-//        - Hardware VERW MDS/TAA/RFDS scrub on Ring-0 -> Ring-3 return (MD_CLEAR)
+//        - 32-deep Return Stack Buffer (RSB) stuffing inside .kvacode on entry
+//        - Hardware VERW MDS/TAA/RFDS scrub inside .kvacode on Ring-0 -> Ring-3 return
 //        - Hardware IBPB on cross-PID context switch (when IBRS/IBPB supported)
-//     3. Security Violation Counters:
+//        - Optional CR4.PCIDE (PCID 1 Kernel / PCID 2 User) fast KPTI
+//     3. Security Violation & CFG Enforcement Counters:
 //        - CVE-2012-0217 / IOPL / CS forgery blocks in NtContinue
-//        - Windows NT ACG (ProcessDynamicCodePolicy) RWX allocation/protect blocks
+//        - Windows NT ACG (ProcessDynamicCodePolicy) & CFG Indirect-Call Guard
 //
 // Clean-Room ISO C++23. Zero proprietary headers, zero host STL.
 // ============================================================================
@@ -44,6 +52,7 @@
 namespace micant::km::cpu_sec_baremetal {
 
 inline constexpr size_t KPTI_MAX_PROCESS_SLOTS = 64;
+inline constexpr size_t KPTI_MAX_SHADOW_PTS    = 16;
 
 // Dedicated 4 KiB Ring-0 secret page: Present (P=1, RW-NX) in kernelCr3,
 // UNMAPPED (P=0 NOT PRESENT) in EVERY Ring-3 KPTI userCr3!
@@ -56,34 +65,89 @@ alignas(4096) inline uint64_t s_kptiUserPt0[512]{};
 
 alignas(4096) inline uint64_t s_kptiShadowPdpt496[512]{};
 alignas(4096) inline uint64_t s_kptiShadowPd496[8][512]{};
-alignas(4096) inline uint64_t s_kptiSecretShadowPt[512]{};
+alignas(4096) inline uint64_t s_kptiShadowPts[KPTI_MAX_SHADOW_PTS][512]{};
 
 // Per-process shadow User PML4s (one 4 KiB page per process slot, 0 dynamic PFNs!)
 alignas(4096) inline uint64_t s_kptiUserPml4[KPTI_MAX_PROCESS_SLOTS][512]{};
 
-class BareMetalCpuSecurityEngine {
-public:
-    struct KptiCr3Binding {
-        volatile uint64_t kernelCr3Phys{0};
-        volatile uint64_t userCr3Phys{0};
-    };
+// Trampoline-resident KVA Shadow data (placed in .kvadata in ki_trap_irq_bm.cpp for freestanding!)
+struct KvaTrampolineBinding {
+    volatile uint64_t kernelCr3Phys{0};
+    volatile uint64_t userCr3Phys{0};
+    volatile uint64_t userPml4Va{0};
+};
 
+struct KvaTrampolineState {
+    volatile uint32_t    active{0};
+    volatile uint32_t    pcideActive{0};
+    volatile uint32_t    hasMdClear{0};
+    volatile uint32_t    reserved0{0};
+    volatile uint64_t    entriesTotal{0};
+    volatile uint64_t    exitsTotal{0};
+    volatile uint64_t    rsbStuffsTotal{0};
+    volatile uint64_t    verwMdClearTotal{0};
+    volatile uint64_t    verwExecTotal{0};
+    KvaTrampolineBinding bindings[KPTI_MAX_PROCESS_SLOTS]{};
+};
+
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+extern "C" KvaTrampolineState g_kvaTrampolineState;
+extern "C" uint64_t KiKvaEnterKernelCr3() noexcept;
+extern "C" void     KiKvaExitToUserCr3() noexcept;
+#else
+inline KvaTrampolineState g_kvaTrampolineState{};
+extern "C" inline uint64_t KiKvaEnterKernelCr3() noexcept { return 0ULL; }
+extern "C" inline void     KiKvaExitToUserCr3() noexcept {}
+#endif
+
+struct KptiMinimalShadowParams {
+    uint64_t idtBaseVa{0};
+    uint64_t gdtBaseVa{0};
+    uint64_t bspTssVa{0};
+    uint64_t bspTssSize{0};
+    uint64_t bspIst1BaseVa{0};
+    uint64_t bspIst2BaseVa{0};
+    uint64_t bspIst3BaseVa{0};
+    uint64_t bspIstSize{0};
+    uint64_t bspKernelStackVa{0};
+    uint64_t bspKernelStackSize{0};
+    uint64_t kpcrsBaseVa{0};
+    uint64_t kpcrsByteSpan{0};
+    uint64_t apStacksBaseVa{0};
+    uint64_t apStacksByteSpan{0};
+    uint64_t apIst1BaseVa{0};
+    uint64_t apIst2BaseVa{0};
+    uint64_t apIst3BaseVa{0};
+    uint64_t apIstByteSpan{0};
+    uint64_t probeTextVa{0};
+};
+
+class BareMetalCpuSecurityEngine {
 private:
     bool     m_kptiActive{false};
+    bool     m_minimalShadowActive{false};
     bool     m_pcideActive{false};
     bool     m_hasMdClear{false};
     bool     m_hasIbpb{false};
     uint64_t m_shadowPml4Entry0{0};
     uint64_t m_shadowPml4Entry496{0};
     uint64_t m_kusdPte{0};
-    uint64_t m_secretCanary{0x4D49434153454336ULL}; // 'MICASEC6' ^ hardware entropy
+    uint64_t m_secretCanary{0x4D49434153454336ULL};
 
-    KptiCr3Binding m_bindings[KPTI_MAX_PROCESS_SLOTS]{};
+    // Milestone 130 Minimal-Trampoline KVA Shadow Telemetry
+    uint64_t m_kernelImageBase{0};
+    uint32_t m_kernelImageSize{0};
+    uint64_t m_kvaCodeVa{0};
+    uint32_t m_kvaCodePages{0};
+    uint64_t m_kvaDataVa{0};
+    uint32_t m_kvaDataPages{0};
+    uint32_t m_kernelTotalImagePages{0};
+    uint32_t m_userMappedKernelPages{0};
+    uint32_t m_userUnmappedKernelPages{0};
+    uint32_t m_staticShadowPtsUsed{0};
+    uint64_t m_probeTextVa{0};
+    uint64_t m_probeRdataVa{0};
 
-    std::atomic<uint64_t> m_kptiEntriesTotal{0};
-    std::atomic<uint64_t> m_kptiExitsTotal{0};
-    std::atomic<uint64_t> m_rsbStuffsTotal{0};
-    std::atomic<uint64_t> m_verwScrubsTotal{0};
     std::atomic<uint64_t> m_ibpbBarriersTotal{0};
     std::atomic<uint32_t> m_maliciousContextBlocked{0};
     std::atomic<uint32_t> m_acgViolationsBlocked{0};
@@ -139,24 +203,6 @@ private:
         return va;
     }
 
-    static inline uint64_t readCr3Raw() noexcept {
-#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
-        uint64_t cr3 = 0;
-        __asm__ __volatile__("mov %%cr3, %0" : "=r"(cr3));
-        return cr3;
-#else
-        return 0;
-#endif
-    }
-
-    static inline void writeCr3Raw(uint64_t val) noexcept {
-#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
-        __asm__ __volatile__("mov %0, %%cr3" : : "r"(val) : "memory");
-#else
-        (void)val;
-#endif
-    }
-
 public:
     static BareMetalCpuSecurityEngine& get() noexcept {
         static BareMetalCpuSecurityEngine s_instance;
@@ -164,7 +210,8 @@ public:
     }
 
     /**
-     * @brief Build the static zero-PFN KVA Shadow / KPTI hierarchy after W^X & KUSER_SHARED_DATA are armed.
+     * @brief Build the zero-PFN True Minimal-Trampoline KVA Shadow / KPTI hierarchy
+     *        after W^X, RO-IDT, RO-GDT & KUSER_SHARED_DATA are armed.
      */
     bool initializeKptiShadow(
         uint64_t bootCr3Phys,
@@ -173,18 +220,29 @@ public:
         uint64_t bootStackGuardVa,
         uint32_t baseCpuCaps,
         uint32_t extCpuCaps,
-        bool     pcideEnabled
+        bool     pcideEnabled,
+        const KptiMinimalShadowParams* minParams = nullptr
     ) noexcept {
         using namespace micant::km::mm_baremetal;
-        m_kptiActive  = false;
-        m_pcideActive = pcideEnabled;
-        m_hasMdClear  = (extCpuCaps & micant::abi::MICA_EXTCAP_MD_CLEAR) != 0u;
-        m_hasIbpb     = (baseCpuCaps & micant::abi::MICA_CPUCAP_IBRS_IBPB) != 0u;
+        m_kptiActive          = false;
+        m_minimalShadowActive = false;
+        m_pcideActive         = pcideEnabled;
+        m_hasMdClear          = (extCpuCaps & micant::abi::MICA_EXTCAP_MD_CLEAR) != 0u;
+        m_hasIbpb             = (baseCpuCaps & micant::abi::MICA_CPUCAP_IBRS_IBPB) != 0u;
+        m_kernelImageBase     = kernelImageBase;
+        m_kernelImageSize     = kernelImageSize;
+        m_kvaCodeVa           = 0ULL;
+        m_kvaCodePages        = 0u;
+        m_kvaDataVa           = 0ULL;
+        m_kvaDataPages        = 0u;
+        m_staticShadowPtsUsed = 0u;
+        m_probeTextVa         = minParams ? minParams->probeTextVa : 0ULL;
+        m_probeRdataVa        = 0ULL;
 
         if (bootCr3Phys == 0 || kernelImageBase == 0 || kernelImageSize == 0) return false;
         bootCr3Phys &= PTE_PHYS_MASK;
 
-        // Seed the dedicated 4 KiB Ring-0 KPTI secret page with a live hardware canary
+        // Seed dedicated 4 KiB Ring-0 KPTI secret page with live hardware canary
         uint64_t hwMix = 0;
         (void)micant::cpu::tryHardwareRand64(hwMix);
         m_secretCanary = 0x4D49434153454336ULL ^ (hwMix & 0x0000FFFF0000FFFFULL);
@@ -192,7 +250,6 @@ public:
         std::memcpy(s_kptiSecretPage, &m_secretCanary, sizeof(m_secretCanary));
 
         // 1. Build Shadow PML4[0]: maps ONLY 0x00000000'7FFE0000 (KUSER_SHARED_DATA, U=1, W=0, NX=1).
-        //    Every other byte of 0..512 GiB low physical RAM is P=0 NOT PRESENT!
         constexpr uint64_t kusdVa = micant::abi::MICA_KUSER_SHARED_DATA_VA;
         uint64_t kusdPte = BareMetalPaging::getRawPte(bootCr3Phys, kusdVa);
         if ((kusdPte & PTE_PRESENT) == 0) return false;
@@ -202,31 +259,134 @@ public:
         std::memset(s_kptiUserPd0, 0, sizeof(s_kptiUserPd0));
         std::memset(s_kptiUserPt0, 0, sizeof(s_kptiUserPt0));
 
-        constexpr uint64_t kPdptIdx = (kusdVa >> 30) & 0x1FFULL; // 1
-        constexpr uint64_t kPdIdx   = (kusdVa >> 21) & 0x1FFULL; // 511
-        constexpr uint64_t kPtIdx   = (kusdVa >> 12) & 0x1FFULL; // 480
-        s_kptiUserPt0[kPtIdx]    = kusdPte;
-        s_kptiUserPd0[kPdIdx]    = (vaToPhys(bootCr3Phys, s_kptiUserPt0) & PTE_PHYS_MASK) | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
-        s_kptiUserPdpt0[kPdptIdx]= (vaToPhys(bootCr3Phys, s_kptiUserPd0) & PTE_PHYS_MASK) | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
-        m_shadowPml4Entry0       = (vaToPhys(bootCr3Phys, s_kptiUserPdpt0) & PTE_PHYS_MASK) | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+        constexpr uint64_t kPdptIdx = (kusdVa >> 30) & 0x1FFULL;
+        constexpr uint64_t kPdIdx   = (kusdVa >> 21) & 0x1FFULL;
+        constexpr uint64_t kPtIdx   = (kusdVa >> 12) & 0x1FFULL;
+        s_kptiUserPt0[kPtIdx]     = kusdPte;
+        s_kptiUserPd0[kPdIdx]     = (vaToPhys(bootCr3Phys, s_kptiUserPt0) & PTE_PHYS_MASK) | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+        s_kptiUserPdpt0[kPdptIdx] = (vaToPhys(bootCr3Phys, s_kptiUserPd0) & PTE_PHYS_MASK) | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+        m_shadowPml4Entry0        = (vaToPhys(bootCr3Phys, s_kptiUserPdpt0) & PTE_PHYS_MASK) | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
 
-        // 2. Build Shadow PML4[496]: maps ONLY ntoskrnl.exe image + boot stack (needed by CPU
-        //    during Ring-3 -> Ring-0 IDT/SYSCALL entry before CR3 switches to kernelCr3),
-        //    while leaving the 256 MiB PFN RAM Pool (0xFFFFF800'08000000..0x18000000),
-        //    all other physical RAM, AND s_kptiSecretPage strictly P=0 NOT PRESENT!
-        auto* bootPml4 = reinterpret_cast<const uint64_t*>(bootCr3Phys);
-        if ((bootPml4[496] & PTE_PRESENT) == 0) return false;
-        auto* bootPdpt496 = reinterpret_cast<const uint64_t*>(bootPml4[496] & PTE_PHYS_MASK);
-
+        // 2. Build Shadow PML4[496]: TRUE MINIMAL-TRAMPOLINE 4 KiB KVA SHADOW!
+        //    Inspect ntoskrnl.exe PE headers for .kvacode, .kvadata, & .rdata!
         std::memset(s_kptiShadowPdpt496, 0, sizeof(s_kptiShadowPdpt496));
-        std::memset(s_kptiShadowPd496, 0, sizeof(s_kptiShadowPd496));
-        std::memset(s_kptiSecretShadowPt, 0, sizeof(s_kptiSecretShadowPt));
+        std::memset(s_kptiShadowPd496,   0, sizeof(s_kptiShadowPd496));
+        std::memset(s_kptiShadowPts,     0, sizeof(s_kptiShadowPts));
 
-        auto mapRangeIntoShadow496 = [&](uint64_t vaStart, uint64_t byteSpan) noexcept {
-            if (vaStart == 0 || byteSpan == 0) return;
-            uint64_t vaEnd = vaStart + byteSpan;
-            uint64_t cur = vaStart & ~0x1FFFFFULL; // 2 MiB aligned
-            while (cur < vaEnd) {
+        uint64_t kvaCodeSpan = 0ULL;
+        uint64_t kvaDataSpan = 0ULL;
+        const auto* img = reinterpret_cast<const uint8_t*>(kernelImageBase);
+        if (img[0] == 'M' && img[1] == 'Z') {
+            uint32_t peOff = 0u;
+            std::memcpy(&peOff, img + 0x3C, sizeof(uint32_t));
+            if (peOff >= 0x40u && peOff <= 0x1000u &&
+                img[peOff] == 'P' && img[peOff + 1] == 'E' && img[peOff + 2] == 0 && img[peOff + 3] == 0) {
+                uint16_t numSec = 0u, optSz = 0u;
+                std::memcpy(&numSec, img + peOff + 6,  sizeof(uint16_t));
+                std::memcpy(&optSz,  img + peOff + 20, sizeof(uint16_t));
+                const uint8_t* shBase = img + peOff + 24 + optSz;
+                for (uint16_t s = 0u; s < numSec && s < 64u; ++s) {
+                    const uint8_t* sh = shBase + static_cast<size_t>(s) * 40u;
+                    uint32_t vsz = 0u, rva = 0u, rsz = 0u;
+                    std::memcpy(&vsz, sh + 8,  sizeof(uint32_t));
+                    std::memcpy(&rva, sh + 12, sizeof(uint32_t));
+                    std::memcpy(&rsz, sh + 16, sizeof(uint32_t));
+                    uint32_t span = (vsz > rsz) ? vsz : rsz;
+                    if (std::memcmp(sh, ".kvacode", 8) == 0 && span > 0u) {
+                        m_kvaCodeVa    = kernelImageBase + rva;
+                        kvaCodeSpan    = span;
+                        m_kvaCodePages = (span + 4095u) / 4096u;
+                    } else if (std::memcmp(sh, ".kvadata", 8) == 0 && span > 0u) {
+                        m_kvaDataVa    = kernelImageBase + rva;
+                        kvaDataSpan    = span;
+                        m_kvaDataPages = (span + 4095u) / 4096u;
+                    } else if (std::memcmp(sh, ".rdata\0\0", 8) == 0 && span > 0u && m_probeRdataVa == 0ULL) {
+                        m_probeRdataVa = kernelImageBase + rva;
+                    }
+                }
+            }
+        }
+
+        // Helper: map exact 4 KiB pages into Shadow PML4[496] using zero-PFN s_kptiShadowPts!
+        uint64_t* ptPtrMap[8][512]{};
+        auto mapRange4KbIntoShadow496 = [&](uint64_t vaStart, uint64_t byteSpan) noexcept -> bool {
+            if (vaStart == 0ULL || byteSpan == 0ULL) return true;
+            uint64_t pgStart = vaStart & ~0xFFFULL;
+            uint64_t pgEnd   = (vaStart + byteSpan + 0xFFFULL) & ~0xFFFULL;
+            for (uint64_t pg = pgStart; pg < pgEnd; pg += 4096ULL) {
+                uint64_t pml4Idx = (pg >> 39) & 0x1FFULL;
+                if (pml4Idx != 496ULL) continue;
+                uint64_t pdptIdx = (pg >> 30) & 0x1FFULL;
+                uint64_t pdIdx   = (pg >> 21) & 0x1FFULL;
+                uint64_t ptIdx   = (pg >> 12) & 0x1FFULL;
+                if (pdptIdx >= 8ULL) continue;
+
+                uint64_t rawPte = BareMetalPaging::getRawPte(bootCr3Phys, pg);
+                if ((rawPte & PTE_PRESENT) == 0ULL) continue;
+                // Convert 2 MiB large-page PTE into 4 KiB leaf PTE if needed (e.g., boot stack PDE)
+                if (rawPte & PTE_LARGE_PAGE) {
+                    uint64_t base2m = rawPte & 0x000FFFFFFFE00000ULL;
+                    uint64_t phys4k = base2m + (pg & 0x1FFFFFULL);
+                    uint64_t flags  = (rawPte & (PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NO_EXECUTE));
+                    rawPte = phys4k | flags;
+                }
+
+                uint64_t* pt = ptPtrMap[pdptIdx][pdIdx];
+                if (!pt) {
+                    if (m_staticShadowPtsUsed >= KPTI_MAX_SHADOW_PTS) return false;
+                    pt = s_kptiShadowPts[m_staticShadowPtsUsed++];
+                    std::memset(pt, 0, 4096);
+                    ptPtrMap[pdptIdx][pdIdx] = pt;
+                    s_kptiShadowPd496[pdptIdx][pdIdx] =
+                        (vaToPhys(bootCr3Phys, pt) & PTE_PHYS_MASK) | PTE_PRESENT | PTE_WRITABLE;
+                    s_kptiShadowPdpt496[pdptIdx] =
+                        (vaToPhys(bootCr3Phys, s_kptiShadowPd496[pdptIdx]) & PTE_PHYS_MASK) | PTE_PRESENT | PTE_WRITABLE;
+                }
+                pt[ptIdx] = rawPte;
+            }
+            return true;
+        };
+
+        bool useMinimal = (minParams != nullptr && m_kvaCodeVa != 0ULL && m_kvaDataVa != 0ULL);
+        if (useMinimal) {
+            bool ok = true;
+            ok = ok && mapRange4KbIntoShadow496(m_kvaCodeVa, kvaCodeSpan);
+            ok = ok && mapRange4KbIntoShadow496(m_kvaDataVa, kvaDataSpan);
+            ok = ok && mapRange4KbIntoShadow496(minParams->idtBaseVa, 4096ULL);
+            ok = ok && mapRange4KbIntoShadow496(minParams->gdtBaseVa, 4096ULL);
+            ok = ok && mapRange4KbIntoShadow496(minParams->bspTssVa, minParams->bspTssSize ? minParams->bspTssSize : 4096ULL);
+            ok = ok && mapRange4KbIntoShadow496(minParams->bspIst1BaseVa, minParams->bspIstSize);
+            ok = ok && mapRange4KbIntoShadow496(minParams->bspIst2BaseVa, minParams->bspIstSize);
+            ok = ok && mapRange4KbIntoShadow496(minParams->bspIst3BaseVa, minParams->bspIstSize);
+            ok = ok && mapRange4KbIntoShadow496(minParams->bspKernelStackVa, minParams->bspKernelStackSize);
+            ok = ok && mapRange4KbIntoShadow496(minParams->kpcrsBaseVa, minParams->kpcrsByteSpan);
+            ok = ok && mapRange4KbIntoShadow496(minParams->apStacksBaseVa, minParams->apStacksByteSpan);
+            ok = ok && mapRange4KbIntoShadow496(minParams->apIst1BaseVa, minParams->apIstByteSpan);
+            ok = ok && mapRange4KbIntoShadow496(minParams->apIst2BaseVa, minParams->apIstByteSpan);
+            ok = ok && mapRange4KbIntoShadow496(minParams->apIst3BaseVa, minParams->apIstByteSpan);
+            if (bootStackGuardVa != 0ULL) {
+                // Keep bootStackGuardVa itself strictly P=0 NOT PRESENT; map only the live boot stack above it!
+                ok = ok && mapRange4KbIntoShadow496(bootStackGuardVa + 4096ULL, 262144ULL - 4096ULL);
+            }
+            // Guarantee s_kptiSecretPage is strictly P=0 even if colocated in a shared 2 MiB PDE
+            uint64_t secVa   = reinterpret_cast<uint64_t>(s_kptiSecretPage);
+            uint64_t secPdpt = (secVa >> 30) & 0x1FFULL;
+            uint64_t secPd   = (secVa >> 21) & 0x1FFULL;
+            uint64_t secPt   = (secVa >> 12) & 0x1FFULL;
+            if (secPdpt < 8ULL && ptPtrMap[secPdpt][secPd]) {
+                ptPtrMap[secPdpt][secPd][secPt] = 0ULL;
+            }
+            m_minimalShadowActive = ok;
+        }
+
+        if (!m_minimalShadowActive) {
+            // Safe fallback if hosted / minimal params unavailable
+            auto* bootPml4 = reinterpret_cast<const uint64_t*>(bootCr3Phys);
+            if ((bootPml4[496] & PTE_PRESENT) == 0) return false;
+            auto* bootPdpt496 = reinterpret_cast<const uint64_t*>(bootPml4[496] & PTE_PHYS_MASK);
+            uint64_t cur = kernelImageBase & ~0x1FFFFFULL;
+            uint64_t end = kernelImageBase + static_cast<uint64_t>(kernelImageSize);
+            while (cur < end) {
                 uint64_t pdptIdx = (cur >> 30) & 0x1FFULL;
                 uint64_t pdIdx   = (cur >> 21) & 0x1FFULL;
                 if (pdptIdx < 8 && (bootPdpt496[pdptIdx] & PTE_PRESENT) && !(bootPdpt496[pdptIdx] & PTE_LARGE_PAGE)) {
@@ -239,36 +399,36 @@ public:
                 }
                 cur += 0x200000ULL;
             }
-        };
-
-        mapRangeIntoShadow496(kernelImageBase, static_cast<uint64_t>(kernelImageSize));
-        if (bootStackGuardVa != 0) {
-            mapRangeIntoShadow496(bootStackGuardVa, 262144ULL);
-        }
-
-        // Explicitly UNMAP s_kptiSecretPage (P=0) inside shadow PML4[496]!
-        uint64_t secretVa   = reinterpret_cast<uint64_t>(s_kptiSecretPage);
-        uint64_t secPdptIdx = (secretVa >> 30) & 0x1FFULL;
-        uint64_t secPdIdx   = (secretVa >> 21) & 0x1FFULL;
-        uint64_t secPtIdx   = (secretVa >> 12) & 0x1FFULL;
-        if (secPdptIdx < 8) {
-            uint64_t pdEntry = s_kptiShadowPd496[secPdptIdx][secPdIdx];
-            if ((pdEntry & PTE_PRESENT) && !(pdEntry & PTE_LARGE_PAGE)) {
-                const auto* origPt = reinterpret_cast<const uint64_t*>(pdEntry & PTE_PHYS_MASK);
-                std::memcpy(s_kptiSecretShadowPt, origPt, 4096);
-                s_kptiSecretShadowPt[secPtIdx] = 0ULL; // Strictly P=0 NOT PRESENT in Ring-3 userCr3!
-                s_kptiShadowPd496[secPdptIdx][secPdIdx] =
-                    (vaToPhys(bootCr3Phys, s_kptiSecretShadowPt) & PTE_PHYS_MASK) | PTE_PRESENT | PTE_WRITABLE;
-            }
         }
 
         m_shadowPml4Entry496 = (vaToPhys(bootCr3Phys, s_kptiShadowPdpt496) & PTE_PHYS_MASK) | PTE_PRESENT | PTE_WRITABLE;
 
+        // Audit exact count of mapped vs unmapped 4 KiB pages across the entire ntoskrnl.exe image in userCr3!
+        uint32_t totalImgPages = (kernelImageSize + 4095u) / 4096u;
+        uint32_t mappedImgPages = 0u;
+        for (uint32_t p = 0u; p < totalImgPages; ++p) {
+            uint64_t va = kernelImageBase + static_cast<uint64_t>(p) * 4096ULL;
+            uint64_t pdptIdx = (va >> 30) & 0x1FFULL;
+            uint64_t pdIdx   = (va >> 21) & 0x1FFULL;
+            uint64_t ptIdx   = (va >> 12) & 0x1FFULL;
+            if (pdptIdx < 8ULL && ptPtrMap[pdptIdx][pdIdx] && (ptPtrMap[pdptIdx][pdIdx][ptIdx] & PTE_PRESENT) != 0ULL) {
+                mappedImgPages++;
+            }
+        }
+        m_kernelTotalImagePages   = totalImgPages;
+        m_userMappedKernelPages   = mappedImgPages;
+        m_userUnmappedKernelPages = (totalImgPages >= mappedImgPages) ? (totalImgPages - mappedImgPages) : 0u;
+
+        // Publish into trampoline-resident .kvadata state!
         for (size_t i = 0; i < KPTI_MAX_PROCESS_SLOTS; ++i) {
             std::memset(s_kptiUserPml4[i], 0, 4096);
-            __atomic_store_n(&m_bindings[i].kernelCr3Phys, 0ULL, __ATOMIC_RELEASE);
-            __atomic_store_n(&m_bindings[i].userCr3Phys,   0ULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_kvaTrampolineState.bindings[i].kernelCr3Phys, 0ULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_kvaTrampolineState.bindings[i].userCr3Phys,   0ULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_kvaTrampolineState.bindings[i].userPml4Va,    0ULL, __ATOMIC_RELEASE);
         }
+        __atomic_store_n(&g_kvaTrampolineState.pcideActive, m_pcideActive ? 1u : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_kvaTrampolineState.hasMdClear,  m_hasMdClear ? 1u : 0u,  __ATOMIC_RELEASE);
+        __atomic_store_n(&g_kvaTrampolineState.active,      1u,                      __ATOMIC_RELEASE);
 
         m_kptiActive = true;
         return true;
@@ -276,8 +436,6 @@ public:
 
     /**
      * @brief Bind a process slot's private kernelCr3Phys to its zero-PFN shadow userCr3Phys.
-     *        When wow64Pdpt0Phys != 0, binds that process's private <4 GiB WoW64 PDPT0
-     *        into uPml4[0] (keeping kernelCr3's identity PML4[0] 100% untouched!).
      */
     void bindProcessShadow(size_t slotIdx, uint64_t kernelCr3Phys, uint64_t wow64Pdpt0Phys = 0ULL) noexcept {
         if (!m_kptiActive || slotIdx >= KPTI_MAX_PROCESS_SLOTS || kernelCr3Phys == 0) return;
@@ -291,40 +449,34 @@ public:
                         micant::km::mm_baremetal::PTE_PRESENT |
                         micant::km::mm_baremetal::PTE_WRITABLE |
                         micant::km::mm_baremetal::PTE_USER)
-                     : m_shadowPml4Entry0; // Native x64: ONLY KUSER_SHARED_DATA @ 0x7FFE0000!
-        uPml4[1]   = kPml4[1];             // Process private Ring-3 space (0x00000080'...)
-        uPml4[496] = m_shadowPml4Entry496; // Minimal Ring-0 entry trampoline ONLY (PFN pool & secret page P=0!)
-        // PML4[500] MMIO, PML4[501] .sys, PML4[502] UEFI RT, PML4[510] HAL all strictly 0 (P=0 NOT PRESENT)!
+                     : m_shadowPml4Entry0;
+        uPml4[1]   = kPml4[1];
+        uPml4[496] = m_shadowPml4Entry496; // Minimal .kvacode/.kvadata + IDT/GDT/TSS/KPCR/stacks ONLY!
 
         uint64_t userCr3Phys = vaToPhys(kernelCr3Phys, uPml4) & micant::km::mm_baremetal::PTE_PHYS_MASK;
-        __atomic_store_n(&m_bindings[slotIdx].userCr3Phys,   userCr3Phys,   __ATOMIC_RELEASE);
-        __atomic_store_n(&m_bindings[slotIdx].kernelCr3Phys, kernelCr3Phys, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_kvaTrampolineState.bindings[slotIdx].userPml4Va,    reinterpret_cast<uint64_t>(uPml4), __ATOMIC_RELEASE);
+        __atomic_store_n(&g_kvaTrampolineState.bindings[slotIdx].userCr3Phys,   userCr3Phys,   __ATOMIC_RELEASE);
+        __atomic_store_n(&g_kvaTrampolineState.bindings[slotIdx].kernelCr3Phys, kernelCr3Phys, __ATOMIC_RELEASE);
     }
 
     uint64_t getKusdPte() const noexcept { return m_kusdPte; }
     uint64_t getKusdPhys() const noexcept { return m_kusdPte & micant::km::mm_baremetal::PTE_PHYS_MASK; }
 
-    /**
-     * @brief Unbind a terminated process slot's shadow User PML4 cleanly.
-     */
     void unbindProcessShadow(size_t slotIdx) noexcept {
         if (slotIdx >= KPTI_MAX_PROCESS_SLOTS) return;
-        __atomic_store_n(&m_bindings[slotIdx].kernelCr3Phys, 0ULL, __ATOMIC_RELEASE);
-        __atomic_store_n(&m_bindings[slotIdx].userCr3Phys,   0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_kvaTrampolineState.bindings[slotIdx].kernelCr3Phys, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_kvaTrampolineState.bindings[slotIdx].userCr3Phys,   0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_kvaTrampolineState.bindings[slotIdx].userPml4Va,    0ULL, __ATOMIC_RELEASE);
         s_kptiUserPml4[slotIdx][0] = m_shadowPml4Entry0;
         s_kptiUserPml4[slotIdx][1] = 0ULL;
     }
 
-    /**
-     * @brief Look up the shadow userCr3 (with PCID=2 if PCIDE active) for a process's kernelCr3Phys,
-     *        syncing PML4[1] user space before returning.
-     */
     uint64_t resolveUserCr3ForKernelCr3(uint64_t kernelCr3Phys) noexcept {
         if (!m_kptiActive || kernelCr3Phys == 0) return kernelCr3Phys;
         uint64_t kPhys = kernelCr3Phys & micant::km::mm_baremetal::PTE_PHYS_MASK;
         for (size_t i = 0; i < KPTI_MAX_PROCESS_SLOTS; ++i) {
-            if (__atomic_load_n(&m_bindings[i].kernelCr3Phys, __ATOMIC_ACQUIRE) == kPhys) {
-                uint64_t uPhys = __atomic_load_n(&m_bindings[i].userCr3Phys, __ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&g_kvaTrampolineState.bindings[i].kernelCr3Phys, __ATOMIC_ACQUIRE) == kPhys) {
+                uint64_t uPhys = __atomic_load_n(&g_kvaTrampolineState.bindings[i].userCr3Phys, __ATOMIC_ACQUIRE);
                 if (uPhys != 0) {
                     const auto* kPml4 = reinterpret_cast<const uint64_t*>(kPhys);
                     s_kptiUserPml4[i][1] = kPml4[1];
@@ -335,57 +487,14 @@ public:
         return kernelCr3Phys;
     }
 
-    /**
-     * @brief Called on Ring-3 -> Ring-0 entry (SYSCALL, IRQ, Exception) on ANY core (BSP or AP 1..3).
-     *        If CPU entered on shadow userCr3Phys, immediately switches CR3 -> kernelCr3Phys + RSB stuff!
-     * @return true if CR3 was switched from shadow userCr3 -> kernelCr3.
-     */
     bool enterKernelFromUserCr3() noexcept {
-        if (!m_kptiActive) return false;
-        uint64_t curPhys = readCr3Raw() & micant::km::mm_baremetal::PTE_PHYS_MASK;
-        for (size_t i = 0; i < KPTI_MAX_PROCESS_SLOTS; ++i) {
-            if (__atomic_load_n(&m_bindings[i].userCr3Phys, __ATOMIC_ACQUIRE) == curPhys) {
-                uint64_t kPhys = __atomic_load_n(&m_bindings[i].kernelCr3Phys, __ATOMIC_ACQUIRE);
-                if (kPhys != 0) {
-                    writeCr3Raw(m_pcideActive ? (kPhys | 1ULL) : kPhys);
-                    micant::cpu::stuffReturnStackBuffer32();
-                    m_rsbStuffsTotal.fetch_add(1ULL, std::memory_order_relaxed);
-                    m_kptiEntriesTotal.fetch_add(1ULL, std::memory_order_relaxed);
-                    return true;
-                }
-            }
-        }
-        return false;
+        return KiKvaEnterKernelCr3() != 0ULL;
     }
 
-    /**
-     * @brief Called right before IRETQ back to Ring 3 (CPL=3) on ANY core (BSP or AP 1..3).
-     *        Syncs PML4[1], performs VERW MDS scrub if supported, and switches CR3 -> userCr3Phys!
-     */
     void exitKernelToUserCr3() noexcept {
-        if (!m_kptiActive) return;
-        uint64_t curPhys = readCr3Raw() & micant::km::mm_baremetal::PTE_PHYS_MASK;
-        for (size_t i = 0; i < KPTI_MAX_PROCESS_SLOTS; ++i) {
-            if (__atomic_load_n(&m_bindings[i].kernelCr3Phys, __ATOMIC_ACQUIRE) == curPhys) {
-                uint64_t uPhys = __atomic_load_n(&m_bindings[i].userCr3Phys, __ATOMIC_ACQUIRE);
-                if (uPhys != 0) {
-                    const auto* kPml4 = reinterpret_cast<const uint64_t*>(curPhys);
-                    s_kptiUserPml4[i][1] = kPml4[1];
-                    if (m_hasMdClear) {
-                        micant::cpu::scrubMdsBuffersVerw();
-                        m_verwScrubsTotal.fetch_add(1ULL, std::memory_order_relaxed);
-                    }
-                    m_kptiExitsTotal.fetch_add(1ULL, std::memory_order_relaxed);
-                    writeCr3Raw(m_pcideActive ? (uPhys | 2ULL) : uPhys);
-                    return;
-                }
-            }
-        }
+        KiKvaExitToUserCr3();
     }
 
-    /**
-     * @brief Issue hardware IBPB on cross-PID CR3 context switches when supported.
-     */
     void onCrossPidContextSwitch() noexcept {
         if (m_hasIbpb) {
             micant::cpu::issueIbpbIfSupported();
@@ -401,32 +510,30 @@ public:
         m_acgViolationsBlocked.fetch_add(1u, std::memory_order_relaxed);
     }
 
-    /**
-     * @brief Static resolver callback for BareMetalSmpEngine AP launch trampolines.
-     */
     static uint64_t resolveApLaunchUserCr3(uint64_t kernelCr3Phys) noexcept {
         auto& self = get();
         uint64_t uCr3 = self.resolveUserCr3ForKernelCr3(kernelCr3Phys);
         if (uCr3 != kernelCr3Phys) {
+            micant::cpu::scrubMdsBuffersVerw();
+            __atomic_fetch_add(&g_kvaTrampolineState.verwExecTotal, 1ULL, __ATOMIC_RELAXED);
             if (self.m_hasMdClear) {
-                micant::cpu::scrubMdsBuffersVerw();
-                self.m_verwScrubsTotal.fetch_add(1ULL, std::memory_order_relaxed);
+                __atomic_fetch_add(&g_kvaTrampolineState.verwMdClearTotal, 1ULL, __ATOMIC_RELAXED);
             }
-            self.m_kptiExitsTotal.fetch_add(1ULL, std::memory_order_relaxed);
+            __atomic_fetch_add(&g_kvaTrampolineState.exitsTotal, 1ULL, __ATOMIC_RELAXED);
         }
         return uCr3;
     }
 
     /**
-     * @brief Populate KPTI isolation audit fields for a caller's kernelCr3Phys.
+     * @brief Populate KPTI isolation audit fields for a caller's kernelCr3Phys (M46 compatible).
      */
     void auditCallerKptiIsolation(uint64_t callerKernelCr3Phys, micant::abi::MicaCpuSecurityTelemetry& tel) const noexcept {
         using namespace micant::km::mm_baremetal;
         uint64_t kPhys = callerKernelCr3Phys & PTE_PHYS_MASK;
         uint64_t uPhys = 0;
         for (size_t i = 0; i < KPTI_MAX_PROCESS_SLOTS; ++i) {
-            if (__atomic_load_n(&m_bindings[i].kernelCr3Phys, __ATOMIC_ACQUIRE) == kPhys) {
-                uPhys = __atomic_load_n(&m_bindings[i].userCr3Phys, __ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&g_kvaTrampolineState.bindings[i].kernelCr3Phys, __ATOMIC_ACQUIRE) == kPhys) {
+                uPhys = __atomic_load_n(&g_kvaTrampolineState.bindings[i].userCr3Phys, __ATOMIC_ACQUIRE);
                 break;
             }
         }
@@ -438,10 +545,10 @@ public:
         uint64_t liveCanary = 0;
         std::memcpy(&liveCanary, s_kptiSecretPage, sizeof(liveCanary));
         tel.kptiSecretCanaryKernel = liveCanary;
-        tel.kptiEntriesTotal = m_kptiEntriesTotal.load(std::memory_order_relaxed);
-        tel.kptiExitsTotal   = m_kptiExitsTotal.load(std::memory_order_relaxed);
-        tel.rsbStuffsTotal   = m_rsbStuffsTotal.load(std::memory_order_relaxed);
-        tel.verwScrubsTotal  = m_verwScrubsTotal.load(std::memory_order_relaxed);
+        tel.kptiEntriesTotal = __atomic_load_n(&g_kvaTrampolineState.entriesTotal, __ATOMIC_RELAXED);
+        tel.kptiExitsTotal   = __atomic_load_n(&g_kvaTrampolineState.exitsTotal, __ATOMIC_RELAXED);
+        tel.rsbStuffsTotal   = __atomic_load_n(&g_kvaTrampolineState.rsbStuffsTotal, __ATOMIC_RELAXED);
+        tel.verwScrubsTotal  = __atomic_load_n(&g_kvaTrampolineState.verwMdClearTotal, __ATOMIC_RELAXED);
         tel.ibpbBarriersTotal = m_ibpbBarriersTotal.load(std::memory_order_relaxed);
         tel.maliciousContextBlocked = m_maliciousContextBlocked.load(std::memory_order_relaxed);
         tel.acgViolationsBlocked    = m_acgViolationsBlocked.load(std::memory_order_relaxed);
@@ -463,12 +570,70 @@ public:
         }
     }
 
-    [[nodiscard]] bool isKptiActive() const noexcept { return m_kptiActive; }
+    /**
+     * @brief Milestone 130: Audit True Minimal-Trampoline .kvacode/.kvadata KVA Shadow isolation
+     *        against caller's live userCr3 & kernelCr3!
+     */
+    void auditMinimalShadow130(
+        uint64_t callerKernelCr3Phys,
+        uint32_t& outTextUnmapped,
+        uint32_t& outMzUnmapped,
+        uint32_t& outRdataUnmapped,
+        uint32_t& outKvaCodeMapped
+    ) const noexcept {
+        using namespace micant::km::mm_baremetal;
+        outTextUnmapped  = 0u;
+        outMzUnmapped    = 0u;
+        outRdataUnmapped = 0u;
+        outKvaCodeMapped = 0u;
+        uint64_t kPhys = callerKernelCr3Phys & PTE_PHYS_MASK;
+        uint64_t uPhys = 0ULL;
+        for (size_t i = 0; i < KPTI_MAX_PROCESS_SLOTS; ++i) {
+            if (__atomic_load_n(&g_kvaTrampolineState.bindings[i].kernelCr3Phys, __ATOMIC_ACQUIRE) == kPhys) {
+                uPhys = __atomic_load_n(&g_kvaTrampolineState.bindings[i].userCr3Phys, __ATOMIC_ACQUIRE);
+                break;
+            }
+        }
+        if (!m_minimalShadowActive || uPhys == 0ULL || kPhys == 0ULL) return;
+
+        auto isKernelPresentUserAbsent = [&](uint64_t va) noexcept -> uint32_t {
+            if (va == 0ULL) return 0u;
+            bool inK = (BareMetalPaging::getRawPte(kPhys, va) & PTE_PRESENT) != 0ULL;
+            bool inU = (BareMetalPaging::getRawPte(uPhys, va) & PTE_PRESENT) != 0ULL;
+            return (inK && !inU) ? 1u : 0u;
+        };
+
+        outTextUnmapped  = isKernelPresentUserAbsent(m_probeTextVa);
+        outMzUnmapped    = isKernelPresentUserAbsent(m_kernelImageBase);
+        outRdataUnmapped = isKernelPresentUserAbsent(m_probeRdataVa);
+        if (m_kvaCodeVa != 0ULL) {
+            uint64_t uPte = BareMetalPaging::getRawPte(uPhys, m_kvaCodeVa);
+            // Must be Present (P=1), Read-Only (W=0), Executable (NX=0), Supervisor-Only (U=0)!
+            bool rxSupervisor = ((uPte & (PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NO_EXECUTE)) == PTE_PRESENT);
+            outKvaCodeMapped = rxSupervisor ? 1u : 0u;
+        }
+    }
+
+    [[nodiscard]] bool     isKptiActive() const noexcept { return m_kptiActive; }
+    [[nodiscard]] bool     isMinimalShadowActive() const noexcept { return m_minimalShadowActive; }
     [[nodiscard]] uint64_t getSecretPageVa() const noexcept { return reinterpret_cast<uint64_t>(s_kptiSecretPage); }
     [[nodiscard]] uint64_t getSecretCanary() const noexcept { return m_secretCanary; }
-    [[nodiscard]] uint64_t getKptiEntriesTotal() const noexcept { return m_kptiEntriesTotal.load(std::memory_order_relaxed); }
-    [[nodiscard]] uint64_t getKptiExitsTotal() const noexcept { return m_kptiExitsTotal.load(std::memory_order_relaxed); }
-    [[nodiscard]] uint64_t getRsbStuffsTotal() const noexcept { return m_rsbStuffsTotal.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint64_t getKptiEntriesTotal() const noexcept { return __atomic_load_n(&g_kvaTrampolineState.entriesTotal, __ATOMIC_RELAXED); }
+    [[nodiscard]] uint64_t getKptiExitsTotal() const noexcept { return __atomic_load_n(&g_kvaTrampolineState.exitsTotal, __ATOMIC_RELAXED); }
+    [[nodiscard]] uint64_t getRsbStuffsTotal() const noexcept { return __atomic_load_n(&g_kvaTrampolineState.rsbStuffsTotal, __ATOMIC_RELAXED); }
+    [[nodiscard]] uint64_t getVerwExecTotal() const noexcept { return __atomic_load_n(&g_kvaTrampolineState.verwExecTotal, __ATOMIC_RELAXED); }
+    [[nodiscard]] uint64_t getIbpbBarriersTotal() const noexcept { return m_ibpbBarriersTotal.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint64_t getKvaCodeVa() const noexcept { return m_kvaCodeVa; }
+    [[nodiscard]] uint32_t getKvaCodePages() const noexcept { return m_kvaCodePages; }
+    [[nodiscard]] uint64_t getKvaDataVa() const noexcept { return m_kvaDataVa; }
+    [[nodiscard]] uint32_t getKvaDataPages() const noexcept { return m_kvaDataPages; }
+    [[nodiscard]] uint32_t getKernelTotalImagePages() const noexcept { return m_kernelTotalImagePages; }
+    [[nodiscard]] uint32_t getUserMappedKernelPages() const noexcept { return m_userMappedKernelPages; }
+    [[nodiscard]] uint32_t getUserUnmappedKernelPages() const noexcept { return m_userUnmappedKernelPages; }
+    [[nodiscard]] uint32_t getStaticShadowPtsUsed() const noexcept { return m_staticShadowPtsUsed; }
+    [[nodiscard]] uint64_t getProbeTextVa() const noexcept { return m_probeTextVa; }
+    [[nodiscard]] uint64_t getProbeMzHeaderVa() const noexcept { return m_kernelImageBase; }
+    [[nodiscard]] uint64_t getProbeRdataVa() const noexcept { return m_probeRdataVa; }
 
     // ========================================================================
     // Milestone 52: Control Flow Guard (CFG) Indirect-Call Guard Bitmap Engine
@@ -568,7 +733,7 @@ public:
     }
 
     bool checkProcessCfgTarget(uint32_t pid, uint64_t targetVa, uint32_t& outStatus) noexcept {
-        outStatus = 0u; // STATUS_SUCCESS
+        outStatus = 0u;
         uint64_t f = lockCfgIrqSave();
         const ProcessCfgSlot* slot = nullptr;
         for (size_t i = 0; i < MAX_CFG_PROCESS_SLOTS; ++i) {
@@ -580,7 +745,7 @@ public:
         if (!slot) {
             unlockCfgIrqRestore(f);
             m_cfgChecksPassed.fetch_add(1ULL, std::memory_order_relaxed);
-            return true; // CFG not enabled for this process
+            return true;
         }
         bool allowed = false;
         if (targetVa >= slot->regionBase &&

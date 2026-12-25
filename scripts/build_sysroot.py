@@ -4838,6 +4838,20 @@ def main():
         run_command(cmd_m129_hal, "win32_hal100_test.exe")
         print(f"      {GREEN}Compiled win32_hal100_test.exe ({m129_hal_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT — HAL 100% Parity){RESET}")
 
+    # Milestone 130: Deep CPU Security 100% Parity (True Minimal .kvacode KVA Shadow + PKU #PF.PK + Live AMD-V SVM VMRUN/NPT HVCI + 672 WDK!)
+    m130_sec_src = repo_root / "tools" / "win32_cpusec100_test.cpp"
+    if kernel32_implib.exists() and m130_sec_src.exists():
+        m130_sec_out = system32 / "win32_cpusec100_test.exe"
+        cmd_m130_sec = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m130_sec_src), str(kernel32_implib), "-o", str(m130_sec_out)
+        ]
+        run_command(cmd_m130_sec, "win32_cpusec100_test.exe")
+        print(f"      {GREEN}Compiled win32_cpusec100_test.exe ({m130_sec_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT — CPU Security 100% Parity){RESET}")
+
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
         shutil.copy2(cmd_exe, micant_efi_dir / "app.exe")
