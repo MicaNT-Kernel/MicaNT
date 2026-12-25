@@ -52,6 +52,7 @@
 #include "micant/shared/abi/cfg_hid_authz_pdh84.hpp"
 #include "micant/shared/abi/wininet_avrt_imm_msimg85.hpp"
 #include "micant/shared/abi/cab_mpr_xinput_dsound86.hpp"
+#include "micant/shared/abi/propsys_wer_cryptnet_oleacc87.hpp"
 
 extern "C" {
 
@@ -362,6 +363,8 @@ __declspec(dllimport) uint64_t NtQueryIoRingVmTheme83Telemetry(micant::abi::Mica
 __declspec(dllimport) uint64_t NtQueryCfgHidAuthzPdh84Telemetry(micant::abi::MicaCfgHidAuthzPdh84Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryM85Telemetry(micant::abi::MicaM85Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryM86Telemetry(micant::abi::MicaM86Telemetry* outTel, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtPropWerCryptAccOpMica(micant::abi::MicaPropWerCryptAccOpReq* req, uint32_t reqLen) noexcept;
+__declspec(dllimport) uint64_t NtQueryM87Telemetry(micant::abi::MicaM87Telemetry* outTel, uint32_t outLen) noexcept;
 
 static void K32EnsureCwdInit() noexcept;
 static void K32WideToAsciiPath(const wchar_t* src, char* dst, size_t dstCap) noexcept;
@@ -8763,6 +8766,37 @@ __declspec(dllexport) int32_t QueryM86TelemetryMica(
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;
+}
+
+__declspec(dllexport) int32_t QueryM87TelemetryMica(
+    micant::abi::MicaM87Telemetry* outTel
+) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryM87Telemetry(outTel, sizeof(micant::abi::MicaM87Telemetry));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t WerRegisterMemoryBlock(void* pvAddress, uint32_t dwSize) noexcept {
+    if (!pvAddress || dwSize == 0u || dwSize > 65536u) return static_cast<int32_t>(0x80070057u);
+    micant::abi::MicaPropWerCryptAccOpReq req{};
+    req.op      = micant::abi::MICA_M87_OP_WER_REG_MEMBLK;
+    req.handle2 = reinterpret_cast<uint64_t>(pvAddress);
+    req.param1  = dwSize;
+    uint64_t st = NtPropWerCryptAccOpMica(&req, sizeof(req));
+    if (!NtSucceeded(st) || req.status != 0u) return static_cast<int32_t>(0x80070057u);
+    return 0;
+}
+
+__declspec(dllexport) int32_t WerUnregisterMemoryBlock(void* pvAddress) noexcept {
+    if (!pvAddress) return static_cast<int32_t>(0x80070057u);
+    micant::abi::MicaPropWerCryptAccOpReq req{};
+    req.op      = micant::abi::MICA_M87_OP_WER_UNREG_MEMBLK;
+    req.handle2 = reinterpret_cast<uint64_t>(pvAddress);
+    uint64_t st = NtPropWerCryptAccOpMica(&req, sizeof(req));
+    if (!NtSucceeded(st) || req.status != 0u) return static_cast<int32_t>(0x80070057u);
+    return 0;
 }
 
 __declspec(dllexport) int32_t QueryIoRingCapabilities(micant::abi::MicaIoRingCaps* capabilities) noexcept {

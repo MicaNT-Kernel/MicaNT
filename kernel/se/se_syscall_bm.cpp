@@ -1733,6 +1733,49 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x11E) { // NtPropWerCryptAccOpMica (Milestone 87, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaPropWerCryptAccOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaPropWerCryptAccOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.textA[sizeof(req.textA) - 1] = '\0';
+        req.textB[sizeof(req.textB) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+
+        uint8_t kIn[256]{};
+        uint32_t inBytes = 0u;
+        if (req.inBufVa != 0ULL && req.inBufBytes > 0u) {
+            if (req.inBufBytes > sizeof(kIn)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            if (!micant::km::smap::copyFromUser(kIn, req.inBufVa, req.inBufBytes)) return 0xC0000005ULL;
+            inBytes = req.inBufBytes;
+        }
+        uint8_t kOut[256]{};
+        uint32_t outCap = (req.outBufBytes <= sizeof(kOut)) ? req.outBufBytes : static_cast<uint32_t>(sizeof(kOut));
+        uint32_t outBytes = 0u;
+        uint32_t st = HalpExecuteM87Op(
+            callerPid, false, req,
+            (inBytes > 0u) ? kIn : nullptr, inBytes,
+            (req.outBufVa != 0ULL) ? kOut : nullptr, outCap, outBytes
+        );
+        if (req.outBufVa != 0ULL && outBytes > 0u && outBytes <= outCap) {
+            if (!micant::km::smap::copyToUser(req.outBufVa, kOut, outBytes)) return 0xC0000005ULL;
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x11F) { // NtQueryM87Telemetry (Milestone 87, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM87Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaM87Telemetry tel{};
+        HalpFillM87Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -2882,6 +2925,130 @@ uint32_t HalpExecuteM86Op(
         }
         case micant::abi::MICA_M86_OP_DSOUND_COMMIT_PCM: {
             req.status = eng.dsoundCommitPcm(callerPid, req.handle, req.param2, req.param3);
+            return 0u;
+        }
+        default:
+            req.status = 87u;
+            return 0u;
+    }
+}
+
+uint32_t HalpExecuteM87Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaPropWerCryptAccOpReq& req,
+    const uint8_t* /*kIn*/, uint32_t /*inBytes*/,
+    uint8_t* kOut, uint32_t outCap, uint32_t& outBytes
+) noexcept {
+    auto& eng = micant::km::propsys_wer_cryptnet_oleacc87_baremetal::BareMetalM87Engine::get();
+    if (isAp) eng.noteApOp();
+    outBytes = 0u;
+
+    switch (req.op) {
+        case micant::abi::MICA_M87_OP_PROP_CREATE_STORE: {
+            uint64_t h = 0ULL;
+            req.status = eng.propCreateStore(callerPid, h);
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_M87_OP_PROP_CLOSE_STORE: {
+            req.status = eng.propCloseStore(callerPid, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_M87_OP_PROP_SET_VALUE: {
+            req.status = eng.propSetValue(callerPid, req.handle, req.guid, req.param1, req.param2, req.param3, req.textA);
+            return 0u;
+        }
+        case micant::abi::MICA_M87_OP_PROP_GET_VALUE: {
+            uint32_t vt = 0u, u32 = 0u;
+            req.status = eng.propGetValue(callerPid, req.handle, req.guid, req.param1, vt, u32, req.textA, sizeof(req.textA));
+            req.param2 = vt;
+            req.param3 = u32;
+            return 0u;
+        }
+        case micant::abi::MICA_M87_OP_PROP_GET_COUNT: {
+            uint32_t cnt = 0u;
+            req.status = eng.propGetCount(callerPid, req.handle, cnt);
+            req.param1 = cnt;
+            return 0u;
+        }
+        case micant::abi::MICA_M87_OP_PROP_GET_AT: {
+            uint32_t pid = 0u;
+            req.status = eng.propGetAt(callerPid, req.handle, req.param1, req.guid, pid);
+            req.param2 = pid;
+            return 0u;
+        }
+        case micant::abi::MICA_M87_OP_PROP_COMMIT: {
+            req.status = eng.propCommit(callerPid, req.handle);
+            return 0u;
+        }
+        case micant::abi::MICA_M87_OP_WER_CREATE: {
+            uint64_t h = 0ULL;
+            req.status = eng.werCreate(callerPid, req.textA, req.param1, h);
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_M87_OP_WER_SET_PARAM: {
+            req.status = eng.werSetParam(callerPid, req.handle, req.param1, req.textA, req.textB);
+            return 0u;
+        }
+        case micant::abi::MICA_M87_OP_WER_ADD_DUMP: {
+            req.status = eng.werAddDump(callerPid, req.handle);
+            return 0u;
+        }
+        case micant::abi::MICA_M87_OP_WER_SUBMIT: {
+            uint32_t sr = 0u;
+            req.status = eng.werSubmit(callerPid, req.handle, req.param1, sr);
+            req.param2 = sr;
+            return 0u;
+        }
+        case micant::abi::MICA_M87_OP_WER_CLOSE: {
+            req.status = eng.werClose(callerPid, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_M87_OP_WER_REG_MEMBLK: {
+            req.status = eng.werRegisterMemBlk(callerPid, req.handle2, req.param1);
+            return 0u;
+        }
+        case micant::abi::MICA_M87_OP_WER_UNREG_MEMBLK: {
+            req.status = eng.werUnregisterMemBlk(callerPid, req.handle2);
+            return 0u;
+        }
+        case micant::abi::MICA_M87_OP_CNET_RETRIEVE: {
+            uint32_t dl = 0u, ch = 0u;
+            req.status = eng.cryptNetRetrieve(req.textA, req.param1, req.flags, kOut, outCap, dl, ch);
+            req.outLen = dl;
+            req.param3 = ch;
+            if (req.status == 0u && kOut && dl <= outCap) outBytes = dl;
+            return 0u;
+        }
+        case micant::abi::MICA_M87_OP_CNET_FLUSH_CACHE: {
+            uint32_t fl = 0u;
+            req.status = eng.cryptNetFlushCache(req.textA, fl);
+            req.param3 = fl;
+            return 0u;
+        }
+        case micant::abi::MICA_M87_OP_CNET_CANCEL_REG: {
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_M87_OP_ACC_CREATE: {
+            uint64_t h = 0ULL;
+            req.status = eng.accCreate(callerPid, req.handle2, req.param1, h);
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_M87_OP_ACC_CLOSE: {
+            req.status = eng.accClose(callerPid, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_M87_OP_ACC_SET_PROP: {
+            req.status = eng.accSetProp(callerPid, req.handle, req.param1, req.param2, req.textA);
+            return 0u;
+        }
+        case micant::abi::MICA_M87_OP_ACC_GET_PROP: {
+            uint32_t uv = 0u;
+            req.status = eng.accGetProp(callerPid, req.handle, req.param1, uv, req.textA, sizeof(req.textA));
+            req.param2 = uv;
             return 0u;
         }
         default:

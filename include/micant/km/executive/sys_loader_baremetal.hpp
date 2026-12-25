@@ -246,6 +246,7 @@ private:
     volatile uint32_t             m_wdkAclSidCalls{0};
     volatile uint32_t             m_wdkSecDescCalls{0};
     volatile uint32_t             m_wdkCompSplayCalls{0};
+    volatile uint32_t             m_wdkAvlTimeCalls{0};
     uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
@@ -5047,6 +5048,229 @@ private:
         return *seed;
     }
 
+    // Milestone 87: Landmark 328-Export Unique WDK (+8 NT Kernel AVL Generic Table & UNIX Time Helpers):
+    // RtlInitializeGenericTableAvl, RtlInsertElementGenericTableAvl, RtlLookupElementGenericTableAvl,
+    // RtlDeleteElementGenericTableAvl, RtlNumberGenericTableElementsAvl, RtlIsGenericTableEmptyAvl,
+    // RtlSecondsSince1970ToTime, RtlTimeToSecondsSince1970
+    static inline uint8_t avlHeight(const micant::abi::MicaRtlBalancedLinks* n) noexcept {
+        return n ? n->reserved[0] : 0u;
+    }
+    static inline void* avlUserData(micant::abi::MicaRtlBalancedLinks* n) noexcept {
+        return reinterpret_cast<uint8_t*>(n) + sizeof(micant::abi::MicaRtlBalancedLinks);
+    }
+    static inline void avlUpdateNode(micant::abi::MicaRtlBalancedLinks* n) noexcept {
+        uint8_t hl = avlHeight(n->leftChild);
+        uint8_t hr = avlHeight(n->rightChild);
+        n->reserved[0] = static_cast<uint8_t>(1u + ((hl > hr) ? hl : hr));
+        n->balance     = static_cast<int8_t>(static_cast<int32_t>(hr) - static_cast<int32_t>(hl));
+    }
+    static void avlReplaceChild(
+        micant::abi::MicaRtlBalancedLinks* parent,
+        micant::abi::MicaRtlBalancedLinks* oldC,
+        micant::abi::MicaRtlBalancedLinks* newC
+    ) noexcept {
+        if (parent->leftChild == oldC) parent->leftChild = newC;
+        else                           parent->rightChild = newC;
+        if (newC) newC->parent = parent;
+    }
+    static micant::abi::MicaRtlBalancedLinks* avlRotateLeft(micant::abi::MicaRtlBalancedLinks* x) noexcept {
+        auto* y = x->rightChild;
+        auto* p = x->parent;
+        x->rightChild = y->leftChild;
+        if (y->leftChild) y->leftChild->parent = x;
+        y->leftChild = x;
+        x->parent    = y;
+        avlReplaceChild(p, x, y);
+        avlUpdateNode(x);
+        avlUpdateNode(y);
+        return y;
+    }
+    static micant::abi::MicaRtlBalancedLinks* avlRotateRight(micant::abi::MicaRtlBalancedLinks* x) noexcept {
+        auto* y = x->leftChild;
+        auto* p = x->parent;
+        x->leftChild = y->rightChild;
+        if (y->rightChild) y->rightChild->parent = x;
+        y->rightChild = x;
+        x->parent     = y;
+        avlReplaceChild(p, x, y);
+        avlUpdateNode(x);
+        avlUpdateNode(y);
+        return y;
+    }
+    static void avlRebalanceUp(micant::abi::MicaRtlAvlTable* table, micant::abi::MicaRtlBalancedLinks* cur) noexcept {
+        auto* sentinel = &table->balancedRoot;
+        uint32_t guard = 0u;
+        while (cur && cur != sentinel && guard++ < 64u) {
+            avlUpdateNode(cur);
+            int32_t bf = static_cast<int32_t>(cur->balance);
+            if (bf > 1) {
+                if (cur->rightChild && cur->rightChild->balance < 0) {
+                    (void)avlRotateRight(cur->rightChild);
+                }
+                cur = avlRotateLeft(cur);
+            } else if (bf < -1) {
+                if (cur->leftChild && cur->leftChild->balance > 0) {
+                    (void)avlRotateLeft(cur->leftChild);
+                }
+                cur = avlRotateRight(cur);
+            }
+            cur = cur->parent;
+        }
+        table->depthOfTree = avlHeight(sentinel->rightChild);
+    }
+
+    static void kRtlInitializeGenericTableAvl(
+        micant::abi::MicaRtlAvlTable* table,
+        micant::abi::MicaRtlAvlCompareRoutine compareRoutine,
+        micant::abi::MicaRtlAvlAllocateRoutine allocateRoutine,
+        micant::abi::MicaRtlAvlFreeRoutine freeRoutine,
+        void* tableContext
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkAvlTimeCalls, 1u, __ATOMIC_RELAXED);
+        if (!table) return;
+        std::memset(table, 0, sizeof(*table));
+        table->balancedRoot.parent = &table->balancedRoot;
+        table->compareRoutine      = compareRoutine;
+        table->allocateRoutine     = allocateRoutine;
+        table->freeRoutine         = freeRoutine;
+        table->tableContext        = tableContext;
+    }
+
+    static void* kRtlInsertElementGenericTableAvl(
+        micant::abi::MicaRtlAvlTable* table,
+        void* buffer,
+        uint32_t bufferSize,
+        uint8_t* newElement
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkAvlTimeCalls, 1u, __ATOMIC_RELAXED);
+        if (newElement) *newElement = 0u;
+        if (!table || !buffer || !table->compareRoutine || !table->allocateRoutine) return nullptr;
+
+        auto* sentinel = &table->balancedRoot;
+        auto* cur      = sentinel->rightChild;
+        auto* parent   = sentinel;
+        bool  goRight  = true;
+
+        uint32_t guard = 0u;
+        while (cur && guard++ < 128u) {
+            uint32_t cmp = table->compareRoutine(table, buffer, avlUserData(cur));
+            if (cmp == micant::abi::MICA_RTL_GENERIC_EQUAL) {
+                if (newElement) *newElement = 0u;
+                return avlUserData(cur);
+            }
+            parent  = cur;
+            goRight = (cmp == micant::abi::MICA_RTL_GENERIC_GREATER_THAN);
+            cur     = goRight ? cur->rightChild : cur->leftChild;
+        }
+
+        uint32_t allocSz = static_cast<uint32_t>(sizeof(micant::abi::MicaRtlBalancedLinks)) + bufferSize;
+        auto* node = static_cast<micant::abi::MicaRtlBalancedLinks*>(table->allocateRoutine(table, allocSz));
+        if (!node) return nullptr;
+        std::memset(node, 0, sizeof(*node));
+        node->parent      = parent;
+        node->reserved[0] = 1u;
+        if (bufferSize > 0u) std::memcpy(avlUserData(node), buffer, bufferSize);
+
+        if (goRight) parent->rightChild = node;
+        else         parent->leftChild  = node;
+        table->numberGenericTableElements++;
+        avlRebalanceUp(table, parent);
+        if (newElement) *newElement = 1u;
+        return avlUserData(node);
+    }
+
+    static void* kRtlLookupElementGenericTableAvl(micant::abi::MicaRtlAvlTable* table, void* buffer) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkAvlTimeCalls, 1u, __ATOMIC_RELAXED);
+        if (!table || !buffer || !table->compareRoutine) return nullptr;
+        auto* cur = table->balancedRoot.rightChild;
+        uint32_t guard = 0u;
+        while (cur && guard++ < 128u) {
+            uint32_t cmp = table->compareRoutine(table, buffer, avlUserData(cur));
+            if (cmp == micant::abi::MICA_RTL_GENERIC_EQUAL) return avlUserData(cur);
+            cur = (cmp == micant::abi::MICA_RTL_GENERIC_GREATER_THAN) ? cur->rightChild : cur->leftChild;
+        }
+        return nullptr;
+    }
+
+    static uint8_t kRtlDeleteElementGenericTableAvl(micant::abi::MicaRtlAvlTable* table, void* buffer) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkAvlTimeCalls, 1u, __ATOMIC_RELAXED);
+        if (!table || !buffer || !table->compareRoutine || !table->freeRoutine) return 0u;
+        auto* cur = table->balancedRoot.rightChild;
+        uint32_t guard = 0u;
+        while (cur && guard++ < 128u) {
+            uint32_t cmp = table->compareRoutine(table, buffer, avlUserData(cur));
+            if (cmp == micant::abi::MICA_RTL_GENERIC_EQUAL) break;
+            cur = (cmp == micant::abi::MICA_RTL_GENERIC_GREATER_THAN) ? cur->rightChild : cur->leftChild;
+        }
+        if (!cur) return 0u;
+
+        micant::abi::MicaRtlBalancedLinks* rebalStart = nullptr;
+        if (cur->leftChild && cur->rightChild) {
+            // Find in-order successor in rightChild and move it into cur's slot
+            auto* succ = cur->rightChild;
+            while (succ->leftChild) succ = succ->leftChild;
+            auto* succParent = succ->parent;
+            auto* succRight  = succ->rightChild;
+            if (succParent != cur) {
+                avlReplaceChild(succParent, succ, succRight);
+                succ->rightChild = cur->rightChild;
+                succ->rightChild->parent = succ;
+                rebalStart = succParent;
+            } else {
+                rebalStart = succ;
+            }
+            succ->leftChild = cur->leftChild;
+            succ->leftChild->parent = succ;
+            avlReplaceChild(cur->parent, cur, succ);
+            avlUpdateNode(succ);
+        } else {
+            auto* child = cur->leftChild ? cur->leftChild : cur->rightChild;
+            rebalStart  = cur->parent;
+            avlReplaceChild(cur->parent, cur, child);
+        }
+
+        if (table->numberGenericTableElements > 0u) table->numberGenericTableElements--;
+        avlRebalanceUp(table, rebalStart);
+        table->freeRoutine(table, cur);
+        return 1u;
+    }
+
+    static uint32_t kRtlNumberGenericTableElementsAvl(micant::abi::MicaRtlAvlTable* table) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkAvlTimeCalls, 1u, __ATOMIC_RELAXED);
+        return table ? table->numberGenericTableElements : 0u;
+    }
+
+    static uint8_t kRtlIsGenericTableEmptyAvl(micant::abi::MicaRtlAvlTable* table) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkAvlTimeCalls, 1u, __ATOMIC_RELAXED);
+        return (!table || table->numberGenericTableElements == 0u) ? 1u : 0u;
+    }
+
+    static void kRtlSecondsSince1970ToTime(uint32_t elapsedSeconds, int64_t* time) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkAvlTimeCalls, 1u, __ATOMIC_RELAXED);
+        if (!time) return;
+        constexpr uint64_t kEpochDiffSec = 11644473600ULL;
+        *time = static_cast<int64_t>((static_cast<uint64_t>(elapsedSeconds) + kEpochDiffSec) * 10000000ULL);
+    }
+
+    static uint8_t kRtlTimeToSecondsSince1970(const int64_t* time, uint32_t* elapsedSeconds) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkAvlTimeCalls, 1u, __ATOMIC_RELAXED);
+        if (!time || !elapsedSeconds) return 0u;
+        constexpr int64_t kEpoch1970Ticks = 116444736000000000LL;
+        if (*time < kEpoch1970Ticks) return 0u;
+        uint64_t sec = static_cast<uint64_t>(*time - kEpoch1970Ticks) / 10000000ULL;
+        if (sec > 0xFFFFFFFFULL) return 0u;
+        *elapsedSeconds = static_cast<uint32_t>(sec);
+        return 1u;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -5369,6 +5593,14 @@ private:
         if (equalExact(funcName, "RtlSubtreePredecessor"))              return reinterpret_cast<uint64_t>(&kRtlSubtreePredecessor);
         if (equalExact(funcName, "RtlSubtreeSuccessor"))                return reinterpret_cast<uint64_t>(&kRtlSubtreeSuccessor);
         if (equalExact(funcName, "RtlRandomEx"))                        return reinterpret_cast<uint64_t>(&kRtlRandomEx);
+        if (equalExact(funcName, "RtlInitializeGenericTableAvl"))       return reinterpret_cast<uint64_t>(&kRtlInitializeGenericTableAvl);
+        if (equalExact(funcName, "RtlInsertElementGenericTableAvl"))    return reinterpret_cast<uint64_t>(&kRtlInsertElementGenericTableAvl);
+        if (equalExact(funcName, "RtlLookupElementGenericTableAvl"))    return reinterpret_cast<uint64_t>(&kRtlLookupElementGenericTableAvl);
+        if (equalExact(funcName, "RtlDeleteElementGenericTableAvl"))    return reinterpret_cast<uint64_t>(&kRtlDeleteElementGenericTableAvl);
+        if (equalExact(funcName, "RtlNumberGenericTableElementsAvl"))   return reinterpret_cast<uint64_t>(&kRtlNumberGenericTableElementsAvl);
+        if (equalExact(funcName, "RtlIsGenericTableEmptyAvl"))          return reinterpret_cast<uint64_t>(&kRtlIsGenericTableEmptyAvl);
+        if (equalExact(funcName, "RtlSecondsSince1970ToTime"))          return reinterpret_cast<uint64_t>(&kRtlSecondsSince1970ToTime);
+        if (equalExact(funcName, "RtlTimeToSecondsSince1970"))          return reinterpret_cast<uint64_t>(&kRtlTimeToSecondsSince1970);
         return 0;
     }
 
@@ -5632,6 +5864,7 @@ public:
     [[nodiscard]] uint32_t getWdkAclSidCalls() const noexcept    { return __atomic_load_n(&m_wdkAclSidCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkSecDescCalls() const noexcept   { return __atomic_load_n(&m_wdkSecDescCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkCompSplayCalls() const noexcept { return __atomic_load_n(&m_wdkCompSplayCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkAvlTimeCalls() const noexcept   { return __atomic_load_n(&m_wdkAvlTimeCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

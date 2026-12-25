@@ -62,6 +62,7 @@
 #include "micant/shared/abi/cfg_hid_authz_pdh84.hpp"
 #include "micant/shared/abi/wininet_avrt_imm_msimg85.hpp"
 #include "micant/shared/abi/cab_mpr_xinput_dsound86.hpp"
+#include "micant/shared/abi/propsys_wer_cryptnet_oleacc87.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -4838,6 +4839,26 @@ __declspec(dllexport) uint64_t NtQueryM86Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaM86Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x11D, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 87: Property System, WER, CryptNet & OleAcc Gateways (0x11E & 0x11F)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtPropWerCryptAccOpMica(
+    micant::abi::MicaPropWerCryptAccOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaPropWerCryptAccOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x11E, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryM87Telemetry(
+    micant::abi::MicaM87Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaM87Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x11F, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

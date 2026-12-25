@@ -439,4 +439,16 @@ __declspec(dllexport) int32_t CoDecrementMTAUsage(void* cookie) noexcept {
     return (static_cast<int32_t>(static_cast<uint32_t>(st)) < 0) ? HR_E_INVALIDARG : static_cast<int32_t>(req.status);
 }
 
+__declspec(dllexport) int32_t PropVariantClear(void* pvar) noexcept {
+    if (!pvar) return HR_E_INVALIDARG;
+    struct RawPropVar { uint16_t vt; uint16_t r1, r2, r3; void* ptrVal; uint64_t extra; };
+    auto* pv = static_cast<RawPropVar*>(pvar);
+    if ((pv->vt == 31u || pv->vt == 30u) && pv->ptrVal) {
+        CoTaskMemFree(pv->ptrVal);
+    }
+    auto* b = static_cast<uint8_t*>(pvar);
+    for (size_t i = 0u; i < 24u; ++i) b[i] = 0u;
+    return HR_S_OK;
+}
+
 } // extern "C"

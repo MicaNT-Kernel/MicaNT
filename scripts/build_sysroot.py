@@ -287,6 +287,10 @@ def main():
         ("tools/dlls/mpr.cpp", "mpr.dll"),
         ("tools/dlls/xinput1_4.cpp", "xinput1_4.dll"),
         ("tools/dlls/dsound.cpp", "dsound.dll"),
+        ("tools/dlls/propsys.cpp", "propsys.dll"),
+        ("tools/dlls/wer.cpp", "wer.dll"),
+        ("tools/dlls/cryptnet.cpp", "cryptnet.dll"),
+        ("tools/dlls/oleacc.cpp", "oleacc.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -795,6 +799,49 @@ def main():
                     cmd.append(str(k32_implib))
                 dsound_implib = repo_root / "build" / "libdsound.a"
                 cmd.append(f"-Wl,--out-implib,{dsound_implib}")
+            elif name == "propsys.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                propsys_implib = repo_root / "build" / "libpropsys.a"
+                cmd.append(f"-Wl,--out-implib,{propsys_implib}")
+            elif name == "wer.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                wer_implib = repo_root / "build" / "libwer.a"
+                cmd.append(f"-Wl,--out-implib,{wer_implib}")
+            elif name == "cryptnet.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                cryptnet_implib = repo_root / "build" / "libcryptnet.a"
+                cmd.append(f"-Wl,--out-implib,{cryptnet_implib}")
+            elif name == "oleacc.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                oleaut_implib = repo_root / "build" / "liboleaut32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                if oleaut_implib.exists():
+                    cmd.append(str(oleaut_implib))
+                oleacc_implib = repo_root / "build" / "liboleacc.a"
+                cmd.append(f"-Wl,--out-implib,{oleacc_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -1910,6 +1957,38 @@ def main():
         ]
         run_command(cmd_m86, "win32_m86_test.exe")
         print(f"      {GREEN}Compiled win32_m86_test.exe ({m86_out.stat().st_size:,} bytes, dynamic KERNEL32+CABINET+MPR+XINPUT1_4+DSOUND IAT){RESET}")
+
+    # Milestone 87: Landmark 62 Known DLLs (propsys/wer/cryptnet/oleacc) + Unmodified Retail C++23 4-DLL Utility + M87 8-Test Suite (77 API-Sets, Landmark 328 WDK!)
+    unmod_m87_src = repo_root / "tools" / "unmod_m87_cxx23.cpp"
+    if unmod_m87_src.exists():
+        unmod_m87_out = system32 / "unmod_m87_cxx23.exe"
+        cmd_um87 = [
+            cxx, "-std=c++23", "-O2", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m87_src), "-lpropsys", "-lwer", "-lcryptnet", "-loleacc", "-lole32", "-loleaut32", "-luuid", "-o", str(unmod_m87_out)
+        ]
+        run_command(cmd_um87, "unmod_m87_cxx23.exe (Unmodified Retail C++23 PROPSYS+WER+CRYPTNET+OLEACC)")
+        print(f"      {GREEN}Compiled unmod_m87_cxx23.exe ({unmod_m87_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 PROPSYS+WER+CRYPTNET+OLEACC){RESET}")
+
+    propsys_implib  = repo_root / "build" / "libpropsys.a"
+    wer_implib      = repo_root / "build" / "libwer.a"
+    cryptnet_implib = repo_root / "build" / "libcryptnet.a"
+    oleacc_implib   = repo_root / "build" / "liboleacc.a"
+    oleaut_implib   = repo_root / "build" / "liboleaut32.a"
+    m87_src = repo_root / "tools" / "win32_m87_test.cpp"
+    if (kernel32_implib.exists() and propsys_implib.exists() and wer_implib.exists()
+            and cryptnet_implib.exists() and oleacc_implib.exists() and oleaut_implib.exists() and m87_src.exists()):
+        m87_out = system32 / "win32_m87_test.exe"
+        cmd_m87 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m87_src),
+            str(kernel32_implib), str(propsys_implib), str(wer_implib), str(cryptnet_implib), str(oleacc_implib), str(oleaut_implib),
+            "-o", str(m87_out)
+        ]
+        run_command(cmd_m87, "win32_m87_test.exe")
+        print(f"      {GREEN}Compiled win32_m87_test.exe ({m87_out.stat().st_size:,} bytes, dynamic KERNEL32+PROPSYS+WER+CRYPTNET+OLEACC+OLEAUT32 IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
