@@ -1605,6 +1605,48 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x118) { // NtCfgHidAuthzPdhOpMica (Milestone 84, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaCfgHidAuthzPdhOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaCfgHidAuthzPdhOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.pathA[sizeof(req.pathA) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+
+        uint8_t kIn[512]{};
+        uint32_t inBytes = 0u;
+        if (req.inBufVa != 0ULL && req.inBufBytes > 0u) {
+            if (req.inBufBytes > sizeof(kIn)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            if (!micant::km::smap::copyFromUser(kIn, req.inBufVa, req.inBufBytes)) return 0xC0000005ULL;
+            inBytes = req.inBufBytes;
+        }
+        uint8_t kOut[512]{};
+        uint32_t outCap = (req.outBufBytes <= sizeof(kOut)) ? req.outBufBytes : static_cast<uint32_t>(sizeof(kOut));
+        uint32_t outBytes = 0u;
+        uint32_t st = HalpExecuteCfgHidAuthzPdhOp84(
+            callerPid, false, req,
+            (inBytes > 0u) ? kIn : nullptr, inBytes,
+            (req.outBufVa != 0ULL) ? kOut : nullptr, outCap, outBytes
+        );
+        if (req.outBufVa != 0ULL && outBytes > 0u && outBytes <= outCap) {
+            if (!micant::km::smap::copyToUser(req.outBufVa, kOut, outBytes)) return 0xC0000005ULL;
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x119) { // NtQueryCfgHidAuthzPdh84Telemetry (Milestone 84, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaCfgHidAuthzPdh84Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaCfgHidAuthzPdh84Telemetry tel{};
+        HalpFillCfgHidAuthzPdh84Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -2257,6 +2299,174 @@ uint32_t HalpExecuteIoRingVmThemeOp83(
 
         default:
             req.status = 0x80070057u;
+            return 0u;
+    }
+}
+
+uint32_t HalpExecuteCfgHidAuthzPdhOp84(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaCfgHidAuthzPdhOpReq& req,
+    const uint8_t* kIn, uint32_t inBytes,
+    uint8_t* kOut, uint32_t outCap, uint32_t& outBytes
+) noexcept {
+    auto& eng = micant::km::cfg_hid_authz_pdh84_baremetal::BareMetalCfgHidAuthzPdh84Engine::get();
+    if (isAp) eng.noteApOp();
+    outBytes = 0u;
+
+    switch (req.op) {
+        case micant::abi::MICA_M84_OP_CM_LOCATE: {
+            uint32_t di = 0u;
+            req.status = eng.cmLocate(req.pathA[0] ? req.pathA : nullptr, di);
+            req.param2 = di;
+            return 0u;
+        }
+        case micant::abi::MICA_M84_OP_CM_GET_CHILD:
+        case micant::abi::MICA_M84_OP_CM_GET_SIBLING:
+        case micant::abi::MICA_M84_OP_CM_GET_PARENT: {
+            uint32_t nextDi = 0u;
+            req.status = eng.cmNavigate(req.op, req.param1, nextDi);
+            req.param2 = nextDi;
+            return 0u;
+        }
+        case micant::abi::MICA_M84_OP_CM_GET_STATUS: {
+            uint32_t st = 0u, pr = 0u;
+            req.status = eng.cmGetStatus(req.param1, st, pr);
+            req.param2 = st;
+            req.param3 = pr;
+            return 0u;
+        }
+        case micant::abi::MICA_M84_OP_CM_GET_DEV_ID: {
+            uint32_t chars = 0u;
+            req.status = eng.cmGetDevId(req.param1, reinterpret_cast<char*>(kOut), outCap, chars);
+            req.outLen = chars;
+            if (req.status == 0u && kOut && (chars + 1u) <= outCap) outBytes = chars + 1u;
+            return 0u;
+        }
+        case micant::abi::MICA_M84_OP_CM_GET_ID_LIST: {
+            uint32_t bytes = 0u;
+            req.status = eng.cmGetIdList(req.pathA[0] ? req.pathA : nullptr, reinterpret_cast<char*>(kOut), outCap, bytes);
+            req.outLen = bytes;
+            if (req.status == 0u && kOut && bytes <= outCap) outBytes = bytes;
+            return 0u;
+        }
+        case micant::abi::MICA_M84_OP_CM_GET_PROP: {
+            uint32_t bytes = 0u;
+            req.status = eng.cmGetProp(req.param1, req.param3, reinterpret_cast<char*>(kOut), outCap, bytes);
+            req.outLen = bytes;
+            if (req.status == 0u && kOut && bytes <= outCap) outBytes = bytes;
+            return 0u;
+        }
+        case micant::abi::MICA_M84_OP_HID_QUERY_ATTRS: {
+            uint16_t vid = 0u, pid = 0u, ver = 0u;
+            req.status = eng.hidQueryAttrs(req.handle, vid, pid, ver);
+            req.param2 = (static_cast<uint32_t>(vid) << 16) | static_cast<uint32_t>(pid);
+            req.param4 = ver;
+            return 0u;
+        }
+        case micant::abi::MICA_M84_OP_HID_GET_CAPS: {
+            uint16_t caps[32]{};
+            req.status = eng.hidGetCaps(req.handle, caps);
+            req.outLen = 64u;
+            if (kOut && outCap >= 64u) {
+                std::memcpy(kOut, caps, 64u);
+                outBytes = 64u;
+            }
+            return 0u;
+        }
+        case micant::abi::MICA_M84_OP_HID_GET_STRING: {
+            uint32_t bytes = 0u;
+            req.status = eng.hidGetString(req.handle, req.param1, reinterpret_cast<char*>(kOut), outCap, bytes);
+            req.outLen = bytes;
+            if (req.status == 0u && kOut && bytes <= outCap) outBytes = bytes;
+            return 0u;
+        }
+        case micant::abi::MICA_M84_OP_AUTHZ_INIT_RM: {
+            uint64_t h = 0ULL;
+            req.status = eng.authzInitRm(callerPid, req.flags, req.pathA, h);
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_M84_OP_AUTHZ_FREE_RM: {
+            req.status = eng.authzFreeRm(callerPid, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_M84_OP_AUTHZ_INIT_CTX_SID: {
+            uint64_t h = 0ULL;
+            req.status = eng.authzInitCtxFromSid(callerPid, req.handle2, kIn, inBytes, h);
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_M84_OP_AUTHZ_INIT_CTX_TOK: {
+            static constexpr uint8_t kSysSid[12] = { 1, 1, 0,0,0,0,0,5, 18,0,0,0 };
+            uint64_t h = 0ULL;
+            req.status = eng.authzInitCtxFromSid(callerPid, req.handle2, kSysSid, sizeof(kSysSid), h);
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_M84_OP_AUTHZ_FREE_CTX: {
+            req.status = eng.authzFreeCtx(callerPid, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_M84_OP_AUTHZ_ACCESS_CHECK: {
+            uint32_t granted = 0u, err = 5u;
+            bool daclPresent = (req.flags & 1u) != 0u;
+            req.status = eng.authzAccessCheck(callerPid, req.handle, req.param1, kIn, inBytes, daclPresent, granted, err);
+            req.param2 = granted;
+            req.param3 = err;
+            return 0u;
+        }
+        case micant::abi::MICA_M84_OP_PDH_OPEN_QUERY: {
+            uint64_t h = 0ULL;
+            req.status = eng.pdhOpenQuery(callerPid, h);
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_M84_OP_PDH_CLOSE_QUERY: {
+            req.status = eng.pdhCloseQuery(callerPid, req.handle) ? 0u : 0xC0000BBCu;
+            return 0u;
+        }
+        case micant::abi::MICA_M84_OP_PDH_ADD_COUNTER: {
+            uint64_t hc = 0ULL;
+            req.status  = eng.pdhAddCounter(callerPid, req.handle, req.pathA, hc);
+            req.handle2 = hc;
+            return 0u;
+        }
+        case micant::abi::MICA_M84_OP_PDH_REMOVE_COUNTER: {
+            req.status = eng.pdhRemoveCounter(callerPid, req.handle) ? 0u : 0xC0000BBCu;
+            return 0u;
+        }
+        case micant::abi::MICA_M84_OP_PDH_COLLECT: {
+            micant::km::cfg_hid_authz_pdh84_baremetal::BareMetalCfgHidAuthzPdh84Engine::LivePerfSnapshot snap{};
+            snap.freeRamBytes = static_cast<uint64_t>(micant::km::mm_baremetal::BareMetalPfnAllocator::get().getFreePages()) * 4096ULL;
+            snap.onlineCores  = micant::km::smp_baremetal::BareMetalSmpEngine::get().getOnlineCoreCount();
+            snap.uptimeMs     = HalpQueryMonotonicMs();
+            uint32_t procs = 2u;
+            auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+            for (size_t i = 0u; i < micant::km::ps_baremetal::BareMetalCr3ProcessManager::MAX_PROCS; ++i) {
+                const auto* sl = mp.getSlot(i);
+                if (sl && sl->inUse && sl->state != micant::km::ps_baremetal::Cr3ProcState::Terminated &&
+                    sl->state != micant::km::ps_baremetal::Cr3ProcState::Free) {
+                    ++procs;
+                }
+            }
+            snap.activeProcs = procs;
+            req.status = eng.pdhCollectQueryData(callerPid, req.handle, snap);
+            return 0u;
+        }
+        case micant::abi::MICA_M84_OP_PDH_GET_FMT_VALUE: {
+            uint64_t v = 0ULL;
+            uint32_t cs = 0u;
+            req.status = eng.pdhGetFormattedValue(callerPid, req.handle, req.param1, v, cs);
+            req.val64  = v;
+            req.param2 = cs;
+            return 0u;
+        }
+        case micant::abi::MICA_M84_OP_PDH_VALIDATE_PATH: {
+            req.status = (eng.classifyPdhPath(req.pathA) != 0u) ? 0u : 0xC0000BB8u;
+            return 0u;
+        }
+        default:
+            req.status = 87u;
             return 0u;
     }
 }

@@ -275,6 +275,10 @@ def main():
         ("tools/dlls/ncrypt.cpp", "ncrypt.dll"),
         ("tools/dlls/shcore.cpp", "shcore.dll"),
         ("tools/dlls/uxtheme.cpp", "uxtheme.dll"),
+        ("tools/dlls/cfgmgr32.cpp", "cfgmgr32.dll"),
+        ("tools/dlls/hid.cpp", "hid.dll"),
+        ("tools/dlls/authz.cpp", "authz.dll"),
+        ("tools/dlls/pdh.cpp", "pdh.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -669,6 +673,40 @@ def main():
                     cmd.append(str(ntdll_implib))
                 uxtheme_implib = repo_root / "build" / "libuxtheme.a"
                 cmd.append(f"-Wl,--out-implib,{uxtheme_implib}")
+            elif name == "cfgmgr32.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                cfgmgr32_implib = repo_root / "build" / "libcfgmgr32.a"
+                cmd.append(f"-Wl,--out-implib,{cfgmgr32_implib}")
+            elif name == "hid.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                hid_implib = repo_root / "build" / "libhid.a"
+                cmd.append(f"-Wl,--out-implib,{hid_implib}")
+            elif name == "authz.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                authz_implib = repo_root / "build" / "libauthz.a"
+                cmd.append(f"-Wl,--out-implib,{authz_implib}")
+            elif name == "pdh.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                pdh_implib = repo_root / "build" / "libpdh.a"
+                cmd.append(f"-Wl,--out-implib,{pdh_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -1691,6 +1729,37 @@ def main():
         ]
         run_command(cmd_m83, "win32_ioring_vm_theme83_test.exe")
         print(f"      {GREEN}Compiled win32_ioring_vm_theme83_test.exe ({m83_out.stat().st_size:,} bytes, dynamic KERNEL32+SHCORE+UXTHEME IAT){RESET}")
+
+    # Milestone 84: LANDMARK 50 Known DLLs (cfgmgr32/hid/authz/pdh) + Unmodified Retail C++23 4-DLL Utility + M84 8-Test Suite (65 API-Sets, 304 WDK!)
+    unmod_m84_src = repo_root / "tools" / "unmod_cfg_hid_authz_pdh_cxx23.cpp"
+    if unmod_m84_src.exists():
+        unmod_m84_out = system32 / "unmod_cfg_hid_authz_pdh_cxx23.exe"
+        cmd_um84 = [
+            cxx, "-std=c++23", "-O2", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m84_src), "-lcfgmgr32", "-lhid", "-lauthz", "-lpdh", "-o", str(unmod_m84_out)
+        ]
+        run_command(cmd_um84, "unmod_cfg_hid_authz_pdh_cxx23.exe (Unmodified Retail C++23 CFGMGR32+HID+AUTHZ+PDH)")
+        print(f"      {GREEN}Compiled unmod_cfg_hid_authz_pdh_cxx23.exe ({unmod_m84_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 CFGMGR32+HID+AUTHZ+PDH){RESET}")
+
+    cfgmgr32_implib = repo_root / "build" / "libcfgmgr32.a"
+    hid_implib      = repo_root / "build" / "libhid.a"
+    authz_implib    = repo_root / "build" / "libauthz.a"
+    pdh_implib      = repo_root / "build" / "libpdh.a"
+    m84_src = repo_root / "tools" / "win32_cfg_hid_authz_pdh84_test.cpp"
+    if (kernel32_implib.exists() and cfgmgr32_implib.exists() and hid_implib.exists()
+            and authz_implib.exists() and pdh_implib.exists() and m84_src.exists()):
+        m84_out = system32 / "win32_cfg_hid_authz_pdh84_test.exe"
+        cmd_m84 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m84_src),
+            str(kernel32_implib), str(cfgmgr32_implib), str(hid_implib), str(authz_implib), str(pdh_implib),
+            "-o", str(m84_out)
+        ]
+        run_command(cmd_m84, "win32_cfg_hid_authz_pdh84_test.exe")
+        print(f"      {GREEN}Compiled win32_cfg_hid_authz_pdh84_test.exe ({m84_out.stat().st_size:,} bytes, dynamic KERNEL32+CFGMGR32+HID+AUTHZ+PDH IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
