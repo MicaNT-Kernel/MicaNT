@@ -1068,6 +1068,13 @@ void HalpFillM109Telemetry(micant::abi::MicaM109Telemetry& tel) noexcept {
     );
 }
 
+void HalpFillM110Telemetry(micant::abi::MicaM110Telemetry& tel) noexcept {
+    micant::km::mf_lan_sti_sam110_baremetal::BareMetalM110Engine::get().fillTelemetry(
+        tel,
+        micant::km::sys_loader::BareMetalSysDriverLoader::get().getWdk512LandmarkCalls()
+    );
+}
+
 KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
 }

@@ -379,6 +379,10 @@ def main():
         ("tools/dlls/evr.cpp", "evr.dll"),
         ("tools/dlls/p2p.cpp", "p2p.dll"),
         ("tools/dlls/schannel.cpp", "schannel.dll"),
+        ("tools/dlls/mf.cpp", "mf.dll"),
+        ("tools/dlls/ntlanman.cpp", "ntlanman.dll"),
+        ("tools/dlls/sti.cpp", "sti.dll"),
+        ("tools/dlls/samlib.cpp", "samlib.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -1669,6 +1673,43 @@ def main():
                     cmd.append(str(kernel32_implib_d))
                 schannel_implib = repo_root / "build" / "libschannel.a"
                 cmd.append(f"-Wl,--out-implib,{schannel_implib}")
+            elif name == "mf.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                mf_implib = repo_root / "build" / "libmf.a"
+                cmd.append(f"-Wl,--out-implib,{mf_implib}")
+            elif name == "ntlanman.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                ntlanman_implib = repo_root / "build" / "libntlanman.a"
+                cmd.append(f"-Wl,--out-implib,{ntlanman_implib}")
+            elif name == "sti.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                sti_implib = repo_root / "build" / "libsti.a"
+                cmd.append(f"-Wl,--out-implib,{sti_implib}")
+            elif name == "samlib.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                samlib_implib = repo_root / "build" / "libsamlib.a"
+                cmd.append(f"-Wl,--out-implib,{samlib_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -3516,6 +3557,38 @@ def main():
         ]
         run_command(cmd_m109, "win32_m109_test.exe")
         print(f"      {GREEN}Compiled win32_m109_test.exe ({m109_out.stat().st_size:,} bytes, dynamic KERNEL32+WDSCLIENTAPI+EVR+P2P+SCHANNEL IAT){RESET}")
+
+    # Milestone 110 LANDMARK 512 WDK (2^9!): 154 Known DLLs (mf/ntlanman/sti/samlib) + 169 API-Sets + LANDMARK 512 WDK
+    unmod_m110_src = repo_root / "tools" / "unmod_m110_cxx23.cpp"
+    if unmod_m110_src.exists():
+        unmod_m110_out = system32 / "unmod_m110_cxx23.exe"
+        cmd_um110 = [
+            cxx, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m110_src), "-lmf", "-lntlanman", "-lsti", "-lsamlib", "-luuid", "-o", str(unmod_m110_out)
+        ]
+        run_command(cmd_um110, "unmod_m110_cxx23.exe (Unmodified Retail C++23 MF+NTLANMAN+STI+SAMLIB)")
+        print(f"      {GREEN}Compiled unmod_m110_cxx23.exe ({unmod_m110_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 MF+NTLANMAN+STI+SAMLIB){RESET}")
+
+    mf_implib       = repo_root / "build" / "libmf.a"
+    ntlanman_implib = repo_root / "build" / "libntlanman.a"
+    sti_implib      = repo_root / "build" / "libsti.a"
+    samlib_implib   = repo_root / "build" / "libsamlib.a"
+    m110_src = repo_root / "tools" / "win32_m110_test.cpp"
+    if (kernel32_implib.exists() and mf_implib.exists() and ntlanman_implib.exists()
+            and sti_implib.exists() and samlib_implib.exists() and m110_src.exists()):
+        m110_out = system32 / "win32_m110_test.exe"
+        cmd_m110 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m110_src),
+            str(kernel32_implib), str(mf_implib), str(ntlanman_implib),
+            str(sti_implib), str(samlib_implib),
+            "-o", str(m110_out)
+        ]
+        run_command(cmd_m110, "win32_m110_test.exe")
+        print(f"      {GREEN}Compiled win32_m110_test.exe ({m110_out.stat().st_size:,} bytes, dynamic KERNEL32+MF+NTLANMAN+STI+SAMLIB IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

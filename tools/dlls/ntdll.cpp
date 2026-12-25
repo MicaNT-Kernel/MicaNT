@@ -85,6 +85,7 @@
 #include "micant/shared/abi/acl_ads_clus_tc107.hpp"
 #include "micant/shared/abi/ws_cps_wsk_mfrw108.hpp"
 #include "micant/shared/abi/wds_evr_p2p_sch109.hpp"
+#include "micant/shared/abi/mf_lan_sti_sam110.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5321,6 +5322,26 @@ __declspec(dllexport) uint64_t NtQueryM109Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaM109Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x14B, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 110 LANDMARK 512 WDK (2^9!): 154 Known DLLs (mf/ntlanman/sti/samlib) + 169 API-Sets + LANDMARK 512 WDK (0x14C & 0x14D)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtMfLanStiSamOpMica(
+    micant::abi::MicaMfLanStiSamOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaMfLanStiSamOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x14C, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryM110Telemetry(
+    micant::abi::MicaM110Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaM110Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x14D, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).
