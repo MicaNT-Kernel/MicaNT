@@ -243,6 +243,7 @@ private:
     volatile uint32_t             m_wdkKtmWnfKspCalls{0};
     volatile uint32_t             m_wdkListSidCalls{0};
     volatile uint32_t             m_wdkAclSidCalls{0};
+    volatile uint32_t             m_wdkSecDescCalls{0};
     uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
@@ -4731,6 +4732,128 @@ private:
         return 1u;
     }
 
+    // Milestone 85: Landmark 312-Export Unique WDK (+8 NT Kernel Security Descriptor, Deny ACE & SID Helpers):
+    // RtlAddAccessDeniedAce, RtlGetDaclSecurityDescriptor,
+    // RtlSetOwnerSecurityDescriptor, RtlGetOwnerSecurityDescriptor,
+    // RtlSetGroupSecurityDescriptor, RtlGetGroupSecurityDescriptor,
+    // RtlCopySid, RtlEqualPrefixSid
+    static int32_t kRtlAddAccessDeniedAce(
+        void* acl, uint32_t aceRevision, uint32_t accessMask, const void* sid
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSecDescCalls, 1u, __ATOMIC_RELAXED);
+        if (!acl || !sid || (aceRevision != 2u && aceRevision != 4u)) return static_cast<int32_t>(0xC000000Du);
+        const auto* sb = static_cast<const uint8_t*>(sid);
+        if (sb[0] != 1u || sb[1] > 15u) return static_cast<int32_t>(0xC0000078u);
+        uint32_t sidLen = 8u + 4u * static_cast<uint32_t>(sb[1]);
+        uint32_t aceLen = 8u + sidLen;
+
+        auto* hdr = static_cast<micant::abi::MicaAclHeader*>(acl);
+        if ((hdr->aclRevision != 2u && hdr->aclRevision != 4u) || hdr->aclSize < sizeof(micant::abi::MicaAclHeader)) {
+            return static_cast<int32_t>(0xC0000077u);
+        }
+        auto* base = static_cast<uint8_t*>(acl);
+        uint32_t off = sizeof(micant::abi::MicaAclHeader);
+        for (uint16_t i = 0u; i < hdr->aceCount; ++i) {
+            if (off + sizeof(micant::abi::MicaAceHeader) > hdr->aclSize) return static_cast<int32_t>(0xC0000077u);
+            micant::abi::MicaAceHeader cur{};
+            std::memcpy(&cur, base + off, sizeof(cur));
+            if (cur.aceSize < 8u || off + cur.aceSize > hdr->aclSize) return static_cast<int32_t>(0xC0000077u);
+            off += cur.aceSize;
+        }
+        if (off + aceLen > hdr->aclSize) return static_cast<int32_t>(0xC0000099u);
+        micant::abi::MicaAceHeader newH{ micant::abi::MICA_M84_ACCESS_DENIED_ACE_TYPE, 0u, static_cast<uint16_t>(aceLen) };
+        std::memcpy(base + off, &newH, sizeof(newH));
+        std::memcpy(base + off + 4u, &accessMask, 4u);
+        std::memcpy(base + off + 8u, sid, sidLen);
+        hdr->aceCount++;
+        return 0;
+    }
+
+    static int32_t kRtlGetDaclSecurityDescriptor(
+        const void* sd, uint8_t* daclPresent, void** dacl, uint8_t* daclDefaulted
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSecDescCalls, 1u, __ATOMIC_RELAXED);
+        if (!sd || !daclPresent) return static_cast<int32_t>(0xC000000Du);
+        const auto* desc = static_cast<const micant::abi::MicaSecurityDescriptor64*>(sd);
+        if (desc->revision != micant::abi::MICA_M84_SD_REVISION) return static_cast<int32_t>(0xC0000059u);
+        bool pres = (desc->control & micant::abi::MICA_M84_SE_DACL_PRESENT) != 0u;
+        *daclPresent = pres ? 1u : 0u;
+        if (dacl) *dacl = pres ? desc->dacl : nullptr;
+        if (daclDefaulted) *daclDefaulted = (pres && (desc->control & micant::abi::MICA_M84_SE_DACL_DEFAULTED) != 0u) ? 1u : 0u;
+        return 0;
+    }
+
+    static int32_t kRtlSetOwnerSecurityDescriptor(void* sd, void* owner, uint8_t ownerDefaulted) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSecDescCalls, 1u, __ATOMIC_RELAXED);
+        if (!sd) return static_cast<int32_t>(0xC000000Du);
+        auto* desc = static_cast<micant::abi::MicaSecurityDescriptor64*>(sd);
+        if (desc->revision != micant::abi::MICA_M84_SD_REVISION) return static_cast<int32_t>(0xC0000059u);
+        desc->owner = owner;
+        if (ownerDefaulted) desc->control |= 0x0001u;
+        else                desc->control &= static_cast<uint16_t>(~0x0001u);
+        return 0;
+    }
+
+    static int32_t kRtlGetOwnerSecurityDescriptor(const void* sd, void** owner, uint8_t* ownerDefaulted) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSecDescCalls, 1u, __ATOMIC_RELAXED);
+        if (!sd || !owner) return static_cast<int32_t>(0xC000000Du);
+        const auto* desc = static_cast<const micant::abi::MicaSecurityDescriptor64*>(sd);
+        if (desc->revision != micant::abi::MICA_M84_SD_REVISION) return static_cast<int32_t>(0xC0000059u);
+        *owner = desc->owner;
+        if (ownerDefaulted) *ownerDefaulted = ((desc->control & 0x0001u) != 0u) ? 1u : 0u;
+        return 0;
+    }
+
+    static int32_t kRtlSetGroupSecurityDescriptor(void* sd, void* group, uint8_t groupDefaulted) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSecDescCalls, 1u, __ATOMIC_RELAXED);
+        if (!sd) return static_cast<int32_t>(0xC000000Du);
+        auto* desc = static_cast<micant::abi::MicaSecurityDescriptor64*>(sd);
+        if (desc->revision != micant::abi::MICA_M84_SD_REVISION) return static_cast<int32_t>(0xC0000059u);
+        desc->group = group;
+        if (groupDefaulted) desc->control |= 0x0002u;
+        else                desc->control &= static_cast<uint16_t>(~0x0002u);
+        return 0;
+    }
+
+    static int32_t kRtlGetGroupSecurityDescriptor(const void* sd, void** group, uint8_t* groupDefaulted) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSecDescCalls, 1u, __ATOMIC_RELAXED);
+        if (!sd || !group) return static_cast<int32_t>(0xC000000Du);
+        const auto* desc = static_cast<const micant::abi::MicaSecurityDescriptor64*>(sd);
+        if (desc->revision != micant::abi::MICA_M84_SD_REVISION) return static_cast<int32_t>(0xC0000059u);
+        *group = desc->group;
+        if (groupDefaulted) *groupDefaulted = ((desc->control & 0x0002u) != 0u) ? 1u : 0u;
+        return 0;
+    }
+
+    static int32_t kRtlCopySid(uint32_t destLength, void* destSid, const void* srcSid) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSecDescCalls, 1u, __ATOMIC_RELAXED);
+        if (!destSid || !srcSid) return static_cast<int32_t>(0xC000000Du);
+        const auto* sb = static_cast<const uint8_t*>(srcSid);
+        if (sb[0] != 1u || sb[1] > 15u) return static_cast<int32_t>(0xC0000078u);
+        uint32_t need = 8u + 4u * static_cast<uint32_t>(sb[1]);
+        if (destLength < need) return static_cast<int32_t>(0xC0000023u); // STATUS_BUFFER_TOO_SMALL
+        std::memcpy(destSid, srcSid, need);
+        return 0;
+    }
+
+    static uint8_t kRtlEqualPrefixSid(const void* sid1, const void* sid2) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSecDescCalls, 1u, __ATOMIC_RELAXED);
+        if (!sid1 || !sid2) return 0u;
+        const auto* a = static_cast<const uint8_t*>(sid1);
+        const auto* b = static_cast<const uint8_t*>(sid2);
+        if (a[0] != 1u || b[0] != 1u || a[1] != b[1] || a[1] == 0u || a[1] > 15u) return 0u;
+        uint32_t prefixBytes = 8u + 4u * static_cast<uint32_t>(a[1] - 1u);
+        return (std::memcmp(a, b, prefixBytes) == 0) ? 1u : 0u;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -5037,6 +5160,14 @@ private:
         if (equalExact(funcName, "RtlCreateSecurityDescriptor"))        return reinterpret_cast<uint64_t>(&kRtlCreateSecurityDescriptor);
         if (equalExact(funcName, "RtlSetDaclSecurityDescriptor"))       return reinterpret_cast<uint64_t>(&kRtlSetDaclSecurityDescriptor);
         if (equalExact(funcName, "RtlValidSecurityDescriptor"))         return reinterpret_cast<uint64_t>(&kRtlValidSecurityDescriptor);
+        if (equalExact(funcName, "RtlAddAccessDeniedAce"))              return reinterpret_cast<uint64_t>(&kRtlAddAccessDeniedAce);
+        if (equalExact(funcName, "RtlGetDaclSecurityDescriptor"))       return reinterpret_cast<uint64_t>(&kRtlGetDaclSecurityDescriptor);
+        if (equalExact(funcName, "RtlSetOwnerSecurityDescriptor"))      return reinterpret_cast<uint64_t>(&kRtlSetOwnerSecurityDescriptor);
+        if (equalExact(funcName, "RtlGetOwnerSecurityDescriptor"))      return reinterpret_cast<uint64_t>(&kRtlGetOwnerSecurityDescriptor);
+        if (equalExact(funcName, "RtlSetGroupSecurityDescriptor"))      return reinterpret_cast<uint64_t>(&kRtlSetGroupSecurityDescriptor);
+        if (equalExact(funcName, "RtlGetGroupSecurityDescriptor"))      return reinterpret_cast<uint64_t>(&kRtlGetGroupSecurityDescriptor);
+        if (equalExact(funcName, "RtlCopySid"))                         return reinterpret_cast<uint64_t>(&kRtlCopySid);
+        if (equalExact(funcName, "RtlEqualPrefixSid"))                  return reinterpret_cast<uint64_t>(&kRtlEqualPrefixSid);
         return 0;
     }
 
@@ -5298,6 +5429,7 @@ public:
     [[nodiscard]] uint32_t getWdkKtmWnfKspCalls() const noexcept { return __atomic_load_n(&m_wdkKtmWnfKspCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkListSidCalls() const noexcept   { return __atomic_load_n(&m_wdkListSidCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkAclSidCalls() const noexcept    { return __atomic_load_n(&m_wdkAclSidCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkSecDescCalls() const noexcept   { return __atomic_load_n(&m_wdkSecDescCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

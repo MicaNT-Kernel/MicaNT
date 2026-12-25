@@ -279,6 +279,10 @@ def main():
         ("tools/dlls/hid.cpp", "hid.dll"),
         ("tools/dlls/authz.cpp", "authz.dll"),
         ("tools/dlls/pdh.cpp", "pdh.dll"),
+        ("tools/dlls/wininet.cpp", "wininet.dll"),
+        ("tools/dlls/avrt.cpp", "avrt.dll"),
+        ("tools/dlls/imm32.cpp", "imm32.dll"),
+        ("tools/dlls/msimg32.cpp", "msimg32.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -707,6 +711,46 @@ def main():
                     cmd.append(str(ntdll_implib))
                 pdh_implib = repo_root / "build" / "libpdh.a"
                 cmd.append(f"-Wl,--out-implib,{pdh_implib}")
+            elif name == "wininet.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                wininet_implib = repo_root / "build" / "libwininet.a"
+                cmd.append(f"-Wl,--out-implib,{wininet_implib}")
+            elif name == "avrt.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                avrt_implib = repo_root / "build" / "libavrt.a"
+                cmd.append(f"-Wl,--out-implib,{avrt_implib}")
+            elif name == "imm32.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                imm32_implib = repo_root / "build" / "libimm32.a"
+                cmd.append(f"-Wl,--out-implib,{imm32_implib}")
+            elif name == "msimg32.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                msimg32_implib = repo_root / "build" / "libmsimg32.a"
+                cmd.append(f"-Wl,--out-implib,{msimg32_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -1760,6 +1804,37 @@ def main():
         ]
         run_command(cmd_m84, "win32_cfg_hid_authz_pdh84_test.exe")
         print(f"      {GREEN}Compiled win32_cfg_hid_authz_pdh84_test.exe ({m84_out.stat().st_size:,} bytes, dynamic KERNEL32+CFGMGR32+HID+AUTHZ+PDH IAT){RESET}")
+
+    # Milestone 85: 54 Known DLLs (wininet/avrt/imm32/msimg32) + Unmodified Retail C++23 4-DLL Utility + M85 8-Test Suite (69 API-Sets, 312 WDK!)
+    unmod_m85_src = repo_root / "tools" / "unmod_m85_cxx23.cpp"
+    if unmod_m85_src.exists():
+        unmod_m85_out = system32 / "unmod_m85_cxx23.exe"
+        cmd_um85 = [
+            cxx, "-std=c++23", "-O2", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m85_src), "-lwininet", "-lavrt", "-limm32", "-lmsimg32", "-o", str(unmod_m85_out)
+        ]
+        run_command(cmd_um85, "unmod_m85_cxx23.exe (Unmodified Retail C++23 WININET+AVRT+IMM32+MSIMG32)")
+        print(f"      {GREEN}Compiled unmod_m85_cxx23.exe ({unmod_m85_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 WININET+AVRT+IMM32+MSIMG32){RESET}")
+
+    wininet_implib = repo_root / "build" / "libwininet.a"
+    avrt_implib    = repo_root / "build" / "libavrt.a"
+    imm32_implib   = repo_root / "build" / "libimm32.a"
+    msimg32_implib = repo_root / "build" / "libmsimg32.a"
+    m85_src = repo_root / "tools" / "win32_m85_test.cpp"
+    if (kernel32_implib.exists() and wininet_implib.exists() and avrt_implib.exists()
+            and imm32_implib.exists() and msimg32_implib.exists() and m85_src.exists()):
+        m85_out = system32 / "win32_m85_test.exe"
+        cmd_m85 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m85_src),
+            str(kernel32_implib), str(wininet_implib), str(avrt_implib), str(imm32_implib), str(msimg32_implib),
+            "-o", str(m85_out)
+        ]
+        run_command(cmd_m85, "win32_m85_test.exe")
+        print(f"      {GREEN}Compiled win32_m85_test.exe ({m85_out.stat().st_size:,} bytes, dynamic KERNEL32+WININET+AVRT+IMM32+MSIMG32 IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

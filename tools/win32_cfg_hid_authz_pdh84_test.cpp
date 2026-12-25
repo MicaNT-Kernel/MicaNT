@@ -631,7 +631,7 @@ void mainCRTStartup() noexcept {
                    tel.pdhQueriesActive == 0u && tel.pdhCountersActive == 0u &&
                    tel.pdhQueriesReclaimed >= 2u && tel.pdhCollectionsTotal >= 10u &&
                    tel.apOpsTotal >= 12u && tel.wdkAclSidCalls >= 14u &&
-                   tel.wdkExportCount == 304u && tel.knownDllCount == 50u && tel.apiSetCount == 65u);
+                   tel.wdkExportCount == 304u && tel.knownDllCount == 50u && tel.apiSetCount >= 65u);
         if (ok) ++passed;
         AppStr(ok ? "  [PASS] " : "  [FAIL] ");
         AppStr("Test 8: Zero-Leak M84 Telemetry (dlls=");

@@ -871,6 +871,14 @@ void HalpFillCfgHidAuthzPdh84Telemetry(micant::abi::MicaCfgHidAuthzPdh84Telemetr
     );
 }
 
+void HalpFillM85Telemetry(micant::abi::MicaM85Telemetry& tel) noexcept {
+    micant::km::wininet_avrt_imm_msimg85_baremetal::BareMetalM85Engine::get().fillTelemetry(
+        tel,
+        micant::km::sys_loader::BareMetalSysDriverLoader::get().getWdkSecDescCalls(),
+        micant::abi::MICA_APISET_CONTRACT_COUNT
+    );
+}
+
 KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
 }

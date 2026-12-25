@@ -1429,6 +1429,31 @@ __declspec(dllexport) int wcscmp(const wchar_t* a, const wchar_t* b) noexcept {
     return static_cast<int>(*a) - static_cast<int>(*b);
 }
 
+__declspec(dllexport) const wchar_t* wcsstr(const wchar_t* hay, const wchar_t* needle) noexcept {
+    if (!hay || !needle) return nullptr;
+    if (*needle == L'\0') return hay;
+    for (const wchar_t* p = hay; *p; ++p) {
+        const wchar_t* a = p;
+        const wchar_t* b = needle;
+        while (*a && *b && (*a == *b)) { ++a; ++b; }
+        if (*b == L'\0') return p;
+    }
+    return nullptr;
+}
+
+__declspec(dllexport) const wchar_t* wcschr(const wchar_t* s, wchar_t ch) noexcept {
+    if (!s) return nullptr;
+    for (; *s; ++s) if (*s == ch) return s;
+    return (ch == L'\0') ? s : nullptr;
+}
+
+__declspec(dllexport) const wchar_t* wcsrchr(const wchar_t* s, wchar_t ch) noexcept {
+    if (!s) return nullptr;
+    const wchar_t* last = nullptr;
+    for (; *s; ++s) if (*s == ch) last = s;
+    return (ch == L'\0') ? s : last;
+}
+
 __declspec(dllexport) int _wcsicmp(const wchar_t* a, const wchar_t* b) noexcept {
     if (!a && !b) return 0;
     if (!a) return -1;

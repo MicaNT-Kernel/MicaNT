@@ -1647,6 +1647,49 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x11A) { // NtWinInetAvrtImmMsImgOpMica (Milestone 85, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaWinInetAvrtImmMsImgOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaWinInetAvrtImmMsImgOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.textA[sizeof(req.textA) - 1] = '\0';
+        req.textB[sizeof(req.textB) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+
+        uint8_t kIn[512]{};
+        uint32_t inBytes = 0u;
+        if (req.inBufVa != 0ULL && req.inBufBytes > 0u) {
+            if (req.inBufBytes > sizeof(kIn)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            if (!micant::km::smap::copyFromUser(kIn, req.inBufVa, req.inBufBytes)) return 0xC0000005ULL;
+            inBytes = req.inBufBytes;
+        }
+        uint8_t kOut[512]{};
+        uint32_t outCap = (req.outBufBytes <= sizeof(kOut)) ? req.outBufBytes : static_cast<uint32_t>(sizeof(kOut));
+        uint32_t outBytes = 0u;
+        uint32_t st = HalpExecuteM85Op(
+            callerPid, false, req,
+            (inBytes > 0u) ? kIn : nullptr, inBytes,
+            (req.outBufVa != 0ULL) ? kOut : nullptr, outCap, outBytes
+        );
+        if (req.outBufVa != 0ULL && outBytes > 0u && outBytes <= outCap) {
+            if (!micant::km::smap::copyToUser(req.outBufVa, kOut, outBytes)) return 0xC0000005ULL;
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x11B) { // NtQueryM85Telemetry (Milestone 85, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM85Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaM85Telemetry tel{};
+        HalpFillM85Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -2463,6 +2506,162 @@ uint32_t HalpExecuteCfgHidAuthzPdhOp84(
         }
         case micant::abi::MICA_M84_OP_PDH_VALIDATE_PATH: {
             req.status = (eng.classifyPdhPath(req.pathA) != 0u) ? 0u : 0xC0000BB8u;
+            return 0u;
+        }
+        default:
+            req.status = 87u;
+            return 0u;
+    }
+}
+
+uint32_t HalpExecuteM85Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaWinInetAvrtImmMsImgOpReq& req,
+    const uint8_t* kIn, uint32_t inBytes,
+    uint8_t* kOut, uint32_t outCap, uint32_t& outBytes
+) noexcept {
+    auto& eng = micant::km::wininet_avrt_imm_msimg85_baremetal::BareMetalM85Engine::get();
+    if (isAp) eng.noteApOp();
+    outBytes = 0u;
+
+    switch (req.op) {
+        case micant::abi::MICA_M85_OP_INET_OPEN: {
+            uint64_t h = 0ULL;
+            req.status = eng.inetOpen(callerPid, req.textA, h);
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_M85_OP_INET_CONNECT: {
+            uint64_t h = 0ULL;
+            req.status = eng.inetConnect(callerPid, req.handle2, req.textA, static_cast<uint16_t>(req.param1), h);
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_M85_OP_INET_OPEN_REQ: {
+            uint64_t h = 0ULL;
+            req.status = eng.inetOpenRequest(callerPid, req.handle2, req.textB, req.textA, h);
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_M85_OP_INET_SEND_REQ: {
+            uint32_t code = 0u;
+            req.status = eng.inetSendRequest(callerPid, req.handle, code);
+            req.param3 = code;
+            return 0u;
+        }
+        case micant::abi::MICA_M85_OP_INET_QUERY_INFO: {
+            uint32_t bytes = 0u, num = 0u;
+            req.status = eng.inetQueryInfo(callerPid, req.handle, req.param2, reinterpret_cast<char*>(kOut), outCap, bytes, num);
+            req.outLen = bytes;
+            req.param3 = num;
+            if (req.status == 0u && kOut && bytes <= outCap) outBytes = bytes;
+            return 0u;
+        }
+        case micant::abi::MICA_M85_OP_INET_READ: {
+            uint32_t rd = 0u;
+            req.status = eng.inetReadFile(callerPid, req.handle, kOut, outCap, rd);
+            req.outLen = rd;
+            outBytes   = rd;
+            return 0u;
+        }
+        case micant::abi::MICA_M85_OP_INET_CLOSE: {
+            req.status = eng.inetCloseHandle(callerPid, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_M85_OP_INET_SET_COOKIE: {
+            char valA[64]{};
+            uint32_t n = (kIn && inBytes > 0u) ? ((inBytes < sizeof(valA) - 1u) ? inBytes : static_cast<uint32_t>(sizeof(valA) - 1u)) : 0u;
+            if (n > 0u) std::memcpy(valA, kIn, n);
+            valA[n] = '\0';
+            req.status = eng.inetSetCookie(callerPid, req.textA, req.textB, valA);
+            return 0u;
+        }
+        case micant::abi::MICA_M85_OP_INET_GET_COOKIE: {
+            uint32_t bytes = 0u;
+            req.status = eng.inetGetCookie(callerPid, req.textA, req.textB, reinterpret_cast<char*>(kOut), outCap, bytes);
+            req.outLen = bytes;
+            if (req.status == 0u && kOut && bytes <= outCap) outBytes = bytes;
+            return 0u;
+        }
+        case micant::abi::MICA_M85_OP_AVRT_SET_CHARS: {
+            uint64_t h = 0ULL;
+            uint32_t idx = req.param2;
+            req.status = eng.avrtSetTask(callerPid, req.textA, idx, h);
+            req.handle = h;
+            req.param2 = idx;
+            return 0u;
+        }
+        case micant::abi::MICA_M85_OP_AVRT_REVERT: {
+            req.status = eng.avrtRevert(callerPid, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_M85_OP_AVRT_SET_PRIO: {
+            req.status = eng.avrtSetPriority(callerPid, req.handle, static_cast<int32_t>(req.param1));
+            return 0u;
+        }
+        case micant::abi::MICA_M85_OP_AVRT_QUERY_RESP: {
+            uint32_t resp = 0u;
+            req.status = eng.avrtQueryResponsiveness(callerPid, req.handle, resp);
+            req.param3 = resp;
+            return 0u;
+        }
+        case micant::abi::MICA_M85_OP_IMM_CREATE_CTX: {
+            uint64_t h = 0ULL;
+            req.status = eng.immCreateCtx(callerPid, h);
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_M85_OP_IMM_DESTROY_CTX: {
+            req.status = eng.immDestroyCtx(callerPid, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_M85_OP_IMM_ASSOC_CTX: {
+            uint64_t prev = 0ULL;
+            req.status  = eng.immAssocCtx(callerPid, req.handle, req.handle2, prev);
+            req.handle2 = prev;
+            return 0u;
+        }
+        case micant::abi::MICA_M85_OP_IMM_GET_CTX: {
+            uint64_t h = 0ULL;
+            req.status  = eng.immGetCtx(callerPid, req.handle, h);
+            req.handle2 = h;
+            return 0u;
+        }
+        case micant::abi::MICA_M85_OP_IMM_SET_OPEN: {
+            req.status = eng.immSetOpen(callerPid, req.handle, req.param1);
+            return 0u;
+        }
+        case micant::abi::MICA_M85_OP_IMM_GET_OPEN: {
+            uint32_t op = 0u;
+            req.status = eng.immGetOpen(callerPid, req.handle, op);
+            req.param1 = op;
+            return 0u;
+        }
+        case micant::abi::MICA_M85_OP_IMM_SET_CONV: {
+            req.status = eng.immSetConv(callerPid, req.handle, req.param1, req.param2);
+            return 0u;
+        }
+        case micant::abi::MICA_M85_OP_IMM_GET_CONV: {
+            uint32_t cv = 0u, sn = 0u;
+            req.status = eng.immGetConv(callerPid, req.handle, cv, sn);
+            req.param1 = cv;
+            req.param2 = sn;
+            return 0u;
+        }
+        case micant::abi::MICA_M85_OP_IMM_SET_COMP: {
+            req.status = eng.immSetComp(callerPid, req.handle, kIn, inBytes);
+            return 0u;
+        }
+        case micant::abi::MICA_M85_OP_IMM_GET_COMP: {
+            uint32_t bytes = 0u;
+            req.status = eng.immGetComp(callerPid, req.handle, kOut, outCap, bytes);
+            req.outLen = bytes;
+            if (req.status == 0u && kOut && bytes <= outCap) outBytes = bytes;
+            return 0u;
+        }
+        case micant::abi::MICA_M85_OP_MSIMG_RECORD_BLT: {
+            eng.recordMsImgBlt(req.param1, req.param2);
+            req.status = 0u;
             return 0u;
         }
         default:
