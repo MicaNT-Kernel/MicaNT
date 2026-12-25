@@ -90,6 +90,7 @@
 #include "micant/shared/abi/ks_dbg_avi_rns112.hpp"
 #include "micant/shared/abi/rtm_pat_mapi_xi9_113.hpp"
 #include "micant/shared/abi/xaudio_d3dc43_xi3_sspi114.hpp"
+#include "micant/shared/abi/mi_uia_di_qtz115.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5426,6 +5427,26 @@ __declspec(dllexport) uint64_t NtQueryM114Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaM114Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x155, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 115: mi/uiautomationcore/dinput/quartz (174 DLLs) + 189 API-Sets + LANDMARK 552 WDK (0x156 & 0x157)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtMiUiaDiQtzOpMica(
+    micant::abi::MicaMiUiaDiQtzOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaMiUiaDiQtzOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x156, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryM115Telemetry(
+    micant::abi::MicaM115Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaM115Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x157, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

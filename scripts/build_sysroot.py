@@ -399,6 +399,10 @@ def main():
         ("tools/dlls/d3dcompiler_43.cpp", "d3dcompiler_43.dll"),
         ("tools/dlls/xinput1_3.cpp", "xinput1_3.dll"),
         ("tools/dlls/sspicli.cpp", "sspicli.dll"),
+        ("tools/dlls/mi.cpp", "mi.dll"),
+        ("tools/dlls/uiautomationcore.cpp", "uiautomationcore.dll"),
+        ("tools/dlls/dinput.cpp", "dinput.dll"),
+        ("tools/dlls/quartz.cpp", "quartz.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -1871,6 +1875,37 @@ def main():
                     cmd.append(str(kernel32_implib_d))
                 sspicli_implib = repo_root / "build" / "libsspicli.a"
                 cmd.append(f"-Wl,--out-implib,{sspicli_implib}")
+            elif name == "mi.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                mi_implib = repo_root / "build" / "libmi.a"
+                cmd.append(f"-Wl,--out-implib,{mi_implib}")
+            elif name == "uiautomationcore.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                uia_implib = repo_root / "build" / "libuiautomationcore.a"
+                cmd.append(f"-Wl,--out-implib,{uia_implib}")
+            elif name == "dinput.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                dinput_implib = repo_root / "build" / "libdinput.a"
+                cmd.append(f"-Wl,--out-implib,{dinput_implib}")
+            elif name == "quartz.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                quartz_implib = repo_root / "build" / "libquartz.a"
+                cmd.append(f"-Wl,--out-implib,{quartz_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -3878,6 +3913,38 @@ def main():
         ]
         run_command(cmd_m114, "win32_m114_test.exe")
         print(f"      {GREEN}Compiled win32_m114_test.exe ({m114_out.stat().st_size:,} bytes, dynamic KERNEL32+XAUDIO2_8+D3DCOMPILER_43+XINPUT1_3+SSPICLI IAT){RESET}")
+
+    # Milestone 115: mi/uiautomationcore/dinput/quartz (174 DLLs) + 189 API-Sets + LANDMARK 552 WDK
+    unmod_m115_src = repo_root / "tools" / "unmod_m115_cxx23.cpp"
+    if unmod_m115_src.exists():
+        unmod_m115_out = system32 / "unmod_m115_cxx23.exe"
+        cmd_um115 = [
+            cxx, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m115_src), "-lmi", "-luiautomationcore", "-ldinput", "-lquartz", "-ldxguid", "-lole32", "-luuid", "-o", str(unmod_m115_out)
+        ]
+        run_command(cmd_um115, "unmod_m115_cxx23.exe (Unmodified Retail C++23 MI+UIAUTOMATIONCORE+DINPUT+QUARTZ)")
+        print(f"      {GREEN}Compiled unmod_m115_cxx23.exe ({unmod_m115_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 MI+UIAUTOMATIONCORE+DINPUT+QUARTZ){RESET}")
+
+    mi_implib     = repo_root / "build" / "libmi.a"
+    uia_implib    = repo_root / "build" / "libuiautomationcore.a"
+    dinput_implib = repo_root / "build" / "libdinput.a"
+    quartz_implib = repo_root / "build" / "libquartz.a"
+    m115_src = repo_root / "tools" / "win32_m115_test.cpp"
+    if (kernel32_implib.exists() and mi_implib.exists() and uia_implib.exists()
+            and dinput_implib.exists() and quartz_implib.exists() and m115_src.exists()):
+        m115_out = system32 / "win32_m115_test.exe"
+        cmd_m115 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m115_src),
+            str(kernel32_implib), str(mi_implib), str(uia_implib),
+            str(dinput_implib), str(quartz_implib),
+            "-o", str(m115_out)
+        ]
+        run_command(cmd_m115, "win32_m115_test.exe")
+        print(f"      {GREEN}Compiled win32_m115_test.exe ({m115_out.stat().st_size:,} bytes, dynamic KERNEL32+MI+UIAUTOMATIONCORE+DINPUT+QUARTZ IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

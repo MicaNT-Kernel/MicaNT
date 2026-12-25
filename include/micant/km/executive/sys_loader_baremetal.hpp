@@ -276,6 +276,9 @@ private:
     micant::abi::MicaIrp*         m_topLevelIrp{nullptr};
     volatile uint32_t             m_wdk544Calls{0};
     micant::abi::MicaDeviceObject* m_shutdownDevs[16]{};
+    volatile uint32_t             m_wdk552Calls{0};
+    volatile uint32_t             m_pnpInvalidations{0};
+    micant::km::smp_baremetal::TicketSpinLock m_cancelSpinLock{};
     volatile uint64_t             m_unbiasedInterruptTime{1000000ULL};
     micant::km::smp_baremetal::TicketSpinLock m_slistLock{};
 
@@ -9212,6 +9215,65 @@ private:
         return __atomic_fetch_add(addend, increment, __ATOMIC_SEQ_CST);
     }
 
+    // Milestone 115 LANDMARK: 552-Export Unique WDK (PnP Device Stack, Invalidate, Cache-Mapped MDL & Cancel SpinLock!)
+    static micant::abi::MicaDeviceObject* kIoGetRelatedDeviceObject(void* fileObject) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk552Calls, 1u, __ATOMIC_RELAXED);
+        if (!fileObject) return nullptr;
+        struct MiniFo { uint16_t type; uint16_t size; uint32_t pad; micant::abi::MicaDeviceObject* dev; };
+        auto* fo = static_cast<MiniFo*>(fileObject);
+        if (fo->type == 5u && fo->dev) return fo->dev;
+        return reinterpret_cast<micant::abi::MicaDeviceObject*>(fileObject);
+    }
+
+    static micant::abi::MicaDeviceObject* kIoGetLowerDeviceObject(micant::abi::MicaDeviceObject* devObj) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk552Calls, 1u, __ATOMIC_RELAXED);
+        return devObj;
+    }
+
+    static micant::abi::MicaDeviceObject* kIoGetDeviceAttachmentBaseRef(micant::abi::MicaDeviceObject* devObj) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk552Calls, 1u, __ATOMIC_RELAXED);
+        return devObj;
+    }
+
+    static void kIoInvalidateDeviceRelations(micant::abi::MicaDeviceObject* devObj, uint32_t /*type*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk552Calls, 1u, __ATOMIC_RELAXED);
+        if (devObj) __atomic_add_fetch(&self.m_pnpInvalidations, 1u, __ATOMIC_RELAXED);
+    }
+
+    static void kIoInvalidateDeviceState(micant::abi::MicaDeviceObject* devObj) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk552Calls, 1u, __ATOMIC_RELAXED);
+        if (devObj) __atomic_add_fetch(&self.m_pnpInvalidations, 1u, __ATOMIC_RELAXED);
+    }
+
+    static void* kMmMapLockedPagesSpecifyCache(
+        micant::abi::MicaWdkMdl* mdl, uint8_t /*accessMode*/, uint32_t /*cacheType*/,
+        void* /*reqAddr*/, uint32_t /*bugCheck*/, uint32_t /*priority*/
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk552Calls, 1u, __ATOMIC_RELAXED);
+        if (!mdl || mdl->magic != 0x4D444C36u) return nullptr;
+        mdl->flags |= 0x01u;
+        return reinterpret_cast<void*>(mdl->startVa + static_cast<uint64_t>(mdl->byteOffset));
+    }
+
+    static void kIoAcquireCancelSpinLock(uint8_t* irqlOut) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk552Calls, 1u, __ATOMIC_RELAXED);
+        self.m_cancelSpinLock.lock();
+        if (irqlOut) *irqlOut = 0u;
+    }
+
+    static void kIoReleaseCancelSpinLock(uint8_t /*irql*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk552Calls, 1u, __ATOMIC_RELAXED);
+        self.m_cancelSpinLock.unlock();
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -9758,6 +9820,14 @@ private:
         if (equalExact(funcName, "PoRequestPowerIrp"))                        return reinterpret_cast<uint64_t>(&kPoRequestPowerIrp);
         if (equalExact(funcName, "PoStartNextPowerIrp"))                      return reinterpret_cast<uint64_t>(&kPoStartNextPowerIrp);
         if (equalExact(funcName, "ExInterlockedAddUlong"))                    return reinterpret_cast<uint64_t>(&kExInterlockedAddUlong);
+        if (equalExact(funcName, "IoGetRelatedDeviceObject"))                 return reinterpret_cast<uint64_t>(&kIoGetRelatedDeviceObject);
+        if (equalExact(funcName, "IoGetLowerDeviceObject"))                   return reinterpret_cast<uint64_t>(&kIoGetLowerDeviceObject);
+        if (equalExact(funcName, "IoGetDeviceAttachmentBaseRef"))             return reinterpret_cast<uint64_t>(&kIoGetDeviceAttachmentBaseRef);
+        if (equalExact(funcName, "IoInvalidateDeviceRelations"))              return reinterpret_cast<uint64_t>(&kIoInvalidateDeviceRelations);
+        if (equalExact(funcName, "IoInvalidateDeviceState"))                  return reinterpret_cast<uint64_t>(&kIoInvalidateDeviceState);
+        if (equalExact(funcName, "MmMapLockedPagesSpecifyCache"))             return reinterpret_cast<uint64_t>(&kMmMapLockedPagesSpecifyCache);
+        if (equalExact(funcName, "IoAcquireCancelSpinLock"))                  return reinterpret_cast<uint64_t>(&kIoAcquireCancelSpinLock);
+        if (equalExact(funcName, "IoReleaseCancelSpinLock"))                  return reinterpret_cast<uint64_t>(&kIoReleaseCancelSpinLock);
         return 0;
     }
 
@@ -10049,6 +10119,7 @@ public:
     [[nodiscard]] uint32_t getWdk528Calls() const noexcept { return __atomic_load_n(&m_wdk528Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk536Calls() const noexcept { return __atomic_load_n(&m_wdk536Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk544Calls() const noexcept { return __atomic_load_n(&m_wdk544Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk552Calls() const noexcept { return __atomic_load_n(&m_wdk552Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }
