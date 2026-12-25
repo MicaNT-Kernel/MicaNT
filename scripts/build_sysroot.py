@@ -375,6 +375,10 @@ def main():
         ("tools/dlls/compstui.cpp", "compstui.dll"),
         ("tools/dlls/wsock32.cpp", "wsock32.dll"),
         ("tools/dlls/mfreadwrite.cpp", "mfreadwrite.dll"),
+        ("tools/dlls/wdsclientapi.cpp", "wdsclientapi.dll"),
+        ("tools/dlls/evr.cpp", "evr.dll"),
+        ("tools/dlls/p2p.cpp", "p2p.dll"),
+        ("tools/dlls/schannel.cpp", "schannel.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -1631,6 +1635,40 @@ def main():
                     cmd.append(str(kernel32_implib_d))
                 mfreadwrite_implib = repo_root / "build" / "libmfreadwrite.a"
                 cmd.append(f"-Wl,--out-implib,{mfreadwrite_implib}")
+            elif name == "wdsclientapi.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                wdsclientapi_implib = repo_root / "build" / "libwdsclientapi.a"
+                cmd.append(f"-Wl,--out-implib,{wdsclientapi_implib}")
+            elif name == "evr.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                evr_implib = repo_root / "build" / "libevr.a"
+                cmd.append(f"-Wl,--out-implib,{evr_implib}")
+            elif name == "p2p.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                p2p_implib = repo_root / "build" / "libp2p.a"
+                cmd.append(f"-Wl,--out-implib,{p2p_implib}")
+            elif name == "schannel.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                schannel_implib = repo_root / "build" / "libschannel.a"
+                cmd.append(f"-Wl,--out-implib,{schannel_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -3446,6 +3484,38 @@ def main():
         ]
         run_command(cmd_m108, "win32_m108_test.exe")
         print(f"      {GREEN}Compiled win32_m108_test.exe ({m108_out.stat().st_size:,} bytes, dynamic KERNEL32+WEBSERVICES+COMPSTUI+WSOCK32+MFREADWRITE IAT){RESET}")
+
+    # Milestone 109 DOUBLE LANDMARK: 150 Known DLLs (wdsclientapi/evr/p2p/schannel#150!) + 165 API-Sets + LANDMARK 504 WDK (500+!)
+    unmod_m109_src = repo_root / "tools" / "unmod_m109_cxx23.cpp"
+    if unmod_m109_src.exists():
+        unmod_m109_out = system32 / "unmod_m109_cxx23.exe"
+        cmd_um109 = [
+            cxx, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m109_src), "-lwdsclientapi", "-levr", "-lp2p", "-lschannel", "-luuid", "-o", str(unmod_m109_out)
+        ]
+        run_command(cmd_um109, "unmod_m109_cxx23.exe (Unmodified Retail C++23 WDSCLIENTAPI+EVR+P2P+SCHANNEL)")
+        print(f"      {GREEN}Compiled unmod_m109_cxx23.exe ({unmod_m109_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 WDSCLIENTAPI+EVR+P2P+SCHANNEL){RESET}")
+
+    wdsclientapi_implib = repo_root / "build" / "libwdsclientapi.a"
+    evr_implib          = repo_root / "build" / "libevr.a"
+    p2p_implib          = repo_root / "build" / "libp2p.a"
+    schannel_implib     = repo_root / "build" / "libschannel.a"
+    m109_src = repo_root / "tools" / "win32_m109_test.cpp"
+    if (kernel32_implib.exists() and wdsclientapi_implib.exists() and evr_implib.exists()
+            and p2p_implib.exists() and schannel_implib.exists() and m109_src.exists()):
+        m109_out = system32 / "win32_m109_test.exe"
+        cmd_m109 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m109_src),
+            str(kernel32_implib), str(wdsclientapi_implib), str(evr_implib),
+            str(p2p_implib), str(schannel_implib),
+            "-o", str(m109_out)
+        ]
+        run_command(cmd_m109, "win32_m109_test.exe")
+        print(f"      {GREEN}Compiled win32_m109_test.exe ({m109_out.stat().st_size:,} bytes, dynamic KERNEL32+WDSCLIENTAPI+EVR+P2P+SCHANNEL IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

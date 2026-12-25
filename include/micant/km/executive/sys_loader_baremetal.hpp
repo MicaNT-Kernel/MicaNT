@@ -268,6 +268,7 @@ private:
     volatile uint32_t             m_wdkLargeIntCalls{0};
     volatile uint32_t             m_wdkMemRandTimeCalls{0};
     volatile uint32_t             m_wdkSListAlignCalls{0};
+    volatile uint32_t             m_wdk504LandmarkCalls{0};
     micant::km::smp_baremetal::TicketSpinLock m_slistLock{};
 
     struct RtlRegKvEntry {
@@ -8606,6 +8607,136 @@ private:
         return 64u; // Canonical x86-64 L1 cache-line alignment
     }
 
+    // Milestone 109 DOUBLE LANDMARK: 504-Export Unique WDK (500+!)
+    static void* kMmGetSystemRoutineAddress(const micant::abi::MicaDdkUnicodeString* routineName) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk504LandmarkCalls, 1u, __ATOMIC_RELAXED);
+        if (!routineName || !routineName->buffer || routineName->length == 0u) return nullptr;
+        char nameBuf[128]{};
+        unicodeToAsciiBuf(routineName, nameBuf, sizeof(nameBuf));
+        if (nameBuf[0] == '\0') return nullptr;
+        uint64_t addr = resolveNtoskrnlExport(nameBuf);
+        return reinterpret_cast<void*>(addr);
+    }
+
+    static uint32_t kMmQuerySystemSize() noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk504LandmarkCalls, 1u, __ATOMIC_RELAXED);
+        return 2u; // MmLargeSystem (4 GiB RAM)
+    }
+
+    static uint8_t kExIsProcessorFeaturePresent(uint32_t feature) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk504LandmarkCalls, 1u, __ATOMIC_RELAXED);
+        switch (feature) {
+            case 6u:  // PF_XMMI_INSTRUCTIONS_AVAILABLE (SSE)
+            case 8u:  // PF_RDTSC_INSTRUCTION_AVAILABLE
+            case 9u:  // PF_PAE_ENABLED
+            case 10u: // PF_XMMI64_INSTRUCTIONS_AVAILABLE (SSE2)
+            case 12u: // PF_NX_ENABLED
+            case 17u: // PF_XSAVE_ENABLED
+            case 23u: // PF_FASTFAIL_AVAILABLE
+                return 1u;
+            default:
+                return 0u;
+        }
+    }
+
+    static uint32_t kKeQueryMaximumProcessorCount() noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk504LandmarkCalls, 1u, __ATOMIC_RELAXED);
+        uint64_t mask = 0;
+        uint32_t online = kKeQueryActiveProcessorCount(&mask);
+        return (online >= 4u) ? online : 4u;
+    }
+
+    static int32_t kKeQueryDpcWatchdogInformation(micant::abi::MicaDpcWatchdogInfo* info) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk504LandmarkCalls, 1u, __ATOMIC_RELAXED);
+        if (!info) return static_cast<int32_t>(0xC000000Du);
+        info->dpcTimeLimit     = 2000u;   // 2s single-DPC limit (ms)
+        info->dpcTimeCount     = 1u;
+        info->dpcWatchdogLimit = 10000u;  // 10s cumulative DPC watchdog limit (ms)
+        info->dpcWatchdogCount = 1u;
+        info->reserved         = 0u;
+        return 0;
+    }
+
+    static int32_t kIoGetDeviceObjectPointer(
+        const micant::abi::MicaDdkUnicodeString* objName, uint32_t /*access*/, void** fileObj, void** devObj
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk504LandmarkCalls, 1u, __ATOMIC_RELAXED);
+        if (!objName || !fileObj || !devObj) return static_cast<int32_t>(0xC000000Du);
+        *fileObj = nullptr;
+        *devObj  = nullptr;
+        char target[128]{};
+        unicodeToAsciiBuf(objName, target, sizeof(target));
+        for (size_t i = 0; i < MAX_SYS_DEVICES; ++i) {
+            if (self.m_devices[i].driverObject != nullptr && equalExact(self.m_devices[i].deviceName, target)) {
+                *devObj  = &self.m_devices[i];
+                *fileObj = &self.m_devices[i];
+                return 0;
+            }
+        }
+        return static_cast<int32_t>(0xC0000034u); // STATUS_OBJECT_NAME_NOT_FOUND
+    }
+
+    static uint8_t kRtlIsNameLegalDOS8Dot3(
+        const micant::abi::MicaDdkUnicodeString* name, void* /*oemName*/, uint8_t* containsSpaces
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk504LandmarkCalls, 1u, __ATOMIC_RELAXED);
+        if (containsSpaces) *containsSpaces = 0u;
+        if (!name || !name->buffer || name->length == 0u || (name->length & 1u) != 0u) return 0u;
+        size_t chars = name->length / 2u;
+        if (chars > 12u) return 0u;
+        size_t baseLen = 0u, extLen = 0u;
+        bool seenDot = false;
+        for (size_t i = 0; i < chars; ++i) {
+            uint16_t ch = name->buffer[i];
+            if (ch < 0x20u || ch > 0x7Eu) return 0u;
+            if (ch == ' ') { if (containsSpaces) *containsSpaces = 1u; return 0u; }
+            if (ch == '"' || ch == '/' || ch == '\\' || ch == '[' || ch == ']' ||
+                ch == ':' || ch == ';' || ch == '|' || ch == '=' || ch == ',' ||
+                ch == '*' || ch == '?' || ch == '<' || ch == '>') return 0u;
+            if (ch == '.') {
+                if (seenDot || baseLen == 0u) return 0u;
+                seenDot = true;
+            } else if (!seenDot) {
+                if (++baseLen > 8u) return 0u;
+            } else {
+                if (++extLen > 3u) return 0u;
+            }
+        }
+        return (baseLen > 0u && (!seenDot || extLen > 0u)) ? 1u : 0u;
+    }
+
+    static int32_t kRtlUpcaseUnicodeStringToAnsiString(
+        micant::abi::MicaDdkAnsiString* dst, const micant::abi::MicaDdkUnicodeString* src, uint8_t allocateDst
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk504LandmarkCalls, 1u, __ATOMIC_RELAXED);
+        if (!dst || !src || (src->length > 0u && !src->buffer)) return static_cast<int32_t>(0xC000000Du);
+        size_t chars = src->length / 2u;
+        if (allocateDst != 0u) {
+            char* mem = static_cast<char*>(kExAllocatePoolWithTag(0u, chars + 1u, 0x3930314Du));
+            if (!mem) return static_cast<int32_t>(0xC0000017u);
+            dst->buffer = mem;
+            dst->maximumLength = static_cast<uint16_t>(chars + 1u);
+        }
+        if (!dst->buffer || dst->maximumLength < chars) return static_cast<int32_t>(0x80000005u);
+        for (size_t i = 0; i < chars; ++i) {
+            uint16_t w = src->buffer[i];
+            char c = (w < 128u) ? static_cast<char>(w) : '?';
+            if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+            dst->buffer[i] = c;
+        }
+        if (chars < dst->maximumLength) dst->buffer[chars] = '\0';
+        dst->length = static_cast<uint16_t>(chars);
+        return 0;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -9104,6 +9235,14 @@ private:
         if (equalExact(funcName, "RtlInterlockedFlushSList"))           return reinterpret_cast<uint64_t>(&kRtlInterlockedFlushSList);
         if (equalExact(funcName, "ExQueryDepthSList"))                  return reinterpret_cast<uint64_t>(&kExQueryDepthSList);
         if (equalExact(funcName, "KeGetRecommendedSharedDataAlignment")) return reinterpret_cast<uint64_t>(&kKeGetRecommendedSharedDataAlignment);
+        if (equalExact(funcName, "MmGetSystemRoutineAddress"))          return reinterpret_cast<uint64_t>(&kMmGetSystemRoutineAddress);
+        if (equalExact(funcName, "MmQuerySystemSize"))                  return reinterpret_cast<uint64_t>(&kMmQuerySystemSize);
+        if (equalExact(funcName, "ExIsProcessorFeaturePresent"))        return reinterpret_cast<uint64_t>(&kExIsProcessorFeaturePresent);
+        if (equalExact(funcName, "KeQueryMaximumProcessorCount"))       return reinterpret_cast<uint64_t>(&kKeQueryMaximumProcessorCount);
+        if (equalExact(funcName, "KeQueryDpcWatchdogInformation"))      return reinterpret_cast<uint64_t>(&kKeQueryDpcWatchdogInformation);
+        if (equalExact(funcName, "IoGetDeviceObjectPointer"))           return reinterpret_cast<uint64_t>(&kIoGetDeviceObjectPointer);
+        if (equalExact(funcName, "RtlIsNameLegalDOS8Dot3"))             return reinterpret_cast<uint64_t>(&kRtlIsNameLegalDOS8Dot3);
+        if (equalExact(funcName, "RtlUpcaseUnicodeStringToAnsiString")) return reinterpret_cast<uint64_t>(&kRtlUpcaseUnicodeStringToAnsiString);
         return 0;
     }
 
@@ -9389,6 +9528,7 @@ public:
     [[nodiscard]] uint32_t getWdkLargeIntCalls() const noexcept { return __atomic_load_n(&m_wdkLargeIntCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkMemRandTimeCalls() const noexcept { return __atomic_load_n(&m_wdkMemRandTimeCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkSListAlignCalls() const noexcept { return __atomic_load_n(&m_wdkSListAlignCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk504LandmarkCalls() const noexcept { return __atomic_load_n(&m_wdk504LandmarkCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

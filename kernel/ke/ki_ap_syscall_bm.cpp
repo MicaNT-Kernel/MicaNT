@@ -929,6 +929,23 @@ extern "C" __attribute__((naked)) void KiApClockInterruptStub() {
     return ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? static_cast<uint64_t>(st) : 0xC0000005ULL;
 }
 
+[[gnu::noinline]] static uint64_t KiApHandleM109Op(
+    const micant::km::smp_baremetal::SmpThreadSlot* th,
+    const micant::km::ps_baremetal::Cr3ProcessSlot* ownerProc,
+    uint32_t apPid,
+    uint64_t arg1,
+    uint64_t arg2
+) noexcept {
+    if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaWdsEvrP2pSchOpReq)) {
+        return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+    }
+    micant::abi::MicaWdsEvrP2pSchOpReq req{};
+    if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) return 0xC0000005ULL;
+    req.text[sizeof(req.text) - 1] = '\0';
+    uint32_t st = HalpExecuteM109Op(apPid, true, req);
+    return ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? static_cast<uint64_t>(st) : 0xC0000005ULL;
+}
+
 static uint64_t KiApSyscallDispatchImpl(
     micant::km::smp_baremetal::KpcrBareMetal64* kpcr,
     micant::km::ps_baremetal::TrapFrame64* frame,
@@ -1887,6 +1904,20 @@ static uint64_t KiApSyscallDispatchImpl(
         }
         micant::abi::MicaM108Telemetry tel{};
         HalpFillM108Telemetry(tel);
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0x14A) { // Milestone 109: NtWdsEvrP2pSchOpMica from any AP core!
+        frame->rax = KiApHandleM109Op(th, ownerProc, apPid, arg1, arg2);
+        return 0;
+    }
+    if (ssn == 0x14B) { // Milestone 109: NtQueryM109Telemetry from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM109Telemetry)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaM109Telemetry tel{};
+        HalpFillM109Telemetry(tel);
         frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         return 0;
     }
@@ -2970,6 +3001,18 @@ static uint64_t KiApSyscallDispatchImpl(
             }
             if (subTag == micant::abi::MICA_MFRW_HANDLE_TAG) {
                 frame->rax = micant::km::ws_cps_wsk_mfrw108_baremetal::BareMetalM108Engine::get().mfrwClose(apPid, true, arg1) ? 0ULL : micant::abi::MICA_STATUS_INVALID_HANDLE;
+                return 0;
+            }
+            if (subTag == micant::abi::MICA_WDS_HANDLE_TAG) {
+                frame->rax = micant::km::wds_evr_p2p_sch109_baremetal::BareMetalM109Engine::get().wdsClose(apPid, true, arg1) ? 0ULL : micant::abi::MICA_STATUS_INVALID_HANDLE;
+                return 0;
+            }
+            if (subTag == micant::abi::MICA_EVR_HANDLE_TAG) {
+                frame->rax = micant::km::wds_evr_p2p_sch109_baremetal::BareMetalM109Engine::get().evrClose(apPid, true, arg1) ? 0ULL : micant::abi::MICA_STATUS_INVALID_HANDLE;
+                return 0;
+            }
+            if (subTag == micant::abi::MICA_P2P_HANDLE_TAG) {
+                frame->rax = micant::km::wds_evr_p2p_sch109_baremetal::BareMetalM109Engine::get().p2pClose(apPid, true, arg1) ? 0ULL : micant::abi::MICA_STATUS_INVALID_HANDLE;
                 return 0;
             }
             frame->rax = micant::abi::MICA_STATUS_INVALID_HANDLE;

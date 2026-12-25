@@ -667,6 +667,7 @@ static uint64_t KiDispatchHardwareExceptionImpl(
             micant::km::scard_mq_qos_ndf106_baremetal::BareMetalM106Engine::get().cleanupProcess(dyingPid);
             micant::km::acl_ads_clus_tc107_baremetal::BareMetalM107Engine::get().cleanupProcess(dyingPid);
             micant::km::ws_cps_wsk_mfrw108_baremetal::BareMetalM108Engine::get().cleanupProcess(dyingPid);
+            micant::km::wds_evr_p2p_sch109_baremetal::BareMetalM109Engine::get().cleanupProcess(dyingPid);
                 {
                     uint32_t orphans[16]{};
                     size_t orphanCnt = 0;
