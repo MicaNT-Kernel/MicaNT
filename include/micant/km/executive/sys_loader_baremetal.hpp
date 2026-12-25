@@ -274,6 +274,8 @@ private:
     volatile uint32_t             m_wdk528Calls{0};
     volatile uint32_t             m_wdk536Calls{0};
     micant::abi::MicaIrp*         m_topLevelIrp{nullptr};
+    volatile uint32_t             m_wdk544Calls{0};
+    micant::abi::MicaDeviceObject* m_shutdownDevs[16]{};
     volatile uint64_t             m_unbiasedInterruptTime{1000000ULL};
     micant::km::smp_baremetal::TicketSpinLock m_slistLock{};
 
@@ -9128,6 +9130,88 @@ private:
         return self.m_curTidSink ? static_cast<uint64_t>(self.m_curTidSink()) : 4ULL;
     }
 
+    // Milestone 114 LANDMARK: 544-Export Unique WDK (Legacy Pool, MDL Map/Unmap, Shutdown Notify, Power IRP & Interlocked Add!)
+    static void* kExAllocatePool(uint32_t /*poolType*/, size_t bytes) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk544Calls, 1u, __ATOMIC_RELAXED);
+        return mm_baremetal::BareMetalHmbKernelPool::get().allocate(bytes, 0x706F6F4Cu /*'Loop'*/);
+    }
+
+    static void* kMmMapLockedPages(micant::abi::MicaWdkMdl* mdl, uint8_t /*accessMode*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk544Calls, 1u, __ATOMIC_RELAXED);
+        if (!mdl || mdl->magic != 0x4D444C36u) return nullptr;
+        mdl->flags |= 0x01u;
+        return reinterpret_cast<void*>(mdl->startVa + static_cast<uint64_t>(mdl->byteOffset));
+    }
+
+    static void kMmUnmapLockedPages(void* baseAddress, micant::abi::MicaWdkMdl* mdl) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk544Calls, 1u, __ATOMIC_RELAXED);
+        if (!baseAddress || !mdl || mdl->magic != 0x4D444C36u) return;
+        mdl->flags &= ~0x01u;
+    }
+
+    static int32_t kIoRegisterShutdownNotification(micant::abi::MicaDeviceObject* devObj) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk544Calls, 1u, __ATOMIC_RELAXED);
+        if (!devObj) return static_cast<int32_t>(0xC000000Du);
+        for (size_t i = 0; i < 16u; ++i) {
+            if (self.m_shutdownDevs[i] == devObj) return 0;
+        }
+        for (size_t i = 0; i < 16u; ++i) {
+            if (self.m_shutdownDevs[i] == nullptr) {
+                self.m_shutdownDevs[i] = devObj;
+                return 0;
+            }
+        }
+        return static_cast<int32_t>(0xC000009Au);
+    }
+
+    static void kIoUnregisterShutdownNotification(micant::abi::MicaDeviceObject* devObj) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk544Calls, 1u, __ATOMIC_RELAXED);
+        if (!devObj) return;
+        for (size_t i = 0; i < 16u; ++i) {
+            if (self.m_shutdownDevs[i] == devObj) {
+                self.m_shutdownDevs[i] = nullptr;
+            }
+        }
+    }
+
+    using PoReqPowerCompFn = void (*)(
+        micant::abi::MicaDeviceObject* devObj, uint8_t minorFn, uint32_t powerState,
+        void* context, micant::abi::MicaIoStatusBlock* ioStatus
+    ) noexcept;
+
+    static int32_t kPoRequestPowerIrp(
+        micant::abi::MicaDeviceObject* devObj, uint8_t minorFn, uint32_t powerState,
+        PoReqPowerCompFn completionFn, void* context, micant::abi::MicaIrp** pIrp
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk544Calls, 1u, __ATOMIC_RELAXED);
+        if (!devObj) return static_cast<int32_t>(0xC000000Du);
+        if (pIrp) *pIrp = nullptr;
+        micant::abi::MicaIoStatusBlock iosb{ 0, 0u, static_cast<uint64_t>(powerState) };
+        if (completionFn) {
+            completionFn(devObj, minorFn, powerState, context, &iosb);
+        }
+        return 0;
+    }
+
+    static void kPoStartNextPowerIrp(micant::abi::MicaIrp* irp) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk544Calls, 1u, __ATOMIC_RELAXED);
+        if (irp) irp->flags |= 0x00000010u;
+    }
+
+    static uint32_t kExInterlockedAddUlong(uint32_t* addend, uint32_t increment, volatile uint64_t* /*lock*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk544Calls, 1u, __ATOMIC_RELAXED);
+        if (!addend) return 0u;
+        return __atomic_fetch_add(addend, increment, __ATOMIC_SEQ_CST);
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -9666,6 +9750,14 @@ private:
         if (equalExact(funcName, "IoReuseIrp"))                               return reinterpret_cast<uint64_t>(&kIoReuseIrp);
         if (equalExact(funcName, "IoCancelIrp"))                              return reinterpret_cast<uint64_t>(&kIoCancelIrp);
         if (equalExact(funcName, "PsGetThreadId"))                            return reinterpret_cast<uint64_t>(&kPsGetThreadId);
+        if (equalExact(funcName, "ExAllocatePool"))                           return reinterpret_cast<uint64_t>(&kExAllocatePool);
+        if (equalExact(funcName, "MmMapLockedPages"))                         return reinterpret_cast<uint64_t>(&kMmMapLockedPages);
+        if (equalExact(funcName, "MmUnmapLockedPages"))                       return reinterpret_cast<uint64_t>(&kMmUnmapLockedPages);
+        if (equalExact(funcName, "IoRegisterShutdownNotification"))           return reinterpret_cast<uint64_t>(&kIoRegisterShutdownNotification);
+        if (equalExact(funcName, "IoUnregisterShutdownNotification"))         return reinterpret_cast<uint64_t>(&kIoUnregisterShutdownNotification);
+        if (equalExact(funcName, "PoRequestPowerIrp"))                        return reinterpret_cast<uint64_t>(&kPoRequestPowerIrp);
+        if (equalExact(funcName, "PoStartNextPowerIrp"))                      return reinterpret_cast<uint64_t>(&kPoStartNextPowerIrp);
+        if (equalExact(funcName, "ExInterlockedAddUlong"))                    return reinterpret_cast<uint64_t>(&kExInterlockedAddUlong);
         return 0;
     }
 
@@ -9956,6 +10048,7 @@ public:
     [[nodiscard]] uint32_t getWdk520Calls() const noexcept { return __atomic_load_n(&m_wdk520Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk528Calls() const noexcept { return __atomic_load_n(&m_wdk528Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk536Calls() const noexcept { return __atomic_load_n(&m_wdk536Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk544Calls() const noexcept { return __atomic_load_n(&m_wdk544Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

@@ -2452,6 +2452,30 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x154) { // NtXa8D3dc43Xi3SspiOpMica (Milestone 114 LANDMARK #170 Known DLLs, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaXa8D3dc43Xi3SspiOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaXa8D3dc43Xi3SspiOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.text[sizeof(req.text) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t st = HalpExecuteM114Op(callerPid, false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x155) { // NtQueryM114Telemetry (Milestone 114 LANDMARK #170 Known DLLs, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM114Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaM114Telemetry tel{};
+        HalpFillM114Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -5345,6 +5369,15 @@ uint32_t HalpExecuteM113Op(
         default:
             req.statusOut = 87u; return 0xC000000Du;
     }
+}
+
+uint32_t HalpExecuteM114Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaXa8D3dc43Xi3SspiOpReq& req
+) noexcept {
+    if (req.magic != micant::abi::MICA_M114_MAGIC) { req.statusOut = 87u; return 0xC000000Du; }
+    return static_cast<uint32_t>(
+        micant::km::m114_baremetal::BareMetalM114Engine::get().handleOp(req, callerPid, isAp));
 }
 
 uint32_t HalpExecutePnpPwrOp76(

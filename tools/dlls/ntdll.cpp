@@ -89,6 +89,7 @@
 #include "micant/shared/abi/p2pg_mpr_dp_dh6_111.hpp"
 #include "micant/shared/abi/ks_dbg_avi_rns112.hpp"
 #include "micant/shared/abi/rtm_pat_mapi_xi9_113.hpp"
+#include "micant/shared/abi/xaudio_d3dc43_xi3_sspi114.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5405,6 +5406,26 @@ __declspec(dllexport) uint64_t NtQueryM113Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaM113Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x153, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 114 LANDMARK 170 DLLs: xaudio2_8/d3dcompiler_43/xinput1_3/sspicli#170! + 185 API-Sets + 544 WDK (0x154 & 0x155)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtXa8D3dc43Xi3SspiOpMica(
+    micant::abi::MicaXa8D3dc43Xi3SspiOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaXa8D3dc43Xi3SspiOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x154, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryM114Telemetry(
+    micant::abi::MicaM114Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaM114Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x155, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

@@ -395,6 +395,10 @@ def main():
         ("tools/dlls/mspatcha.cpp", "mspatcha.dll"),
         ("tools/dlls/mapi32.cpp", "mapi32.dll"),
         ("tools/dlls/xinput9_1_0.cpp", "xinput9_1_0.dll"),
+        ("tools/dlls/xaudio2_8.cpp", "xaudio2_8.dll"),
+        ("tools/dlls/d3dcompiler_43.cpp", "d3dcompiler_43.dll"),
+        ("tools/dlls/xinput1_3.cpp", "xinput1_3.dll"),
+        ("tools/dlls/sspicli.cpp", "sspicli.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -1830,6 +1834,43 @@ def main():
                     cmd.append(str(ntdll_implib))
                 xinput9_1_0_implib = repo_root / "build" / "libxinput9_1_0.a"
                 cmd.append(f"-Wl,--out-implib,{xinput9_1_0_implib}")
+            elif name == "xaudio2_8.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                xaudio2_8_implib = repo_root / "build" / "libxaudio2_8.a"
+                cmd.append(f"-Wl,--out-implib,{xaudio2_8_implib}")
+            elif name == "d3dcompiler_43.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                d3dcompiler_43_implib = repo_root / "build" / "libd3dcompiler_43.a"
+                cmd.append(f"-Wl,--out-implib,{d3dcompiler_43_implib}")
+            elif name == "xinput1_3.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                xinput1_3_implib = repo_root / "build" / "libxinput1_3.a"
+                cmd.append(f"-Wl,--out-implib,{xinput1_3_implib}")
+            elif name == "sspicli.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                sspicli_implib = repo_root / "build" / "libsspicli.a"
+                cmd.append(f"-Wl,--out-implib,{sspicli_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -3805,6 +3846,38 @@ def main():
         ]
         run_command(cmd_m113, "win32_m113_test.exe")
         print(f"      {GREEN}Compiled win32_m113_test.exe ({m113_out.stat().st_size:,} bytes, dynamic KERNEL32+RTM+MSPATCHA+MAPI32+XINPUT9_1_0 IAT){RESET}")
+
+    # Milestone 114 LANDMARK 170 DLLs: xaudio2_8/d3dcompiler_43/xinput1_3/sspicli#170! + 185 API-Sets + LANDMARK 544 WDK
+    unmod_m114_src = repo_root / "tools" / "unmod_m114_cxx23.cpp"
+    if unmod_m114_src.exists():
+        unmod_m114_out = system32 / "unmod_m114_cxx23.exe"
+        cmd_um114 = [
+            cxx, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m114_src), "-lxaudio2_8", "-ld3dcompiler_43", "-lxinput1_3", "-lsspicli", "-luuid", "-o", str(unmod_m114_out)
+        ]
+        run_command(cmd_um114, "unmod_m114_cxx23.exe (Unmodified Retail C++23 XAUDIO2_8+D3DCOMPILER_43+XINPUT1_3+SSPICLI#170)")
+        print(f"      {GREEN}Compiled unmod_m114_cxx23.exe ({unmod_m114_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 XAUDIO2_8+D3DCOMPILER_43+XINPUT1_3+SSPICLI#170){RESET}")
+
+    xaudio2_8_implib      = repo_root / "build" / "libxaudio2_8.a"
+    d3dcompiler_43_implib = repo_root / "build" / "libd3dcompiler_43.a"
+    xinput1_3_implib      = repo_root / "build" / "libxinput1_3.a"
+    sspicli_implib        = repo_root / "build" / "libsspicli.a"
+    m114_src = repo_root / "tools" / "win32_m114_test.cpp"
+    if (kernel32_implib.exists() and xaudio2_8_implib.exists() and d3dcompiler_43_implib.exists()
+            and xinput1_3_implib.exists() and sspicli_implib.exists() and m114_src.exists()):
+        m114_out = system32 / "win32_m114_test.exe"
+        cmd_m114 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m114_src),
+            str(kernel32_implib), str(xaudio2_8_implib), str(d3dcompiler_43_implib),
+            str(xinput1_3_implib), str(sspicli_implib),
+            "-o", str(m114_out)
+        ]
+        run_command(cmd_m114, "win32_m114_test.exe")
+        print(f"      {GREEN}Compiled win32_m114_test.exe ({m114_out.stat().st_size:,} bytes, dynamic KERNEL32+XAUDIO2_8+D3DCOMPILER_43+XINPUT1_3+SSPICLI IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
