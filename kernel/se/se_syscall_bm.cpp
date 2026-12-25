@@ -1811,6 +1811,49 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x122) { // NtHttpUrlCredScardOpMica (Milestone 89, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaHttpUrlCredScardOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaHttpUrlCredScardOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.textA[sizeof(req.textA) - 1] = '\0';
+        req.textB[sizeof(req.textB) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+
+        uint8_t kIn[256]{};
+        uint32_t inBytes = 0u;
+        if (req.inBufVa != 0ULL && req.inBufBytes > 0u) {
+            if (req.inBufBytes > sizeof(kIn)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            if (!micant::km::smap::copyFromUser(kIn, req.inBufVa, req.inBufBytes)) return 0xC0000005ULL;
+            inBytes = req.inBufBytes;
+        }
+        uint8_t kOut[256]{};
+        uint32_t outCap = (req.outBufBytes <= sizeof(kOut)) ? req.outBufBytes : static_cast<uint32_t>(sizeof(kOut));
+        uint32_t outBytes = 0u;
+        uint32_t st = HalpExecuteM89Op(
+            callerPid, false, req,
+            (inBytes > 0u) ? kIn : nullptr, inBytes,
+            (req.outBufVa != 0ULL) ? kOut : nullptr, outCap, outBytes
+        );
+        if (req.outBufVa != 0ULL && outBytes > 0u && outBytes <= outCap) {
+            if (!micant::km::smap::copyToUser(req.outBufVa, kOut, outBytes)) return 0xC0000005ULL;
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x123) { // NtQueryM89Telemetry (Milestone 89, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM89Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaM89Telemetry tel{};
+        HalpFillM89Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -3237,6 +3280,126 @@ uint32_t HalpExecuteM88Op(
             uint32_t prev = 0u;
             req.status = eng.bthEnableDiscovery(callerPid, req.handle, req.param1 != 0u, prev);
             req.param2 = prev;
+            return 0u;
+        }
+        default:
+            req.status = 87u;
+            return 0u;
+    }
+}
+
+uint32_t HalpExecuteM89Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaHttpUrlCredScardOpReq& req,
+    const uint8_t* kIn, uint32_t inBytes,
+    uint8_t* kOut, uint32_t outCap, uint32_t& outBytes
+) noexcept {
+    auto& eng = micant::km::http_url_cred_scard89_baremetal::BareMetalM89Engine::get();
+    if (isAp) eng.noteApOp();
+    outBytes = 0u;
+
+    switch (req.op) {
+        case micant::abi::MICA_M89_OP_HTTP_INIT:
+        case micant::abi::MICA_M89_OP_HTTP_TERM:
+            req.status = 0u;
+            return 0u;
+
+        case micant::abi::MICA_M89_OP_HTTP_CREATE_SESS: {
+            uint64_t h = 0ULL;
+            req.status = eng.httpCreateSession(callerPid, h);
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_M89_OP_HTTP_CLOSE_SESS:
+        case micant::abi::MICA_M89_OP_HTTP_CLOSE_UG:
+        case micant::abi::MICA_M89_OP_HTTP_CLOSE_QUEUE: {
+            req.status = eng.httpCloseHandle(callerPid, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_M89_OP_HTTP_CREATE_UG: {
+            uint64_t ug = 0ULL;
+            req.status  = eng.httpCreateUrlGroup(callerPid, req.handle, ug);
+            req.handle2 = ug;
+            return 0u;
+        }
+        case micant::abi::MICA_M89_OP_HTTP_ADD_URL: {
+            req.status = eng.httpAddUrl(callerPid, req.handle, req.textA);
+            return 0u;
+        }
+        case micant::abi::MICA_M89_OP_HTTP_REM_URL: {
+            req.status = eng.httpRemoveUrl(callerPid, req.handle, req.textA, req.flags);
+            return 0u;
+        }
+        case micant::abi::MICA_M89_OP_HTTP_CREATE_QUEUE: {
+            uint64_t q = 0ULL;
+            req.status = eng.httpCreateReqQueue(callerPid, req.flags, q);
+            req.handle = q;
+            return 0u;
+        }
+        case micant::abi::MICA_M89_OP_URLMON_SET_OPT: {
+            req.status = eng.urlmonSetOption(req.param1, req.textA);
+            return 0u;
+        }
+        case micant::abi::MICA_M89_OP_URLMON_GET_OPT: {
+            uint32_t ol = 0u;
+            req.status = eng.urlmonGetOption(req.param1, reinterpret_cast<char*>(kOut), outCap, ol);
+            req.outLen = ol;
+            if (req.status == 0u && kOut && ol <= outCap) outBytes = ol;
+            return 0u;
+        }
+        case micant::abi::MICA_M89_OP_URLMON_NOTE_SNIFF: {
+            eng.noteUrlmonSniff();
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_M89_OP_CREDUI_NOTE_OP: {
+            eng.noteCredUiOp();
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_M89_OP_SCARD_ESTABLISH: {
+            uint64_t c = 0ULL;
+            req.status = eng.scardEstablish(callerPid, req.param1, c);
+            req.handle = c;
+            return 0u;
+        }
+        case micant::abi::MICA_M89_OP_SCARD_RELEASE: {
+            req.status = eng.scardRelease(callerPid, req.handle) ? 0u : 0x80100003u;
+            return 0u;
+        }
+        case micant::abi::MICA_M89_OP_SCARD_IS_VALID: {
+            req.status = eng.scardIsValid(callerPid, req.handle);
+            return 0u;
+        }
+        case micant::abi::MICA_M89_OP_SCARD_LIST_READERS: {
+            req.status = eng.scardListReaders(callerPid, req.handle, req.textA, sizeof(req.textA));
+            return 0u;
+        }
+        case micant::abi::MICA_M89_OP_SCARD_GET_STATUS: {
+            uint32_t evSt = 0u, atrL = 0u;
+            req.status = eng.scardGetStatus(callerPid, req.handle, evSt, kOut, outCap, atrL);
+            req.param2 = evSt;
+            req.param3 = atrL;
+            if (req.status == 0u && kOut && atrL <= outCap) outBytes = atrL;
+            return 0u;
+        }
+        case micant::abi::MICA_M89_OP_SCARD_CONNECT: {
+            uint64_t card = 0ULL;
+            uint32_t ap = 0u;
+            req.status  = eng.scardConnect(callerPid, req.handle, req.param2, card, ap);
+            req.handle2 = card;
+            req.param2  = ap;
+            return 0u;
+        }
+        case micant::abi::MICA_M89_OP_SCARD_DISCONNECT: {
+            req.status = eng.scardDisconnect(callerPid, req.handle) ? 0u : 0x80100003u;
+            return 0u;
+        }
+        case micant::abi::MICA_M89_OP_SCARD_TRANSMIT: {
+            uint32_t ol = 0u;
+            req.status = eng.scardTransmit(callerPid, req.handle, kIn, inBytes, kOut, outCap, ol);
+            req.outLen = ol;
+            if (req.status == 0u && kOut && ol <= outCap) outBytes = ol;
             return 0u;
         }
         default:

@@ -295,6 +295,10 @@ def main():
         ("tools/dlls/dhcpcsvc.cpp", "dhcpcsvc.dll"),
         ("tools/dlls/wlanapi.cpp", "wlanapi.dll"),
         ("tools/dlls/bluetoothapis.cpp", "bluetoothapis.dll"),
+        ("tools/dlls/httpapi.cpp", "httpapi.dll"),
+        ("tools/dlls/urlmon.cpp", "urlmon.dll"),
+        ("tools/dlls/credui.cpp", "credui.dll"),
+        ("tools/dlls/winscard.cpp", "winscard.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -883,6 +887,40 @@ def main():
                     cmd.append(str(k32_implib))
                 bth_implib = repo_root / "build" / "libbluetoothapis.a"
                 cmd.append(f"-Wl,--out-implib,{bth_implib}")
+            elif name == "httpapi.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                httpapi_implib = repo_root / "build" / "libhttpapi.a"
+                cmd.append(f"-Wl,--out-implib,{httpapi_implib}")
+            elif name == "urlmon.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                ole32_implib = repo_root / "build" / "libole32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if ole32_implib.exists():
+                    cmd.append(str(ole32_implib))
+                urlmon_implib = repo_root / "build" / "liburlmon.a"
+                cmd.append(f"-Wl,--out-implib,{urlmon_implib}")
+            elif name == "credui.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                credui_implib = repo_root / "build" / "libcredui.a"
+                cmd.append(f"-Wl,--out-implib,{credui_implib}")
+            elif name == "winscard.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                winscard_implib = repo_root / "build" / "libwinscard.a"
+                cmd.append(f"-Wl,--out-implib,{winscard_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -2062,6 +2100,38 @@ def main():
         ]
         run_command(cmd_m88, "win32_m88_test.exe")
         print(f"      {GREEN}Compiled win32_m88_test.exe ({m88_out.stat().st_size:,} bytes, dynamic KERNEL32+WS2_32+MSWSOCK+DHCPCSVC+WLANAPI+BLUETOOTHAPIS IAT){RESET}")
+
+    # Milestone 89: Landmark 70 Known DLLs (httpapi/urlmon/credui/winscard) + Unmodified Retail C++23 4-DLL Utility + M89 8-Test Suite (85 API-Sets, Landmark 344 WDK!)
+    unmod_m89_src = repo_root / "tools" / "unmod_m89_cxx23.cpp"
+    if unmod_m89_src.exists():
+        unmod_m89_out = system32 / "unmod_m89_cxx23.exe"
+        cmd_um89 = [
+            cxx, "-std=c++23", "-O2", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m89_src), "-lhttpapi", "-lurlmon", "-lcredui", "-lwinscard", "-lole32", "-o", str(unmod_m89_out)
+        ]
+        run_command(cmd_um89, "unmod_m89_cxx23.exe (Unmodified Retail C++23 HTTPAPI+URLMON+CREDUI+WINSCARD)")
+        print(f"      {GREEN}Compiled unmod_m89_cxx23.exe ({unmod_m89_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 HTTPAPI+URLMON+CREDUI+WINSCARD){RESET}")
+
+    httpapi_implib  = repo_root / "build" / "libhttpapi.a"
+    urlmon_implib   = repo_root / "build" / "liburlmon.a"
+    credui_implib   = repo_root / "build" / "libcredui.a"
+    winscard_implib = repo_root / "build" / "libwinscard.a"
+    ole32_implib_89 = repo_root / "build" / "libole32.a"
+    m89_src = repo_root / "tools" / "win32_m89_test.cpp"
+    if (kernel32_implib.exists() and ole32_implib_89.exists() and httpapi_implib.exists()
+            and urlmon_implib.exists() and credui_implib.exists() and winscard_implib.exists() and m89_src.exists()):
+        m89_out = system32 / "win32_m89_test.exe"
+        cmd_m89 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m89_src),
+            str(kernel32_implib), str(ole32_implib_89), str(httpapi_implib), str(urlmon_implib), str(credui_implib), str(winscard_implib),
+            "-o", str(m89_out)
+        ]
+        run_command(cmd_m89, "win32_m89_test.exe")
+        print(f"      {GREEN}Compiled win32_m89_test.exe ({m89_out.stat().st_size:,} bytes, dynamic KERNEL32+OLE32+HTTPAPI+URLMON+CREDUI+WINSCARD IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

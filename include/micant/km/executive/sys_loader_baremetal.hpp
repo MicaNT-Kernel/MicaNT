@@ -248,6 +248,7 @@ private:
     volatile uint32_t             m_wdkCompSplayCalls{0};
     volatile uint32_t             m_wdkAvlTimeCalls{0};
     volatile uint32_t             m_wdkAvlBitTimeCalls{0};
+    volatile uint32_t             m_wdkSwapTimeBitCalls{0};
     uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
@@ -5403,6 +5404,80 @@ private:
         return __builtin_bswap32(source);
     }
 
+    // Milestone 89: Landmark 344-Export Unique WDK (+8 NT Kernel ByteSwap, 1980-Time & BitOp Helpers):
+    // RtlUshortByteSwap, RtlUlonglongByteSwap, RtlSecondsSince1980ToTime, RtlTimeToSecondsSince1980,
+    // RtlTestBit, RtlSetBit, RtlClearBit, RtlFindNextForwardRunClear
+    static uint16_t kRtlUshortByteSwap(uint16_t source) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSwapTimeBitCalls, 1u, __ATOMIC_RELAXED);
+        return __builtin_bswap16(source);
+    }
+
+    static uint64_t kRtlUlonglongByteSwap(uint64_t source) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSwapTimeBitCalls, 1u, __ATOMIC_RELAXED);
+        return __builtin_bswap64(source);
+    }
+
+    static void kRtlSecondsSince1980ToTime(uint32_t elapsedSeconds, int64_t* time) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSwapTimeBitCalls, 1u, __ATOMIC_RELAXED);
+        if (!time) return;
+        constexpr uint64_t kEpoch1980DiffSec = 11960006400ULL;
+        *time = static_cast<int64_t>((static_cast<uint64_t>(elapsedSeconds) + kEpoch1980DiffSec) * 10000000ULL);
+    }
+
+    static uint8_t kRtlTimeToSecondsSince1980(const int64_t* time, uint32_t* elapsedSeconds) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSwapTimeBitCalls, 1u, __ATOMIC_RELAXED);
+        if (!time || !elapsedSeconds) return 0u;
+        constexpr int64_t kEpoch1980Ticks = 119600064000000000LL;
+        if (*time < kEpoch1980Ticks) return 0u;
+        uint64_t sec = static_cast<uint64_t>(*time - kEpoch1980Ticks) / 10000000ULL;
+        if (sec > 0xFFFFFFFFULL) return 0u;
+        *elapsedSeconds = static_cast<uint32_t>(sec);
+        return 1u;
+    }
+
+    static uint8_t kRtlTestBit(const micant::abi::MicaRtlBitMap* bitMapHeader, uint32_t bitPosition) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSwapTimeBitCalls, 1u, __ATOMIC_RELAXED);
+        if (!bitMapHeader || !bitMapHeader->buffer || bitPosition >= bitMapHeader->sizeOfBitMap) return 0u;
+        return static_cast<uint8_t>((bitMapHeader->buffer[bitPosition >> 5] >> (bitPosition & 31u)) & 1u);
+    }
+
+    static void kRtlSetBit(micant::abi::MicaRtlBitMap* bitMapHeader, uint32_t bitPosition) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSwapTimeBitCalls, 1u, __ATOMIC_RELAXED);
+        if (!bitMapHeader || !bitMapHeader->buffer || bitPosition >= bitMapHeader->sizeOfBitMap) return;
+        bitMapHeader->buffer[bitPosition >> 5] |= (1u << (bitPosition & 31u));
+    }
+
+    static void kRtlClearBit(micant::abi::MicaRtlBitMap* bitMapHeader, uint32_t bitPosition) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSwapTimeBitCalls, 1u, __ATOMIC_RELAXED);
+        if (!bitMapHeader || !bitMapHeader->buffer || bitPosition >= bitMapHeader->sizeOfBitMap) return;
+        bitMapHeader->buffer[bitPosition >> 5] &= ~(1u << (bitPosition & 31u));
+    }
+
+    static uint32_t kRtlFindNextForwardRunClear(
+        const micant::abi::MicaRtlBitMap* bitMapHeader,
+        uint32_t fromIndex,
+        uint32_t* startingRunIndex
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkSwapTimeBitCalls, 1u, __ATOMIC_RELAXED);
+        if (startingRunIndex) *startingRunIndex = fromIndex;
+        if (!bitMapHeader || !bitMapHeader->buffer || fromIndex >= bitMapHeader->sizeOfBitMap) return 0u;
+        uint32_t i = fromIndex;
+        while (i < bitMapHeader->sizeOfBitMap && ((bitMapHeader->buffer[i >> 5] >> (i & 31u)) & 1u) != 0u) ++i;
+        if (i >= bitMapHeader->sizeOfBitMap) return 0u;
+        uint32_t start = i;
+        while (i < bitMapHeader->sizeOfBitMap && ((bitMapHeader->buffer[i >> 5] >> (i & 31u)) & 1u) == 0u) ++i;
+        if (startingRunIndex) *startingRunIndex = start;
+        return i - start;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -5741,6 +5816,14 @@ private:
         if (equalExact(funcName, "RtlFindMostSignificantBit"))          return reinterpret_cast<uint64_t>(&kRtlFindMostSignificantBit);
         if (equalExact(funcName, "RtlFindLeastSignificantBit"))         return reinterpret_cast<uint64_t>(&kRtlFindLeastSignificantBit);
         if (equalExact(funcName, "RtlUlongByteSwap"))                   return reinterpret_cast<uint64_t>(&kRtlUlongByteSwap);
+        if (equalExact(funcName, "RtlUshortByteSwap"))                  return reinterpret_cast<uint64_t>(&kRtlUshortByteSwap);
+        if (equalExact(funcName, "RtlUlonglongByteSwap"))               return reinterpret_cast<uint64_t>(&kRtlUlonglongByteSwap);
+        if (equalExact(funcName, "RtlSecondsSince1980ToTime"))          return reinterpret_cast<uint64_t>(&kRtlSecondsSince1980ToTime);
+        if (equalExact(funcName, "RtlTimeToSecondsSince1980"))          return reinterpret_cast<uint64_t>(&kRtlTimeToSecondsSince1980);
+        if (equalExact(funcName, "RtlTestBit"))                         return reinterpret_cast<uint64_t>(&kRtlTestBit);
+        if (equalExact(funcName, "RtlSetBit"))                          return reinterpret_cast<uint64_t>(&kRtlSetBit);
+        if (equalExact(funcName, "RtlClearBit"))                        return reinterpret_cast<uint64_t>(&kRtlClearBit);
+        if (equalExact(funcName, "RtlFindNextForwardRunClear"))         return reinterpret_cast<uint64_t>(&kRtlFindNextForwardRunClear);
         return 0;
     }
 
@@ -6006,6 +6089,7 @@ public:
     [[nodiscard]] uint32_t getWdkCompSplayCalls() const noexcept { return __atomic_load_n(&m_wdkCompSplayCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkAvlTimeCalls() const noexcept   { return __atomic_load_n(&m_wdkAvlTimeCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkAvlBitTimeCalls() const noexcept { return __atomic_load_n(&m_wdkAvlBitTimeCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkSwapTimeBitCalls() const noexcept { return __atomic_load_n(&m_wdkSwapTimeBitCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

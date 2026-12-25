@@ -64,6 +64,7 @@
 #include "micant/shared/abi/cab_mpr_xinput_dsound86.hpp"
 #include "micant/shared/abi/propsys_wer_cryptnet_oleacc87.hpp"
 #include "micant/shared/abi/net_wlan_bth88.hpp"
+#include "micant/shared/abi/http_url_cred_scard89.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -4880,6 +4881,26 @@ __declspec(dllexport) uint64_t NtQueryM88Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaM88Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x121, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 89: HTTP.SYS, URLMON, CredUI & PC/SC Smart Card Gateways (0x122 & 0x123)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtHttpUrlCredScardOpMica(
+    micant::abi::MicaHttpUrlCredScardOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaHttpUrlCredScardOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x122, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryM89Telemetry(
+    micant::abi::MicaM89Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaM89Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x123, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

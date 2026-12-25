@@ -647,6 +647,7 @@ static uint64_t KiDispatchHardwareExceptionImpl(
             micant::km::cab_mpr_xinput_dsound86_baremetal::BareMetalM86Engine::get().cleanupProcess(dyingPid);
             micant::km::propsys_wer_cryptnet_oleacc87_baremetal::BareMetalM87Engine::get().cleanupProcess(dyingPid);
             micant::km::net_wlan_bth88_baremetal::BareMetalM88Engine::get().cleanupProcess(dyingPid);
+            micant::km::http_url_cred_scard89_baremetal::BareMetalM89Engine::get().cleanupProcess(dyingPid);
                 {
                     uint32_t orphans[16]{};
                     size_t orphanCnt = 0;
