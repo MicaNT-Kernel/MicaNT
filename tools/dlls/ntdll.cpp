@@ -98,6 +98,7 @@
 #include "micant/shared/abi/d3dc39_icmp_vss_iprop120.hpp"
 #include "micant/shared/abi/d3dc38_d3dx9_pst_msft121.hpp"
 #include "micant/shared/abi/d3dc37_dx942_hcs_hcn122.hpp"
+#include "micant/shared/abi/dx941_hcsst_whp_webauthn123.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5596,6 +5597,27 @@ __declspec(dllexport) uint64_t NtQueryM122Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaM122Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x165, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 123: d3dx9_41/computestorage/winhvplatform/webauthn (206 DLLs)
+//   + 221 API-Sets + 616 Unique WDK Exports (0x166 & 0x167)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtDx941HcsStWhpWebAuthnOpMica(
+    micant::abi::MicaDx941HcsStWhpWebAuthnOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaDx941HcsStWhpWebAuthnOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x166, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryM123Telemetry(
+    micant::abi::MicaM123Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaM123Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x167, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

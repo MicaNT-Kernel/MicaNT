@@ -431,6 +431,10 @@ def main():
         ("tools/dlls/d3dx9_42.cpp", "d3dx9_42.dll"),
         ("tools/dlls/computecore.cpp", "computecore.dll"),
         ("tools/dlls/computenetwork.cpp", "computenetwork.dll"),
+        ("tools/dlls/d3dx9_41.cpp", "d3dx9_41.dll"),
+        ("tools/dlls/computestorage.cpp", "computestorage.dll"),
+        ("tools/dlls/winhvplatform.cpp", "winhvplatform.dll"),
+        ("tools/dlls/webauthn.cpp", "webauthn.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -2193,6 +2197,40 @@ def main():
                     cmd.append(str(ntdll_implib))
                 computenetwork_implib = repo_root / "build" / "libcomputenetwork.a"
                 cmd.append(f"-Wl,--out-implib,{computenetwork_implib}")
+            elif name == "d3dx9_41.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                d3dx941_implib = repo_root / "build" / "libd3dx9_41.a"
+                cmd.append(f"-Wl,--out-implib,{d3dx941_implib}")
+            elif name == "computestorage.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                computestorage_implib = repo_root / "build" / "libcomputestorage.a"
+                cmd.append(f"-Wl,--out-implib,{computestorage_implib}")
+            elif name == "winhvplatform.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                winhvplatform_implib = repo_root / "build" / "libwinhvplatform.a"
+                cmd.append(f"-Wl,--out-implib,{winhvplatform_implib}")
+            elif name == "webauthn.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                webauthn_implib = repo_root / "build" / "libwebauthn.a"
+                cmd.append(f"-Wl,--out-implib,{webauthn_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -4456,6 +4494,38 @@ def main():
         ]
         run_command(cmd_m122, "win32_m122_test.exe")
         print(f"      {GREEN}Compiled win32_m122_test.exe ({m122_out.stat().st_size:,} bytes, dynamic KERNEL32+D3DCOMPILER_37+D3DX9_42+COMPUTECORE+COMPUTENETWORK IAT){RESET}")
+
+    # Milestone 123: 206 Known DLLs (d3dx9_41/computestorage/winhvplatform/webauthn) | 221 API-Sets | 616 WDK | 653/653!
+    unmod_m123_src = repo_root / "tools" / "unmod_m123_cxx23.cpp"
+    if unmod_m123_src.exists():
+        unmod_m123_out = system32 / "unmod_m123_cxx23.exe"
+        cmd_um123 = [
+            cxx, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m123_src), "-ld3dx9_41", "-lcomputestorage", "-lwinhvplatform", "-lwebauthn", "-luuid", "-o", str(unmod_m123_out)
+        ]
+        run_command(cmd_um123, "unmod_m123_cxx23.exe (Unmodified Retail C++23 D3DX9_41+COMPUTESTORAGE+WINHVPLATFORM+WEBAUTHN)")
+        print(f"      {GREEN}Compiled unmod_m123_cxx23.exe ({unmod_m123_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 D3DX9_41+COMPUTESTORAGE+WINHVPLATFORM+WEBAUTHN){RESET}")
+
+    d3dx941_implib        = repo_root / "build" / "libd3dx9_41.a"
+    computestorage_implib = repo_root / "build" / "libcomputestorage.a"
+    winhvplatform_implib  = repo_root / "build" / "libwinhvplatform.a"
+    webauthn_implib       = repo_root / "build" / "libwebauthn.a"
+    m123_src = repo_root / "tools" / "win32_m123_test.cpp"
+    if (kernel32_implib.exists() and d3dx941_implib.exists() and computestorage_implib.exists()
+            and winhvplatform_implib.exists() and webauthn_implib.exists() and m123_src.exists()):
+        m123_out = system32 / "win32_m123_test.exe"
+        cmd_m123 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m123_src),
+            str(kernel32_implib), str(d3dx941_implib), str(computestorage_implib),
+            str(winhvplatform_implib), str(webauthn_implib),
+            "-o", str(m123_out)
+        ]
+        run_command(cmd_m123, "win32_m123_test.exe")
+        print(f"      {GREEN}Compiled win32_m123_test.exe ({m123_out.stat().st_size:,} bytes, dynamic KERNEL32+D3DX9_41+COMPUTESTORAGE+WINHVPLATFORM+WEBAUTHN IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

@@ -295,6 +295,15 @@ private:
     micant::km::smp_baremetal::TicketSpinLock m_dmaLock{};
     micant::abi::MicaDmaAdapter   m_dmaAdapter{0x444D4132u, 3u, 16u, 0u, 0u, 0u, 0ULL, 0u, 0u};
     uint8_t                       m_drvExtBuf[256]{};
+    volatile uint32_t             m_wdk616Calls{0};
+    volatile uint32_t             m_volVerifies{0};
+    volatile uint32_t             m_unprotSymLinks{0};
+    alignas(16) uint8_t           m_cacheContigBuf[4096]{};
+    struct DosNameOutBlock {
+        micant::abi::MicaDdkUnicodeString name;
+        uint16_t chars[16];
+    };
+    DosNameOutBlock               m_dosNameOut{};
     volatile uint64_t             m_unbiasedInterruptTime{1000000ULL};
     micant::km::smp_baremetal::TicketSpinLock m_slistLock{};
 
@@ -9981,6 +9990,96 @@ private:
         return 0;
     }
 
+    // Milestone 123: 616-Export Unique WDK (DriverExt + DosDeviceName + VerifyVolume + CacheContig + PagedLookaside!)
+    static void* kIoGetDriverObjectExtension(void* drvObj, void* clientId) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk616Calls, 1u, __ATOMIC_RELAXED);
+        if (!drvObj || !clientId) return nullptr;
+        return self.m_drvExtBuf;
+    }
+
+    static int32_t kIoQueryFileDosDeviceName(void* fileObj, void** objectNameInfo) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk616Calls, 1u, __ATOMIC_RELAXED);
+        if (!fileObj || !objectNameInfo) return static_cast<int32_t>(0xC000000Du);
+        static const uint16_t kDos[] = { 'C',':','\\','M','i','c','a','N','T',0 };
+        self.m_dmaLock.lock();
+        for (size_t i = 0; i < 10u; ++i) self.m_dosNameOut.chars[i] = kDos[i];
+        self.m_dosNameOut.name.length        = 18u;
+        self.m_dosNameOut.name.maximumLength = 20u;
+        self.m_dosNameOut.name.buffer        = self.m_dosNameOut.chars;
+        *objectNameInfo = &self.m_dosNameOut;
+        self.m_dmaLock.unlock();
+        return 0;
+    }
+
+    static int32_t kIoVerifyVolume(void* devObj, uint8_t /*allowRawMount*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk616Calls, 1u, __ATOMIC_RELAXED);
+        if (!devObj) return static_cast<int32_t>(0xC000000Du);
+        __atomic_add_fetch(&self.m_volVerifies, 1u, __ATOMIC_RELAXED);
+        return 0;
+    }
+
+    static int32_t kIoCreateUnprotectedSymbolicLink(
+        const micant::abi::MicaDdkUnicodeString* symLinkName,
+        const micant::abi::MicaDdkUnicodeString* deviceName
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk616Calls, 1u, __ATOMIC_RELAXED);
+        if (!symLinkName || !deviceName || symLinkName->length == 0u || deviceName->length == 0u) {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        __atomic_add_fetch(&self.m_unprotSymLinks, 1u, __ATOMIC_RELAXED);
+        return 0;
+    }
+
+    static void* kMmAllocateContiguousMemorySpecifyCache(
+        size_t numBytes, int64_t lowestPa, int64_t highestPa, int64_t /*boundary*/, uint32_t /*cacheType*/
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk616Calls, 1u, __ATOMIC_RELAXED);
+        if (numBytes == 0u || numBytes > sizeof(self.m_cacheContigBuf) || highestPa <= lowestPa) return nullptr;
+        self.m_dmaLock.lock();
+        for (size_t i = 0; i < numBytes; ++i) self.m_cacheContigBuf[i] = 0u;
+        self.m_dmaLock.unlock();
+        return self.m_cacheContigBuf;
+    }
+
+    static void kMmFreeContiguousMemorySpecifyCache(void* baseAddr, size_t /*numBytes*/, uint32_t /*cacheType*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk616Calls, 1u, __ATOMIC_RELAXED);
+        (void)baseAddr;
+    }
+
+    static void kMmBuildMdlForNonPagedPool(micant::abi::MicaWdkMdl* mdl) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk616Calls, 1u, __ATOMIC_RELAXED);
+        if (!mdl) return;
+        self.m_dmaLock.lock();
+        mdl->flags |= 0x0004u; // MDL_SOURCE_IS_NONPAGED_POOL
+        self.m_dmaLock.unlock();
+    }
+
+    static void kExInitializePagedLookasideList(
+        micant::abi::MicaPagedLookaside* lookaside, void* /*allocFn*/, void* /*freeFn*/,
+        uint32_t flags, size_t size, uint32_t tag, uint16_t depth
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk616Calls, 1u, __ATOMIC_RELAXED);
+        if (!lookaside) return;
+        self.m_dmaLock.lock();
+        lookaside->magic       = 0x504C414Cu; // 'PLAL'
+        lookaside->size        = static_cast<uint32_t>(size);
+        lookaside->tag         = tag;
+        lookaside->depth       = depth ? static_cast<uint32_t>(depth) : 4u;
+        lookaside->totalAllocs = 0u;
+        lookaside->totalFrees  = 0u;
+        lookaside->activeCount = 0u;
+        lookaside->flags       = flags;
+        self.m_dmaLock.unlock();
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -10591,6 +10690,14 @@ private:
         if (equalExact(funcName, "IoFreeMapRegisters"))                       return reinterpret_cast<uint64_t>(&kIoFreeMapRegisters);
         if (equalExact(funcName, "IoGetBootDiskInformation"))                 return reinterpret_cast<uint64_t>(&kIoGetBootDiskInformation);
         if (equalExact(funcName, "IoAllocateDriverObjectExtension"))          return reinterpret_cast<uint64_t>(&kIoAllocateDriverObjectExtension);
+        if (equalExact(funcName, "IoGetDriverObjectExtension"))               return reinterpret_cast<uint64_t>(&kIoGetDriverObjectExtension);
+        if (equalExact(funcName, "IoQueryFileDosDeviceName"))                 return reinterpret_cast<uint64_t>(&kIoQueryFileDosDeviceName);
+        if (equalExact(funcName, "IoVerifyVolume"))                           return reinterpret_cast<uint64_t>(&kIoVerifyVolume);
+        if (equalExact(funcName, "IoCreateUnprotectedSymbolicLink"))          return reinterpret_cast<uint64_t>(&kIoCreateUnprotectedSymbolicLink);
+        if (equalExact(funcName, "MmAllocateContiguousMemorySpecifyCache"))   return reinterpret_cast<uint64_t>(&kMmAllocateContiguousMemorySpecifyCache);
+        if (equalExact(funcName, "MmFreeContiguousMemorySpecifyCache"))       return reinterpret_cast<uint64_t>(&kMmFreeContiguousMemorySpecifyCache);
+        if (equalExact(funcName, "MmBuildMdlForNonPagedPool"))                return reinterpret_cast<uint64_t>(&kMmBuildMdlForNonPagedPool);
+        if (equalExact(funcName, "ExInitializePagedLookasideList"))           return reinterpret_cast<uint64_t>(&kExInitializePagedLookasideList);
         return 0;
     }
 
@@ -10890,6 +10997,7 @@ public:
     [[nodiscard]] uint32_t getWdk592Calls() const noexcept { return __atomic_load_n(&m_wdk592Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk600Calls() const noexcept { return __atomic_load_n(&m_wdk600Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk608Calls() const noexcept { return __atomic_load_n(&m_wdk608Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk616Calls() const noexcept { return __atomic_load_n(&m_wdk616Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }
