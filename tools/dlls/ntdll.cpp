@@ -79,6 +79,7 @@
 #include "micant/shared/abi/tbs_wsc_dav_csc101.hpp"
 #include "micant/shared/abi/ndev_lperf_odbcc_pt102.hpp"
 #include "micant/shared/abi/dmo_dd_dc_dci103.hpp"
+#include "micant/shared/abi/hlink_icm_txf_gp104.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5195,6 +5196,26 @@ __declspec(dllexport) uint64_t NtQueryM103Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaM103Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x13F, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 104: LANDMARK 130 Known DLLs (hlink/icm32/txfw32/gpedit) + 464 WDK (0x140 & 0x141)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtHlinkIcmTxfGpOpMica(
+    micant::abi::MicaHlinkIcmTxfGpOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaHlinkIcmTxfGpOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x140, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryM104Telemetry(
+    micant::abi::MicaM104Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaM104Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x141, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

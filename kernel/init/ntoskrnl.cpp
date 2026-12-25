@@ -1051,6 +1051,7 @@ bool HalpTerminateNonCurrentProcessFull(uint32_t targetPid, uint32_t exitCode, b
     micant::km::tbs_wsc_dav_csc101_baremetal::BareMetalM101Engine::get().cleanupProcess(targetPid);
     micant::km::ndev_lperf_odbcc_pt102_baremetal::BareMetalM102Engine::get().cleanupProcess(targetPid);
     micant::km::dmo_dd_dc_dci103_baremetal::BareMetalM103Engine::get().cleanupProcess(targetPid);
+    micant::km::hlink_icm_txf_gp104_baremetal::BareMetalM104Engine::get().cleanupProcess(targetPid);
     {
         uint32_t orphans[16]{};
         size_t orphanCnt = 0;
@@ -3081,6 +3082,21 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
                 return micant::km::dmo_dd_dc_dci103_baremetal::BareMetalM103Engine::get().dciClose(callerPid, false, arg1) ? 0ULL : 0xC0000008ULL;
             }
+            if (tag == micant::abi::MICA_HLINK_HANDLE_TAG) {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                return micant::km::hlink_icm_txf_gp104_baremetal::BareMetalM104Engine::get().hlinkClose(callerPid, false, arg1) ? 0ULL : 0xC0000008ULL;
+            }
+            if (tag == micant::abi::MICA_ICM32_HANDLE_TAG) {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                return micant::km::hlink_icm_txf_gp104_baremetal::BareMetalM104Engine::get().icmClose(callerPid, false, arg1) ? 0ULL : 0xC0000008ULL;
+            }
+            if (tag == micant::abi::MICA_TXFW32_HANDLE_TAG) {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                return micant::km::hlink_icm_txf_gp104_baremetal::BareMetalM104Engine::get().txfClose(callerPid, false, arg1) ? 0ULL : 0xC0000008ULL;
+            }
             if (tag == micant::abi::MICA_TOKEN_HANDLE_TAG) {
                 auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
                 uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
@@ -4796,6 +4812,7 @@ uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFrame64* fr
             micant::km::tbs_wsc_dav_csc101_baremetal::BareMetalM101Engine::get().cleanupProcess(dyingPid);
             micant::km::ndev_lperf_odbcc_pt102_baremetal::BareMetalM102Engine::get().cleanupProcess(dyingPid);
             micant::km::dmo_dd_dc_dci103_baremetal::BareMetalM103Engine::get().cleanupProcess(dyingPid);
+            micant::km::hlink_icm_txf_gp104_baremetal::BareMetalM104Engine::get().cleanupProcess(dyingPid);
             {
                 uint32_t orphans[16]{};
                 size_t orphanCnt = 0;
@@ -4921,6 +4938,7 @@ uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFrame64* fr
             micant::km::tbs_wsc_dav_csc101_baremetal::BareMetalM101Engine::get().cleanupProcess(dyingPid);
             micant::km::ndev_lperf_odbcc_pt102_baremetal::BareMetalM102Engine::get().cleanupProcess(dyingPid);
             micant::km::dmo_dd_dc_dci103_baremetal::BareMetalM103Engine::get().cleanupProcess(dyingPid);
+            micant::km::hlink_icm_txf_gp104_baremetal::BareMetalM104Engine::get().cleanupProcess(dyingPid);
                 {
                     uint32_t orphans[16]{};
                     size_t orphanCnt = 0;
@@ -8002,6 +8020,8 @@ extern "C" micant::NtStatus KiSystemStartup(
             micant::km::ndev_lperf_odbcc_pt102_baremetal::BareMetalM102Engine::get().initialize();
             // Milestone 103: Initialize Ring-0 MSDMO, DirectDraw, DirectComposition & DCIMAN32 Engine (126 Known DLLs + 141 API-Sets + LANDMARK 456 WDK)!
             micant::km::dmo_dd_dc_dci103_baremetal::BareMetalM103Engine::get().initialize();
+            // Milestone 104: Initialize Ring-0 Hlink, ICM32, TxFW32 & GPEdit Engine (LANDMARK 130 Known DLLs + 145 API-Sets + 464 WDK + 501 LIVE TESTS!)
+            micant::km::hlink_icm_txf_gp104_baremetal::BareMetalM104Engine::get().initialize();
             sysLdr.setKtm82Sinks(
                 [](uint64_t* outH, const uint8_t* optUow, uint32_t isoLvl, uint32_t isoFlg, uint32_t toMs, const char* desc) noexcept -> int32_t {
                     if (!outH) return static_cast<int32_t>(0xC000000Du);

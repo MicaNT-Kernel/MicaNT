@@ -355,6 +355,10 @@ def main():
         ("tools/dlls/ddraw.cpp", "ddraw.dll"),
         ("tools/dlls/dcomp.cpp", "dcomp.dll"),
         ("tools/dlls/dciman32.cpp", "dciman32.dll"),
+        ("tools/dlls/hlink.cpp", "hlink.dll"),
+        ("tools/dlls/icm32.cpp", "icm32.dll"),
+        ("tools/dlls/txfw32.cpp", "txfw32.dll"),
+        ("tools/dlls/gpedit.cpp", "gpedit.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -1453,6 +1457,40 @@ def main():
                     cmd.append(str(k32_implib))
                 dciman_implib = repo_root / "build" / "libdciman32.a"
                 cmd.append(f"-Wl,--out-implib,{dciman_implib}")
+            elif name == "hlink.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                ole32_implib = repo_root / "build" / "libole32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                if ole32_implib.exists():
+                    cmd.append(str(ole32_implib))
+                hlink_implib = repo_root / "build" / "libhlink.a"
+                cmd.append(f"-Wl,--out-implib,{hlink_implib}")
+            elif name == "icm32.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                icm32_implib = repo_root / "build" / "libicm32.a"
+                cmd.append(f"-Wl,--out-implib,{icm32_implib}")
+            elif name == "txfw32.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                txfw32_implib = repo_root / "build" / "libtxfw32.a"
+                cmd.append(f"-Wl,--out-implib,{txfw32_implib}")
+            elif name == "gpedit.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                gpedit_implib = repo_root / "build" / "libgpedit.a"
+                cmd.append(f"-Wl,--out-implib,{gpedit_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -3106,6 +3144,39 @@ def main():
         ]
         run_command(cmd_m103, "win32_m103_test.exe")
         print(f"      {GREEN}Compiled win32_m103_test.exe ({m103_out.stat().st_size:,} bytes, dynamic KERNEL32+MSDMO+DDRAW+DCOMP+DCIMAN32 IAT){RESET}")
+
+    # Milestone 104: LANDMARK 501/501 TESTS + 130 Known DLLs (hlink/icm32/txfw32/gpedit #130!) + 145 API-Sets + LANDMARK 464 WDK!
+    unmod_m104_src = repo_root / "tools" / "unmod_m104_cxx23.cpp"
+    if unmod_m104_src.exists():
+        unmod_m104_out = system32 / "unmod_m104_cxx23.exe"
+        cmd_um104 = [
+            cxx, "-std=c++23", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m104_src), "-lhlink", "-licm32", "-ltxfw32", "-lgpedit", "-lole32", "-luuid", "-o", str(unmod_m104_out)
+        ]
+        run_command(cmd_um104, "unmod_m104_cxx23.exe (Unmodified Retail C++23 HLINK+ICM32+TXFW32+GPEDIT)")
+        print(f"      {GREEN}Compiled unmod_m104_cxx23.exe ({unmod_m104_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 HLINK+ICM32+TXFW32+GPEDIT){RESET}")
+
+    hlink_implib  = repo_root / "build" / "libhlink.a"
+    icm32_implib  = repo_root / "build" / "libicm32.a"
+    txfw32_implib = repo_root / "build" / "libtxfw32.a"
+    gpedit_implib = repo_root / "build" / "libgpedit.a"
+    ole32_implib_m104 = repo_root / "build" / "libole32.a"
+    m104_src = repo_root / "tools" / "win32_m104_test.cpp"
+    if (kernel32_implib.exists() and ole32_implib_m104.exists() and hlink_implib.exists() and icm32_implib.exists()
+            and txfw32_implib.exists() and gpedit_implib.exists() and m104_src.exists()):
+        m104_out = system32 / "win32_m104_test.exe"
+        cmd_m104 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m104_src),
+            str(kernel32_implib), str(ole32_implib_m104), str(hlink_implib), str(icm32_implib),
+            str(txfw32_implib), str(gpedit_implib),
+            "-o", str(m104_out)
+        ]
+        run_command(cmd_m104, "win32_m104_test.exe")
+        print(f"      {GREEN}Compiled win32_m104_test.exe ({m104_out.stat().st_size:,} bytes, dynamic KERNEL32+OLE32+HLINK+ICM32+TXFW32+GPEDIT IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

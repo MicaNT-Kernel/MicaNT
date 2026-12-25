@@ -263,6 +263,7 @@ private:
     volatile uint32_t             m_wdkRegAltCalls{0};
     volatile uint32_t             m_wdkVerOemCalls{0};
     volatile uint32_t             m_wdkRunOnceSdCalls{0};
+    volatile uint32_t             m_wdkTimeAclSaclCalls{0};
 
     struct RtlRegKvEntry {
         bool     inUse;
@@ -8129,6 +8130,143 @@ private:
         return 0;
     }
 
+    // Milestone 104: LANDMARK 464-Export Unique WDK (+8 UTF8, System/Local Time, ACL FirstFree/DeleteAce, SD SACL & LargeIntToChar):
+    // RtlInitUTF8String, ExSystemTimeToLocalTime, ExLocalTimeToSystemTime, RtlFirstFreeAce,
+    // RtlDeleteAce, RtlSetSaclSecurityDescriptor, RtlGetSaclSecurityDescriptor, RtlLargeIntegerToChar
+    static constexpr int64_t kMicaTzBias100ns = 28800LL * 10000000LL; // UTC-8 (288s * 1e9 ns = 8h)
+
+    static void kRtlInitUTF8String(micant::abi::MicaDdkAnsiString* dst, const char* src) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkTimeAclSaclCalls, 1u, __ATOMIC_RELAXED);
+        if (!dst) return;
+        if (!src) { dst->length = 0u; dst->maximumLength = 0u; dst->buffer = nullptr; return; }
+        size_t n = 0u;
+        while (src[n] != '\0' && n < 0xFFFEu) ++n;
+        dst->length        = static_cast<uint16_t>(n);
+        dst->maximumLength = static_cast<uint16_t>(n + 1u);
+        dst->buffer        = const_cast<char*>(src);
+    }
+
+    static void kExSystemTimeToLocalTime(const int64_t* sysTime, int64_t* localTime) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkTimeAclSaclCalls, 1u, __ATOMIC_RELAXED);
+        if (sysTime && localTime) *localTime = *sysTime - kMicaTzBias100ns;
+    }
+
+    static void kExLocalTimeToSystemTime(const int64_t* localTime, int64_t* sysTime) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkTimeAclSaclCalls, 1u, __ATOMIC_RELAXED);
+        if (localTime && sysTime) *sysTime = *localTime + kMicaTzBias100ns;
+    }
+
+    static uint8_t kRtlFirstFreeAce(const void* acl, void** firstFree) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkTimeAclSaclCalls, 1u, __ATOMIC_RELAXED);
+        if (!acl || !firstFree) return 0u;
+        *firstFree = nullptr;
+        const auto* base = static_cast<const uint8_t*>(acl);
+        uint8_t rev = base[0];
+        if (rev < 2u || rev > 4u) return 0u;
+        uint16_t aclSize  = static_cast<uint16_t>(base[2]) | static_cast<uint16_t>(static_cast<uint16_t>(base[3]) << 8);
+        uint16_t aceCount = static_cast<uint16_t>(base[4]) | static_cast<uint16_t>(static_cast<uint16_t>(base[5]) << 8);
+        if (aclSize < 8u) return 0u;
+        uint32_t off = 8u;
+        for (uint16_t i = 0u; i < aceCount; ++i) {
+            if (off + 4u > aclSize) return 0u;
+            uint16_t aceSz = static_cast<uint16_t>(base[off + 2u]) | static_cast<uint16_t>(static_cast<uint16_t>(base[off + 3u]) << 8);
+            if (aceSz < 4u || off + aceSz > aclSize) return 0u;
+            off += aceSz;
+        }
+        *firstFree = const_cast<uint8_t*>(base + off);
+        return 1u;
+    }
+
+    static int32_t kRtlDeleteAce(void* acl, uint32_t aceIndex) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkTimeAclSaclCalls, 1u, __ATOMIC_RELAXED);
+        if (!acl) return static_cast<int32_t>(0xC000000Du);
+        auto* base = static_cast<uint8_t*>(acl);
+        uint8_t rev = base[0];
+        if (rev < 2u || rev > 4u) return static_cast<int32_t>(0xC000000Du);
+        uint16_t aclSize  = static_cast<uint16_t>(base[2]) | static_cast<uint16_t>(static_cast<uint16_t>(base[3]) << 8);
+        uint16_t aceCount = static_cast<uint16_t>(base[4]) | static_cast<uint16_t>(static_cast<uint16_t>(base[5]) << 8);
+        if (aclSize < 8u || aceIndex >= aceCount) return static_cast<int32_t>(0xC000000Du);
+        uint32_t off = 8u, targetOff = 0u, targetSz = 0u;
+        for (uint16_t i = 0u; i < aceCount; ++i) {
+            if (off + 4u > aclSize) return static_cast<int32_t>(0xC000000Du);
+            uint16_t aceSz = static_cast<uint16_t>(base[off + 2u]) | static_cast<uint16_t>(static_cast<uint16_t>(base[off + 3u]) << 8);
+            if (aceSz < 4u || off + aceSz > aclSize) return static_cast<int32_t>(0xC000000Du);
+            if (i == aceIndex) { targetOff = off; targetSz = aceSz; }
+            off += aceSz;
+        }
+        uint32_t tailStart = targetOff + targetSz;
+        uint32_t tailBytes = (off > tailStart) ? (off - tailStart) : 0u;
+        for (uint32_t k = 0u; k < tailBytes; ++k) base[targetOff + k] = base[tailStart + k];
+        for (uint32_t k = 0u; k < targetSz; ++k) base[targetOff + tailBytes + k] = 0u;
+        uint16_t newCount = static_cast<uint16_t>(aceCount - 1u);
+        base[4] = static_cast<uint8_t>(newCount & 0xFFu);
+        base[5] = static_cast<uint8_t>((newCount >> 8) & 0xFFu);
+        return 0;
+    }
+
+    static int32_t kRtlSetSaclSecurityDescriptor(
+        void* sd, uint8_t saclPresent, void* sacl, uint8_t saclDefaulted
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkTimeAclSaclCalls, 1u, __ATOMIC_RELAXED);
+        if (!sd) return static_cast<int32_t>(0xC000000Du);
+        auto* p = static_cast<uint8_t*>(sd);
+        if (p[0] != 1u) return static_cast<int32_t>(0xC0000058u);
+        uint16_t ctrl = static_cast<uint16_t>(p[2]) | static_cast<uint16_t>(static_cast<uint16_t>(p[3]) << 8);
+        if ((ctrl & 0x8000u) != 0u) return static_cast<int32_t>(0xC0000079u); // STATUS_INVALID_SECURITY_DESCR (must be absolute)
+        ctrl &= static_cast<uint16_t>(~0x0030u);
+        if (saclPresent) {
+            ctrl |= 0x0010u; // SE_SACL_PRESENT
+            if (saclDefaulted) ctrl |= 0x0020u; // SE_SACL_DEFAULTED
+            *reinterpret_cast<void**>(p + 24) = sacl;
+        } else {
+            *reinterpret_cast<void**>(p + 24) = nullptr;
+        }
+        p[2] = static_cast<uint8_t>(ctrl & 0xFFu);
+        p[3] = static_cast<uint8_t>((ctrl >> 8) & 0xFFu);
+        return 0;
+    }
+
+    static int32_t kRtlGetSaclSecurityDescriptor(
+        const void* sd, uint8_t* saclPresent, void** sacl, uint8_t* saclDefaulted
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkTimeAclSaclCalls, 1u, __ATOMIC_RELAXED);
+        if (!sd || !saclPresent) return static_cast<int32_t>(0xC000000Du);
+        const auto* p = static_cast<const uint8_t*>(sd);
+        if (p[0] != 1u) return static_cast<int32_t>(0xC0000058u);
+        uint16_t ctrl = static_cast<uint16_t>(p[2]) | static_cast<uint16_t>(static_cast<uint16_t>(p[3]) << 8);
+        bool pres = (ctrl & 0x0010u) != 0u;
+        *saclPresent = pres ? 1u : 0u;
+        if (saclDefaulted) *saclDefaulted = (pres && (ctrl & 0x0020u) != 0u) ? 1u : 0u;
+        if (sacl) *sacl = pres ? *reinterpret_cast<void* const*>(p + 24) : nullptr;
+        return 0;
+    }
+
+    static int32_t kRtlLargeIntegerToChar(
+        const uint64_t* value, uint32_t base, int32_t outputLength, char* str
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkTimeAclSaclCalls, 1u, __ATOMIC_RELAXED);
+        if (!value || !str || outputLength <= 1) return static_cast<int32_t>(0xC000000Du);
+        if (base == 0u) base = 10u;
+        if (base != 2u && base != 8u && base != 10u && base != 16u) return static_cast<int32_t>(0xC000000Du);
+        static constexpr char kDig[] = "0123456789ABCDEF";
+        char tmp[72]{};
+        uint64_t v = *value;
+        int32_t n = 0;
+        do { tmp[n++] = kDig[v % base]; v /= base; } while (v > 0ULL && n < 70);
+        if (n + 1 > outputLength) return static_cast<int32_t>(0xC0000023u);
+        for (int32_t i = 0; i < n; ++i) str[i] = tmp[n - 1 - i];
+        str[n] = '\0';
+        return 0;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -8587,6 +8725,14 @@ private:
         if (equalExact(funcName, "RtlSetControlSecurityDescriptor"))    return reinterpret_cast<uint64_t>(&kRtlSetControlSecurityDescriptor);
         if (equalExact(funcName, "RtlValidRelativeSecurityDescriptor")) return reinterpret_cast<uint64_t>(&kRtlValidRelativeSecurityDescriptor);
         if (equalExact(funcName, "RtlInitUTF8StringEx"))                return reinterpret_cast<uint64_t>(&kRtlInitUTF8StringEx);
+        if (equalExact(funcName, "RtlInitUTF8String"))                  return reinterpret_cast<uint64_t>(&kRtlInitUTF8String);
+        if (equalExact(funcName, "ExSystemTimeToLocalTime"))            return reinterpret_cast<uint64_t>(&kExSystemTimeToLocalTime);
+        if (equalExact(funcName, "ExLocalTimeToSystemTime"))            return reinterpret_cast<uint64_t>(&kExLocalTimeToSystemTime);
+        if (equalExact(funcName, "RtlFirstFreeAce"))                    return reinterpret_cast<uint64_t>(&kRtlFirstFreeAce);
+        if (equalExact(funcName, "RtlDeleteAce"))                       return reinterpret_cast<uint64_t>(&kRtlDeleteAce);
+        if (equalExact(funcName, "RtlSetSaclSecurityDescriptor"))       return reinterpret_cast<uint64_t>(&kRtlSetSaclSecurityDescriptor);
+        if (equalExact(funcName, "RtlGetSaclSecurityDescriptor"))       return reinterpret_cast<uint64_t>(&kRtlGetSaclSecurityDescriptor);
+        if (equalExact(funcName, "RtlLargeIntegerToChar"))              return reinterpret_cast<uint64_t>(&kRtlLargeIntegerToChar);
         return 0;
     }
 
@@ -8867,6 +9013,7 @@ public:
     [[nodiscard]] uint32_t getWdkRegAltCalls() const noexcept      { return __atomic_load_n(&m_wdkRegAltCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkVerOemCalls() const noexcept      { return __atomic_load_n(&m_wdkVerOemCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkRunOnceSdCalls() const noexcept   { return __atomic_load_n(&m_wdkRunOnceSdCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkTimeAclSaclCalls() const noexcept { return __atomic_load_n(&m_wdkTimeAclSaclCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

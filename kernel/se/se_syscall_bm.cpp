@@ -2212,6 +2212,30 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x140) { // NtHlinkIcmTxfGpOpMica (Milestone 104, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaHlinkIcmTxfGpOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaHlinkIcmTxfGpOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.text[sizeof(req.text) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t st = HalpExecuteM104Op(callerPid, false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x141) { // NtQueryM104Telemetry (Milestone 104, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM104Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaM104Telemetry tel{};
+        HalpFillM104Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -4614,6 +4638,85 @@ uint32_t HalpExecuteM103Op(
         }
         case micant::abi::MICA_M103_OP_DCI_NOTE:
             eng.dciNoteOp(isAp); req.statusOut = 0u; return 0u;
+        default:
+            req.statusOut = 87u; return 0xC000000Du;
+    }
+}
+
+uint32_t HalpExecuteM104Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaHlinkIcmTxfGpOpReq& req
+) noexcept {
+    auto& eng = micant::km::hlink_icm_txf_gp104_baremetal::BareMetalM104Engine::get();
+    switch (req.op) {
+        case micant::abi::MICA_M104_OP_HLINK_OPEN: {
+            uint64_t h = eng.hlinkOpen(callerPid, isAp, req.arg0, req.flags, req.text);
+            req.handle = h; req.result0 = h; req.statusOut = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M104_OP_HLINK_CLOSE: {
+            bool ok = eng.hlinkClose(callerPid, isAp, req.handle);
+            req.statusOut = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M104_OP_HLINK_SET_REF:
+            eng.hlinkSetRef(isAp, req.arg0, req.text); req.statusOut = 0u; return 0u;
+        case micant::abi::MICA_M104_OP_HLINK_GET_REF: {
+            char tmp[96]{};
+            bool ok = eng.hlinkGetRef(isAp, req.arg0, tmp, sizeof(tmp));
+            if (ok) {
+                std::memset(req.text, 0, sizeof(req.text));
+                size_t k = 0; while (tmp[k] && k + 1u < sizeof(req.text)) { req.text[k] = tmp[k]; ++k; }
+            }
+            req.statusOut = ok ? 0u : 2u; return ok ? 0u : 0xC0000034u;
+        }
+        case micant::abi::MICA_M104_OP_HLINK_NOTE:
+            eng.hlinkNoteOp(isAp); req.statusOut = 0u; return 0u;
+        case micant::abi::MICA_M104_OP_ICM_OPEN: {
+            uint64_t h = eng.icmOpen(callerPid, isAp, req.arg0, req.flags, req.text);
+            req.handle = h; req.result0 = h; req.statusOut = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M104_OP_ICM_CLOSE: {
+            bool ok = eng.icmClose(callerPid, isAp, req.handle);
+            req.statusOut = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M104_OP_ICM_NOTE:
+            eng.icmNoteOp(isAp); req.statusOut = 0u; return 0u;
+        case micant::abi::MICA_M104_OP_TXF_OPEN: {
+            uint64_t h = eng.txfOpen(callerPid, isAp, req.arg0, req.flags, req.text);
+            req.handle = h; req.result0 = h; req.statusOut = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M104_OP_TXF_CLOSE: {
+            bool ok = eng.txfClose(callerPid, isAp, req.handle);
+            req.statusOut = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M104_OP_TXF_READ: {
+            uint32_t rc = eng.txfRead(callerPid, isAp, req.handle);
+            req.outCount = rc; req.statusOut = rc ? 0u : 6u; return rc ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M104_OP_GP_LINK_ADD: {
+            // text encodes "gpo|container"
+            char gpo[64]{}, cont[64]{};
+            size_t i = 0, g = 0, c = 0;
+            while (req.text[i] && req.text[i] != '|' && g + 1u < sizeof(gpo)) gpo[g++] = req.text[i++];
+            if (req.text[i] == '|') ++i;
+            while (req.text[i] && c + 1u < sizeof(cont)) cont[c++] = req.text[i++];
+            bool ok = eng.gpoAddLink(isAp, gpo, cont);
+            req.statusOut = ok ? 0u : 14u; return ok ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M104_OP_GP_LINK_DEL: {
+            char gpo[64]{}, cont[64]{};
+            size_t i = 0, g = 0, c = 0;
+            while (req.text[i] && req.text[i] != '|' && g + 1u < sizeof(gpo)) gpo[g++] = req.text[i++];
+            if (req.text[i] == '|') ++i;
+            while (req.text[i] && c + 1u < sizeof(cont)) cont[c++] = req.text[i++];
+            bool ok = eng.gpoDelLink(isAp, gpo, cont);
+            req.statusOut = ok ? 0u : 2u; return ok ? 0u : 0xC0000034u;
+        }
+        case micant::abi::MICA_M104_OP_GP_LINK_DEL_ALL: {
+            uint32_t rm = eng.gpoDelAllLinks(isAp, req.text);
+            req.outCount = rm; req.statusOut = 0u; return 0u;
+        }
+        case micant::abi::MICA_M104_OP_GP_NOTE:
+            eng.gpoNoteOp(isAp); req.statusOut = 0u; return 0u;
         default:
             req.statusOut = 87u; return 0xC000000Du;
     }
