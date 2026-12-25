@@ -91,6 +91,7 @@
 #include "micant/shared/abi/dx941_hcsst_whp_webauthn123.hpp"
 #include "micant/shared/abi/dx940_whve_drm_dism124.hpp"
 #include "micant/shared/abi/dx939_wsl_xapo_x3d125.hpp"
+#include "micant/shared/abi/dx938_mfp_bcprim_xiuap126.hpp"
 
 extern "C" {
 
@@ -441,6 +442,7 @@ __declspec(dllimport) uint64_t NtQueryM122Telemetry(micant::abi::MicaM122Telemet
 __declspec(dllimport) uint64_t NtQueryM123Telemetry(micant::abi::MicaM123Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryM124Telemetry(micant::abi::MicaM124Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryM125Telemetry(micant::abi::MicaM125Telemetry* outTel, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtQueryM126Telemetry(micant::abi::MicaM126Telemetry* outTel, uint32_t outLen) noexcept;
 
 static void K32EnsureCwdInit() noexcept;
 static void K32WideToAsciiPath(const wchar_t* src, char* dst, size_t dstCap) noexcept;
@@ -9229,6 +9231,16 @@ __declspec(dllexport) int32_t QueryM125TelemetryMica(
 ) noexcept {
     if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
     uint64_t st = NtQueryM125Telemetry(outTel, sizeof(micant::abi::MicaM125Telemetry));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryM126TelemetryMica(
+    micant::abi::MicaM126Telemetry* outTel
+) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryM126Telemetry(outTel, sizeof(micant::abi::MicaM126Telemetry));
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;

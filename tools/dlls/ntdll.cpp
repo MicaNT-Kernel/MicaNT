@@ -101,6 +101,7 @@
 #include "micant/shared/abi/dx941_hcsst_whp_webauthn123.hpp"
 #include "micant/shared/abi/dx940_whve_drm_dism124.hpp"
 #include "micant/shared/abi/dx939_wsl_xapo_x3d125.hpp"
+#include "micant/shared/abi/dx938_mfp_bcprim_xiuap126.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5662,6 +5663,27 @@ __declspec(dllexport) uint64_t NtQueryM125Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaM125Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x16B, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 126: d3dx9_38/mfplay/bcryptprimitives/xinputuap (218 DLLs!)
+//   + 233 API-Sets + 640 Unique WDK Exports (0x16C & 0x16D)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtDx938MfpBcprimXiuapOpMica(
+    micant::abi::MicaDx938MfpBcprimXiuapOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaDx938MfpBcprimXiuapOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x16C, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryM126Telemetry(
+    micant::abi::MicaM126Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaM126Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x16D, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

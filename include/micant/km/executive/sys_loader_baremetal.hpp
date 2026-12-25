@@ -312,6 +312,9 @@ private:
     volatile uint32_t             m_wdk632Calls{0};
     alignas(4096) uint8_t         m_reservedMapBuf[4096]{};
     bool                          m_reservedMapInUse{false};
+    volatile uint32_t             m_wdk640Calls{0};
+    volatile uint32_t             m_infoHardErrors{0};
+    uint64_t                      m_synthEprocessObj{0xFFFFF80000004000ULL};
     volatile uint64_t             m_unbiasedInterruptTime{1000000ULL};
     micant::km::smp_baremetal::TicketSpinLock m_slistLock{};
 
@@ -10277,6 +10280,58 @@ private:
         return 0;
     }
 
+    // Milestone 126: 640-Export Unique WDK (InformationalHardError + Ps Session/Wow64/PEB/ThreadProc!)
+    static uint8_t kIoRaiseInformationalHardError(
+        int32_t /*errorStatus*/, const micant::abi::MicaDdkUnicodeString* /*str*/, void* /*thread*/
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk640Calls, 1u, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&self.m_infoHardErrors, 1u, __ATOMIC_RELAXED);
+        return 1u;
+    }
+
+    static uint32_t kPsGetCurrentProcessSessionId() noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk640Calls, 1u, __ATOMIC_RELAXED);
+        return 1u; // Session 1 (Interactive Executive Desktop)
+    }
+
+    static uint32_t kPsGetProcessSessionId(void* process) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk640Calls, 1u, __ATOMIC_RELAXED);
+        return process ? 1u : 0u;
+    }
+
+    static void* kPsGetProcessWow64Process(void* /*process*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk640Calls, 1u, __ATOMIC_RELAXED);
+        return nullptr; // Native 64-bit process
+    }
+
+    static uint8_t kPsIsThreadTerminating(void* /*thread*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk640Calls, 1u, __ATOMIC_RELAXED);
+        return 0u; // Active thread
+    }
+
+    static void* kPsGetThreadProcessId(void* thread) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk640Calls, 1u, __ATOMIC_RELAXED);
+        return thread ? reinterpret_cast<void*>(2004ULL) : reinterpret_cast<void*>(4ULL);
+    }
+
+    static void* kPsGetThreadProcess(void* /*thread*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk640Calls, 1u, __ATOMIC_RELAXED);
+        return &self.m_synthEprocessObj;
+    }
+
+    static void* kPsGetProcessPeb(void* process) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk640Calls, 1u, __ATOMIC_RELAXED);
+        return process ? reinterpret_cast<void*>(0x0000008000001000ULL) : nullptr;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -10911,6 +10966,14 @@ private:
         if (equalExact(funcName, "MmInitializeMdl"))                          return reinterpret_cast<uint64_t>(&kMmInitializeMdl);
         if (equalExact(funcName, "MmAdvanceMdl"))                             return reinterpret_cast<uint64_t>(&kMmAdvanceMdl);
         if (equalExact(funcName, "MmProtectMdlSystemAddress"))                return reinterpret_cast<uint64_t>(&kMmProtectMdlSystemAddress);
+        if (equalExact(funcName, "IoRaiseInformationalHardError"))            return reinterpret_cast<uint64_t>(&kIoRaiseInformationalHardError);
+        if (equalExact(funcName, "PsGetCurrentProcessSessionId"))             return reinterpret_cast<uint64_t>(&kPsGetCurrentProcessSessionId);
+        if (equalExact(funcName, "PsGetProcessSessionId"))                    return reinterpret_cast<uint64_t>(&kPsGetProcessSessionId);
+        if (equalExact(funcName, "PsGetProcessWow64Process"))                 return reinterpret_cast<uint64_t>(&kPsGetProcessWow64Process);
+        if (equalExact(funcName, "PsIsThreadTerminating"))                    return reinterpret_cast<uint64_t>(&kPsIsThreadTerminating);
+        if (equalExact(funcName, "PsGetThreadProcessId"))                     return reinterpret_cast<uint64_t>(&kPsGetThreadProcessId);
+        if (equalExact(funcName, "PsGetThreadProcess"))                       return reinterpret_cast<uint64_t>(&kPsGetThreadProcess);
+        if (equalExact(funcName, "PsGetProcessPeb"))                          return reinterpret_cast<uint64_t>(&kPsGetProcessPeb);
         return 0;
     }
 
@@ -11213,6 +11276,7 @@ public:
     [[nodiscard]] uint32_t getWdk616Calls() const noexcept { return __atomic_load_n(&m_wdk616Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk624Calls() const noexcept { return __atomic_load_n(&m_wdk624Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk632Calls() const noexcept { return __atomic_load_n(&m_wdk632Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk640Calls() const noexcept { return __atomic_load_n(&m_wdk640Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

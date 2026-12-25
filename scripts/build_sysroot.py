@@ -443,6 +443,10 @@ def main():
         ("tools/dlls/wslapi.cpp", "wslapi.dll"),
         ("tools/dlls/xapofx1_5.cpp", "xapofx1_5.dll"),
         ("tools/dlls/x3daudio1_7.cpp", "x3daudio1_7.dll"),
+        ("tools/dlls/d3dx9_38.cpp", "d3dx9_38.dll"),
+        ("tools/dlls/mfplay.cpp", "mfplay.dll"),
+        ("tools/dlls/bcryptprimitives.cpp", "bcryptprimitives.dll"),
+        ("tools/dlls/xinputuap.cpp", "xinputuap.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -2307,6 +2311,40 @@ def main():
                     cmd.append(str(ntdll_implib))
                 x3daudio17_implib = repo_root / "build" / "libx3daudio1_7.a"
                 cmd.append(f"-Wl,--out-implib,{x3daudio17_implib}")
+            elif name == "d3dx9_38.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                d3dx938_implib = repo_root / "build" / "libd3dx9_38.a"
+                cmd.append(f"-Wl,--out-implib,{d3dx938_implib}")
+            elif name == "mfplay.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                mfplay_implib = repo_root / "build" / "libmfplay.a"
+                cmd.append(f"-Wl,--out-implib,{mfplay_implib}")
+            elif name == "bcryptprimitives.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                bcprim_implib = repo_root / "build" / "libbcryptprimitives.a"
+                cmd.append(f"-Wl,--out-implib,{bcprim_implib}")
+            elif name == "xinputuap.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                xinputuap_implib = repo_root / "build" / "libxinputuap.a"
+                cmd.append(f"-Wl,--out-implib,{xinputuap_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -4666,6 +4704,38 @@ def main():
         ]
         run_command(cmd_m125, "win32_m125_test.exe")
         print(f"      {GREEN}Compiled win32_m125_test.exe ({m125_out.stat().st_size:,} bytes, dynamic KERNEL32+D3DX9_39+WSLAPI+XAPOFX1_5+X3DAUDIO1_7 IAT){RESET}")
+
+    # Milestone 126: 218 Known DLLs (d3dx9_38/mfplay/bcryptprimitives/xinputuap) | 233 API-Sets | 640 WDK | 677/677!
+    unmod_m126_src = repo_root / "tools" / "unmod_m126_cxx23.cpp"
+    if unmod_m126_src.exists():
+        unmod_m126_out = system32 / "unmod_m126_cxx23.exe"
+        cmd_um126 = [
+            cxx, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m126_src), "-ld3dx9_38", "-lmfplay", "-lbcryptprimitives", "-lxinputuap", "-luuid", "-o", str(unmod_m126_out)
+        ]
+        run_command(cmd_um126, "unmod_m126_cxx23.exe (Unmodified Retail C++23 D3DX9_38+MFPLAY+BCRYPTPRIMITIVES+XINPUTUAP)")
+        print(f"      {GREEN}Compiled unmod_m126_cxx23.exe ({unmod_m126_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 D3DX9_38+MFPLAY+BCRYPTPRIMITIVES+XINPUTUAP){RESET}")
+
+    d3dx938_implib   = repo_root / "build" / "libd3dx9_38.a"
+    mfplay_implib    = repo_root / "build" / "libmfplay.a"
+    bcprim_implib    = repo_root / "build" / "libbcryptprimitives.a"
+    xinputuap_implib = repo_root / "build" / "libxinputuap.a"
+    m126_src = repo_root / "tools" / "win32_m126_test.cpp"
+    if (kernel32_implib.exists() and d3dx938_implib.exists() and mfplay_implib.exists()
+            and bcprim_implib.exists() and xinputuap_implib.exists() and m126_src.exists()):
+        m126_out = system32 / "win32_m126_test.exe"
+        cmd_m126 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m126_src),
+            str(kernel32_implib), str(d3dx938_implib), str(mfplay_implib),
+            str(bcprim_implib), str(xinputuap_implib),
+            "-o", str(m126_out)
+        ]
+        run_command(cmd_m126, "win32_m126_test.exe")
+        print(f"      {GREEN}Compiled win32_m126_test.exe ({m126_out.stat().st_size:,} bytes, dynamic KERNEL32+D3DX9_38+MFPLAY+BCRYPTPRIMITIVES+XINPUTUAP IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
