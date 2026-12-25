@@ -18,6 +18,7 @@
 #include "micant/km/hal/smp.hpp"
 #include "micant/km/executive/ntoskrnl_loader.hpp"
 #include "micant/shared/abi/boot_hal_sec.hpp"
+#include "micant/shared/abi/uefi_hardening128.hpp"
 #include "micant/shared/crypto/ed25519_boot.hpp"
 #include "../test/unmodified_fixture.hpp"
 #include <new>
@@ -1317,6 +1318,7 @@ static uint64_t s_ntoskrnlEntryPoint = 0;
 static micant::km::executive::NtoskrnlLoadedImageInfo s_loadedNtoskrnlInfo{};
 alignas(16) static micant::abi::MicaBootSecurityBlock s_bootSecBlock{};
 alignas(16) static micant::abi::MicaBootScaleExtension s_bootScaleExt{};
+alignas(16) static micant::abi::MicaUefiHandover128 s_uefiHandover128{};
 
 // Milestone 44: Sovereign 100% Clean-Room winload.efi Boot Assets & 4-Level Boot Page Tables
 inline constexpr uint64_t kBootHighHalfBase   = 0xFFFFF80000000000ULL; // PML4[496]: Canonical NT Kernel High-Half
@@ -1584,6 +1586,7 @@ static uint32_t buildSovereignBootPageTablesAndMapUefiRuntime(
 
     // 3. Populate virtualStart = 0xFFFFFB00'00000000 + physicalStart for all EFI_MEMORY_RUNTIME descriptors
     uint32_t rtRegionsMapped = 0;
+    uint32_t fallbackMatCount = 0;
     if (memMapBuf && descSize >= sizeof(micant::uefi::EfiMemoryDescriptor)) {
         size_t descCount = static_cast<size_t>(memMapSize / descSize);
         for (size_t i = 0; i < descCount; ++i) {
@@ -1596,8 +1599,21 @@ static uint32_t buildSovereignBootPageTablesAndMapUefiRuntime(
                 } else {
                     d->virtualStart = d->physicalStart;
                 }
+                if (s_uefiHandover128.memAttrTableFound == 0u &&
+                    fallbackMatCount < micant::abi::MICA_UEFI128_MAX_MAT_DESCS) {
+                    auto& outD = s_uefiHandover128.memAttrDescs[fallbackMatCount++];
+                    outD.physStart = d->physicalStart;
+                    outD.numPages  = d->numberOfPages;
+                    outD.attribute = d->attribute;
+                    outD.memType   = d->type;
+                    outD.reserved  = 0u;
+                }
             }
         }
+    }
+    s_uefiHandover128.rtMemMapCount = rtRegionsMapped;
+    if (s_uefiHandover128.memAttrTableFound == 0u && fallbackMatCount > 0u) {
+        s_uefiHandover128.memAttrCount = fallbackMatCount;
     }
     return rtRegionsMapped;
 }
@@ -1762,21 +1778,102 @@ static void harvestBootEntropyAndFirmwareSec(
     ent.finalize(outSec.bootEntropySeed);
     outSec.entropySourceMask = mask;
 
-    // Discover SMBIOS 3.0 / 2.x firmware table from UEFI Configuration Table
+    // Discover SMBIOS 3.0 / 2.x firmware table & EFI_MEMORY_ATTRIBUTES_TABLE from UEFI Configuration Table
+    s_uefiHandover128 = micant::abi::MicaUefiHandover128{};
+    s_uefiHandover128.magic   = micant::abi::MICA_UEFI_HANDOVER128_MAGIC;
+    s_uefiHandover128.version = 1u;
+    if (systemTable) {
+        s_uefiHandover128.uefiSpecRevision = systemTable->hdr.revision;
+        s_uefiHandover128.firmwareRevision = systemTable->firmwareRevision;
+        if (systemTable->firmwareVendor) {
+            size_t vi = 0u;
+            while (systemTable->firmwareVendor[vi] != 0 && vi + 1u < sizeof(s_uefiHandover128.firmwareVendor)) {
+                wchar_t wc = systemTable->firmwareVendor[vi];
+                s_uefiHandover128.firmwareVendor[vi] = (wc >= 0x20 && wc <= 0x7E) ? static_cast<char>(wc) : '?';
+                ++vi;
+            }
+            s_uefiHandover128.firmwareVendor[vi] = '\0';
+        }
+    }
+
+    static constexpr micant::uefi::EfiGuid kEfiMemoryAttributesTableGuid = {
+        0xdcfa911du, 0x26ebu, 0x469fu, { 0xa2, 0x20, 0x38, 0xb7, 0xdc, 0x46, 0x12, 0x20 }
+    };
+    struct RawEfiMemAttrTableHdr {
+        uint32_t version;
+        uint32_t numberOfEntries;
+        uint32_t descriptorSize;
+        uint32_t flags;
+    };
+
     if (systemTable && systemTable->configurationTable && systemTable->numberOfTableEntries > 0) {
         for (uint64_t i = 0; i < systemTable->numberOfTableEntries && i < 64ULL; ++i) {
             const auto& entry = systemTable->configurationTable[i];
-            if (entry.vendorGuid == micant::uefi::SMBIOS3_TABLE_GUID) {
+            if (entry.vendorGuid == micant::uefi::SMBIOS3_TABLE_GUID && entry.vendorTable) {
                 outSec.smbiosPhys = reinterpret_cast<uint64_t>(entry.vendorTable);
-                break;
-            }
-            if (entry.vendorGuid == micant::uefi::SMBIOS_TABLE_GUID && outSec.smbiosPhys == 0) {
-                outSec.smbiosPhys = reinterpret_cast<uint64_t>(entry.vendorTable);
+                s_uefiHandover128.smbiosEntryPhys = outSec.smbiosPhys;
+                const auto* ep = static_cast<const uint8_t*>(entry.vendorTable);
+                if (ep[0] == '_' && ep[1] == 'S' && ep[2] == 'M' && ep[3] == '3' && ep[4] == '_') {
+                    s_uefiHandover128.smbiosIs30  = 1u;
+                    s_uefiHandover128.smbiosMajor = ep[7];
+                    s_uefiHandover128.smbiosMinor = ep[8];
+                    uint32_t maxSz = 0u;
+                    uint64_t tblPhys = 0ULL;
+                    std::memcpy(&maxSz, ep + 12, sizeof(maxSz));
+                    std::memcpy(&tblPhys, ep + 16, sizeof(tblPhys));
+                    s_uefiHandover128.smbiosTablePhys = tblPhys;
+                    if (tblPhys != 0ULL && maxSz > 0u) {
+                        uint32_t take = (maxSz < micant::abi::MICA_UEFI128_MAX_SMBIOS_RAW)
+                                      ? maxSz : micant::abi::MICA_UEFI128_MAX_SMBIOS_RAW;
+                        std::memcpy(s_uefiHandover128.smbiosRaw, reinterpret_cast<const void*>(tblPhys), take);
+                        s_uefiHandover128.smbiosRawLen = take;
+                    }
+                }
+            } else if (entry.vendorGuid == micant::uefi::SMBIOS_TABLE_GUID && entry.vendorTable && s_uefiHandover128.smbiosRawLen == 0u) {
+                if (outSec.smbiosPhys == 0) outSec.smbiosPhys = reinterpret_cast<uint64_t>(entry.vendorTable);
+                s_uefiHandover128.smbiosEntryPhys = reinterpret_cast<uint64_t>(entry.vendorTable);
+                const auto* ep = static_cast<const uint8_t*>(entry.vendorTable);
+                if (ep[0] == '_' && ep[1] == 'S' && ep[2] == 'M' && ep[3] == '_') {
+                    s_uefiHandover128.smbiosIs30  = 0u;
+                    s_uefiHandover128.smbiosMajor = ep[6];
+                    s_uefiHandover128.smbiosMinor = ep[7];
+                    uint16_t tblLen = 0u;
+                    uint32_t tblPhys32 = 0u;
+                    std::memcpy(&tblLen, ep + 22, sizeof(tblLen));
+                    std::memcpy(&tblPhys32, ep + 24, sizeof(tblPhys32));
+                    s_uefiHandover128.smbiosTablePhys = static_cast<uint64_t>(tblPhys32);
+                    if (tblPhys32 != 0u && tblLen > 0u) {
+                        uint32_t take = (static_cast<uint32_t>(tblLen) < micant::abi::MICA_UEFI128_MAX_SMBIOS_RAW)
+                                      ? static_cast<uint32_t>(tblLen) : micant::abi::MICA_UEFI128_MAX_SMBIOS_RAW;
+                        std::memcpy(s_uefiHandover128.smbiosRaw, reinterpret_cast<const void*>(static_cast<uint64_t>(tblPhys32)), take);
+                        s_uefiHandover128.smbiosRawLen = take;
+                    }
+                }
+            } else if (entry.vendorGuid == kEfiMemoryAttributesTableGuid && entry.vendorTable) {
+                const auto* mat = static_cast<const RawEfiMemAttrTableHdr*>(entry.vendorTable);
+                if (mat->descriptorSize >= sizeof(micant::uefi::EfiMemoryDescriptor) && mat->numberOfEntries > 0u) {
+                    s_uefiHandover128.memAttrTableFound = 1u;
+                    s_uefiHandover128.memAttrVersion    = mat->version;
+                    const auto* rawDescs = static_cast<const uint8_t*>(entry.vendorTable) + sizeof(RawEfiMemAttrTableHdr);
+                    uint32_t take = (mat->numberOfEntries < micant::abi::MICA_UEFI128_MAX_MAT_DESCS)
+                                  ? mat->numberOfEntries : micant::abi::MICA_UEFI128_MAX_MAT_DESCS;
+                    for (uint32_t mi = 0; mi < take; ++mi) {
+                        micant::uefi::EfiMemoryDescriptor md{};
+                        std::memcpy(&md, rawDescs + static_cast<size_t>(mi) * mat->descriptorSize, sizeof(md));
+                        auto& dst = s_uefiHandover128.memAttrDescs[mi];
+                        dst.physStart = md.physicalStart;
+                        dst.numPages  = md.numberOfPages;
+                        dst.attribute = md.attribute;
+                        dst.memType   = md.type;
+                        dst.reserved  = 0u;
+                    }
+                    s_uefiHandover128.memAttrCount = take;
+                }
             }
         }
     }
 
-    // Query UEFI EFI_GLOBAL_VARIABLE SecureBoot & SetupMode flags
+    // Query UEFI EFI_GLOBAL_VARIABLE & EFI_IMAGE_SECURITY_DATABASE_GUID SecureBoot/BootOrder/PK/KEK/db/dbx audit
     if (systemTable && systemTable->runtimeServices && systemTable->runtimeServices->getVariable) {
         using GetVarFn = micant::uefi::EfiStatus (*)(
             const wchar_t*, const micant::uefi::EfiGuid*, uint32_t*, uint64_t*, void*
@@ -1784,17 +1881,45 @@ static void harvestBootEntropyAndFirmwareSec(
         static constexpr micant::uefi::EfiGuid kGlobalVarGuid = {
             0x8BE4DF61u, 0x93CAu, 0x11D2u, { 0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C }
         };
+        static constexpr micant::uefi::EfiGuid kImgSecDbGuid = {
+            0xd719b2cbu, 0x3d3au, 0x4596u, { 0xa3, 0xbc, 0xda, 0xd0, 0x0e, 0x67, 0x65, 0x6f }
+        };
         auto getVar = reinterpret_cast<GetVarFn>(systemTable->runtimeServices->getVariable);
-        uint8_t val = 0; uint32_t attrs = 0; uint64_t sz = sizeof(val);
-        if (getVar(L"SecureBoot", &kGlobalVarGuid, &attrs, &sz, &val) == micant::uefi::EFI_SUCCESS && sz == 1) {
-            outSec.uefiSecureBoot = val;
-            outSec.uefiVarQueried = 1u;
+        auto queryByte = [&](const wchar_t* name, uint32_t& outField) noexcept -> bool {
+            uint8_t v = 0; uint32_t a = 0; uint64_t sz = sizeof(v);
+            if (getVar(name, &kGlobalVarGuid, &a, &sz, &v) == micant::uefi::EFI_SUCCESS && sz == 1u) {
+                outField = v;
+                return true;
+            }
+            return false;
+        };
+        auto queryVarSize = [&](const wchar_t* name, const micant::uefi::EfiGuid& guid) noexcept -> uint32_t {
+            uint32_t a = 0; uint64_t sz = 0; uint8_t dummy = 0;
+            micant::uefi::EfiStatus st = getVar(name, &guid, &a, &sz, &dummy);
+            if (st == micant::uefi::EFI_BUFFER_TOO_SMALL || st == micant::uefi::EFI_SUCCESS) {
+                return static_cast<uint32_t>(sz);
+            }
+            return 0u;
+        };
+
+        if (queryByte(L"SecureBoot", outSec.uefiSecureBoot)) outSec.uefiVarQueried = 1u;
+        if (queryByte(L"SetupMode", outSec.uefiSetupMode))   outSec.uefiVarQueried = 1u;
+        s_uefiHandover128.secureBoot = outSec.uefiSecureBoot;
+        s_uefiHandover128.setupMode  = outSec.uefiSetupMode;
+        (void)queryByte(L"VendorKeys",   s_uefiHandover128.vendorKeys);
+        (void)queryByte(L"AuditMode",    s_uefiHandover128.auditMode);
+        (void)queryByte(L"DeployedMode", s_uefiHandover128.deployedMode);
+
+        uint16_t bootCur = 0u; uint32_t bcAttrs = 0u; uint64_t bcSz = sizeof(bootCur);
+        if (getVar(L"BootCurrent", &kGlobalVarGuid, &bcAttrs, &bcSz, &bootCur) == micant::uefi::EFI_SUCCESS && bcSz == 2u) {
+            s_uefiHandover128.bootCurrent = bootCur;
         }
-        val = 0; attrs = 0; sz = sizeof(val);
-        if (getVar(L"SetupMode", &kGlobalVarGuid, &attrs, &sz, &val) == micant::uefi::EFI_SUCCESS && sz == 1) {
-            outSec.uefiSetupMode = val;
-            outSec.uefiVarQueried = 1u;
-        }
+        uint32_t bootOrderBytes = queryVarSize(L"BootOrder", kGlobalVarGuid);
+        s_uefiHandover128.bootOrderCount = bootOrderBytes / 2u;
+        s_uefiHandover128.pkSize  = queryVarSize(L"PK",  kGlobalVarGuid);
+        s_uefiHandover128.kekSize = queryVarSize(L"KEK", kGlobalVarGuid);
+        s_uefiHandover128.dbSize  = queryVarSize(L"db",  kImgSecDbGuid);
+        s_uefiHandover128.dbxSize = queryVarSize(L"dbx", kImgSecDbGuid);
     }
 }
 
@@ -3023,11 +3148,22 @@ extern "C" micant::uefi::EfiStatus EfiMain(
                     .sizeOfImage = sizeof(micant::bootloader::s_bootSecBlock),
                     .entryPoint  = 0
                 });
+                micant::bootloader::s_uefiHandover128.gopPhysBase  = engine.getLpb().framebuffer.physicalBase;
+                micant::bootloader::s_uefiHandover128.gopSizeBytes = engine.getLpb().framebuffer.size;
+                micant::bootloader::s_uefiHandover128.gopWidth     = engine.getLpb().framebuffer.width;
+                micant::bootloader::s_uefiHandover128.gopHeight    = engine.getLpb().framebuffer.height;
                 engine.getLpb().bootModules.push_back({
                     .baseDllName = L"MicaBootScale52",
                     .fullDllName = L"\\MicaBootScale52",
                     .dllBase     = micant::bootloader::kBootHighHalfBase + reinterpret_cast<uint64_t>(&micant::bootloader::s_bootScaleExt),
                     .sizeOfImage = sizeof(micant::bootloader::s_bootScaleExt),
+                    .entryPoint  = 0
+                });
+                engine.getLpb().bootModules.push_back({
+                    .baseDllName = L"MicaUefi128",
+                    .fullDllName = L"\\MicaUefi128",
+                    .dllBase     = micant::bootloader::kBootHighHalfBase + reinterpret_cast<uint64_t>(&micant::bootloader::s_uefiHandover128),
+                    .sizeOfImage = sizeof(micant::bootloader::s_uefiHandover128),
                     .entryPoint  = 0
                 });
                 micant::bootloader::UartSerial::print("[MicaNT Boot52] Multi-Entry BCD Entries=");

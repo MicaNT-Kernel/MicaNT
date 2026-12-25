@@ -7307,6 +7307,71 @@ extern "C" micant::NtStatus KiSystemStartup(
                 UartSerial::printDec(ksec.isPcr8ChainVerified() ? 1u : 0u);
                 UartSerial::print("\r\n");
             }
+        } else if (mod.baseDllName == L"MicaUefi128" && mod.dllBase != 0 && mod.sizeOfImage >= sizeof(micant::abi::MicaUefiHandover128)) {
+            const auto& bs = micant::km::sec_baremetal::BareMetalKernelSec::get().getBootSec();
+            auto& uefi128 = micant::km::uefi128_baremetal::BareMetalUefiHardening128::get();
+            if (uefi128.ingestHandover(
+                    reinterpret_cast<const void*>(mod.dllBase),
+                    mod.sizeOfImage,
+                    bs.uefiSetVirtualMapOk ? bs.uefiRuntimeServicesVa : 0ULL,
+                    bs.bootLoadOptions)) {
+                (void)uefi128.enforceRuntimeMemoryAttributesWx();
+                uefi128.probePostBootRuntimeServices();
+                (void)micant::cpu::programPatWriteCombining();
+                (void)uefi128.remapGopFramebufferWriteCombining(
+                    lpb->framebuffer.physicalBase, lpb->framebuffer.size
+                );
+                uefi128.verifyMmioExWriteCombining();
+
+                micant::abi::MicaUefi128Telemetry ut{};
+                uefi128.queryTelemetry(ut, 1u, 0u);
+                UartSerial::print("[UEFI-100] Vendor='");
+                UartSerial::print(ut.firmwareVendor);
+                UartSerial::print("' Spec=0x");
+                UartSerial::printHex64(ut.uefiSpecRevision);
+                UartSerial::print(" | MAT W^X=");
+                UartSerial::printDec(ut.matWxEnforced);
+                UartSerial::print("(RO=");
+                UartSerial::printDec(ut.matRoPages);
+                UartSerial::print(" XP=");
+                UartSerial::printDec(ut.matXpPages);
+                UartSerial::print(" PTs=");
+                UartSerial::printDec(ut.matStaticPtsUsed);
+                UartSerial::print(") | RT(Time=");
+                UartSerial::printDec(ut.rtGetTimeOk);
+                UartSerial::print(" GetV=");
+                UartSerial::printDec(ut.rtGetVarOk);
+                UartSerial::print(" Enum=");
+                UartSerial::printDec(ut.rtEnumeratedVarCount);
+                UartSerial::print(" SetV=");
+                UartSerial::printDec(ut.rtSetVarRoundtripOk);
+                UartSerial::print("(st=0x");
+                UartSerial::printHex64(ut.rtSetVarStatusLo);
+                UartSerial::print(") QInfo=");
+                UartSerial::printDec(ut.rtQueryVarInfoOk);
+                UartSerial::print(" Rst=");
+                UartSerial::printDec(ut.rtResetWired);
+                UartSerial::print(") | PAT=0x");
+                UartSerial::printHex64(ut.patActualMsr);
+                UartSerial::print(" GOP_WC=");
+                UartSerial::printDec(ut.gopWcActive);
+                UartSerial::print("(");
+                UartSerial::printDec(ut.gopWcPages);
+                UartSerial::print("pg) MmExWC=");
+                UartSerial::printDec(ut.mmioExWcTested);
+                UartSerial::print(" | SMBIOS=");
+                UartSerial::printDec(ut.smbiosMajor);
+                UartSerial::putChar('.');
+                UartSerial::printDec(ut.smbiosMinor);
+                UartSerial::print("(");
+                UartSerial::printDec(ut.smbiosRawLen);
+                UartSerial::print("B,");
+                UartSerial::printDec(ut.smbiosStructCount);
+                UartSerial::print("s) BCDPol=0x");
+                UartSerial::printHex64(ut.bcdPolicyFlags);
+                UartSerial::print("\r\n");
+                LogKernel("[UEFI-100] PML4[502] MAT W^X + Post-Boot RT + PAT4 GOP WC + SMBIOS3 Active!");
+            }
         } else if (mod.baseDllName == L"BootSystemHive" && mod.dllBase != 0 && mod.sizeOfImage >= 4096u) {
             const auto* hb = reinterpret_cast<const uint8_t*>(mod.dllBase);
             if (hb[0] == 'r' && hb[1] == 'e' && hb[2] == 'g' && hb[3] == 'f') {

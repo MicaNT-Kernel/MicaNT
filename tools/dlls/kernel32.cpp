@@ -93,6 +93,7 @@
 #include "micant/shared/abi/dx939_wsl_xapo_x3d125.hpp"
 #include "micant/shared/abi/dx938_mfp_bcprim_xiuap126.hpp"
 #include "micant/shared/abi/dx1143_dml_dx1043_cbase127.hpp"
+#include "micant/shared/abi/uefi_hardening128.hpp"
 
 extern "C" {
 
@@ -445,6 +446,8 @@ __declspec(dllimport) uint64_t NtQueryM124Telemetry(micant::abi::MicaM124Telemet
 __declspec(dllimport) uint64_t NtQueryM125Telemetry(micant::abi::MicaM125Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryM126Telemetry(micant::abi::MicaM126Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryM127Telemetry(micant::abi::MicaM127Telemetry* outTel, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtQueryUefiHardening128(micant::abi::MicaUefi128Telemetry* outTel, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtFirmwareEnvAndTableOp128(micant::abi::MicaFirmwareOpReq* req, uint32_t reqLen) noexcept;
 
 static void K32EnsureCwdInit() noexcept;
 static void K32WideToAsciiPath(const wchar_t* src, char* dst, size_t dstCap) noexcept;
@@ -9703,6 +9706,196 @@ __declspec(dllexport) uint32_t DiscardVirtualMemory(
         return K32NtStatusToWin32(!NtSucceeded(nt) ? nt : req.status);
     }
     return 0u; // ERROR_SUCCESS
+}
+
+// ============================================================================
+// Milestone 128: Authentic Win32 Firmware Tables & UEFI Variable Services
+//   EnumSystemFirmwareTables, GetSystemFirmwareTable,
+//   GetFirmwareEnvironmentVariableW, SetFirmwareEnvironmentVariableW,
+//   QueryUefiHardening128Mica (0 direct syscalls — ntdll.dll IAT only!)
+// ============================================================================
+
+static bool K32ParseGuidStringW(
+    const wchar_t* s,
+    uint32_t& d1,
+    uint16_t& d2,
+    uint16_t& d3,
+    uint8_t d4[8]
+) noexcept {
+    if (!s) return false;
+    if (*s == L'{') ++s;
+    auto hexNib = [](wchar_t c) noexcept -> int {
+        if (c >= L'0' && c <= L'9') return static_cast<int>(c - L'0');
+        if (c >= L'a' && c <= L'f') return static_cast<int>(10 + (c - L'a'));
+        if (c >= L'A' && c <= L'F') return static_cast<int>(10 + (c - L'A'));
+        return -1;
+    };
+    auto readHex = [&](uint32_t digits, uint32_t& out) noexcept -> bool {
+        out = 0u;
+        for (uint32_t i = 0; i < digits; ++i) {
+            int n = hexNib(*s++);
+            if (n < 0) return false;
+            out = (out << 4) | static_cast<uint32_t>(n);
+        }
+        return true;
+    };
+    uint32_t v1 = 0u, v2 = 0u, v3 = 0u;
+    if (!readHex(8u, v1) || *s++ != L'-') return false;
+    if (!readHex(4u, v2) || *s++ != L'-') return false;
+    if (!readHex(4u, v3) || *s++ != L'-') return false;
+    for (int i = 0; i < 2; ++i) {
+        uint32_t b = 0u;
+        if (!readHex(2u, b)) return false;
+        d4[i] = static_cast<uint8_t>(b);
+    }
+    if (*s++ != L'-') return false;
+    for (int i = 2; i < 8; ++i) {
+        uint32_t b = 0u;
+        if (!readHex(2u, b)) return false;
+        d4[i] = static_cast<uint8_t>(b);
+    }
+    d1 = v1;
+    d2 = static_cast<uint16_t>(v2);
+    d3 = static_cast<uint16_t>(v3);
+    return true;
+}
+
+__declspec(dllexport) uint32_t EnumSystemFirmwareTables(
+    uint32_t FirmwareTableProviderSignature,
+    void* pFirmwareTableEnumBuffer,
+    uint32_t BufferSize
+) noexcept {
+    micant::abi::MicaFirmwareOpReq req{};
+    req.op          = micant::abi::MICA_FW_OP_ENUM_TABLES;
+    req.providerSig = FirmwareTableProviderSignature;
+    req.bufVa       = reinterpret_cast<uint64_t>(pFirmwareTableEnumBuffer);
+    req.bufLen      = BufferSize;
+    uint64_t nt = NtFirmwareEnvAndTableOp128(&req, sizeof(req));
+    if (!NtSucceeded(nt) || !NtSucceeded(req.status)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(!NtSucceeded(nt) ? nt : req.status));
+        return 0u;
+    }
+    if (pFirmwareTableEnumBuffer != nullptr && BufferSize < req.outBytes) {
+        K32SetLastErrorRaw(122u); // ERROR_INSUFFICIENT_BUFFER
+    } else {
+        K32SetLastErrorRaw(0u);
+    }
+    return req.outBytes;
+}
+
+__declspec(dllexport) uint32_t GetSystemFirmwareTable(
+    uint32_t FirmwareTableProviderSignature,
+    uint32_t FirmwareTableID,
+    void* pFirmwareTableBuffer,
+    uint32_t BufferSize
+) noexcept {
+    micant::abi::MicaFirmwareOpReq req{};
+    req.op          = micant::abi::MICA_FW_OP_GET_TABLE;
+    req.providerSig = FirmwareTableProviderSignature;
+    req.tableId     = FirmwareTableID;
+    req.bufVa       = reinterpret_cast<uint64_t>(pFirmwareTableBuffer);
+    req.bufLen      = BufferSize;
+    uint64_t nt = NtFirmwareEnvAndTableOp128(&req, sizeof(req));
+    if (!NtSucceeded(nt) || !NtSucceeded(req.status)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(!NtSucceeded(nt) ? nt : req.status));
+        return 0u;
+    }
+    if (pFirmwareTableBuffer != nullptr && BufferSize < req.outBytes) {
+        K32SetLastErrorRaw(122u); // ERROR_INSUFFICIENT_BUFFER
+    } else {
+        K32SetLastErrorRaw(0u);
+    }
+    return req.outBytes;
+}
+
+__declspec(dllexport) uint32_t GetFirmwareEnvironmentVariableW(
+    const wchar_t* lpName,
+    const wchar_t* lpGuid,
+    void* pBuffer,
+    uint32_t nSize
+) noexcept {
+    if (!lpName || !lpName[0] || !lpGuid) {
+        K32SetLastErrorRaw(87u);
+        return 0u;
+    }
+    micant::abi::MicaFirmwareOpReq req{};
+    req.op = micant::abi::MICA_FW_OP_GET_ENV_VAR;
+    if (!K32ParseGuidStringW(lpGuid, req.guidData1, req.guidData2, req.guidData3, req.guidData4)) {
+        K32SetLastErrorRaw(87u);
+        return 0u;
+    }
+    uint32_t len = 0u;
+    while (lpName[len] != 0 && len < 63u) {
+        req.nameW[len] = static_cast<uint16_t>(lpName[len]);
+        ++len;
+    }
+    req.nameW[len] = 0u;
+    req.nameLen    = len;
+    req.bufVa      = reinterpret_cast<uint64_t>(pBuffer);
+    req.bufLen     = nSize;
+    uint64_t nt = NtFirmwareEnvAndTableOp128(&req, sizeof(req));
+    if (!NtSucceeded(nt) || !NtSucceeded(req.status)) {
+        K32SetLastErrorRaw(req.status == 0xC0000100u ? 203u /*ERROR_ENVVAR_NOT_FOUND*/
+                         : req.status == 0xC0000023u ? 122u /*ERROR_INSUFFICIENT_BUFFER*/
+                         : K32NtStatusToWin32(!NtSucceeded(nt) ? nt : req.status));
+        return 0u;
+    }
+    K32SetLastErrorRaw(0u);
+    return req.outBytes;
+}
+
+__declspec(dllexport) int32_t SetFirmwareEnvironmentVariableW(
+    const wchar_t* lpName,
+    const wchar_t* lpGuid,
+    void* pValue,
+    uint32_t nSize
+) noexcept {
+    if (!lpName || !lpName[0] || !lpGuid) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    micant::abi::MicaFirmwareOpReq req{};
+    req.op = micant::abi::MICA_FW_OP_SET_ENV_VAR;
+    if (!K32ParseGuidStringW(lpGuid, req.guidData1, req.guidData2, req.guidData3, req.guidData4)) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    uint32_t len = 0u;
+    while (lpName[len] != 0 && len < 63u) {
+        req.nameW[len] = static_cast<uint16_t>(lpName[len]);
+        ++len;
+    }
+    req.nameW[len] = 0u;
+    req.nameLen    = len;
+    req.attributes = (nSize > 0u)
+        ? (micant::abi::MICA_EFI_VAR_NON_VOLATILE | micant::abi::MICA_EFI_VAR_BOOTSERVICE_ACCESS | micant::abi::MICA_EFI_VAR_RUNTIME_ACCESS)
+        : 0u;
+    req.bufVa      = reinterpret_cast<uint64_t>(pValue);
+    req.bufLen     = nSize;
+    uint64_t nt = NtFirmwareEnvAndTableOp128(&req, sizeof(req));
+    if (!NtSucceeded(nt) || !NtSucceeded(req.status)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(!NtSucceeded(nt) ? nt : req.status));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryUefiHardening128Mica(
+    micant::abi::MicaUefi128Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaUefi128Telemetry)) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    uint64_t nt = NtQueryUefiHardening128(outTel, outLen);
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
 }
 
 } // extern "C"

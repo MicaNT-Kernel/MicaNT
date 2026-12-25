@@ -2788,6 +2788,33 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x170) { // NtQueryUefiHardening128 (Milestone 128 Deep UEFI 100% Parity, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaUefi128Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaUefi128Telemetry tel{};
+        HalpFillUefi128Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
+    if (ssn == 0x171) { // NtFirmwareEnvAndTableOp128 (Milestone 128 Win32 Firmware Tables + UEFI Variables, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaFirmwareOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaFirmwareOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto bspIn = [](void* /*ctx*/, void* dst, uint64_t srcVa, size_t len) noexcept -> bool {
+            return micant::km::smap::copyFromUser(dst, srcVa, len);
+        };
+        auto bspOut = [](void* /*ctx*/, uint64_t dstVa, const void* src, size_t len) noexcept -> bool {
+            return micant::km::smap::copyToUser(dstVa, src, len);
+        };
+        uint32_t st = HalpExecuteFirmwareOp128(false, req, bspIn, bspOut, nullptr);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -5807,6 +5834,170 @@ uint32_t HalpExecuteM127Op(
     if (req.magic != micant::abi::MICA_M127_MAGIC) { req.statusOut = 87u; return 0xC000000Du; }
     return static_cast<uint32_t>(
         micant::km::m127_baremetal::BareMetalM127Engine::get().handleOp(req, callerPid, isAp));
+}
+
+uint32_t HalpExecuteFirmwareOp128(
+    bool isAp,
+    micant::abi::MicaFirmwareOpReq& req,
+    MicaFwCopyInFn copyIn,
+    MicaFwCopyOutFn copyOut,
+    void* copyCtx
+) noexcept {
+    auto& uefi = micant::km::uefi128_baremetal::BareMetalUefiHardening128::get();
+    req.status      = 0u;
+    req.efiStatusLo = 0u;
+    req.outBytes    = 0u;
+
+    switch (req.op) {
+        case micant::abi::MICA_FW_OP_ENUM_TABLES: {
+            uint32_t ids[32]{};
+            uint32_t count = uefi.enumFirmwareTables(req.providerSig, ids, 32u, isAp);
+            uint32_t neededBytes = count * 4u;
+            req.outBytes = neededBytes;
+            if (neededBytes == 0u) {
+                req.status = 0xC0000034u; // STATUS_OBJECT_NAME_NOT_FOUND
+                return 0u;
+            }
+            if (req.bufVa != 0ULL && req.bufLen >= neededBytes) {
+                if (!copyOut(copyCtx, req.bufVa, ids, neededBytes)) {
+                    req.status = 0xC0000005u;
+                    return 0xC0000005u;
+                }
+            }
+            return 0u;
+        }
+        case micant::abi::MICA_FW_OP_GET_TABLE: {
+            uefi.recordFwApiCall(isAp);
+            if (req.providerSig == micant::abi::MICA_FW_TABLE_SIG_RSMB) {
+                const uint8_t* rawPtr = nullptr;
+                uint32_t rawLen = 0u;
+                micant::km::uefi128_baremetal::RawSmbiosDataHeader hdr{};
+                if (!uefi.getSmbiosRawSlice(rawPtr, rawLen, hdr)) {
+                    req.status = 0xC0000034u;
+                    return 0u;
+                }
+                uint32_t total = static_cast<uint32_t>(sizeof(hdr)) + rawLen;
+                req.outBytes = total;
+                if (req.bufVa != 0ULL && req.bufLen >= total) {
+                    if (!copyOut(copyCtx, req.bufVa, &hdr, sizeof(hdr)) ||
+                        !copyOut(copyCtx, req.bufVa + sizeof(hdr), rawPtr, rawLen)) {
+                        req.status = 0xC0000005u;
+                        return 0xC0000005u;
+                    }
+                }
+                return 0u;
+            }
+            if (req.providerSig == micant::abi::MICA_FW_TABLE_SIG_ACPI) {
+                uefi.recordAcpiTableOp();
+                const void* tblPtr = nullptr;
+                uint32_t tblLen = 0u;
+                if (!micant::km::acpi_baremetal::BareMetalAcpiHal::get().getRawAcpiTablePtr(
+                        req.tableId, tblPtr, tblLen) || !tblPtr || tblLen == 0u) {
+                    req.status = 0xC0000034u;
+                    return 0u;
+                }
+                req.outBytes = tblLen;
+                if (req.bufVa != 0ULL && req.bufLen >= tblLen) {
+                    if (!copyOut(copyCtx, req.bufVa, tblPtr, tblLen)) {
+                        req.status = 0xC0000005u;
+                        return 0xC0000005u;
+                    }
+                }
+                return 0u;
+            }
+            req.status = 0xC000000Du;
+            return 0u;
+        }
+        case micant::abi::MICA_FW_OP_GET_ENV_VAR: {
+            uefi.recordFwApiCall(isAp);
+            req.nameW[63] = 0u;
+            if (req.nameW[0] == 0u) { req.status = 0xC000000Du; return 0u; }
+            micant::km::uefi128_baremetal::UefiGuid128 g{};
+            g.data1 = req.guidData1;
+            g.data2 = req.guidData2;
+            g.data3 = req.guidData3;
+            std::memcpy(g.data4, req.guidData4, 8u);
+            uint8_t kVal[1024]{};
+            uint64_t sz = (req.bufLen < sizeof(kVal)) ? static_cast<uint64_t>(req.bufLen) : static_cast<uint64_t>(sizeof(kVal));
+            uint32_t attrs = 0u;
+            uint64_t efiSt = uefi.getRuntimeVariable(req.nameW, g, &attrs, kVal, sz);
+            req.efiStatusLo = static_cast<uint32_t>(efiSt & 0xFFFFFFFFULL);
+            req.attributes  = attrs;
+            req.outBytes    = static_cast<uint32_t>(sz);
+            if (efiSt == 0ULL) {
+                if (req.bufVa != 0ULL && sz > 0ULL && sz <= req.bufLen) {
+                    if (!copyOut(copyCtx, req.bufVa, kVal, static_cast<size_t>(sz))) {
+                        req.status = 0xC0000005u;
+                        return 0xC0000005u;
+                    }
+                }
+                req.status = 0u;
+            } else if (efiSt == 0x8000000000000005ULL) {
+                req.status = 0xC0000023u; // STATUS_BUFFER_TOO_SMALL
+            } else if (efiSt == 0x800000000000000EULL) {
+                req.status = 0xC0000100u; // STATUS_VARIABLE_NOT_FOUND
+            } else {
+                req.status = 0xC0000001u;
+            }
+            return 0u;
+        }
+        case micant::abi::MICA_FW_OP_SET_ENV_VAR: {
+            uefi.recordFwApiCall(isAp);
+            req.nameW[63] = 0u;
+            if (req.nameW[0] == 0u || req.bufLen > 1024u) { req.status = 0xC000000Du; return 0u; }
+            micant::km::uefi128_baremetal::UefiGuid128 g{};
+            g.data1 = req.guidData1;
+            g.data2 = req.guidData2;
+            g.data3 = req.guidData3;
+            std::memcpy(g.data4, req.guidData4, 8u);
+            uint8_t kVal[1024]{};
+            if (req.bufLen > 0u) {
+                if (req.bufVa == 0ULL || !copyIn(copyCtx, kVal, req.bufVa, req.bufLen)) {
+                    req.status = 0xC0000005u;
+                    return 0xC0000005u;
+                }
+            }
+            uint32_t attrs = req.attributes;
+            if (attrs == 0u && req.bufLen > 0u) {
+                attrs = micant::abi::MICA_EFI_VAR_NON_VOLATILE |
+                        micant::abi::MICA_EFI_VAR_BOOTSERVICE_ACCESS |
+                        micant::abi::MICA_EFI_VAR_RUNTIME_ACCESS;
+            }
+            uint64_t efiSt = uefi.setRuntimeVariable(
+                req.nameW, g, (req.bufLen > 0u) ? attrs : 0u,
+                (req.bufLen > 0u) ? kVal : nullptr, static_cast<uint64_t>(req.bufLen)
+            );
+            req.efiStatusLo = static_cast<uint32_t>(efiSt & 0xFFFFFFFFULL);
+            req.status      = (efiSt == 0ULL) ? 0u : ((efiSt == 0x800000000000000EULL) ? 0xC0000100u : 0xC0000001u);
+            req.outBytes    = req.bufLen;
+            return 0u;
+        }
+        case micant::abi::MICA_FW_OP_QUERY_VAR_INFO: {
+            uefi.recordFwApiCall(isAp);
+            uint64_t info[3]{};
+            uint32_t attrs = req.attributes
+                ? req.attributes
+                : (micant::abi::MICA_EFI_VAR_NON_VOLATILE |
+                   micant::abi::MICA_EFI_VAR_BOOTSERVICE_ACCESS |
+                   micant::abi::MICA_EFI_VAR_RUNTIME_ACCESS);
+            uint64_t efiSt = uefi.queryVariableInfoRuntime(attrs, info[0], info[1], info[2]);
+            req.efiStatusLo = static_cast<uint32_t>(efiSt & 0xFFFFFFFFULL);
+            if (efiSt == 0ULL && req.bufVa != 0ULL && req.bufLen >= sizeof(info)) {
+                if (!copyOut(copyCtx, req.bufVa, info, sizeof(info))) {
+                    req.status = 0xC0000005u;
+                    return 0xC0000005u;
+                }
+                req.outBytes = sizeof(info);
+                req.status = 0u;
+            } else {
+                req.status = (efiSt == 0ULL) ? 0u : 0xC0000001u;
+            }
+            return 0u;
+        }
+        default:
+            req.status = 0xC000000Du;
+            return 0u;
+    }
 }
 
 uint32_t HalpExecutePnpPwrOp76(

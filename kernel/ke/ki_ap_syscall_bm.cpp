@@ -1252,6 +1252,33 @@ extern "C" __attribute__((naked)) void KiApClockInterruptStub() {
     return ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? static_cast<uint64_t>(st) : 0xC0000005ULL;
 }
 
+[[gnu::noinline]] static uint64_t KiApHandleFirmwareOp128(
+    const micant::km::smp_baremetal::SmpThreadSlot* th,
+    const micant::km::ps_baremetal::Cr3ProcessSlot* ownerProc,
+    uint64_t arg1,
+    uint64_t arg2
+) noexcept {
+    if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaFirmwareOpReq)) {
+        return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+    }
+    micant::abi::MicaFirmwareOpReq req{};
+    if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) return 0xC0000005ULL;
+    struct ApFwCtx {
+        const micant::km::smp_baremetal::SmpThreadSlot* th;
+        const micant::km::ps_baremetal::Cr3ProcessSlot* ownerProc;
+    } ctx{th, ownerProc};
+    auto apIn = [](void* c, void* dst, uint64_t srcVa, size_t len) noexcept -> bool {
+        auto* p = static_cast<ApFwCtx*>(c);
+        return ApCopyFromUser(p->th, p->ownerProc, dst, srcVa, len);
+    };
+    auto apOut = [](void* c, uint64_t dstVa, const void* src, size_t len) noexcept -> bool {
+        auto* p = static_cast<ApFwCtx*>(c);
+        return ApCopyToUser(p->th, p->ownerProc, dstVa, src, len);
+    };
+    uint32_t st = HalpExecuteFirmwareOp128(true, req, apIn, apOut, &ctx);
+    return ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? static_cast<uint64_t>(st) : 0xC0000005ULL;
+}
+
 static uint64_t KiApSyscallDispatchImpl(
     micant::km::smp_baremetal::KpcrBareMetal64* kpcr,
     micant::km::ps_baremetal::TrapFrame64* frame,
@@ -2477,6 +2504,20 @@ static uint64_t KiApSyscallDispatchImpl(
         micant::abi::MicaM127Telemetry tel{};
         HalpFillM127Telemetry(tel);
         frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0x170) { // Milestone 128: NtQueryUefiHardening128 from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaUefi128Telemetry)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaUefi128Telemetry tel{};
+        HalpFillUefi128Telemetry(tel);
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0x171) { // Milestone 128: NtFirmwareEnvAndTableOp128 from any AP core!
+        frame->rax = KiApHandleFirmwareOp128(th, ownerProc, arg1, arg2);
         return 0;
     }
     if (ssn == 0x67 && !isCr3Proc) { // Milestone 72: Multi-Core AP NtAlpcCreatePort

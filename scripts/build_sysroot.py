@@ -4810,6 +4810,20 @@ def main():
         run_command(cmd_m127, "win32_m127_test.exe")
         print(f"      {GREEN}Compiled win32_m127_test.exe ({m127_out.stat().st_size:,} bytes, dynamic KERNEL32+D3DX11_43+DIRECTML+D3DX10_43+CRYPTBASE IAT){RESET}")
 
+    # Milestone 128: Deep UEFI Boot, Post-Boot Runtime Services, PML4[502] MAT W^X, 4-Core IA32_PAT & 656 WDK Suite!
+    m128_uefi_src = repo_root / "tools" / "win32_uefi100_test.cpp"
+    if kernel32_implib.exists() and m128_uefi_src.exists():
+        m128_uefi_out = system32 / "win32_uefi100_test.exe"
+        cmd_m128_uefi = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m128_uefi_src), str(kernel32_implib), "-o", str(m128_uefi_out)
+        ]
+        run_command(cmd_m128_uefi, "win32_uefi100_test.exe")
+        print(f"      {GREEN}Compiled win32_uefi100_test.exe ({m128_uefi_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT — UEFI 100% Parity){RESET}")
+
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
         shutil.copy2(cmd_exe, micant_efi_dir / "app.exe")

@@ -71,6 +71,8 @@ inline constexpr uint32_t MSR_IA32_SPEC_CTRL          = 0x00000048; // IBRS (0),
 inline constexpr uint32_t MSR_IA32_PRED_CMD           = 0x00000049; // IBPB (0)
 inline constexpr uint32_t MSR_IA32_ARCH_CAPABILITIES  = 0x0000010A;
 inline constexpr uint32_t MSR_IA32_FLUSH_CMD          = 0x0000010B; // L1D_FLUSH (0)
+inline constexpr uint32_t MSR_IA32_PAT                = 0x00000277; // Page Attribute Table (8 x 8-bit cache types)
+inline constexpr uint64_t MICA_IA32_PAT_WC_VALUE      = 0x0007050100070406ULL; // PAT0=WB PAT1=WT PAT2=UC- PAT3=UC PAT4=WC PAT5=WP PAT6=UC- PAT7=UC
 inline constexpr uint32_t MSR_X2APIC_ID               = 0x00000802;
 inline constexpr uint32_t MSR_X2APIC_VERSION          = 0x00000803;
 inline constexpr uint32_t MSR_X2APIC_TPR              = 0x00000808;
@@ -776,6 +778,42 @@ inline void captureCoreSecuritySnapshot(uint32_t apicId, micant::abi::MicaCoreSe
     if (caps & (micant::abi::MICA_CPUCAP_IBRS_IBPB | micant::abi::MICA_CPUCAP_STIBP | micant::abi::MICA_CPUCAP_SSBD)) {
         out.specCtrl = cpuRdmsr(MSR_IA32_SPEC_CTRL);
     }
+#endif
+}
+
+/**
+ * @brief Probe CPUID Leaf 1 EDX[16] for hardware IA32_PAT (Page Attribute Table) support.
+ */
+inline bool hasPatSupport() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint32_t a1 = 1u, b1 = 0u, c1 = 0u, d1 = 0u;
+    __asm__ __volatile__("cpuid" : "+a"(a1), "=b"(b1), "=c"(c1), "=d"(d1));
+    return (d1 & (1u << 16)) != 0u;
+#else
+    return false;
+#endif
+}
+
+/**
+ * @brief Program hardware IA32_PAT (MSR 0x277) identically across all SMP cores with
+ *        PAT4 = 0x01 (Write-Combining) while preserving PAT0=WB, PAT1=WT, PAT2=UC-, PAT3=UC.
+ */
+inline bool programPatWriteCombining() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    if (!hasPatSupport()) return false;
+    cpuWrmsr(MSR_IA32_PAT, MICA_IA32_PAT_WC_VALUE);
+    uint64_t rb = cpuRdmsr(MSR_IA32_PAT);
+    return rb == MICA_IA32_PAT_WC_VALUE;
+#else
+    return false;
+#endif
+}
+
+inline uint64_t readPatMsr() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    return hasPatSupport() ? cpuRdmsr(MSR_IA32_PAT) : 0ULL;
+#else
+    return 0ULL;
 #endif
 }
 

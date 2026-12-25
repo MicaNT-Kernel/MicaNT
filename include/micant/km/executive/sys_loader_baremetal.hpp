@@ -43,6 +43,7 @@
 #include "micant/km/executive/com_runtime78_baremetal.hpp"
 #include "micant/km/executive/cab_mpr_xinput_dsound86_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
+#include "micant/km/hal/uefi_runtime128_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 
 namespace micant::km::sys_loader {
@@ -314,6 +315,8 @@ private:
     bool                          m_reservedMapInUse{false};
     volatile uint32_t             m_wdk640Calls{0};
     volatile uint32_t             m_wdk648Calls{0};
+    volatile uint32_t             m_wdk656Calls{0};
+    volatile uint64_t             m_lastMmioExPte{0};
     volatile uint32_t             m_infoHardErrors{0};
     uint64_t                      m_synthEprocessObj{0xFFFFF80000004000ULL};
     volatile uint64_t             m_unbiasedInterruptTime{1000000ULL};
@@ -9784,6 +9787,18 @@ private:
         auto& self = get();
         __atomic_add_fetch(&self.m_wdk600Calls, 1u, __ATOMIC_RELAXED);
         if (physicalAddress <= 0 || numberOfBytes == 0u || protect == 0u) return nullptr;
+        // Milestone 128: Genuine cache-aware hardware PAT4 Write-Combining (0x400) / Uncacheable (0x200) mapping!
+        if ((protect & 0x00000400u) != 0u || (protect & 0x00000200u) != 0u) {
+            uint32_t cacheType = (protect & 0x00000400u)
+                ? micant::km::mm_baremetal::MMIO_CACHE_WC
+                : micant::km::mm_baremetal::MMIO_CACHE_UC;
+            uint64_t pteOut = 0ULL;
+            uint64_t va = micant::km::mm_baremetal::BareMetalPaging::mapKernelMmioExStatic(
+                static_cast<uint64_t>(physicalAddress), numberOfBytes, cacheType, &pteOut
+            );
+            __atomic_store_n(&self.m_lastMmioExPte, pteOut, __ATOMIC_RELEASE);
+            return reinterpret_cast<void*>(va);
+        }
         return reinterpret_cast<void*>(0xFFFF880000000000ULL + static_cast<uint64_t>(physicalAddress));
     }
 
@@ -10385,6 +10400,165 @@ private:
         auto& self = get();
         __atomic_add_fetch(&self.m_wdk648Calls, 1u, __ATOMIC_RELAXED);
         return process ? reinterpret_cast<void*>(0x0000000140000000ULL) : nullptr;
+    }
+
+    // Milestone 128: 656-Export Unique WDK — Deep UEFI Boot, Runtime Services & HAL Cache/RTC Exports!
+    static int32_t kExGetFirmwareEnvironmentVariable(
+        const micant::abi::MicaDdkUnicodeString* variableName,
+        const void* vendorGuid,
+        void* value,
+        uint32_t* valueLength,
+        uint32_t* attributes
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk656Calls, 1u, __ATOMIC_RELAXED);
+        if (!variableName || !variableName->buffer || variableName->length == 0u || !vendorGuid || !valueLength) {
+            return static_cast<int32_t>(0xC000000Du); // STATUS_INVALID_PARAMETER
+        }
+        uint16_t nameBuf[64]{};
+        size_t chars = variableName->length / 2u;
+        if (chars >= 64u) chars = 63u;
+        for (size_t i = 0; i < chars; ++i) nameBuf[i] = variableName->buffer[i];
+        nameBuf[chars] = 0u;
+        micant::km::uefi128_baremetal::UefiGuid128 g{};
+        std::memcpy(&g, vendorGuid, sizeof(g));
+        uint64_t len64 = static_cast<uint64_t>(*valueLength);
+        uint32_t attrs = 0u;
+        uint64_t efiSt = micant::km::uefi128_baremetal::BareMetalUefiHardening128::get().getRuntimeVariable(
+            nameBuf, g, &attrs, value, len64
+        );
+        *valueLength = static_cast<uint32_t>(len64);
+        if (attributes) *attributes = attrs;
+        if (efiSt == 0ULL) return 0;
+        if (efiSt == 0x8000000000000005ULL) return static_cast<int32_t>(0xC0000023u); // STATUS_BUFFER_TOO_SMALL
+        if (efiSt == 0x800000000000000EULL) return static_cast<int32_t>(0xC0000100u); // STATUS_VARIABLE_NOT_FOUND
+        return static_cast<int32_t>(0xC0000001u);
+    }
+
+    static int32_t kExSetFirmwareEnvironmentVariable(
+        const micant::abi::MicaDdkUnicodeString* variableName,
+        const void* vendorGuid,
+        const void* value,
+        uint32_t valueLength,
+        uint32_t attributes
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk656Calls, 1u, __ATOMIC_RELAXED);
+        if (!variableName || !variableName->buffer || variableName->length == 0u || !vendorGuid) {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        uint16_t nameBuf[64]{};
+        size_t chars = variableName->length / 2u;
+        if (chars >= 64u) chars = 63u;
+        for (size_t i = 0; i < chars; ++i) nameBuf[i] = variableName->buffer[i];
+        nameBuf[chars] = 0u;
+        micant::km::uefi128_baremetal::UefiGuid128 g{};
+        std::memcpy(&g, vendorGuid, sizeof(g));
+        uint64_t efiSt = micant::km::uefi128_baremetal::BareMetalUefiHardening128::get().setRuntimeVariable(
+            nameBuf, g, attributes, value, static_cast<uint64_t>(valueLength)
+        );
+        if (efiSt == 0ULL) return 0;
+        if (efiSt == 0x800000000000000EULL) return static_cast<int32_t>(0xC0000100u);
+        return static_cast<int32_t>(0xC0000001u);
+    }
+
+    static uint32_t kHalGetEnvironmentVariable(const char* name, uint16_t valueLength, char* returnBuffer) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk656Calls, 1u, __ATOMIC_RELAXED);
+        if (!name || !returnBuffer || valueLength == 0u) return 22u; // EINVAL
+        uint16_t nameW[64]{};
+        size_t i = 0u;
+        while (name[i] != '\0' && i < 63u) { nameW[i] = static_cast<uint8_t>(name[i]); ++i; }
+        nameW[i] = 0u;
+        static constexpr micant::km::uefi128_baremetal::UefiGuid128 kMicaGuid = {
+            0x4D494341u, 0x3132u, 0x3830u, { 0x55, 0x45, 0x46, 0x49, 0x52, 0x54, 0x31, 0x32 }
+        };
+        uint64_t sz = static_cast<uint64_t>(valueLength - 1u);
+        uint32_t attrs = 0u;
+        uint64_t efiSt = micant::km::uefi128_baremetal::BareMetalUefiHardening128::get().getRuntimeVariable(
+            nameW, kMicaGuid, &attrs, returnBuffer, sz
+        );
+        if (efiSt == 0ULL) {
+            size_t term = (sz < static_cast<uint64_t>(valueLength)) ? static_cast<size_t>(sz) : static_cast<size_t>(valueLength - 1u);
+            returnBuffer[term] = '\0';
+            return 0u; // ESUCCESS
+        }
+        return 2u; // ENOENT
+    }
+
+    static uint32_t kHalSetEnvironmentVariable(const char* name, const char* value) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk656Calls, 1u, __ATOMIC_RELAXED);
+        if (!name || !name[0]) return 22u;
+        uint16_t nameW[64]{};
+        size_t i = 0u;
+        while (name[i] != '\0' && i < 63u) { nameW[i] = static_cast<uint8_t>(name[i]); ++i; }
+        nameW[i] = 0u;
+        static constexpr micant::km::uefi128_baremetal::UefiGuid128 kMicaGuid = {
+            0x4D494341u, 0x3132u, 0x3830u, { 0x55, 0x45, 0x46, 0x49, 0x52, 0x54, 0x31, 0x32 }
+        };
+        size_t valLen = 0u;
+        if (value) { while (value[valLen] != '\0' && valLen < 256u) ++valLen; }
+        uint32_t attrs = (valLen > 0u)
+            ? (micant::abi::MICA_EFI_VAR_NON_VOLATILE | micant::abi::MICA_EFI_VAR_BOOTSERVICE_ACCESS | micant::abi::MICA_EFI_VAR_RUNTIME_ACCESS)
+            : 0u;
+        uint64_t efiSt = micant::km::uefi128_baremetal::BareMetalUefiHardening128::get().setRuntimeVariable(
+            nameW, kMicaGuid, attrs, (valLen > 0u) ? value : nullptr, static_cast<uint64_t>(valLen)
+        );
+        return (efiSt == 0ULL) ? 0u : 5u; // ESUCCESS or EIO
+    }
+
+    static uint8_t kHalQueryRealTimeClock(void* timeFieldsRaw) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk656Calls, 1u, __ATOMIC_RELAXED);
+        if (!timeFieldsRaw) return 0u;
+        struct NtTimeFields {
+            int16_t year, month, day, hour, minute, second, milliseconds, weekday;
+        };
+        micant::km::uefi128_baremetal::UefiTime128 t{};
+        uint64_t st = micant::km::uefi128_baremetal::BareMetalUefiHardening128::get().getRuntimeTime(t);
+        if (st == 0ULL && t.year >= 2020u && t.month >= 1u && t.month <= 12u && t.day >= 1u && t.day <= 31u) {
+            auto* tf = static_cast<NtTimeFields*>(timeFieldsRaw);
+            tf->year         = static_cast<int16_t>(t.year);
+            tf->month        = static_cast<int16_t>(t.month);
+            tf->day          = static_cast<int16_t>(t.day);
+            tf->hour         = static_cast<int16_t>(t.hour);
+            tf->minute       = static_cast<int16_t>(t.minute);
+            tf->second       = static_cast<int16_t>(t.second);
+            tf->milliseconds = static_cast<int16_t>((t.nanosecond / 1000000u) % 1000u);
+            tf->weekday      = 0;
+            return 1u;
+        }
+        return 0u;
+    }
+
+    static void kHalReturnToFirmware(uint32_t routine) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk656Calls, 1u, __ATOMIC_RELAXED);
+        auto& uefi = micant::km::uefi128_baremetal::BareMetalUefiHardening128::get();
+        if (routine == 1u) { // HalPowerDownRoutine -> UEFI EfiResetShutdown(2)
+            uefi.invokeResetSystem(2u, 0ULL);
+        } else if (routine == 2u || routine == 3u) { // HalRestartRoutine / HalRebootRoutine -> EfiResetCold(0)
+            uefi.invokeResetSystem(0u, 0ULL);
+        }
+        // routine >= 5 (HalMaximumRoutine) or dry-run returns safely after verifying live wiring!
+    }
+
+    static void kKeFlushWriteBuffer() noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk656Calls, 1u, __ATOMIC_RELAXED);
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        __asm__ __volatile__("mfence" ::: "memory");
+#endif
+    }
+
+    static uint8_t kKeInvalidateAllCaches() noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk656Calls, 1u, __ATOMIC_RELAXED);
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        __asm__ __volatile__("wbinvd" ::: "memory");
+#endif
+        return 1u;
     }
 
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
@@ -11037,6 +11211,14 @@ private:
         if (equalExact(funcName, "PsGetThreadCreateTime"))                    return reinterpret_cast<uint64_t>(&kPsGetThreadCreateTime);
         if (equalExact(funcName, "PsGetProcessDebugPort"))                    return reinterpret_cast<uint64_t>(&kPsGetProcessDebugPort);
         if (equalExact(funcName, "PsGetProcessSectionBaseAddress"))           return reinterpret_cast<uint64_t>(&kPsGetProcessSectionBaseAddress);
+        if (equalExact(funcName, "ExGetFirmwareEnvironmentVariable"))         return reinterpret_cast<uint64_t>(&kExGetFirmwareEnvironmentVariable);
+        if (equalExact(funcName, "ExSetFirmwareEnvironmentVariable"))         return reinterpret_cast<uint64_t>(&kExSetFirmwareEnvironmentVariable);
+        if (equalExact(funcName, "HalGetEnvironmentVariable"))                return reinterpret_cast<uint64_t>(&kHalGetEnvironmentVariable);
+        if (equalExact(funcName, "HalSetEnvironmentVariable"))                return reinterpret_cast<uint64_t>(&kHalSetEnvironmentVariable);
+        if (equalExact(funcName, "HalQueryRealTimeClock"))                    return reinterpret_cast<uint64_t>(&kHalQueryRealTimeClock);
+        if (equalExact(funcName, "HalReturnToFirmware"))                      return reinterpret_cast<uint64_t>(&kHalReturnToFirmware);
+        if (equalExact(funcName, "KeFlushWriteBuffer"))                       return reinterpret_cast<uint64_t>(&kKeFlushWriteBuffer);
+        if (equalExact(funcName, "KeInvalidateAllCaches"))                    return reinterpret_cast<uint64_t>(&kKeInvalidateAllCaches);
         return 0;
     }
 
@@ -11341,6 +11523,8 @@ public:
     [[nodiscard]] uint32_t getWdk632Calls() const noexcept { return __atomic_load_n(&m_wdk632Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk640Calls() const noexcept { return __atomic_load_n(&m_wdk640Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk648Calls() const noexcept { return __atomic_load_n(&m_wdk648Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk656Calls() const noexcept { return __atomic_load_n(&m_wdk656Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint64_t getLastMmioExPte() const noexcept { return __atomic_load_n(&m_lastMmioExPte, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

@@ -214,6 +214,29 @@ private:
     bool     m_hasBgrt{false};
     bool     m_hasWaet{false};
 
+    // Milestone 128: Raw ACPI Table Directory for Win32 EnumSystemFirmwareTables / GetSystemFirmwareTable('ACPI')
+    struct RawAcpiTableEntry {
+        uint32_t signature{0};
+        uint32_t length{0};
+        uint64_t physAddr{0};
+    };
+    static constexpr size_t MAX_RAW_ACPI_TABLES = 32;
+    RawAcpiTableEntry m_rawTables[MAX_RAW_ACPI_TABLES]{};
+    size_t            m_rawTableCount{0};
+
+    void recordRawTable(uint32_t sig, uint32_t len, uint64_t phys) noexcept {
+        if (sig == 0u || len < sizeof(AcpiSdtHeaderRaw) || phys == 0ULL) return;
+        for (size_t i = 0; i < m_rawTableCount; ++i) {
+            if (m_rawTables[i].signature == sig) return;
+        }
+        if (m_rawTableCount < MAX_RAW_ACPI_TABLES) {
+            m_rawTables[m_rawTableCount].signature = sig;
+            m_rawTables[m_rawTableCount].length    = len;
+            m_rawTables[m_rawTableCount].physAddr  = phys;
+            m_rawTableCount++;
+        }
+    }
+
     static bool verifyChecksum(const uint8_t* ptr, size_t len) noexcept {
         if (!ptr || len == 0 || len > 1024 * 1024) return false;
         uint8_t sum = 0;
@@ -598,6 +621,7 @@ private:
         const auto* aml = reinterpret_cast<const uint8_t*>(hdr);
         if (!verifyChecksum(aml, hdr->length)) return;
         m_dsdtPhys = dsdtPhys;
+        recordRawTable(SIG_DSDT, hdr->length, dsdtPhys);
 
         size_t len = hdr->length;
         // Milestone 52: Walk full ACPI DSDT AML bytecode namespace!
@@ -870,6 +894,7 @@ private:
         if (!hdr || hdr->length < sizeof(AcpiSdtHeaderRaw) || hdr->length > 65536) return;
         if (!verifyChecksum(reinterpret_cast<const uint8_t*>(hdr), hdr->length)) return;
         m_tableCount++;
+        recordRawTable(hdr->signature, hdr->length, reinterpret_cast<uint64_t>(hdr));
         switch (hdr->signature) {
             case SIG_FACP: parseFadt(hdr); break;
             case SIG_APIC: parseMadt(hdr); break;
@@ -907,6 +932,7 @@ public:
         m_amlNamespaceObjects = m_amlScopeCount = m_amlDeviceCount = m_amlMethodCount = m_amlNameOpCount = 0;
         std::memset(m_amlPciRootHid, 0, sizeof(m_amlPciRootHid));
         m_sratCpuCount = m_sratMemCount = 0;
+        m_rawTableCount = 0;
         std::memset(m_oemId, 0, sizeof(m_oemId));
 
         if (rsdpPhys == 0) return false;
@@ -1163,6 +1189,59 @@ public:
         return 0u;
     }
     [[nodiscard]] uint32_t getLapicNmiCount() const noexcept { return m_lapicNmiCount; }
+
+    // Milestone 128: Authentic Win32 EnumSystemFirmwareTables('ACPI') & GetSystemFirmwareTable('ACPI', sig)
+    [[nodiscard]] uint32_t getRawAcpiTableCount() const noexcept {
+        return static_cast<uint32_t>(m_rawTableCount);
+    }
+
+    [[nodiscard]] uint32_t enumRawAcpiTables(uint32_t* outSigs, uint32_t maxCount) const noexcept {
+        uint32_t n = static_cast<uint32_t>(m_rawTableCount);
+        if (outSigs && maxCount > 0u) {
+            uint32_t toCopy = (n < maxCount) ? n : maxCount;
+            for (uint32_t i = 0; i < toCopy; ++i) {
+                outSigs[i] = m_rawTables[i].signature;
+            }
+        }
+        return n;
+    }
+
+    [[nodiscard]] bool copyRawAcpiTable(
+        uint32_t sig,
+        void* outBuf,
+        uint32_t bufCap,
+        uint32_t& outRequiredLen
+    ) const noexcept {
+        outRequiredLen = 0u;
+        for (size_t i = 0; i < m_rawTableCount; ++i) {
+            if (m_rawTables[i].signature == sig) {
+                outRequiredLen = m_rawTables[i].length;
+                if (outBuf && bufCap >= m_rawTables[i].length) {
+                    std::memcpy(outBuf, reinterpret_cast<const void*>(m_rawTables[i].physAddr), m_rawTables[i].length);
+                    return true;
+                }
+                return false;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool getRawAcpiTablePtr(
+        uint32_t sig,
+        const void*& outPtr,
+        uint32_t& outLen
+    ) const noexcept {
+        outPtr = nullptr;
+        outLen = 0u;
+        for (size_t i = 0; i < m_rawTableCount; ++i) {
+            if (m_rawTables[i].signature == sig) {
+                outPtr = reinterpret_cast<const void*>(m_rawTables[i].physAddr);
+                outLen = m_rawTables[i].length;
+                return true;
+            }
+        }
+        return false;
+    }
 };
 
 } // namespace micant::km::acpi_baremetal

@@ -184,6 +184,8 @@
 #include "micant/shared/abi/dx939_wsl_xapo_x3d125.hpp"
 #include "micant/shared/abi/dx938_mfp_bcprim_xiuap126.hpp"
 #include "micant/shared/abi/dx1143_dml_dx1043_cbase127.hpp"
+#include "micant/shared/abi/uefi_hardening128.hpp"
+#include "micant/km/hal/uefi_runtime128_baremetal.hpp"
 #include "micant/km/executive/dx941_hcsst_whp_webauthn123_baremetal.hpp"
 #include "micant/km/executive/dx940_whve_drm_dism124_baremetal.hpp"
 #include "micant/km/executive/dx939_wsl_xapo_x3d125_baremetal.hpp"
@@ -684,6 +686,7 @@ void HalpFillM124Telemetry(micant::abi::MicaM124Telemetry& tel) noexcept;
 void HalpFillM125Telemetry(micant::abi::MicaM125Telemetry& tel) noexcept;
 void HalpFillM126Telemetry(micant::abi::MicaM126Telemetry& tel) noexcept;
 void HalpFillM127Telemetry(micant::abi::MicaM127Telemetry& tel) noexcept;
+void HalpFillUefi128Telemetry(micant::abi::MicaUefi128Telemetry& tel) noexcept;
 uint64_t HalpComputeProcessCommittedBytes(const micant::km::ps_baremetal::Cr3ProcessSlot& sl, bool isCurrent) noexcept;
 void HalpFillSysInfoBasic(micant::abi::MicaSystemBasicInfo& out) noexcept;
 void HalpFillSysInfoTimeOfDay(micant::abi::MicaSystemTimeOfDayInfo& out) noexcept;
@@ -978,6 +981,15 @@ uint32_t HalpExecuteM126Op(
 uint32_t HalpExecuteM127Op(
     uint32_t callerPid, bool isAp,
     micant::abi::MicaDx1143DmlDx1043CbaseOpReq& req
+) noexcept;
+using MicaFwCopyInFn  = bool (*)(void* ctx, void* dst, uint64_t srcUserVa, size_t len) noexcept;
+using MicaFwCopyOutFn = bool (*)(void* ctx, uint64_t dstUserVa, const void* src, size_t len) noexcept;
+uint32_t HalpExecuteFirmwareOp128(
+    bool isAp,
+    micant::abi::MicaFirmwareOpReq& req,
+    MicaFwCopyInFn copyIn,
+    MicaFwCopyOutFn copyOut,
+    void* copyCtx
 ) noexcept;
 KernelTuSingletonAddrs SeDbgProbeTuSingletons74() noexcept;
 
