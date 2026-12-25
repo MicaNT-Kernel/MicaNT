@@ -256,6 +256,7 @@ private:
     volatile uint32_t             m_wdkSecSdIpv6Calls{0};
     volatile uint32_t             m_wdkAtomTableCalls{0};
     volatile uint32_t             m_wdkNetAddrExCalls{0};
+    volatile uint32_t             m_wdkNlsCalls{0};
     uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
@@ -6895,6 +6896,146 @@ private:
         return 0;
     }
 
+    // Milestone 97: LANDMARK 408-Export Unique WDK (+8 NT Kernel NLS Unicode/MultiByte/OEM Exports!):
+    // RtlUnicodeToMultiByteSize, RtlMultiByteToUnicodeSize,
+    // RtlUnicodeToMultiByteN, RtlMultiByteToUnicodeN,
+    // RtlOemToUnicodeN, RtlUnicodeToOemN,
+    // RtlUpcaseUnicodeToMultiByteN, RtlUpcaseUnicodeToOemN
+    static inline uint16_t nlsUpcaseWchar(uint16_t ch) noexcept {
+        if (ch >= 'a' && ch <= 'z') return static_cast<uint16_t>(ch - 'a' + 'A');
+        if (ch >= 0x00E0u && ch <= 0x00F6u) return static_cast<uint16_t>(ch - 0x20u);
+        if (ch >= 0x00F8u && ch <= 0x00FEu) return static_cast<uint16_t>(ch - 0x20u);
+        return ch;
+    }
+
+    static int32_t kRtlUnicodeToMultiByteSize(
+        uint32_t* bytesInMultiByteString, const uint16_t* unicodeString, uint32_t bytesInUnicodeString
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkNlsCalls, 1u, __ATOMIC_RELAXED);
+        if (!bytesInMultiByteString) return static_cast<int32_t>(0xC000000Du);
+        if (!unicodeString && bytesInUnicodeString != 0u) return static_cast<int32_t>(0xC000000Du);
+        *bytesInMultiByteString = bytesInUnicodeString >> 1;
+        return 0;
+    }
+
+    static int32_t kRtlMultiByteToUnicodeSize(
+        uint32_t* bytesInUnicodeString, const char* multiByteString, uint32_t bytesInMultiByteString
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkNlsCalls, 1u, __ATOMIC_RELAXED);
+        if (!bytesInUnicodeString) return static_cast<int32_t>(0xC000000Du);
+        if (!multiByteString && bytesInMultiByteString != 0u) return static_cast<int32_t>(0xC000000Du);
+        *bytesInUnicodeString = bytesInMultiByteString << 1;
+        return 0;
+    }
+
+    static int32_t kRtlUnicodeToMultiByteN(
+        char* multiByteString, uint32_t maxBytesInMultiByteString,
+        uint32_t* bytesInMultiByteString, const uint16_t* unicodeString, uint32_t bytesInUnicodeString
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkNlsCalls, 1u, __ATOMIC_RELAXED);
+        if (!multiByteString && maxBytesInMultiByteString != 0u) return static_cast<int32_t>(0xC000000Du);
+        if (!unicodeString && bytesInUnicodeString != 0u) return static_cast<int32_t>(0xC000000Du);
+        uint32_t chars = bytesInUnicodeString >> 1;
+        uint32_t count = (chars < maxBytesInMultiByteString) ? chars : maxBytesInMultiByteString;
+        for (uint32_t i = 0u; i < count; ++i) {
+            uint16_t wc = unicodeString[i];
+            multiByteString[i] = (wc <= 0x00FFu) ? static_cast<char>(wc & 0xFFu) : '?';
+        }
+        if (bytesInMultiByteString) *bytesInMultiByteString = count;
+        return 0;
+    }
+
+    static int32_t kRtlMultiByteToUnicodeN(
+        uint16_t* unicodeString, uint32_t maxBytesInUnicodeString,
+        uint32_t* bytesInUnicodeString, const char* multiByteString, uint32_t bytesInMultiByteString
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkNlsCalls, 1u, __ATOMIC_RELAXED);
+        if (!unicodeString && maxBytesInUnicodeString != 0u) return static_cast<int32_t>(0xC000000Du);
+        if (!multiByteString && bytesInMultiByteString != 0u) return static_cast<int32_t>(0xC000000Du);
+        uint32_t maxChars = maxBytesInUnicodeString >> 1;
+        uint32_t count = (bytesInMultiByteString < maxChars) ? bytesInMultiByteString : maxChars;
+        for (uint32_t i = 0u; i < count; ++i) {
+            unicodeString[i] = static_cast<uint16_t>(static_cast<uint8_t>(multiByteString[i]));
+        }
+        if (bytesInUnicodeString) *bytesInUnicodeString = count << 1;
+        return 0;
+    }
+
+    static int32_t kRtlOemToUnicodeN(
+        uint16_t* unicodeString, uint32_t maxBytesInUnicodeString,
+        uint32_t* bytesInUnicodeString, const char* oemString, uint32_t bytesInOemString
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkNlsCalls, 1u, __ATOMIC_RELAXED);
+        if (!unicodeString && maxBytesInUnicodeString != 0u) return static_cast<int32_t>(0xC000000Du);
+        if (!oemString && bytesInOemString != 0u) return static_cast<int32_t>(0xC000000Du);
+        uint32_t maxChars = maxBytesInUnicodeString >> 1;
+        uint32_t count = (bytesInOemString < maxChars) ? bytesInOemString : maxChars;
+        for (uint32_t i = 0u; i < count; ++i) {
+            unicodeString[i] = static_cast<uint16_t>(static_cast<uint8_t>(oemString[i]));
+        }
+        if (bytesInUnicodeString) *bytesInUnicodeString = count << 1;
+        return 0;
+    }
+
+    static int32_t kRtlUnicodeToOemN(
+        char* oemString, uint32_t maxBytesInOemString,
+        uint32_t* bytesInOemString, const uint16_t* unicodeString, uint32_t bytesInUnicodeString
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkNlsCalls, 1u, __ATOMIC_RELAXED);
+        if (!oemString && maxBytesInOemString != 0u) return static_cast<int32_t>(0xC000000Du);
+        if (!unicodeString && bytesInUnicodeString != 0u) return static_cast<int32_t>(0xC000000Du);
+        uint32_t chars = bytesInUnicodeString >> 1;
+        uint32_t count = (chars < maxBytesInOemString) ? chars : maxBytesInOemString;
+        for (uint32_t i = 0u; i < count; ++i) {
+            uint16_t wc = unicodeString[i];
+            oemString[i] = (wc <= 0x00FFu) ? static_cast<char>(wc & 0xFFu) : '?';
+        }
+        if (bytesInOemString) *bytesInOemString = count;
+        return 0;
+    }
+
+    static int32_t kRtlUpcaseUnicodeToMultiByteN(
+        char* multiByteString, uint32_t maxBytesInMultiByteString,
+        uint32_t* bytesInMultiByteString, const uint16_t* unicodeString, uint32_t bytesInUnicodeString
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkNlsCalls, 1u, __ATOMIC_RELAXED);
+        if (!multiByteString && maxBytesInMultiByteString != 0u) return static_cast<int32_t>(0xC000000Du);
+        if (!unicodeString && bytesInUnicodeString != 0u) return static_cast<int32_t>(0xC000000Du);
+        uint32_t chars = bytesInUnicodeString >> 1;
+        uint32_t count = (chars < maxBytesInMultiByteString) ? chars : maxBytesInMultiByteString;
+        for (uint32_t i = 0u; i < count; ++i) {
+            uint16_t wc = nlsUpcaseWchar(unicodeString[i]);
+            multiByteString[i] = (wc <= 0x00FFu) ? static_cast<char>(wc & 0xFFu) : '?';
+        }
+        if (bytesInMultiByteString) *bytesInMultiByteString = count;
+        return 0;
+    }
+
+    static int32_t kRtlUpcaseUnicodeToOemN(
+        char* oemString, uint32_t maxBytesInOemString,
+        uint32_t* bytesInOemString, const uint16_t* unicodeString, uint32_t bytesInUnicodeString
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkNlsCalls, 1u, __ATOMIC_RELAXED);
+        if (!oemString && maxBytesInOemString != 0u) return static_cast<int32_t>(0xC000000Du);
+        if (!unicodeString && bytesInUnicodeString != 0u) return static_cast<int32_t>(0xC000000Du);
+        uint32_t chars = bytesInUnicodeString >> 1;
+        uint32_t count = (chars < maxBytesInOemString) ? chars : maxBytesInOemString;
+        for (uint32_t i = 0u; i < count; ++i) {
+            uint16_t wc = nlsUpcaseWchar(unicodeString[i]);
+            oemString[i] = (wc <= 0x00FFu) ? static_cast<char>(wc & 0xFFu) : '?';
+        }
+        if (bytesInOemString) *bytesInOemString = count;
+        return 0;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -7297,6 +7438,14 @@ private:
         if (equalExact(funcName, "RtlIpv4StringToAddressExW"))          return reinterpret_cast<uint64_t>(&kRtlIpv4StringToAddressExW);
         if (equalExact(funcName, "RtlIpv6AddressToStringExW"))          return reinterpret_cast<uint64_t>(&kRtlIpv6AddressToStringExW);
         if (equalExact(funcName, "RtlIpv6StringToAddressExW"))          return reinterpret_cast<uint64_t>(&kRtlIpv6StringToAddressExW);
+        if (equalExact(funcName, "RtlUnicodeToMultiByteSize"))          return reinterpret_cast<uint64_t>(&kRtlUnicodeToMultiByteSize);
+        if (equalExact(funcName, "RtlMultiByteToUnicodeSize"))          return reinterpret_cast<uint64_t>(&kRtlMultiByteToUnicodeSize);
+        if (equalExact(funcName, "RtlUnicodeToMultiByteN"))             return reinterpret_cast<uint64_t>(&kRtlUnicodeToMultiByteN);
+        if (equalExact(funcName, "RtlMultiByteToUnicodeN"))             return reinterpret_cast<uint64_t>(&kRtlMultiByteToUnicodeN);
+        if (equalExact(funcName, "RtlOemToUnicodeN"))                   return reinterpret_cast<uint64_t>(&kRtlOemToUnicodeN);
+        if (equalExact(funcName, "RtlUnicodeToOemN"))                   return reinterpret_cast<uint64_t>(&kRtlUnicodeToOemN);
+        if (equalExact(funcName, "RtlUpcaseUnicodeToMultiByteN"))       return reinterpret_cast<uint64_t>(&kRtlUpcaseUnicodeToMultiByteN);
+        if (equalExact(funcName, "RtlUpcaseUnicodeToOemN"))             return reinterpret_cast<uint64_t>(&kRtlUpcaseUnicodeToOemN);
         return 0;
     }
 
@@ -7570,6 +7719,7 @@ public:
     [[nodiscard]] uint32_t getWdkSecSdIpv6Calls() const noexcept   { return __atomic_load_n(&m_wdkSecSdIpv6Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkAtomTableCalls() const noexcept   { return __atomic_load_n(&m_wdkAtomTableCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkNetAddrExCalls() const noexcept   { return __atomic_load_n(&m_wdkNetAddrExCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkNlsCalls() const noexcept         { return __atomic_load_n(&m_wdkNlsCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

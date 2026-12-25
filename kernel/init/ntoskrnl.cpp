@@ -1044,6 +1044,7 @@ bool HalpTerminateNonCurrentProcessFull(uint32_t targetPid, uint32_t exitCode, b
     micant::km::xa2_ldap_odbc_wusb94_baremetal::BareMetalM94Engine::get().cleanupProcess(targetPid);
     micant::km::acm_glu_d3d10_clfs95_baremetal::BareMetalM95Engine::get().cleanupProcess(targetPid);
     micant::km::usp_vfw_ntds_lz96_baremetal::BareMetalM96Engine::get().cleanupProcess(targetPid);
+    micant::km::rm_slc_sfc_sens97_baremetal::BareMetalM97Engine::get().cleanupProcess(targetPid);
     {
         uint32_t orphans[16]{};
         size_t orphanCnt = 0;
@@ -2969,6 +2970,21 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
                 return micant::km::usp_vfw_ntds_lz96_baremetal::BareMetalM96Engine::get().lz32Close(callerPid, false, arg1) ? 0ULL : 0xC0000008ULL;
             }
+            if (tag == micant::abi::MICA_RM_HANDLE_TAG) {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                return micant::km::rm_slc_sfc_sens97_baremetal::BareMetalM97Engine::get().rmEnd(callerPid, false, arg1) ? 0ULL : 0xC0000008ULL;
+            }
+            if (tag == micant::abi::MICA_SLC_HANDLE_TAG) {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                return micant::km::rm_slc_sfc_sens97_baremetal::BareMetalM97Engine::get().slcClose(callerPid, false, arg1) ? 0ULL : 0xC0000008ULL;
+            }
+            if (tag == micant::abi::MICA_SENS_HANDLE_TAG) {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                return micant::km::rm_slc_sfc_sens97_baremetal::BareMetalM97Engine::get().sensClose(callerPid, false, arg1) ? 0ULL : 0xC0000008ULL;
+            }
             if (tag == micant::abi::MICA_TOKEN_HANDLE_TAG) {
                 auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
                 uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
@@ -4677,6 +4693,7 @@ uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFrame64* fr
             micant::km::xa2_ldap_odbc_wusb94_baremetal::BareMetalM94Engine::get().cleanupProcess(dyingPid);
             micant::km::acm_glu_d3d10_clfs95_baremetal::BareMetalM95Engine::get().cleanupProcess(dyingPid);
             micant::km::usp_vfw_ntds_lz96_baremetal::BareMetalM96Engine::get().cleanupProcess(dyingPid);
+            micant::km::rm_slc_sfc_sens97_baremetal::BareMetalM97Engine::get().cleanupProcess(dyingPid);
             {
                 uint32_t orphans[16]{};
                 size_t orphanCnt = 0;
@@ -4795,6 +4812,7 @@ uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFrame64* fr
             micant::km::xa2_ldap_odbc_wusb94_baremetal::BareMetalM94Engine::get().cleanupProcess(dyingPid);
             micant::km::acm_glu_d3d10_clfs95_baremetal::BareMetalM95Engine::get().cleanupProcess(dyingPid);
             micant::km::usp_vfw_ntds_lz96_baremetal::BareMetalM96Engine::get().cleanupProcess(dyingPid);
+            micant::km::rm_slc_sfc_sens97_baremetal::BareMetalM97Engine::get().cleanupProcess(dyingPid);
                 {
                     uint32_t orphans[16]{};
                     size_t orphanCnt = 0;
@@ -7862,6 +7880,8 @@ extern "C" micant::NtStatus KiSystemStartup(
             micant::km::acm_glu_d3d10_clfs95_baremetal::BareMetalM95Engine::get().initialize();
             // Milestone 96: Initialize Ring-0 Uniscribe, VFW, NTDSAPI & LZ32 Engine (98 DLLs + 400 WDK)!
             micant::km::usp_vfw_ntds_lz96_baremetal::BareMetalM96Engine::get().initialize();
+            // Milestone 97: Initialize Ring-0 Restart Manager, SLC (100th!), SFC & SENS Engine (LANDMARK 102 DLLs + 408 WDK)!
+            micant::km::rm_slc_sfc_sens97_baremetal::BareMetalM97Engine::get().initialize();
             sysLdr.setKtm82Sinks(
                 [](uint64_t* outH, const uint8_t* optUow, uint32_t isoLvl, uint32_t isoFlg, uint32_t toMs, const char* desc) noexcept -> int32_t {
                     if (!outH) return static_cast<int32_t>(0xC000000Du);

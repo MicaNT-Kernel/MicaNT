@@ -327,6 +327,10 @@ def main():
         ("tools/dlls/msvfw32.cpp", "msvfw32.dll"),
         ("tools/dlls/ntdsapi.cpp", "ntdsapi.dll"),
         ("tools/dlls/lz32.cpp", "lz32.dll"),
+        ("tools/dlls/rstrtmgr.cpp", "rstrtmgr.dll"),
+        ("tools/dlls/slc.cpp", "slc.dll"),
+        ("tools/dlls/sfc.cpp", "sfc.dll"),
+        ("tools/dlls/sensapi.cpp", "sensapi.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -1193,6 +1197,37 @@ def main():
                     cmd.append(str(ntdll_implib))
                 lz32_implib = repo_root / "build" / "liblz32.a"
                 cmd.append(f"-Wl,--out-implib,{lz32_implib}")
+            elif name == "rstrtmgr.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                rm_implib = repo_root / "build" / "librstrtmgr.a"
+                cmd.append(f"-Wl,--out-implib,{rm_implib}")
+            elif name == "slc.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                slc_implib = repo_root / "build" / "libslc.a"
+                cmd.append(f"-Wl,--out-implib,{slc_implib}")
+            elif name == "sfc.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                sfc_implib = repo_root / "build" / "libsfc.a"
+                cmd.append(f"-Wl,--out-implib,{sfc_implib}")
+            elif name == "sensapi.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                sens_implib = repo_root / "build" / "libsensapi.a"
+                cmd.append(f"-Wl,--out-implib,{sens_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -2621,6 +2656,39 @@ def main():
         ]
         run_command(cmd_m96, "win32_m96_test.exe")
         print(f"      {GREEN}Compiled win32_m96_test.exe ({m96_out.stat().st_size:,} bytes, dynamic KERNEL32+USP10+MSVFW32+NTDSAPI+LZ32 IAT){RESET}")
+
+    # Milestone 97: LANDMARK 102 Known DLLs (rstrtmgr 99th, slc 100th LANDMARK!, sfc 101st, sensapi 102nd) + 117 API-Sets + LANDMARK 408 WDK!
+    unmod_m97_src = repo_root / "tools" / "unmod_m97_cxx23.cpp"
+    if unmod_m97_src.exists():
+        unmod_m97_out = system32 / "unmod_m97_cxx23.exe"
+        cmd_um97 = [
+            cxx, "-std=c++23", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m97_src), "-lrstrtmgr", "-lslc", "-lsfc", "-lsensapi", "-o", str(unmod_m97_out)
+        ]
+        run_command(cmd_um97, "unmod_m97_cxx23.exe (Unmodified Retail C++23 RSTRTMGR+SLC+SFC+SENSAPI)")
+        print(f"      {GREEN}Compiled unmod_m97_cxx23.exe ({unmod_m97_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 RSTRTMGR+SLC+SFC+SENSAPI){RESET}")
+
+    rm_implib   = repo_root / "build" / "librstrtmgr.a"
+    slc_implib  = repo_root / "build" / "libslc.a"
+    sfc_implib  = repo_root / "build" / "libsfc.a"
+    sens_implib = repo_root / "build" / "libsensapi.a"
+    ntdll_implib_m97 = repo_root / "build" / "libntdll.a"
+    m97_src = repo_root / "tools" / "win32_m97_test.cpp"
+    if (kernel32_implib.exists() and ntdll_implib_m97.exists() and rm_implib.exists()
+            and slc_implib.exists() and sfc_implib.exists() and sens_implib.exists() and m97_src.exists()):
+        m97_out = system32 / "win32_m97_test.exe"
+        cmd_m97 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m97_src),
+            str(kernel32_implib), str(ntdll_implib_m97),
+            str(rm_implib), str(slc_implib), str(sfc_implib), str(sens_implib),
+            "-o", str(m97_out)
+        ]
+        run_command(cmd_m97, "win32_m97_test.exe")
+        print(f"      {GREEN}Compiled win32_m97_test.exe ({m97_out.stat().st_size:,} bytes, dynamic KERNEL32+NTDLL+RSTRTMGR+SLC+SFC+SENSAPI IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

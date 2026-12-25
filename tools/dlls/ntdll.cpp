@@ -72,6 +72,7 @@
 #include "micant/shared/abi/xa2_ldap_odbc_wusb94.hpp"
 #include "micant/shared/abi/acm_glu_d3d10_clfs95.hpp"
 #include "micant/shared/abi/usp_vfw_ntds_lz96.hpp"
+#include "micant/shared/abi/rm_slc_sfc_sens97.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5048,6 +5049,26 @@ __declspec(dllexport) uint64_t NtQueryM96Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaM96Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x131, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 97: LANDMARK 102 Known DLLs (rstrtmgr/slc 100th!/sfc/sensapi) + 408 WDK (0x132 & 0x133)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtRmSlcSfcSensOpMica(
+    micant::abi::MicaRmSlcSfcSensOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaRmSlcSfcSensOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x132, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryM97Telemetry(
+    micant::abi::MicaM97Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaM97Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x133, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).
