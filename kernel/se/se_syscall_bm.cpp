@@ -1897,6 +1897,31 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x126) { // NtGlD3d9DiImgOpMica (Milestone 91, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaGlD3d9DiImgOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaGlD3d9DiImgOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.textA[sizeof(req.textA) - 1] = '\0';
+        req.textB[sizeof(req.textB) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t st = HalpExecuteM91Op(callerPid, false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x127) { // NtQueryM91Telemetry (Milestone 91, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM91Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaM91Telemetry tel{};
+        HalpFillM91Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -3583,6 +3608,70 @@ uint32_t HalpExecuteM90Op(
             uint64_t np = 0ULL;
             req.status = eng.vhdCompact(callerPid, req.handle, np);
             req.val64  = np;
+            return 0u;
+        }
+        default:
+            req.status = 87u;
+            return 0u;
+    }
+}
+
+uint32_t HalpExecuteM91Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaGlD3d9DiImgOpReq& req
+) noexcept {
+    auto& eng = micant::km::gl_d3d9_di_img91_baremetal::BareMetalM91Engine::get();
+    if (isAp) eng.noteApOp();
+    switch (req.op) {
+        case micant::abi::MICA_M91_OP_WGL_CREATE_CTX: {
+            uint64_t h = 0ULL;
+            req.status = eng.wglCreateContext(callerPid, req.handle2, h);
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_M91_OP_WGL_DELETE_CTX: {
+            req.status = eng.wglDeleteContext(callerPid, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_M91_OP_WGL_NOTE_DRAW: {
+            req.status = eng.wglNoteDraw(callerPid, req.handle, req.param1);
+            return 0u;
+        }
+        case micant::abi::MICA_M91_OP_D3D9_CREATE_DEV: {
+            uint64_t h = 0ULL;
+            req.status = eng.d3d9CreateDevice(callerPid, req.param1, req.param2, h);
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_M91_OP_D3D9_RELEASE_DEV: {
+            req.status = eng.d3d9ReleaseDevice(callerPid, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_M91_OP_D3D9_NOTE_FRAME: {
+            req.status = eng.d3d9NoteFrame(callerPid, req.handle, req.param1, req.param2);
+            return 0u;
+        }
+        case micant::abi::MICA_M91_OP_DI_CREATE_DEV: {
+            uint64_t h = 0ULL;
+            req.status = eng.diCreateDevice(callerPid, req.flags, h);
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_M91_OP_DI_RELEASE_DEV: {
+            req.status = eng.diReleaseDevice(callerPid, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_M91_OP_DI_SET_ACQUIRE: {
+            req.status = eng.diSetAcquire(callerPid, req.handle, req.flags != 0u);
+            return 0u;
+        }
+        case micant::abi::MICA_M91_OP_DI_NOTE_POLL: {
+            req.status = eng.diNotePoll(callerPid, req.handle);
+            return 0u;
+        }
+        case micant::abi::MICA_M91_OP_IMG_NOTE_CHECKSUM: {
+            eng.imgNoteChecksum(req.param1);
+            req.status = 0u;
             return 0u;
         }
         default:

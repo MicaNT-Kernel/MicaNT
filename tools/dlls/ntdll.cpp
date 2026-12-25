@@ -66,6 +66,7 @@
 #include "micant/shared/abi/net_wlan_bth88.hpp"
 #include "micant/shared/abi/http_url_cred_scard89.hpp"
 #include "micant/shared/abi/ras_norm_cms_vhd90.hpp"
+#include "micant/shared/abi/gl_d3d9_di_img91.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -4922,6 +4923,26 @@ __declspec(dllexport) uint64_t NtQueryM90Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaM90Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x125, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 91: OpenGL/WGL, Direct3D 9, DirectInput 8 & ImageHlp Gateways (0x126 & 0x127)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtGlD3d9DiImgOpMica(
+    micant::abi::MicaGlD3d9DiImgOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaGlD3d9DiImgOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x126, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryM91Telemetry(
+    micant::abi::MicaM91Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaM91Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x127, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

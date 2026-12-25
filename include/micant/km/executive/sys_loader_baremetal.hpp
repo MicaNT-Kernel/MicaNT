@@ -250,6 +250,7 @@ private:
     volatile uint32_t             m_wdkAvlBitTimeCalls{0};
     volatile uint32_t             m_wdkSwapTimeBitCalls{0};
     volatile uint32_t             m_wdkUtf8RadixCalls{0};
+    volatile uint32_t             m_wdkLuidRangeCalls{0};
     uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
@@ -5791,6 +5792,130 @@ private:
         tf->day = static_cast<uint16_t>(totalHr / 24ULL);
     }
 
+    // Milestone 91: Landmark 360-Export Unique WDK (+8 LUID, ZeroMem & RTL_BITMAP Range/Multi-Run):
+    // RtlConvertLongToLuid, RtlConvertUlongToLuid, RtlCopyLuid, RtlIsZeroMemory,
+    // RtlSecureZeroMemory, RtlFindClearRuns, RtlNumberOfSetBitsInRange, RtlNumberOfClearBitsInRange
+    static micant::abi::MicaDdkLuid kRtlConvertLongToLuid(int32_t val) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkLuidRangeCalls, 1u, __ATOMIC_RELAXED);
+        return micant::abi::MicaDdkLuid{ static_cast<uint32_t>(val), (val < 0) ? -1 : 0 };
+    }
+
+    static micant::abi::MicaDdkLuid kRtlConvertUlongToLuid(uint32_t val) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkLuidRangeCalls, 1u, __ATOMIC_RELAXED);
+        return micant::abi::MicaDdkLuid{ val, 0 };
+    }
+
+    static void kRtlCopyLuid(micant::abi::MicaDdkLuid* dst, const micant::abi::MicaDdkLuid* src) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkLuidRangeCalls, 1u, __ATOMIC_RELAXED);
+        if (dst && src) *dst = *src;
+    }
+
+    static uint8_t kRtlIsZeroMemory(const void* buf, size_t len) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkLuidRangeCalls, 1u, __ATOMIC_RELAXED);
+        if (!buf && len > 0) return 0u;
+        const auto* p = static_cast<const uint8_t*>(buf);
+        uint8_t acc = 0u;
+        for (size_t i = 0; i < len; ++i) acc |= p[i];
+        return (acc == 0u) ? 1u : 0u;
+    }
+
+    static void* kRtlSecureZeroMemory(void* ptr, size_t cnt) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkLuidRangeCalls, 1u, __ATOMIC_RELAXED);
+        if (ptr) {
+            volatile uint8_t* p = static_cast<volatile uint8_t*>(ptr);
+            for (size_t i = 0; i < cnt; ++i) p[i] = 0u;
+        }
+        return ptr;
+    }
+
+    static uint32_t kRtlFindClearRuns(
+        const micant::abi::MicaRtlBitMap* bm,
+        micant::abi::MicaRtlBitMapRun* runArray,
+        uint32_t sizeOfRunArray,
+        uint8_t locateLongestRuns
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkLuidRangeCalls, 1u, __ATOMIC_RELAXED);
+        if (!bm || !bm->buffer || !runArray || sizeOfRunArray == 0u || bm->sizeOfBitMap == 0u) return 0u;
+        uint32_t stored = 0u;
+        uint32_t i = 0u;
+        while (i < bm->sizeOfBitMap) {
+            while (i < bm->sizeOfBitMap && ((bm->buffer[i >> 5] >> (i & 31u)) & 1u) != 0u) ++i;
+            if (i >= bm->sizeOfBitMap) break;
+            uint32_t start = i;
+            while (i < bm->sizeOfBitMap && ((bm->buffer[i >> 5] >> (i & 31u)) & 1u) == 0u) ++i;
+            uint32_t len = i - start;
+            if (!locateLongestRuns) {
+                if (stored < sizeOfRunArray) {
+                    runArray[stored++] = micant::abi::MicaRtlBitMapRun{ start, len };
+                } else {
+                    break;
+                }
+            } else {
+                if (stored < sizeOfRunArray) {
+                    runArray[stored++] = micant::abi::MicaRtlBitMapRun{ start, len };
+                } else {
+                    uint32_t minIdx = 0u;
+                    for (uint32_t k = 1u; k < stored; ++k) {
+                        if (runArray[k].numberOfBits < runArray[minIdx].numberOfBits) minIdx = k;
+                    }
+                    if (len > runArray[minIdx].numberOfBits) {
+                        runArray[minIdx] = micant::abi::MicaRtlBitMapRun{ start, len };
+                    }
+                }
+            }
+        }
+        if (locateLongestRuns && stored > 1u) {
+            for (uint32_t a = 0u; a < stored; ++a) {
+                for (uint32_t b = a + 1u; b < stored; ++b) {
+                    if (runArray[b].numberOfBits > runArray[a].numberOfBits) {
+                        auto tmp = runArray[a];
+                        runArray[a] = runArray[b];
+                        runArray[b] = tmp;
+                    }
+                }
+            }
+        }
+        return stored;
+    }
+
+    static uint32_t kRtlNumberOfSetBitsInRange(
+        const micant::abi::MicaRtlBitMap* bm,
+        uint32_t startIdx,
+        uint32_t length
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkLuidRangeCalls, 1u, __ATOMIC_RELAXED);
+        if (!bm || !bm->buffer || startIdx >= bm->sizeOfBitMap || length == 0u) return 0u;
+        uint32_t end = (length > bm->sizeOfBitMap - startIdx) ? bm->sizeOfBitMap : (startIdx + length);
+        uint32_t cnt = 0u;
+        for (uint32_t i = startIdx; i < end; ++i) {
+            if (((bm->buffer[i >> 5] >> (i & 31u)) & 1u) != 0u) ++cnt;
+        }
+        return cnt;
+    }
+
+    static uint32_t kRtlNumberOfClearBitsInRange(
+        const micant::abi::MicaRtlBitMap* bm,
+        uint32_t startIdx,
+        uint32_t length
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkLuidRangeCalls, 1u, __ATOMIC_RELAXED);
+        if (!bm || !bm->buffer || startIdx >= bm->sizeOfBitMap || length == 0u) return 0u;
+        uint32_t end = (length > bm->sizeOfBitMap - startIdx) ? bm->sizeOfBitMap : (startIdx + length);
+        uint32_t cnt = 0u;
+        for (uint32_t i = startIdx; i < end; ++i) {
+            if (((bm->buffer[i >> 5] >> (i & 31u)) & 1u) == 0u) ++cnt;
+        }
+        return cnt;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -6145,6 +6270,14 @@ private:
         if (equalExact(funcName, "RtlIntegerToChar"))                   return reinterpret_cast<uint64_t>(&kRtlIntegerToChar);
         if (equalExact(funcName, "RtlFindLastBackwardRunClear"))        return reinterpret_cast<uint64_t>(&kRtlFindLastBackwardRunClear);
         if (equalExact(funcName, "RtlTimeToElapsedTimeFields"))         return reinterpret_cast<uint64_t>(&kRtlTimeToElapsedTimeFields);
+        if (equalExact(funcName, "RtlConvertLongToLuid"))               return reinterpret_cast<uint64_t>(&kRtlConvertLongToLuid);
+        if (equalExact(funcName, "RtlConvertUlongToLuid"))              return reinterpret_cast<uint64_t>(&kRtlConvertUlongToLuid);
+        if (equalExact(funcName, "RtlCopyLuid"))                        return reinterpret_cast<uint64_t>(&kRtlCopyLuid);
+        if (equalExact(funcName, "RtlIsZeroMemory"))                    return reinterpret_cast<uint64_t>(&kRtlIsZeroMemory);
+        if (equalExact(funcName, "RtlSecureZeroMemory"))                return reinterpret_cast<uint64_t>(&kRtlSecureZeroMemory);
+        if (equalExact(funcName, "RtlFindClearRuns"))                   return reinterpret_cast<uint64_t>(&kRtlFindClearRuns);
+        if (equalExact(funcName, "RtlNumberOfSetBitsInRange"))          return reinterpret_cast<uint64_t>(&kRtlNumberOfSetBitsInRange);
+        if (equalExact(funcName, "RtlNumberOfClearBitsInRange"))        return reinterpret_cast<uint64_t>(&kRtlNumberOfClearBitsInRange);
         return 0;
     }
 
@@ -6412,6 +6545,7 @@ public:
     [[nodiscard]] uint32_t getWdkAvlBitTimeCalls() const noexcept { return __atomic_load_n(&m_wdkAvlBitTimeCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkSwapTimeBitCalls() const noexcept { return __atomic_load_n(&m_wdkSwapTimeBitCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkUtf8RadixCalls() const noexcept   { return __atomic_load_n(&m_wdkUtf8RadixCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkLuidRangeCalls() const noexcept   { return __atomic_load_n(&m_wdkLuidRangeCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

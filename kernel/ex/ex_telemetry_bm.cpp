@@ -919,6 +919,14 @@ void HalpFillM90Telemetry(micant::abi::MicaM90Telemetry& tel) noexcept {
     );
 }
 
+void HalpFillM91Telemetry(micant::abi::MicaM91Telemetry& tel) noexcept {
+    micant::km::gl_d3d9_di_img91_baremetal::BareMetalM91Engine::get().fillTelemetry(
+        tel,
+        micant::km::sys_loader::BareMetalSysDriverLoader::get().getWdkLuidRangeCalls(),
+        micant::abi::MICA_APISET_CONTRACT_COUNT
+    );
+}
+
 KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
 }

@@ -303,6 +303,10 @@ def main():
         ("tools/dlls/normaliz.cpp", "normaliz.dll"),
         ("tools/dlls/mscms.cpp", "mscms.dll"),
         ("tools/dlls/virtdisk.cpp", "virtdisk.dll"),
+        ("tools/dlls/opengl32.cpp", "opengl32.dll"),
+        ("tools/dlls/d3d9.cpp", "d3d9.dll"),
+        ("tools/dlls/dinput8.cpp", "dinput8.dll"),
+        ("tools/dlls/imagehlp.cpp", "imagehlp.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -959,6 +963,46 @@ def main():
                     cmd.append(str(ntdll_implib))
                 virtdisk_implib = repo_root / "build" / "libvirtdisk.a"
                 cmd.append(f"-Wl,--out-implib,{virtdisk_implib}")
+            elif name == "opengl32.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                opengl32_implib = repo_root / "build" / "libopengl32.a"
+                cmd.append(f"-Wl,--out-implib,{opengl32_implib}")
+            elif name == "d3d9.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                d3d9_implib = repo_root / "build" / "libd3d9.a"
+                cmd.append(f"-Wl,--out-implib,{d3d9_implib}")
+            elif name == "dinput8.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                dinput8_implib = repo_root / "build" / "libdinput8.a"
+                cmd.append(f"-Wl,--out-implib,{dinput8_implib}")
+            elif name == "imagehlp.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                imagehlp_implib = repo_root / "build" / "libimagehlp.a"
+                cmd.append(f"-Wl,--out-implib,{imagehlp_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -2201,6 +2245,37 @@ def main():
         ]
         run_command(cmd_m90, "win32_m90_test.exe")
         print(f"      {GREEN}Compiled win32_m90_test.exe ({m90_out.stat().st_size:,} bytes, dynamic KERNEL32+RASAPI32+NORMALIZ+MSCMS+VIRTDISK IAT){RESET}")
+
+    # Milestone 91: 78 Known DLLs (opengl32/d3d9/dinput8/imagehlp) + Unmodified Retail C++23 4-DLL Utility + M91 8-Test Suite (93 API-Sets, Landmark 360 WDK!)
+    unmod_m91_src = repo_root / "tools" / "unmod_m91_cxx23.cpp"
+    if unmod_m91_src.exists():
+        unmod_m91_out = system32 / "unmod_m91_cxx23.exe"
+        cmd_um91 = [
+            cxx, "-std=c++23", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m91_src), "-lopengl32", "-ld3d9", "-ldinput8", "-limagehlp", "-ldxguid", "-luuid", "-o", str(unmod_m91_out)
+        ]
+        run_command(cmd_um91, "unmod_m91_cxx23.exe (Unmodified Retail C++23 OPENGL32+D3D9+DINPUT8+IMAGEHLP)")
+        print(f"      {GREEN}Compiled unmod_m91_cxx23.exe ({unmod_m91_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 OPENGL32+D3D9+DINPUT8+IMAGEHLP){RESET}")
+
+    opengl32_implib = repo_root / "build" / "libopengl32.a"
+    d3d9_implib     = repo_root / "build" / "libd3d9.a"
+    dinput8_implib  = repo_root / "build" / "libdinput8.a"
+    imagehlp_implib = repo_root / "build" / "libimagehlp.a"
+    m91_src = repo_root / "tools" / "win32_m91_test.cpp"
+    if (kernel32_implib.exists() and opengl32_implib.exists() and d3d9_implib.exists()
+            and dinput8_implib.exists() and imagehlp_implib.exists() and m91_src.exists()):
+        m91_out = system32 / "win32_m91_test.exe"
+        cmd_m91 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m91_src),
+            str(kernel32_implib), str(opengl32_implib), str(d3d9_implib), str(dinput8_implib), str(imagehlp_implib),
+            "-o", str(m91_out)
+        ]
+        run_command(cmd_m91, "win32_m91_test.exe")
+        print(f"      {GREEN}Compiled win32_m91_test.exe ({m91_out.stat().st_size:,} bytes, dynamic KERNEL32+OPENGL32+D3D9+DINPUT8+IMAGEHLP IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
