@@ -895,6 +895,14 @@ void HalpFillM87Telemetry(micant::abi::MicaM87Telemetry& tel) noexcept {
     );
 }
 
+void HalpFillM88Telemetry(micant::abi::MicaM88Telemetry& tel) noexcept {
+    micant::km::net_wlan_bth88_baremetal::BareMetalM88Engine::get().fillTelemetry(
+        tel,
+        micant::km::sys_loader::BareMetalSysDriverLoader::get().getWdkAvlBitTimeCalls(),
+        micant::abi::MICA_APISET_CONTRACT_COUNT
+    );
+}
+
 KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
 }

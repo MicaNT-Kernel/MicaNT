@@ -109,6 +109,8 @@
 #include "micant/km/executive/cab_mpr_xinput_dsound86_baremetal.hpp"
 #include "micant/shared/abi/propsys_wer_cryptnet_oleacc87.hpp"
 #include "micant/km/executive/propsys_wer_cryptnet_oleacc87_baremetal.hpp"
+#include "micant/shared/abi/net_wlan_bth88.hpp"
+#include "micant/km/executive/net_wlan_bth88_baremetal.hpp"
 #include "micant/km/hal/ioapic_rtc_baremetal.hpp"
 #include "micant/km/hal/hal_pci_dma_baremetal.hpp"
 #include "micant/km/hal/hal_clock_irq_baremetal.hpp"
@@ -564,6 +566,7 @@ void HalpFillCfgHidAuthzPdh84Telemetry(micant::abi::MicaCfgHidAuthzPdh84Telemetr
 void HalpFillM85Telemetry(micant::abi::MicaM85Telemetry& tel) noexcept;
 void HalpFillM86Telemetry(micant::abi::MicaM86Telemetry& tel) noexcept;
 void HalpFillM87Telemetry(micant::abi::MicaM87Telemetry& tel) noexcept;
+void HalpFillM88Telemetry(micant::abi::MicaM88Telemetry& tel) noexcept;
 uint64_t HalpComputeProcessCommittedBytes(const micant::km::ps_baremetal::Cr3ProcessSlot& sl, bool isCurrent) noexcept;
 void HalpFillSysInfoBasic(micant::abi::MicaSystemBasicInfo& out) noexcept;
 void HalpFillSysInfoTimeOfDay(micant::abi::MicaSystemTimeOfDayInfo& out) noexcept;
@@ -692,6 +695,11 @@ uint32_t HalpExecuteM87Op(
     uint32_t callerPid, bool isAp,
     micant::abi::MicaPropWerCryptAccOpReq& req,
     const uint8_t* kIn, uint32_t inBytes,
+    uint8_t* kOut, uint32_t outCap, uint32_t& outBytes
+) noexcept;
+uint32_t HalpExecuteM88Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaNetWlanBthOpReq& req,
     uint8_t* kOut, uint32_t outCap, uint32_t& outBytes
 ) noexcept;
 KernelTuSingletonAddrs SeDbgProbeTuSingletons74() noexcept;

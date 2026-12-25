@@ -291,6 +291,10 @@ def main():
         ("tools/dlls/wer.cpp", "wer.dll"),
         ("tools/dlls/cryptnet.cpp", "cryptnet.dll"),
         ("tools/dlls/oleacc.cpp", "oleacc.dll"),
+        ("tools/dlls/mswsock.cpp", "mswsock.dll"),
+        ("tools/dlls/dhcpcsvc.cpp", "dhcpcsvc.dll"),
+        ("tools/dlls/wlanapi.cpp", "wlanapi.dll"),
+        ("tools/dlls/bluetoothapis.cpp", "bluetoothapis.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -842,6 +846,43 @@ def main():
                     cmd.append(str(oleaut_implib))
                 oleacc_implib = repo_root / "build" / "liboleacc.a"
                 cmd.append(f"-Wl,--out-implib,{oleacc_implib}")
+            elif name == "mswsock.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                ws2_implib = repo_root / "build" / "libws2_32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                if ws2_implib.exists():
+                    cmd.append(str(ws2_implib))
+                mswsock_implib = repo_root / "build" / "libmswsock.a"
+                cmd.append(f"-Wl,--out-implib,{mswsock_implib}")
+            elif name == "dhcpcsvc.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                dhcp_implib = repo_root / "build" / "libdhcpcsvc.a"
+                cmd.append(f"-Wl,--out-implib,{dhcp_implib}")
+            elif name == "wlanapi.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                wlan_implib = repo_root / "build" / "libwlanapi.a"
+                cmd.append(f"-Wl,--out-implib,{wlan_implib}")
+            elif name == "bluetoothapis.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                bth_implib = repo_root / "build" / "libbluetoothapis.a"
+                cmd.append(f"-Wl,--out-implib,{bth_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -1989,6 +2030,38 @@ def main():
         ]
         run_command(cmd_m87, "win32_m87_test.exe")
         print(f"      {GREEN}Compiled win32_m87_test.exe ({m87_out.stat().st_size:,} bytes, dynamic KERNEL32+PROPSYS+WER+CRYPTNET+OLEACC+OLEAUT32 IAT){RESET}")
+
+    # Milestone 88: Landmark 66 Known DLLs (mswsock/dhcpcsvc/wlanapi/bluetoothapis) + Unmodified Retail C++23 4-DLL Utility + M88 8-Test Suite (81 API-Sets, Landmark 336 WDK!)
+    unmod_m88_src = repo_root / "tools" / "unmod_m88_cxx23.cpp"
+    if unmod_m88_src.exists():
+        unmod_m88_out = system32 / "unmod_m88_cxx23.exe"
+        cmd_um88 = [
+            cxx, "-std=c++23", "-O2", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m88_src), "-lmswsock", "-ldhcpcsvc", "-lwlanapi", "-lbluetoothapis", "-lws2_32", "-o", str(unmod_m88_out)
+        ]
+        run_command(cmd_um88, "unmod_m88_cxx23.exe (Unmodified Retail C++23 MSWSOCK+DHCPCSVC+WLANAPI+BLUETOOTHAPIS)")
+        print(f"      {GREEN}Compiled unmod_m88_cxx23.exe ({unmod_m88_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 MSWSOCK+DHCPCSVC+WLANAPI+BLUETOOTHAPIS){RESET}")
+
+    mswsock_implib = repo_root / "build" / "libmswsock.a"
+    dhcp_implib    = repo_root / "build" / "libdhcpcsvc.a"
+    wlan_implib    = repo_root / "build" / "libwlanapi.a"
+    bth_implib     = repo_root / "build" / "libbluetoothapis.a"
+    ws2_implib_m88 = repo_root / "build" / "libws2_32.a"
+    m88_src = repo_root / "tools" / "win32_m88_test.cpp"
+    if (kernel32_implib.exists() and ws2_implib_m88.exists() and mswsock_implib.exists()
+            and dhcp_implib.exists() and wlan_implib.exists() and bth_implib.exists() and m88_src.exists()):
+        m88_out = system32 / "win32_m88_test.exe"
+        cmd_m88 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m88_src),
+            str(kernel32_implib), str(ws2_implib_m88), str(mswsock_implib), str(dhcp_implib), str(wlan_implib), str(bth_implib),
+            "-o", str(m88_out)
+        ]
+        run_command(cmd_m88, "win32_m88_test.exe")
+        print(f"      {GREEN}Compiled win32_m88_test.exe ({m88_out.stat().st_size:,} bytes, dynamic KERNEL32+WS2_32+MSWSOCK+DHCPCSVC+WLANAPI+BLUETOOTHAPIS IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

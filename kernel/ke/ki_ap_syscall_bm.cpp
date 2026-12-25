@@ -523,6 +523,33 @@ extern "C" __attribute__((naked)) void KiApClockInterruptStub() {
     return ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? static_cast<uint64_t>(st) : 0xC0000005ULL;
 }
 
+[[gnu::noinline]] static uint64_t KiApHandleM88Op(
+    const micant::km::smp_baremetal::SmpThreadSlot* th,
+    const micant::km::ps_baremetal::Cr3ProcessSlot* ownerProc,
+    uint32_t apPid,
+    uint64_t arg1,
+    uint64_t arg2
+) noexcept {
+    if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaNetWlanBthOpReq)) {
+        return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+    }
+    micant::abi::MicaNetWlanBthOpReq req{};
+    if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) return 0xC0000005ULL;
+    req.textA[sizeof(req.textA) - 1] = '\0';
+    req.textB[sizeof(req.textB) - 1] = '\0';
+    uint8_t kOut[256]{};
+    uint32_t outCap = (req.outBufBytes <= sizeof(kOut)) ? req.outBufBytes : static_cast<uint32_t>(sizeof(kOut));
+    uint32_t outBytes = 0u;
+    uint32_t st = HalpExecuteM88Op(
+        apPid, true, req,
+        (req.outBufVa != 0ULL) ? kOut : nullptr, outCap, outBytes
+    );
+    if (req.outBufVa != 0ULL && outBytes > 0u && outBytes <= outCap) {
+        if (!ApCopyToUser(th, ownerProc, req.outBufVa, kOut, outBytes)) return 0xC0000005ULL;
+    }
+    return ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? static_cast<uint64_t>(st) : 0xC0000005ULL;
+}
+
 static uint64_t KiApSyscallDispatchImpl(
     micant::km::smp_baremetal::KpcrBareMetal64* kpcr,
     micant::km::ps_baremetal::TrapFrame64* frame,
@@ -1187,6 +1214,20 @@ static uint64_t KiApSyscallDispatchImpl(
         }
         micant::abi::MicaM87Telemetry tel{};
         HalpFillM87Telemetry(tel);
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0x120) { // Milestone 88: NtNetWlanBthOpMica from any AP core (isolated frame)!
+        frame->rax = KiApHandleM88Op(th, ownerProc, apPid, arg1, arg2);
+        return 0;
+    }
+    if (ssn == 0x121) { // Milestone 88: NtQueryM88Telemetry from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM88Telemetry)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaM88Telemetry tel{};
+        HalpFillM88Telemetry(tel);
         frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         return 0;
     }
@@ -2012,6 +2053,18 @@ static uint64_t KiApSyscallDispatchImpl(
         }
         if (micant::km::evtlog_baremetal::BareMetalEventLogEngine::isEventLogHandle(arg1)) {
             frame->rax = micant::km::evtlog_baremetal::BareMetalEventLogEngine::get().closeHandleDirect(apPid, arg1);
+            return 0;
+        }
+        if ((arg1 & 0xFF000000ULL) == micant::abi::MICA_WLAN_HANDLE_TAG) {
+            frame->rax = micant::km::net_wlan_bth88_baremetal::BareMetalM88Engine::get().wlanClose(apPid, arg1) ? 0ULL : micant::abi::MICA_STATUS_INVALID_HANDLE;
+            return 0;
+        }
+        if ((arg1 & 0xFF000000ULL) == micant::abi::MICA_BTH_HANDLE_TAG) {
+            frame->rax = micant::km::net_wlan_bth88_baremetal::BareMetalM88Engine::get().bthCloseHandle(apPid, arg1) ? 0ULL : micant::abi::MICA_STATUS_INVALID_HANDLE;
+            return 0;
+        }
+        if ((arg1 & 0xFF000000ULL) == micant::abi::MICA_DHCP_HANDLE_TAG) {
+            frame->rax = micant::km::net_wlan_bth88_baremetal::BareMetalM88Engine::get().dhcpCloseHandle(apPid, arg1) ? 0ULL : micant::abi::MICA_STATUS_INVALID_HANDLE;
             return 0;
         }
         if (micant::km::net_stack::BareMetalNdisAfdEngine::isAfdHandle(arg1)) {

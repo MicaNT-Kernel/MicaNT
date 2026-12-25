@@ -1776,6 +1776,41 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x120) { // NtNetWlanBthOpMica (Milestone 88, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaNetWlanBthOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaNetWlanBthOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.textA[sizeof(req.textA) - 1] = '\0';
+        req.textB[sizeof(req.textB) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+
+        uint8_t kOut[256]{};
+        uint32_t outCap = (req.outBufBytes <= sizeof(kOut)) ? req.outBufBytes : static_cast<uint32_t>(sizeof(kOut));
+        uint32_t outBytes = 0u;
+        uint32_t st = HalpExecuteM88Op(
+            callerPid, false, req,
+            (req.outBufVa != 0ULL) ? kOut : nullptr, outCap, outBytes
+        );
+        if (req.outBufVa != 0ULL && outBytes > 0u && outBytes <= outCap) {
+            if (!micant::km::smap::copyToUser(req.outBufVa, kOut, outBytes)) return 0xC0000005ULL;
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x121) { // NtQueryM88Telemetry (Milestone 88, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM88Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaM88Telemetry tel{};
+        HalpFillM88Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -3049,6 +3084,159 @@ uint32_t HalpExecuteM87Op(
             uint32_t uv = 0u;
             req.status = eng.accGetProp(callerPid, req.handle, req.param1, uv, req.textA, sizeof(req.textA));
             req.param2 = uv;
+            return 0u;
+        }
+        default:
+            req.status = 87u;
+            return 0u;
+    }
+}
+
+uint32_t HalpExecuteM88Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaNetWlanBthOpReq& req,
+    uint8_t* kOut, uint32_t outCap, uint32_t& outBytes
+) noexcept {
+    auto& eng = micant::km::net_wlan_bth88_baremetal::BareMetalM88Engine::get();
+    if (isAp) eng.noteApOp();
+    outBytes = 0u;
+
+    switch (req.op) {
+        case micant::abi::MICA_M88_OP_MSWSOCK_ACCEPTEX:
+        case micant::abi::MICA_M88_OP_MSWSOCK_TRANSMITFILE:
+        case micant::abi::MICA_M88_OP_MSWSOCK_CONNECTEX:
+        case micant::abi::MICA_M88_OP_MSWSOCK_DISCONNECTEX:
+        case micant::abi::MICA_M88_OP_MSWSOCK_RECVMSG:
+            req.status = eng.noteMswsockOp(req.op, req.param1);
+            return 0u;
+
+        case micant::abi::MICA_M88_OP_DHCP_INIT:
+        case micant::abi::MICA_M88_OP_DHCP_CLEANUP:
+        case micant::abi::MICA_M88_OP_DHCP_UNDO_PARAMS:
+            req.status = 0u;
+            return 0u;
+
+        case micant::abi::MICA_M88_OP_DHCP_REQUEST_PARAM: {
+            uint32_t ol = 0u;
+            req.status = eng.dhcpRequestParam(req.param1, kOut, outCap, ol);
+            req.outLen = ol;
+            if (req.status == 0u && kOut && ol <= outCap) outBytes = ol;
+            return 0u;
+        }
+        case micant::abi::MICA_M88_OP_DHCP_REG_CHANGE: {
+            uint64_t h = 0ULL;
+            req.status = eng.dhcpRegisterChange(callerPid, req.textA, h);
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_M88_OP_DHCP_DEREG_CHANGE: {
+            req.status = eng.dhcpCloseHandle(callerPid, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_M88_OP_WLAN_OPEN: {
+            uint32_t nv = 0u;
+            uint64_t h = 0ULL;
+            req.status = eng.wlanOpen(callerPid, req.param1, nv, h);
+            req.param2 = nv;
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_M88_OP_WLAN_CLOSE: {
+            req.status = eng.wlanClose(callerPid, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_M88_OP_WLAN_ENUM_IF: {
+            uint32_t st = 0u;
+            req.status = eng.wlanEnumIf(callerPid, req.handle, req.guid, req.textA, sizeof(req.textA), st);
+            req.param2 = 1u;
+            req.param3 = st;
+            return 0u;
+        }
+        case micant::abi::MICA_M88_OP_WLAN_GET_NETS: {
+            uint32_t sig = 0u, fl = 0u, tot = 0u;
+            req.status = eng.wlanGetNet(
+                callerPid, req.handle, req.param1,
+                req.textA, sizeof(req.textA), req.textB, sizeof(req.textB),
+                sig, fl, tot
+            );
+            req.param2 = sig;
+            req.param3 = fl;
+            req.outLen = tot;
+            return 0u;
+        }
+        case micant::abi::MICA_M88_OP_WLAN_SCAN: {
+            req.status = eng.wlanScan(callerPid, req.handle);
+            return 0u;
+        }
+        case micant::abi::MICA_M88_OP_WLAN_QUERY_IF: {
+            uint32_t val = 0u;
+            req.status = eng.wlanQueryIf(callerPid, req.handle, req.flags, val);
+            req.param2 = val;
+            return 0u;
+        }
+        case micant::abi::MICA_M88_OP_BTH_FIND_FIRST_RAD: {
+            uint64_t hf = 0ULL, hr = 0ULL;
+            req.status  = eng.bthFindFirstRadio(callerPid, hf, hr);
+            req.handle  = hf;
+            req.handle2 = hr;
+            return 0u;
+        }
+        case micant::abi::MICA_M88_OP_BTH_FIND_NEXT_RAD: {
+            uint64_t hr = 0ULL;
+            req.status  = eng.bthFindNextRadio(callerPid, req.handle, hr);
+            req.handle2 = hr;
+            return 0u;
+        }
+        case micant::abi::MICA_M88_OP_BTH_FIND_CLOSE_RAD:
+        case micant::abi::MICA_M88_OP_BTH_FIND_CLOSE_DEV:
+        case micant::abi::MICA_M88_OP_BTH_CLOSE_RADIO: {
+            req.status = eng.bthCloseHandle(callerPid, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_M88_OP_BTH_GET_RAD_INFO: {
+            uint64_t addr = 0ULL;
+            uint32_t cls = 0u, sm = 0u;
+            req.status = eng.bthGetRadioInfo(callerPid, req.handle, addr, req.textA, sizeof(req.textA), cls, sm);
+            req.val64  = addr;
+            req.param2 = cls;
+            req.param3 = sm;
+            return 0u;
+        }
+        case micant::abi::MICA_M88_OP_BTH_FIND_FIRST_DEV: {
+            uint64_t hf = 0ULL, addr = 0ULL;
+            uint32_t cls = 0u, fl = 0u;
+            req.status = eng.bthFindFirstDev(callerPid, hf, addr, req.textA, sizeof(req.textA), cls, fl);
+            req.handle = hf;
+            req.val64  = addr;
+            req.param2 = cls;
+            req.param3 = fl;
+            return 0u;
+        }
+        case micant::abi::MICA_M88_OP_BTH_FIND_NEXT_DEV: {
+            uint64_t addr = 0ULL;
+            uint32_t cls = 0u, fl = 0u;
+            req.status = eng.bthFindNextDev(callerPid, req.handle, addr, req.textA, sizeof(req.textA), cls, fl);
+            req.val64  = addr;
+            req.param2 = cls;
+            req.param3 = fl;
+            return 0u;
+        }
+        case micant::abi::MICA_M88_OP_BTH_IS_DISCOVERABLE: {
+            uint32_t b = 0u;
+            req.status = eng.bthIsDiscoverable(callerPid, req.handle, b);
+            req.param2 = b;
+            return 0u;
+        }
+        case micant::abi::MICA_M88_OP_BTH_IS_CONNECTABLE: {
+            uint32_t b = 0u;
+            req.status = eng.bthIsConnectable(callerPid, req.handle, b);
+            req.param2 = b;
+            return 0u;
+        }
+        case micant::abi::MICA_M88_OP_BTH_ENABLE_DISCOVERY: {
+            uint32_t prev = 0u;
+            req.status = eng.bthEnableDiscovery(callerPid, req.handle, req.param1 != 0u, prev);
+            req.param2 = prev;
             return 0u;
         }
         default:

@@ -1035,6 +1035,7 @@ bool HalpTerminateNonCurrentProcessFull(uint32_t targetPid, uint32_t exitCode, b
     micant::km::wininet_avrt_imm_msimg85_baremetal::BareMetalM85Engine::get().cleanupProcess(targetPid);
     micant::km::cab_mpr_xinput_dsound86_baremetal::BareMetalM86Engine::get().cleanupProcess(targetPid);
     micant::km::propsys_wer_cryptnet_oleacc87_baremetal::BareMetalM87Engine::get().cleanupProcess(targetPid);
+    micant::km::net_wlan_bth88_baremetal::BareMetalM88Engine::get().cleanupProcess(targetPid);
     {
         uint32_t orphans[16]{};
         size_t orphanCnt = 0;
@@ -1221,7 +1222,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
          ssn == 0xF1 || ssn == 0xF2 || ssn == 0xF3 || ssn == 0xF4 ||
          ssn == 0xF5 || ssn == 0xF6 || ssn == 0xF7 || ssn == 0xF8 ||
          ssn == 0xF9 || ssn == 0xFA || ssn == 0xFB || ssn == 0xFC || ssn == 0xFD || ssn == 0xFE || ssn == 0xFF ||
-         ssn == 0x100 || ssn == 0x101 || ssn == 0x102 || ssn == 0x103 || ssn == 0x104 || ssn == 0x105 || ssn == 0x106 || ssn == 0x107 || ssn == 0x108 || ssn == 0x109 || ssn == 0x10A || ssn == 0x10B || ssn == 0x10C || ssn == 0x10D || ssn == 0x10E || ssn == 0x10F || ssn == 0x110 || ssn == 0x111 || ssn == 0x112 || ssn == 0x113 || ssn == 0x114 || ssn == 0x115 || ssn == 0x116 || ssn == 0x117 || ssn == 0x118 || ssn == 0x119 || ssn == 0x11A || ssn == 0x11B || ssn == 0x11C || ssn == 0x11D || ssn == 0x11E || ssn == 0x11F);
+         ssn == 0x100 || ssn == 0x101 || ssn == 0x102 || ssn == 0x103 || ssn == 0x104 || ssn == 0x105 || ssn == 0x106 || ssn == 0x107 || ssn == 0x108 || ssn == 0x109 || ssn == 0x10A || ssn == 0x10B || ssn == 0x10C || ssn == 0x10D || ssn == 0x10E || ssn == 0x10F || ssn == 0x110 || ssn == 0x111 || ssn == 0x112 || ssn == 0x113 || ssn == 0x114 || ssn == 0x115 || ssn == 0x116 || ssn == 0x117 || ssn == 0x118 || ssn == 0x119 || ssn == 0x11A || ssn == 0x11B || ssn == 0x11C || ssn == 0x11D || ssn == 0x11E || ssn == 0x11F || ssn == 0x120 || ssn == 0x121);
     {
         auto& mpAcc = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
         if (mpAcc.isActive()) {
@@ -2819,6 +2820,21 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
                 uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
                 return micant::km::propsys_wer_cryptnet_oleacc87_baremetal::BareMetalM87Engine::get().accClose(callerPid, arg1) ? 0ULL : 0xC0000008ULL;
+            }
+            if (tag == micant::abi::MICA_WLAN_HANDLE_TAG) {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                return micant::km::net_wlan_bth88_baremetal::BareMetalM88Engine::get().wlanClose(callerPid, arg1) ? 0ULL : 0xC0000008ULL;
+            }
+            if (tag == micant::abi::MICA_BTH_HANDLE_TAG) {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                return micant::km::net_wlan_bth88_baremetal::BareMetalM88Engine::get().bthCloseHandle(callerPid, arg1) ? 0ULL : 0xC0000008ULL;
+            }
+            if (tag == micant::abi::MICA_DHCP_HANDLE_TAG) {
+                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                return micant::km::net_wlan_bth88_baremetal::BareMetalM88Engine::get().dhcpCloseHandle(callerPid, arg1) ? 0ULL : 0xC0000008ULL;
             }
             if (tag == micant::abi::MICA_TOKEN_HANDLE_TAG) {
                 auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
@@ -4519,6 +4535,7 @@ uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFrame64* fr
             micant::km::wininet_avrt_imm_msimg85_baremetal::BareMetalM85Engine::get().cleanupProcess(dyingPid);
             micant::km::cab_mpr_xinput_dsound86_baremetal::BareMetalM86Engine::get().cleanupProcess(dyingPid);
             micant::km::propsys_wer_cryptnet_oleacc87_baremetal::BareMetalM87Engine::get().cleanupProcess(dyingPid);
+            micant::km::net_wlan_bth88_baremetal::BareMetalM88Engine::get().cleanupProcess(dyingPid);
             {
                 uint32_t orphans[16]{};
                 size_t orphanCnt = 0;
@@ -4628,6 +4645,7 @@ uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFrame64* fr
             micant::km::wininet_avrt_imm_msimg85_baremetal::BareMetalM85Engine::get().cleanupProcess(dyingPid);
             micant::km::cab_mpr_xinput_dsound86_baremetal::BareMetalM86Engine::get().cleanupProcess(dyingPid);
             micant::km::propsys_wer_cryptnet_oleacc87_baremetal::BareMetalM87Engine::get().cleanupProcess(dyingPid);
+            micant::km::net_wlan_bth88_baremetal::BareMetalM88Engine::get().cleanupProcess(dyingPid);
                 {
                     uint32_t orphans[16]{};
                     size_t orphanCnt = 0;
@@ -7677,6 +7695,8 @@ extern "C" micant::NtStatus KiSystemStartup(
             micant::km::cab_mpr_xinput_dsound86_baremetal::BareMetalM86Engine::get().initialize();
             // Milestone 87: Initialize Ring-0 Property System, WER, CryptNet & OleAcc MSAA Engine!
             micant::km::propsys_wer_cryptnet_oleacc87_baremetal::BareMetalM87Engine::get().initialize();
+            // Milestone 88: Initialize Ring-0 MSWSOCK, DHCP, Native Wi-Fi & Bluetooth Engine!
+            micant::km::net_wlan_bth88_baremetal::BareMetalM88Engine::get().initialize();
             sysLdr.setKtm82Sinks(
                 [](uint64_t* outH, const uint8_t* optUow, uint32_t isoLvl, uint32_t isoFlg, uint32_t toMs, const char* desc) noexcept -> int32_t {
                     if (!outH) return static_cast<int32_t>(0xC000000Du);

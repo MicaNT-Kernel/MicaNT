@@ -247,6 +247,7 @@ private:
     volatile uint32_t             m_wdkSecDescCalls{0};
     volatile uint32_t             m_wdkCompSplayCalls{0};
     volatile uint32_t             m_wdkAvlTimeCalls{0};
+    volatile uint32_t             m_wdkAvlBitTimeCalls{0};
     uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
@@ -5271,6 +5272,137 @@ private:
         return 1u;
     }
 
+    // Milestone 88: Landmark 336-Export Unique WDK (+8 NT Kernel AVL Enum, TimeFields & BitScan Helpers):
+    // RtlEnumerateGenericTableAvl, RtlEnumerateGenericTableWithoutSplayingAvl, RtlGetElementGenericTableAvl,
+    // RtlTimeFieldsToTime, RtlCheckBit, RtlFindMostSignificantBit, RtlFindLeastSignificantBit, RtlUlongByteSwap
+    static micant::abi::MicaRtlBalancedLinks* avlMinNode(micant::abi::MicaRtlBalancedLinks* n) noexcept {
+        uint32_t guard = 0u;
+        while (n && n->leftChild && guard++ < 128u) n = n->leftChild;
+        return n;
+    }
+
+    static micant::abi::MicaRtlBalancedLinks* avlNextInOrder(
+        micant::abi::MicaRtlAvlTable* table,
+        micant::abi::MicaRtlBalancedLinks* cur
+    ) noexcept {
+        if (!table || !cur) return nullptr;
+        if (cur->rightChild) return avlMinNode(cur->rightChild);
+        auto* sentinel = &table->balancedRoot;
+        auto* p = cur->parent;
+        uint32_t guard = 0u;
+        while (p && p != sentinel && cur == p->rightChild && guard++ < 128u) {
+            cur = p;
+            p   = p->parent;
+        }
+        return (p && p != sentinel) ? p : nullptr;
+    }
+
+    static void* kRtlEnumerateGenericTableAvl(micant::abi::MicaRtlAvlTable* table, uint8_t restart) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkAvlBitTimeCalls, 1u, __ATOMIC_RELAXED);
+        if (!table || !table->balancedRoot.rightChild) {
+            if (table) { table->orderedPointer = nullptr; table->whichOrderedElement = 0u; }
+            return nullptr;
+        }
+        micant::abi::MicaRtlBalancedLinks* next = nullptr;
+        if (restart != 0u || !table->orderedPointer) {
+            next = avlMinNode(table->balancedRoot.rightChild);
+            table->orderedPointer      = next;
+            table->whichOrderedElement = 0u;
+        } else {
+            next = avlNextInOrder(table, static_cast<micant::abi::MicaRtlBalancedLinks*>(table->orderedPointer));
+            table->orderedPointer = next;
+            if (next) table->whichOrderedElement++;
+        }
+        return next ? avlUserData(next) : nullptr;
+    }
+
+    static void* kRtlEnumerateGenericTableWithoutSplayingAvl(
+        micant::abi::MicaRtlAvlTable* table,
+        void** restartKey
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkAvlBitTimeCalls, 1u, __ATOMIC_RELAXED);
+        if (!table || !restartKey || !table->balancedRoot.rightChild) return nullptr;
+        micant::abi::MicaRtlBalancedLinks* next = nullptr;
+        if (*restartKey == nullptr) {
+            next = avlMinNode(table->balancedRoot.rightChild);
+        } else {
+            next = avlNextInOrder(table, static_cast<micant::abi::MicaRtlBalancedLinks*>(*restartKey));
+        }
+        *restartKey = next;
+        return next ? avlUserData(next) : nullptr;
+    }
+
+    static void* kRtlGetElementGenericTableAvl(micant::abi::MicaRtlAvlTable* table, uint32_t i) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkAvlBitTimeCalls, 1u, __ATOMIC_RELAXED);
+        if (!table || !table->balancedRoot.rightChild || i >= table->numberGenericTableElements) return nullptr;
+        auto* cur = avlMinNode(table->balancedRoot.rightChild);
+        for (uint32_t step = 0u; cur && step < i; ++step) {
+            cur = avlNextInOrder(table, cur);
+        }
+        if (cur) {
+            table->orderedPointer      = cur;
+            table->whichOrderedElement = i;
+            return avlUserData(cur);
+        }
+        return nullptr;
+    }
+
+    static uint8_t kRtlTimeFieldsToTime(const micant::abi::MicaTimeFields* tf, int64_t* time) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkAvlBitTimeCalls, 1u, __ATOMIC_RELAXED);
+        if (!tf || !time) return 0u;
+        if (tf->year < 1601u || tf->month < 1u || tf->month > 12u || tf->day < 1u ||
+            tf->hour > 23u || tf->minute > 59u || tf->second > 59u || tf->milliseconds > 999u) {
+            return 0u;
+        }
+        uint32_t y = tf->year;
+        bool leap = ((y % 4u == 0u) && (y % 100u != 0u)) || (y % 400u == 0u);
+        static constexpr uint8_t kDom[12] = { 31u, 28u, 31u, 30u, 31u, 30u, 31u, 31u, 30u, 31u, 30u, 31u };
+        uint32_t maxDay = kDom[tf->month - 1u] + ((tf->month == 2u && leap) ? 1u : 0u);
+        if (tf->day > maxDay) return 0u;
+        static constexpr uint16_t kCumDays[12] = { 0u, 31u, 59u, 90u, 120u, 151u, 181u, 212u, 243u, 273u, 304u, 334u };
+        uint64_t y0 = static_cast<uint64_t>(y) - 1601ULL;
+        uint64_t leapDays = y0 / 4ULL - y0 / 100ULL + y0 / 400ULL;
+        uint64_t days = y0 * 365ULL + leapDays + kCumDays[tf->month - 1u] +
+                        ((tf->month > 2u && leap) ? 1ULL : 0ULL) + (static_cast<uint64_t>(tf->day) - 1ULL);
+        uint64_t totalSec = days * 86400ULL +
+                            static_cast<uint64_t>(tf->hour) * 3600ULL +
+                            static_cast<uint64_t>(tf->minute) * 60ULL +
+                            static_cast<uint64_t>(tf->second);
+        *time = static_cast<int64_t>(totalSec * 10000000ULL + static_cast<uint64_t>(tf->milliseconds) * 10000ULL);
+        return 1u;
+    }
+
+    static uint8_t kRtlCheckBit(const micant::abi::MicaRtlBitMap* bitMapHeader, uint32_t bitPosition) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkAvlBitTimeCalls, 1u, __ATOMIC_RELAXED);
+        if (!bitMapHeader || !bitMapHeader->buffer || bitPosition >= bitMapHeader->sizeOfBitMap) return 0u;
+        return static_cast<uint8_t>((bitMapHeader->buffer[bitPosition >> 5] >> (bitPosition & 31u)) & 1u);
+    }
+
+    static int8_t kRtlFindMostSignificantBit(uint64_t set) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkAvlBitTimeCalls, 1u, __ATOMIC_RELAXED);
+        if (set == 0ULL) return -1;
+        return static_cast<int8_t>(63 - __builtin_clzll(set));
+    }
+
+    static int8_t kRtlFindLeastSignificantBit(uint64_t set) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkAvlBitTimeCalls, 1u, __ATOMIC_RELAXED);
+        if (set == 0ULL) return -1;
+        return static_cast<int8_t>(__builtin_ctzll(set));
+    }
+
+    static uint32_t kRtlUlongByteSwap(uint32_t source) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkAvlBitTimeCalls, 1u, __ATOMIC_RELAXED);
+        return __builtin_bswap32(source);
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -5601,6 +5733,14 @@ private:
         if (equalExact(funcName, "RtlIsGenericTableEmptyAvl"))          return reinterpret_cast<uint64_t>(&kRtlIsGenericTableEmptyAvl);
         if (equalExact(funcName, "RtlSecondsSince1970ToTime"))          return reinterpret_cast<uint64_t>(&kRtlSecondsSince1970ToTime);
         if (equalExact(funcName, "RtlTimeToSecondsSince1970"))          return reinterpret_cast<uint64_t>(&kRtlTimeToSecondsSince1970);
+        if (equalExact(funcName, "RtlEnumerateGenericTableAvl"))        return reinterpret_cast<uint64_t>(&kRtlEnumerateGenericTableAvl);
+        if (equalExact(funcName, "RtlEnumerateGenericTableWithoutSplayingAvl")) return reinterpret_cast<uint64_t>(&kRtlEnumerateGenericTableWithoutSplayingAvl);
+        if (equalExact(funcName, "RtlGetElementGenericTableAvl"))       return reinterpret_cast<uint64_t>(&kRtlGetElementGenericTableAvl);
+        if (equalExact(funcName, "RtlTimeFieldsToTime"))                return reinterpret_cast<uint64_t>(&kRtlTimeFieldsToTime);
+        if (equalExact(funcName, "RtlCheckBit"))                        return reinterpret_cast<uint64_t>(&kRtlCheckBit);
+        if (equalExact(funcName, "RtlFindMostSignificantBit"))          return reinterpret_cast<uint64_t>(&kRtlFindMostSignificantBit);
+        if (equalExact(funcName, "RtlFindLeastSignificantBit"))         return reinterpret_cast<uint64_t>(&kRtlFindLeastSignificantBit);
+        if (equalExact(funcName, "RtlUlongByteSwap"))                   return reinterpret_cast<uint64_t>(&kRtlUlongByteSwap);
         return 0;
     }
 
@@ -5865,6 +6005,7 @@ public:
     [[nodiscard]] uint32_t getWdkSecDescCalls() const noexcept   { return __atomic_load_n(&m_wdkSecDescCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkCompSplayCalls() const noexcept { return __atomic_load_n(&m_wdkCompSplayCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkAvlTimeCalls() const noexcept   { return __atomic_load_n(&m_wdkAvlTimeCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkAvlBitTimeCalls() const noexcept { return __atomic_load_n(&m_wdkAvlBitTimeCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }
