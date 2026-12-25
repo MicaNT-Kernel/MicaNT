@@ -319,6 +319,10 @@ def main():
         ("tools/dlls/wldap32.cpp", "wldap32.dll"),
         ("tools/dlls/odbc32.cpp", "odbc32.dll"),
         ("tools/dlls/winusb.cpp", "winusb.dll"),
+        ("tools/dlls/msacm32.cpp", "msacm32.dll"),
+        ("tools/dlls/glu32.cpp", "glu32.dll"),
+        ("tools/dlls/d3d10.cpp", "d3d10.dll"),
+        ("tools/dlls/clfsw32.cpp", "clfsw32.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -1120,6 +1124,37 @@ def main():
                     cmd.append(str(ntdll_implib))
                 winusb_implib = repo_root / "build" / "libwinusb.a"
                 cmd.append(f"-Wl,--out-implib,{winusb_implib}")
+            elif name == "msacm32.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                msacm_implib = repo_root / "build" / "libmsacm32.a"
+                cmd.append(f"-Wl,--out-implib,{msacm_implib}")
+            elif name == "glu32.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                glu_implib = repo_root / "build" / "libglu32.a"
+                cmd.append(f"-Wl,--out-implib,{glu_implib}")
+            elif name == "d3d10.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                d3d10_implib = repo_root / "build" / "libd3d10.a"
+                cmd.append(f"-Wl,--out-implib,{d3d10_implib}")
+            elif name == "clfsw32.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                clfs_implib = repo_root / "build" / "libclfsw32.a"
+                cmd.append(f"-Wl,--out-implib,{clfs_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -2486,6 +2521,37 @@ def main():
         ]
         run_command(cmd_m94, "win32_m94_test.exe")
         print(f"      {GREEN}Compiled win32_m94_test.exe ({m94_out.stat().st_size:,} bytes, dynamic KERNEL32+XAUDIO2_9+WLDAP32+ODBC32+WINUSB IAT){RESET}")
+
+    # Milestone 95: 94 Known DLLs (msacm32/glu32/d3d10/clfsw32) + 109 API-Sets + Unmodified Retail C++23 4-DLL Utility + M95 8-Test Suite (Landmark 392 WDK!)
+    unmod_m95_src = repo_root / "tools" / "unmod_m95_cxx23.cpp"
+    if unmod_m95_src.exists():
+        unmod_m95_out = system32 / "unmod_m95_cxx23.exe"
+        cmd_um95 = [
+            cxx, "-std=c++23", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m95_src), "-lmsacm32", "-lglu32", "-ld3d10", "-lclfsw32", "-luuid", "-o", str(unmod_m95_out)
+        ]
+        run_command(cmd_um95, "unmod_m95_cxx23.exe (Unmodified Retail C++23 MSACM32+GLU32+D3D10+CLFSW32)")
+        print(f"      {GREEN}Compiled unmod_m95_cxx23.exe ({unmod_m95_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 MSACM32+GLU32+D3D10+CLFSW32){RESET}")
+
+    msacm_implib = repo_root / "build" / "libmsacm32.a"
+    glu_implib   = repo_root / "build" / "libglu32.a"
+    d3d10_implib = repo_root / "build" / "libd3d10.a"
+    clfs_implib  = repo_root / "build" / "libclfsw32.a"
+    m95_src = repo_root / "tools" / "win32_m95_test.cpp"
+    if (kernel32_implib.exists() and msacm_implib.exists() and glu_implib.exists()
+            and d3d10_implib.exists() and clfs_implib.exists() and m95_src.exists()):
+        m95_out = system32 / "win32_m95_test.exe"
+        cmd_m95 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m95_src),
+            str(kernel32_implib), str(msacm_implib), str(glu_implib), str(d3d10_implib), str(clfs_implib),
+            "-o", str(m95_out)
+        ]
+        run_command(cmd_m95, "win32_m95_test.exe")
+        print(f"      {GREEN}Compiled win32_m95_test.exe ({m95_out.stat().st_size:,} bytes, dynamic KERNEL32+MSACM32+GLU32+D3D10+CLFSW32 IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

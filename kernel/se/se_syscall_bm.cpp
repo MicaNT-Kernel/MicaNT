@@ -1996,6 +1996,30 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x12E) { // NtAcmGluD3d10ClfsOpMica (Milestone 95, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaAcmGluD3d10ClfsOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaAcmGluD3d10ClfsOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.text[sizeof(req.text) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t st = HalpExecuteM95Op(callerPid, false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x12F) { // NtQueryM95Telemetry (Milestone 95, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM95Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaM95Telemetry tel{};
+        HalpFillM95Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -3938,6 +3962,56 @@ uint32_t HalpExecuteM94Op(
             uint32_t rd = 0u;
             bool ok = eng.winUsbPipeRead(callerPid, isAp, req.handle, req.param1, req.payload, rd);
             req.outVal1 = rd; req.status = ok ? 0u : 6u; return 0u;
+        }
+        default:
+            req.status = 87u; return 0u;
+    }
+}
+
+uint32_t HalpExecuteM95Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaAcmGluD3d10ClfsOpReq& req
+) noexcept {
+    auto& eng = micant::km::acm_glu_d3d10_clfs95_baremetal::BareMetalM95Engine::get();
+    switch (req.op) {
+        case micant::abi::MICA_M95_OP_ACM_OPEN_STREAM: {
+            uint64_t h = eng.acmOpen(callerPid, isAp);
+            req.handle = h; req.status = h ? 0u : 14u; return 0u;
+        }
+        case micant::abi::MICA_M95_OP_ACM_CLOSE_STREAM:
+            req.status = eng.acmClose(callerPid, isAp, req.handle) ? 0u : 6u; return 0u;
+        case micant::abi::MICA_M95_OP_ACM_CONVERT:
+            req.status = eng.acmConvert(callerPid, isAp, req.handle) ? 0u : 6u; return 0u;
+        case micant::abi::MICA_M95_OP_GLU_NOTE_PROJECT:
+            eng.gluNoteProject(isAp); req.status = 0u; return 0u;
+        case micant::abi::MICA_M95_OP_D3D10_CREATE_DEV: {
+            uint64_t h = eng.d3d10CreateDev(callerPid, isAp);
+            req.handle = h; req.status = h ? 0u : 14u; return 0u;
+        }
+        case micant::abi::MICA_M95_OP_D3D10_CLOSE_DEV:
+            req.status = eng.d3d10CloseDev(callerPid, isAp, req.handle) ? 0u : 6u; return 0u;
+        case micant::abi::MICA_M95_OP_D3D10_NOTE_DRAW:
+            req.status = eng.d3d10NoteDraw(callerPid, isAp, req.handle) ? 0u : 6u; return 0u;
+        case micant::abi::MICA_M95_OP_CLFS_CREATE_LOG: {
+            uint64_t h = eng.clfsAlloc(callerPid, isAp, 1u);
+            req.handle = h; req.status = h ? 0u : 14u; return 0u;
+        }
+        case micant::abi::MICA_M95_OP_CLFS_ADD_CONTAINER: {
+            uint32_t c = 0u;
+            bool ok = eng.clfsAddContainer(callerPid, isAp, req.handle, c);
+            req.outVal1 = c; req.status = ok ? 0u : 6u; return 0u;
+        }
+        case micant::abi::MICA_M95_OP_CLFS_CREATE_MARSHAL: {
+            uint64_t h = eng.clfsAlloc(callerPid, isAp, 2u);
+            req.handle = h; req.status = h ? 0u : 14u; return 0u;
+        }
+        case micant::abi::MICA_M95_OP_CLFS_DELETE_MARSHAL:
+        case micant::abi::MICA_M95_OP_CLFS_CLOSE_HANDLE:
+            req.status = eng.clfsClose(callerPid, isAp, req.handle) ? 0u : 6u; return 0u;
+        case micant::abi::MICA_M95_OP_CLFS_APPEND_LOG: {
+            uint64_t lsn = 0ULL;
+            bool ok = eng.clfsAppendLog(callerPid, isAp, req.handle, req.param1, lsn);
+            req.val64 = lsn; req.status = ok ? 0u : 6u; return 0u;
         }
         default:
             req.status = 87u; return 0u;

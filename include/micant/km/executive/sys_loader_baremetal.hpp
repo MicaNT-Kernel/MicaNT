@@ -254,6 +254,7 @@ private:
     volatile uint32_t             m_wdkStrMaskLuidCalls{0};
     volatile uint32_t             m_wdkHashTableCalls{0};
     volatile uint32_t             m_wdkSecSdIpv6Calls{0};
+    volatile uint32_t             m_wdkAtomTableCalls{0};
     uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
@@ -6480,6 +6481,197 @@ private:
         return 0;
     }
 
+    // Milestone 95: Landmark 392-Export Unique WDK (+8 NT Kernel RTL_ATOM_TABLE Engine):
+    // RtlCreateAtomTable, RtlDestroyAtomTable, RtlAddAtomToAtomTable, RtlLookupAtomInAtomTable,
+    // RtlDeleteAtomFromAtomTable, RtlQueryAtomInAtomTable, RtlEmptyAtomTable, RtlPinAtomInAtomTable
+    struct MicaAtomEntry {
+        bool     inUse{false};
+        uint16_t atom{0};
+        uint32_t refCount{0};
+        uint32_t pinCount{0};
+        uint16_t lenChars{0};
+        uint16_t name[48]{};
+    };
+    struct MicaAtomTable {
+        uint32_t      magic{0x4D4F5441u}; // 'ATOM'
+        uint32_t      numBuckets{37u};
+        MicaAtomEntry slots[32]{};
+    };
+
+    static uint16_t atomLowerW(uint16_t c) noexcept {
+        return (c >= 'A' && c <= 'Z') ? static_cast<uint16_t>(c - 'A' + 'a') : c;
+    }
+    static bool atomNameEqCi(const uint16_t* a, uint16_t aLen, const uint16_t* b, uint16_t bLen) noexcept {
+        if (aLen != bLen) return false;
+        for (uint16_t i = 0u; i < aLen; ++i) {
+            if (atomLowerW(a[i]) != atomLowerW(b[i])) return false;
+        }
+        return true;
+    }
+    static uint16_t atomStrLenW(const uint16_t* s) noexcept {
+        uint16_t n = 0u;
+        while (s && s[n] != 0u && n < 47u) ++n;
+        return n;
+    }
+
+    static int32_t kRtlCreateAtomTable(uint32_t numberOfBuckets, void** atomTableHandle) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkAtomTableCalls, 1u, __ATOMIC_RELAXED);
+        if (!atomTableHandle) return static_cast<int32_t>(0xC000000Du);
+        auto* tbl = static_cast<MicaAtomTable*>(
+            kExAllocatePoolWithTag(0u, sizeof(MicaAtomTable), 0x6D6F7441u) // 'Atom'
+        );
+        if (!tbl) return static_cast<int32_t>(0xC000009Au);
+        std::memset(tbl, 0, sizeof(*tbl));
+        tbl->magic      = 0x4D4F5441u;
+        tbl->numBuckets = numberOfBuckets ? numberOfBuckets : 37u;
+        *atomTableHandle = tbl;
+        return 0;
+    }
+
+    static int32_t kRtlDestroyAtomTable(void* atomTableHandle) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkAtomTableCalls, 1u, __ATOMIC_RELAXED);
+        auto* tbl = static_cast<MicaAtomTable*>(atomTableHandle);
+        if (!tbl || tbl->magic != 0x4D4F5441u) return static_cast<int32_t>(0xC0000008u);
+        tbl->magic = 0u;
+        kExFreePool(tbl);
+        return 0;
+    }
+
+    static int32_t kRtlAddAtomToAtomTable(
+        void* atomTableHandle, const uint16_t* atomName, uint16_t* atomOut
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkAtomTableCalls, 1u, __ATOMIC_RELAXED);
+        auto* tbl = static_cast<MicaAtomTable*>(atomTableHandle);
+        if (!tbl || tbl->magic != 0x4D4F5441u || !atomName || atomName[0] == 0u) {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        // Integer atom "#<decimal>"
+        if (atomName[0] == '#') {
+            uint32_t v = 0u;
+            size_t p = 1u;
+            while (atomName[p] >= '0' && atomName[p] <= '9') {
+                v = v * 10u + static_cast<uint32_t>(atomName[p] - '0');
+                ++p;
+            }
+            if (p > 1u && atomName[p] == 0u && v >= 1u && v <= 0xBFFFu) {
+                if (atomOut) *atomOut = static_cast<uint16_t>(v);
+                return 0;
+            }
+        }
+        uint16_t nLen = atomStrLenW(atomName);
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            if (tbl->slots[i].inUse && atomNameEqCi(tbl->slots[i].name, tbl->slots[i].lenChars, atomName, nLen)) {
+                ++tbl->slots[i].refCount;
+                if (atomOut) *atomOut = tbl->slots[i].atom;
+                return 0;
+            }
+        }
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            if (!tbl->slots[i].inUse) {
+                auto& s = tbl->slots[i];
+                s.inUse    = true;
+                s.atom     = static_cast<uint16_t>(0xC000u + i);
+                s.refCount = 1u;
+                s.pinCount = 0u;
+                s.lenChars = nLen;
+                for (uint16_t k = 0u; k < nLen; ++k) s.name[k] = atomName[k];
+                s.name[nLen] = 0u;
+                if (atomOut) *atomOut = s.atom;
+                return 0;
+            }
+        }
+        return static_cast<int32_t>(0xC000009Au);
+    }
+
+    static int32_t kRtlLookupAtomInAtomTable(
+        void* atomTableHandle, const uint16_t* atomName, uint16_t* atomOut
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkAtomTableCalls, 1u, __ATOMIC_RELAXED);
+        auto* tbl = static_cast<MicaAtomTable*>(atomTableHandle);
+        if (!tbl || tbl->magic != 0x4D4F5441u || !atomName || atomName[0] == 0u) {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        uint16_t nLen = atomStrLenW(atomName);
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            if (tbl->slots[i].inUse && atomNameEqCi(tbl->slots[i].name, tbl->slots[i].lenChars, atomName, nLen)) {
+                if (atomOut) *atomOut = tbl->slots[i].atom;
+                return 0;
+            }
+        }
+        return static_cast<int32_t>(0xC0000034u); // STATUS_OBJECT_NAME_NOT_FOUND
+    }
+
+    static int32_t kRtlPinAtomInAtomTable(void* atomTableHandle, uint16_t atom) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkAtomTableCalls, 1u, __ATOMIC_RELAXED);
+        auto* tbl = static_cast<MicaAtomTable*>(atomTableHandle);
+        if (!tbl || tbl->magic != 0x4D4F5441u || atom < 0xC000u) return static_cast<int32_t>(0xC0000008u);
+        uint32_t idx = static_cast<uint32_t>(atom - 0xC000u);
+        if (idx >= 32u || !tbl->slots[idx].inUse) return static_cast<int32_t>(0xC0000008u);
+        ++tbl->slots[idx].pinCount;
+        return 0;
+    }
+
+    static int32_t kRtlDeleteAtomFromAtomTable(void* atomTableHandle, uint16_t atom) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkAtomTableCalls, 1u, __ATOMIC_RELAXED);
+        auto* tbl = static_cast<MicaAtomTable*>(atomTableHandle);
+        if (!tbl || tbl->magic != 0x4D4F5441u) return static_cast<int32_t>(0xC0000008u);
+        if (atom < 0xC000u) return 0;
+        uint32_t idx = static_cast<uint32_t>(atom - 0xC000u);
+        if (idx >= 32u || !tbl->slots[idx].inUse) return static_cast<int32_t>(0xC0000008u);
+        if (tbl->slots[idx].pinCount > 0u) return static_cast<int32_t>(0xC0000001u); // pinned!
+        if (tbl->slots[idx].refCount > 1u) {
+            --tbl->slots[idx].refCount;
+        } else {
+            tbl->slots[idx] = MicaAtomEntry{};
+        }
+        return 0;
+    }
+
+    static int32_t kRtlQueryAtomInAtomTable(
+        void* atomTableHandle, uint16_t atom, uint32_t* refCount, uint32_t* pinCount,
+        uint16_t* atomName, uint32_t* nameLengthBytes
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkAtomTableCalls, 1u, __ATOMIC_RELAXED);
+        auto* tbl = static_cast<MicaAtomTable*>(atomTableHandle);
+        if (!tbl || tbl->magic != 0x4D4F5441u || atom < 0xC000u) return static_cast<int32_t>(0xC0000008u);
+        uint32_t idx = static_cast<uint32_t>(atom - 0xC000u);
+        if (idx >= 32u || !tbl->slots[idx].inUse) return static_cast<int32_t>(0xC0000008u);
+        const auto& s = tbl->slots[idx];
+        if (refCount) *refCount = s.refCount;
+        if (pinCount) *pinCount = s.pinCount;
+        uint32_t byteLen = static_cast<uint32_t>(s.lenChars) * 2u;
+        if (nameLengthBytes) {
+            uint32_t cap = *nameLengthBytes;
+            *nameLengthBytes = byteLen;
+            if (atomName && cap >= byteLen + 2u) {
+                for (uint16_t k = 0u; k <= s.lenChars; ++k) atomName[k] = s.name[k];
+            } else if (atomName && cap < byteLen + 2u) {
+                return static_cast<int32_t>(0xC0000023u);
+            }
+        }
+        return 0;
+    }
+
+    static int32_t kRtlEmptyAtomTable(void* atomTableHandle, uint8_t includePinnedAtoms) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkAtomTableCalls, 1u, __ATOMIC_RELAXED);
+        auto* tbl = static_cast<MicaAtomTable*>(atomTableHandle);
+        if (!tbl || tbl->magic != 0x4D4F5441u) return static_cast<int32_t>(0xC0000008u);
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            if (tbl->slots[i].inUse && (includePinnedAtoms != 0u || tbl->slots[i].pinCount == 0u)) {
+                tbl->slots[i] = MicaAtomEntry{};
+            }
+        }
+        return 0;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -6866,6 +7058,14 @@ private:
         if (equalExact(funcName, "RtlAbsoluteToSelfRelativeSD"))        return reinterpret_cast<uint64_t>(&kRtlAbsoluteToSelfRelativeSD);
         if (equalExact(funcName, "RtlSelfRelativeToAbsoluteSD"))        return reinterpret_cast<uint64_t>(&kRtlSelfRelativeToAbsoluteSD);
         if (equalExact(funcName, "RtlIpv6StringToAddressW"))            return reinterpret_cast<uint64_t>(&kRtlIpv6StringToAddressW);
+        if (equalExact(funcName, "RtlCreateAtomTable"))                 return reinterpret_cast<uint64_t>(&kRtlCreateAtomTable);
+        if (equalExact(funcName, "RtlDestroyAtomTable"))                return reinterpret_cast<uint64_t>(&kRtlDestroyAtomTable);
+        if (equalExact(funcName, "RtlAddAtomToAtomTable"))              return reinterpret_cast<uint64_t>(&kRtlAddAtomToAtomTable);
+        if (equalExact(funcName, "RtlLookupAtomInAtomTable"))           return reinterpret_cast<uint64_t>(&kRtlLookupAtomInAtomTable);
+        if (equalExact(funcName, "RtlDeleteAtomFromAtomTable"))         return reinterpret_cast<uint64_t>(&kRtlDeleteAtomFromAtomTable);
+        if (equalExact(funcName, "RtlQueryAtomInAtomTable"))            return reinterpret_cast<uint64_t>(&kRtlQueryAtomInAtomTable);
+        if (equalExact(funcName, "RtlEmptyAtomTable"))                  return reinterpret_cast<uint64_t>(&kRtlEmptyAtomTable);
+        if (equalExact(funcName, "RtlPinAtomInAtomTable"))              return reinterpret_cast<uint64_t>(&kRtlPinAtomInAtomTable);
         return 0;
     }
 
@@ -7137,6 +7337,7 @@ public:
     [[nodiscard]] uint32_t getWdkStrMaskLuidCalls() const noexcept { return __atomic_load_n(&m_wdkStrMaskLuidCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkHashTableCalls() const noexcept   { return __atomic_load_n(&m_wdkHashTableCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkSecSdIpv6Calls() const noexcept   { return __atomic_load_n(&m_wdkSecSdIpv6Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkAtomTableCalls() const noexcept   { return __atomic_load_n(&m_wdkAtomTableCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

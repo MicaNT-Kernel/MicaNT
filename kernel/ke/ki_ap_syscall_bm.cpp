@@ -691,6 +691,23 @@ extern "C" __attribute__((naked)) void KiApClockInterruptStub() {
     return ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? static_cast<uint64_t>(st) : 0xC0000005ULL;
 }
 
+[[gnu::noinline]] static uint64_t KiApHandleM95Op(
+    const micant::km::smp_baremetal::SmpThreadSlot* th,
+    const micant::km::ps_baremetal::Cr3ProcessSlot* ownerProc,
+    uint32_t apPid,
+    uint64_t arg1,
+    uint64_t arg2
+) noexcept {
+    if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaAcmGluD3d10ClfsOpReq)) {
+        return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+    }
+    micant::abi::MicaAcmGluD3d10ClfsOpReq req{};
+    if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) return 0xC0000005ULL;
+    req.text[sizeof(req.text) - 1] = '\0';
+    uint32_t st = HalpExecuteM95Op(apPid, true, req);
+    return ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? static_cast<uint64_t>(st) : 0xC0000005ULL;
+}
+
 static uint64_t KiApSyscallDispatchImpl(
     micant::km::smp_baremetal::KpcrBareMetal64* kpcr,
     micant::km::ps_baremetal::TrapFrame64* frame,
@@ -1453,6 +1470,20 @@ static uint64_t KiApSyscallDispatchImpl(
         }
         micant::abi::MicaM94Telemetry tel{};
         HalpFillM94Telemetry(tel);
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0x12E) { // Milestone 95: NtAcmGluD3d10ClfsOpMica from any AP core (isolated frame)!
+        frame->rax = KiApHandleM95Op(th, ownerProc, apPid, arg1, arg2);
+        return 0;
+    }
+    if (ssn == 0x12F) { // Milestone 95: NtQueryM95Telemetry from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM95Telemetry)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaM95Telemetry tel{};
+        HalpFillM95Telemetry(tel);
         frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         return 0;
     }
@@ -2366,6 +2397,18 @@ static uint64_t KiApSyscallDispatchImpl(
         }
         if ((arg1 & 0xFF000000ULL) == micant::abi::MICA_WINUSB_HANDLE_TAG) {
             frame->rax = micant::km::xa2_ldap_odbc_wusb94_baremetal::BareMetalM94Engine::get().winUsbFree(apPid, true, arg1) ? 0ULL : micant::abi::MICA_STATUS_INVALID_HANDLE;
+            return 0;
+        }
+        if ((arg1 & 0xFF000000ULL) == micant::abi::MICA_ACM_HANDLE_TAG) {
+            frame->rax = micant::km::acm_glu_d3d10_clfs95_baremetal::BareMetalM95Engine::get().acmClose(apPid, true, arg1) ? 0ULL : micant::abi::MICA_STATUS_INVALID_HANDLE;
+            return 0;
+        }
+        if ((arg1 & 0xFF000000ULL) == micant::abi::MICA_D3D10_HANDLE_TAG) {
+            frame->rax = micant::km::acm_glu_d3d10_clfs95_baremetal::BareMetalM95Engine::get().d3d10CloseDev(apPid, true, arg1) ? 0ULL : micant::abi::MICA_STATUS_INVALID_HANDLE;
+            return 0;
+        }
+        if ((arg1 & 0xFF000000ULL) == micant::abi::MICA_CLFS_HANDLE_TAG) {
+            frame->rax = micant::km::acm_glu_d3d10_clfs95_baremetal::BareMetalM95Engine::get().clfsClose(apPid, true, arg1) ? 0ULL : micant::abi::MICA_STATUS_INVALID_HANDLE;
             return 0;
         }
         if (micant::km::net_stack::BareMetalNdisAfdEngine::isAfdHandle(arg1)) {

@@ -70,6 +70,7 @@
 #include "micant/shared/abi/mf_msi_tapi_snmp92.hpp"
 #include "micant/shared/abi/d3dc_xml_flt_wfp93.hpp"
 #include "micant/shared/abi/xa2_ldap_odbc_wusb94.hpp"
+#include "micant/shared/abi/acm_glu_d3d10_clfs95.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5006,6 +5007,26 @@ __declspec(dllexport) uint64_t NtQueryM94Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaM94Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x12D, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 95: ACM, GLU, Direct3D 10 & CLFS — 94 Known DLLs! (0x12E & 0x12F)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtAcmGluD3d10ClfsOpMica(
+    micant::abi::MicaAcmGluD3d10ClfsOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaAcmGluD3d10ClfsOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x12E, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryM95Telemetry(
+    micant::abi::MicaM95Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaM95Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x12F, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).
