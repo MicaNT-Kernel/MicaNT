@@ -585,6 +585,41 @@ extern "C" __attribute__((naked)) void KiApClockInterruptStub() {
     return ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? static_cast<uint64_t>(st) : 0xC0000005ULL;
 }
 
+[[gnu::noinline]] static uint64_t KiApHandleM90Op(
+    const micant::km::smp_baremetal::SmpThreadSlot* th,
+    const micant::km::ps_baremetal::Cr3ProcessSlot* ownerProc,
+    uint32_t apPid,
+    uint64_t arg1,
+    uint64_t arg2
+) noexcept {
+    if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaRasNormCmsVhdOpReq)) {
+        return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+    }
+    micant::abi::MicaRasNormCmsVhdOpReq req{};
+    if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) return 0xC0000005ULL;
+    req.textA[sizeof(req.textA) - 1] = '\0';
+    req.textB[sizeof(req.textB) - 1] = '\0';
+    uint8_t kIn[256]{};
+    uint32_t inBytes = 0u;
+    if (req.inBufVa != 0ULL && req.inBufBytes > 0u) {
+        if (req.inBufBytes > sizeof(kIn)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        if (!ApCopyFromUser(th, ownerProc, kIn, req.inBufVa, req.inBufBytes)) return 0xC0000005ULL;
+        inBytes = req.inBufBytes;
+    }
+    uint8_t kOut[256]{};
+    uint32_t outCap = (req.outBufBytes <= sizeof(kOut)) ? req.outBufBytes : static_cast<uint32_t>(sizeof(kOut));
+    uint32_t outBytes = 0u;
+    uint32_t st = HalpExecuteM90Op(
+        apPid, true, req,
+        (inBytes > 0u) ? kIn : nullptr, inBytes,
+        (req.outBufVa != 0ULL) ? kOut : nullptr, outCap, outBytes
+    );
+    if (req.outBufVa != 0ULL && outBytes > 0u && outBytes <= outCap) {
+        if (!ApCopyToUser(th, ownerProc, req.outBufVa, kOut, outBytes)) return 0xC0000005ULL;
+    }
+    return ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? static_cast<uint64_t>(st) : 0xC0000005ULL;
+}
+
 static uint64_t KiApSyscallDispatchImpl(
     micant::km::smp_baremetal::KpcrBareMetal64* kpcr,
     micant::km::ps_baremetal::TrapFrame64* frame,
@@ -1277,6 +1312,20 @@ static uint64_t KiApSyscallDispatchImpl(
         }
         micant::abi::MicaM89Telemetry tel{};
         HalpFillM89Telemetry(tel);
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0x124) { // Milestone 90: NtRasNormCmsVhdOpMica from any AP core (isolated frame)!
+        frame->rax = KiApHandleM90Op(th, ownerProc, apPid, arg1, arg2);
+        return 0;
+    }
+    if (ssn == 0x125) { // Milestone 90: NtQueryM90Telemetry from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM90Telemetry)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaM90Telemetry tel{};
+        HalpFillM90Telemetry(tel);
         frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         return 0;
     }
@@ -2126,6 +2175,18 @@ static uint64_t KiApSyscallDispatchImpl(
         }
         if ((arg1 & 0xFF000000ULL) == micant::abi::MICA_SCARD_CARD_HANDLE_TAG) {
             frame->rax = micant::km::http_url_cred_scard89_baremetal::BareMetalM89Engine::get().scardDisconnect(apPid, arg1) ? 0ULL : micant::abi::MICA_STATUS_INVALID_HANDLE;
+            return 0;
+        }
+        if ((arg1 & 0xFF000000ULL) == micant::abi::MICA_RAS_HANDLE_TAG) {
+            frame->rax = micant::km::ras_norm_cms_vhd90_baremetal::BareMetalM90Engine::get().rasHangUp(apPid, arg1) ? 0ULL : micant::abi::MICA_STATUS_INVALID_HANDLE;
+            return 0;
+        }
+        if ((arg1 & 0xFF000000ULL) == micant::abi::MICA_CMS_HANDLE_TAG) {
+            frame->rax = micant::km::ras_norm_cms_vhd90_baremetal::BareMetalM90Engine::get().cmsCloseHandle(apPid, arg1) ? 0ULL : micant::abi::MICA_STATUS_INVALID_HANDLE;
+            return 0;
+        }
+        if ((arg1 & 0xFF000000ULL) == micant::abi::MICA_VHD_HANDLE_TAG) {
+            frame->rax = micant::km::ras_norm_cms_vhd90_baremetal::BareMetalM90Engine::get().vhdClose(apPid, arg1) ? 0ULL : micant::abi::MICA_STATUS_INVALID_HANDLE;
             return 0;
         }
         if (micant::km::net_stack::BareMetalNdisAfdEngine::isAfdHandle(arg1)) {

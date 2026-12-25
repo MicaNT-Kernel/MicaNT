@@ -249,6 +249,7 @@ private:
     volatile uint32_t             m_wdkAvlTimeCalls{0};
     volatile uint32_t             m_wdkAvlBitTimeCalls{0};
     volatile uint32_t             m_wdkSwapTimeBitCalls{0};
+    volatile uint32_t             m_wdkUtf8RadixCalls{0};
     uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
@@ -5478,6 +5479,318 @@ private:
         return i - start;
     }
 
+    // Milestone 90: Landmark 352-Export Unique WDK (+8 NT Kernel UTF-8/UTF-16LE, Ex-Init, Radix, Backward RunClear & ElapsedTime):
+    // RtlUnicodeToUTF8N, RtlUTF8ToUnicodeN, RtlInitUnicodeStringEx, RtlInitAnsiStringEx,
+    // RtlCharToInteger, RtlIntegerToChar, RtlFindLastBackwardRunClear, RtlTimeToElapsedTimeFields
+    static int32_t kRtlUnicodeToUTF8N(
+        char* utf8Dest,
+        uint32_t utf8MaxBytes,
+        uint32_t* utf8ActualBytes,
+        const uint16_t* unicodeSrc,
+        uint32_t unicodeByteCount
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkUtf8RadixCalls, 1u, __ATOMIC_RELAXED);
+        if (!utf8ActualBytes || (!unicodeSrc && unicodeByteCount > 0u) || (unicodeByteCount & 1u) != 0u) {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        uint32_t chars = unicodeByteCount / 2u;
+        uint32_t outPos = 0u;
+        bool overflow = false;
+        for (uint32_t i = 0u; i < chars; ++i) {
+            uint32_t cp = unicodeSrc[i];
+            if (cp >= 0xD800u && cp <= 0xDBFFu && (i + 1u) < chars) {
+                uint32_t lo = unicodeSrc[i + 1u];
+                if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                    cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                    ++i;
+                } else {
+                    cp = 0xFFFDu;
+                }
+            } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                cp = 0xFFFDu;
+            }
+            uint8_t enc[4]{};
+            uint32_t n = 0u;
+            if (cp < 0x80u) {
+                enc[0] = static_cast<uint8_t>(cp);
+                n = 1u;
+            } else if (cp < 0x800u) {
+                enc[0] = static_cast<uint8_t>(0xC0u | (cp >> 6));
+                enc[1] = static_cast<uint8_t>(0x80u | (cp & 0x3Fu));
+                n = 2u;
+            } else if (cp < 0x10000u) {
+                enc[0] = static_cast<uint8_t>(0xE0u | (cp >> 12));
+                enc[1] = static_cast<uint8_t>(0x80u | ((cp >> 6) & 0x3Fu));
+                enc[2] = static_cast<uint8_t>(0x80u | (cp & 0x3Fu));
+                n = 3u;
+            } else {
+                enc[0] = static_cast<uint8_t>(0xF0u | (cp >> 18));
+                enc[1] = static_cast<uint8_t>(0x80u | ((cp >> 12) & 0x3Fu));
+                enc[2] = static_cast<uint8_t>(0x80u | ((cp >> 6) & 0x3Fu));
+                enc[3] = static_cast<uint8_t>(0x80u | (cp & 0x3Fu));
+                n = 4u;
+            }
+            if (utf8Dest) {
+                if (outPos + n <= utf8MaxBytes) {
+                    for (uint32_t k = 0u; k < n; ++k) utf8Dest[outPos + k] = static_cast<char>(enc[k]);
+                    outPos += n;
+                } else {
+                    overflow = true;
+                    break;
+                }
+            } else {
+                outPos += n;
+            }
+        }
+        *utf8ActualBytes = outPos;
+        return overflow ? static_cast<int32_t>(0xC0000023u) : 0;
+    }
+
+    static int32_t kRtlUTF8ToUnicodeN(
+        uint16_t* unicodeDest,
+        uint32_t unicodeMaxBytes,
+        uint32_t* unicodeActualBytes,
+        const char* utf8Src,
+        uint32_t utf8ByteCount
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkUtf8RadixCalls, 1u, __ATOMIC_RELAXED);
+        if (!unicodeActualBytes || (!utf8Src && utf8ByteCount > 0u)) {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        uint32_t outBytes = 0u;
+        bool overflow = false;
+        bool someNotMapped = false;
+        uint32_t i = 0u;
+        while (i < utf8ByteCount) {
+            uint8_t b0 = static_cast<uint8_t>(utf8Src[i]);
+            uint32_t cp = 0xFFFDu;
+            if (b0 < 0x80u) {
+                cp = b0;
+                ++i;
+            } else if ((b0 & 0xE0u) == 0xC0u && (i + 1u) < utf8ByteCount) {
+                uint8_t b1 = static_cast<uint8_t>(utf8Src[i + 1u]);
+                if ((b1 & 0xC0u) == 0x80u) {
+                    uint32_t v = ((static_cast<uint32_t>(b0 & 0x1Fu)) << 6) | (b1 & 0x3Fu);
+                    if (v >= 0x80u) { cp = v; i += 2u; }
+                    else { someNotMapped = true; ++i; }
+                } else { someNotMapped = true; ++i; }
+            } else if ((b0 & 0xF0u) == 0xE0u && (i + 2u) < utf8ByteCount) {
+                uint8_t b1 = static_cast<uint8_t>(utf8Src[i + 1u]);
+                uint8_t b2 = static_cast<uint8_t>(utf8Src[i + 2u]);
+                if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+                    uint32_t v = ((static_cast<uint32_t>(b0 & 0x0Fu)) << 12) |
+                                 ((static_cast<uint32_t>(b1 & 0x3Fu)) << 6) | (b2 & 0x3Fu);
+                    if (v >= 0x800u && !(v >= 0xD800u && v <= 0xDFFFu)) { cp = v; i += 3u; }
+                    else { someNotMapped = true; ++i; }
+                } else { someNotMapped = true; ++i; }
+            } else if ((b0 & 0xF8u) == 0xF0u && (i + 3u) < utf8ByteCount) {
+                uint8_t b1 = static_cast<uint8_t>(utf8Src[i + 1u]);
+                uint8_t b2 = static_cast<uint8_t>(utf8Src[i + 2u]);
+                uint8_t b3 = static_cast<uint8_t>(utf8Src[i + 3u]);
+                if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+                    uint32_t v = ((static_cast<uint32_t>(b0 & 0x07u)) << 18) |
+                                 ((static_cast<uint32_t>(b1 & 0x3Fu)) << 12) |
+                                 ((static_cast<uint32_t>(b2 & 0x3Fu)) << 6) | (b3 & 0x3Fu);
+                    if (v >= 0x10000u && v <= 0x10FFFFu) { cp = v; i += 4u; }
+                    else { someNotMapped = true; ++i; }
+                } else { someNotMapped = true; ++i; }
+            } else {
+                someNotMapped = true;
+                ++i;
+            }
+            uint16_t u16[2]{};
+            uint32_t needBytes = 2u;
+            if (cp < 0x10000u) {
+                u16[0] = static_cast<uint16_t>(cp);
+            } else {
+                uint32_t s = cp - 0x10000u;
+                u16[0] = static_cast<uint16_t>(0xD800u + (s >> 10));
+                u16[1] = static_cast<uint16_t>(0xDC00u + (s & 0x3FFu));
+                needBytes = 4u;
+            }
+            if (unicodeDest) {
+                if (outBytes + needBytes <= unicodeMaxBytes) {
+                    unicodeDest[outBytes / 2u] = u16[0];
+                    if (needBytes == 4u) unicodeDest[outBytes / 2u + 1u] = u16[1];
+                    outBytes += needBytes;
+                } else {
+                    overflow = true;
+                    break;
+                }
+            } else {
+                outBytes += needBytes;
+            }
+        }
+        *unicodeActualBytes = outBytes;
+        if (overflow) return static_cast<int32_t>(0xC0000023u);
+        return someNotMapped ? 0x00000107 : 0;
+    }
+
+    static int32_t kRtlInitUnicodeStringEx(
+        micant::abi::MicaDdkUnicodeString* dst,
+        const uint16_t* src
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkUtf8RadixCalls, 1u, __ATOMIC_RELAXED);
+        if (!dst) return static_cast<int32_t>(0xC000000Du);
+        if (!src) {
+            dst->length = 0u;
+            dst->maximumLength = 0u;
+            dst->buffer = nullptr;
+            return 0;
+        }
+        uint32_t chars = 0u;
+        while (src[chars] != 0u) {
+            ++chars;
+            if (chars > 32767u) {
+                dst->length = 0u;
+                dst->maximumLength = 0u;
+                dst->buffer = nullptr;
+                return static_cast<int32_t>(0xC0000106u); // STATUS_NAME_TOO_LONG
+            }
+        }
+        dst->length = static_cast<uint16_t>(chars * 2u);
+        dst->maximumLength = static_cast<uint16_t>((chars + 1u) * 2u);
+        dst->buffer = const_cast<uint16_t*>(src);
+        return 0;
+    }
+
+    static int32_t kRtlInitAnsiStringEx(
+        micant::abi::MicaDdkAnsiString* dst,
+        const char* src
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkUtf8RadixCalls, 1u, __ATOMIC_RELAXED);
+        if (!dst) return static_cast<int32_t>(0xC000000Du);
+        if (!src) {
+            dst->length = 0u;
+            dst->maximumLength = 0u;
+            dst->buffer = nullptr;
+            return 0;
+        }
+        uint32_t bytes = 0u;
+        while (src[bytes] != '\0') {
+            ++bytes;
+            if (bytes > 65534u) {
+                dst->length = 0u;
+                dst->maximumLength = 0u;
+                dst->buffer = nullptr;
+                return static_cast<int32_t>(0xC0000106u);
+            }
+        }
+        dst->length = static_cast<uint16_t>(bytes);
+        dst->maximumLength = static_cast<uint16_t>(bytes + 1u);
+        dst->buffer = const_cast<char*>(src);
+        return 0;
+    }
+
+    static int32_t kRtlCharToInteger(
+        const char* str,
+        uint32_t base,
+        uint32_t* value
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkUtf8RadixCalls, 1u, __ATOMIC_RELAXED);
+        if (!str || !value) return static_cast<int32_t>(0xC000000Du);
+        if (base != 0u && base != 2u && base != 8u && base != 10u && base != 16u) {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        const char* p = str;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+        bool neg = false;
+        if (*p == '-') { neg = true; ++p; }
+        else if (*p == '+') { ++p; }
+        if (base == 0u) {
+            base = 10u;
+            if (p[0] == '0') {
+                if (p[1] == 'x' || p[1] == 'X') { base = 16u; p += 2; }
+                else if (p[1] == 'b' || p[1] == 'B') { base = 2u; p += 2; }
+                else if (p[1] == 'o' || p[1] == 'O') { base = 8u; p += 2; }
+            }
+        }
+        uint32_t acc = 0u;
+        while (*p) {
+            uint32_t d = 99u;
+            if (*p >= '0' && *p <= '9') d = static_cast<uint32_t>(*p - '0');
+            else if (*p >= 'a' && *p <= 'f') d = static_cast<uint32_t>(*p - 'a' + 10);
+            else if (*p >= 'A' && *p <= 'F') d = static_cast<uint32_t>(*p - 'A' + 10);
+            if (d >= base) break;
+            acc = acc * base + d;
+            ++p;
+        }
+        *value = neg ? static_cast<uint32_t>(0u - acc) : acc;
+        return 0;
+    }
+
+    static int32_t kRtlIntegerToChar(
+        uint32_t value,
+        uint32_t base,
+        int32_t outputLength,
+        char* str
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkUtf8RadixCalls, 1u, __ATOMIC_RELAXED);
+        if (!str || outputLength == 0) return static_cast<int32_t>(0xC000000Du);
+        if (base == 0u) base = 10u;
+        if (base != 2u && base != 8u && base != 10u && base != 16u) {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        uint32_t cap = (outputLength < 0) ? static_cast<uint32_t>(-outputLength) : static_cast<uint32_t>(outputLength);
+        static constexpr char kHex[] = "0123456789ABCDEF";
+        char rev[40]{};
+        uint32_t n = 0u;
+        uint32_t v = value;
+        do { rev[n++] = kHex[v % base]; v /= base; } while (v != 0u && n < 36u);
+        if (n > cap) return static_cast<int32_t>(0x80000005u); // STATUS_BUFFER_OVERFLOW
+        for (uint32_t i = 0u; i < n; ++i) str[i] = rev[n - 1u - i];
+        if (n < cap) str[n] = '\0';
+        return 0;
+    }
+
+    static uint32_t kRtlFindLastBackwardRunClear(
+        const micant::abi::MicaRtlBitMap* bitMapHeader,
+        uint32_t fromIndex,
+        uint32_t* startingRunIndex
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkUtf8RadixCalls, 1u, __ATOMIC_RELAXED);
+        if (startingRunIndex) *startingRunIndex = fromIndex;
+        if (!bitMapHeader || !bitMapHeader->buffer || bitMapHeader->sizeOfBitMap == 0u) return 0u;
+        uint32_t idx = (fromIndex >= bitMapHeader->sizeOfBitMap) ? (bitMapHeader->sizeOfBitMap - 1u) : fromIndex;
+        while (((bitMapHeader->buffer[idx >> 5] >> (idx & 31u)) & 1u) != 0u) {
+            if (idx == 0u) return 0u;
+            --idx;
+        }
+        uint32_t endIdx = idx;
+        while (idx > 0u && ((bitMapHeader->buffer[(idx - 1u) >> 5] >> ((idx - 1u) & 31u)) & 1u) == 0u) {
+            --idx;
+        }
+        if (startingRunIndex) *startingRunIndex = idx;
+        return endIdx - idx + 1u;
+    }
+
+    static void kRtlTimeToElapsedTimeFields(
+        const int64_t* time,
+        micant::abi::MicaTimeFields* tf
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkUtf8RadixCalls, 1u, __ATOMIC_RELAXED);
+        if (!time || !tf) return;
+        *tf = micant::abi::MicaTimeFields{};
+        uint64_t ticks = (*time < 0) ? static_cast<uint64_t>(-(*time)) : static_cast<uint64_t>(*time);
+        uint64_t totalMs = ticks / 10000ULL;
+        tf->milliseconds = static_cast<uint16_t>(totalMs % 1000ULL);
+        uint64_t totalSec = totalMs / 1000ULL;
+        tf->second = static_cast<uint16_t>(totalSec % 60ULL);
+        uint64_t totalMin = totalSec / 60ULL;
+        tf->minute = static_cast<uint16_t>(totalMin % 60ULL);
+        uint64_t totalHr = totalMin / 60ULL;
+        tf->hour = static_cast<uint16_t>(totalHr % 24ULL);
+        tf->day = static_cast<uint16_t>(totalHr / 24ULL);
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -5824,6 +6137,14 @@ private:
         if (equalExact(funcName, "RtlSetBit"))                          return reinterpret_cast<uint64_t>(&kRtlSetBit);
         if (equalExact(funcName, "RtlClearBit"))                        return reinterpret_cast<uint64_t>(&kRtlClearBit);
         if (equalExact(funcName, "RtlFindNextForwardRunClear"))         return reinterpret_cast<uint64_t>(&kRtlFindNextForwardRunClear);
+        if (equalExact(funcName, "RtlUnicodeToUTF8N"))                  return reinterpret_cast<uint64_t>(&kRtlUnicodeToUTF8N);
+        if (equalExact(funcName, "RtlUTF8ToUnicodeN"))                  return reinterpret_cast<uint64_t>(&kRtlUTF8ToUnicodeN);
+        if (equalExact(funcName, "RtlInitUnicodeStringEx"))             return reinterpret_cast<uint64_t>(&kRtlInitUnicodeStringEx);
+        if (equalExact(funcName, "RtlInitAnsiStringEx"))                return reinterpret_cast<uint64_t>(&kRtlInitAnsiStringEx);
+        if (equalExact(funcName, "RtlCharToInteger"))                   return reinterpret_cast<uint64_t>(&kRtlCharToInteger);
+        if (equalExact(funcName, "RtlIntegerToChar"))                   return reinterpret_cast<uint64_t>(&kRtlIntegerToChar);
+        if (equalExact(funcName, "RtlFindLastBackwardRunClear"))        return reinterpret_cast<uint64_t>(&kRtlFindLastBackwardRunClear);
+        if (equalExact(funcName, "RtlTimeToElapsedTimeFields"))         return reinterpret_cast<uint64_t>(&kRtlTimeToElapsedTimeFields);
         return 0;
     }
 
@@ -6090,6 +6411,7 @@ public:
     [[nodiscard]] uint32_t getWdkAvlTimeCalls() const noexcept   { return __atomic_load_n(&m_wdkAvlTimeCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkAvlBitTimeCalls() const noexcept { return __atomic_load_n(&m_wdkAvlBitTimeCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkSwapTimeBitCalls() const noexcept { return __atomic_load_n(&m_wdkSwapTimeBitCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkUtf8RadixCalls() const noexcept   { return __atomic_load_n(&m_wdkUtf8RadixCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

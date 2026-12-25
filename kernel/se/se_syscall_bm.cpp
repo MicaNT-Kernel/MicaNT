@@ -1854,6 +1854,49 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x124) { // NtRasNormCmsVhdOpMica (Milestone 90, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaRasNormCmsVhdOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaRasNormCmsVhdOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.textA[sizeof(req.textA) - 1] = '\0';
+        req.textB[sizeof(req.textB) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+
+        uint8_t kIn[256]{};
+        uint32_t inBytes = 0u;
+        if (req.inBufVa != 0ULL && req.inBufBytes > 0u) {
+            if (req.inBufBytes > sizeof(kIn)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            if (!micant::km::smap::copyFromUser(kIn, req.inBufVa, req.inBufBytes)) return 0xC0000005ULL;
+            inBytes = req.inBufBytes;
+        }
+        uint8_t kOut[256]{};
+        uint32_t outCap = (req.outBufBytes <= sizeof(kOut)) ? req.outBufBytes : static_cast<uint32_t>(sizeof(kOut));
+        uint32_t outBytes = 0u;
+        uint32_t st = HalpExecuteM90Op(
+            callerPid, false, req,
+            (inBytes > 0u) ? kIn : nullptr, inBytes,
+            (req.outBufVa != 0ULL) ? kOut : nullptr, outCap, outBytes
+        );
+        if (req.outBufVa != 0ULL && outBytes > 0u && outBytes <= outCap) {
+            if (!micant::km::smap::copyToUser(req.outBufVa, kOut, outBytes)) return 0xC0000005ULL;
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x125) { // NtQueryM90Telemetry (Milestone 90, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM90Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaM90Telemetry tel{};
+        HalpFillM90Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -3400,6 +3443,146 @@ uint32_t HalpExecuteM89Op(
             req.status = eng.scardTransmit(callerPid, req.handle, kIn, inBytes, kOut, outCap, ol);
             req.outLen = ol;
             if (req.status == 0u && kOut && ol <= outCap) outBytes = ol;
+            return 0u;
+        }
+        default:
+            req.status = 87u;
+            return 0u;
+    }
+}
+
+uint32_t HalpExecuteM90Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaRasNormCmsVhdOpReq& req,
+    const uint8_t* kIn, uint32_t inBytes,
+    uint8_t* kOut, uint32_t outCap, uint32_t& outBytes
+) noexcept {
+    auto& eng = micant::km::ras_norm_cms_vhd90_baremetal::BareMetalM90Engine::get();
+    if (isAp) eng.noteApOp();
+    outBytes = 0u;
+    switch (req.op) {
+        case micant::abi::MICA_M90_OP_RAS_ENUM_ENTRIES: {
+            uint32_t ol = 0u, cnt = 0u;
+            req.status = eng.rasEnumEntries(reinterpret_cast<char*>(kOut), outCap, ol, cnt);
+            req.outLen = ol;
+            req.param1 = cnt;
+            if (req.status == 0u && kOut && ol <= outCap) outBytes = ol;
+            return 0u;
+        }
+        case micant::abi::MICA_M90_OP_RAS_DIAL: {
+            uint64_t h = 0ULL;
+            req.status = eng.rasDial(callerPid, req.textA, h);
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_M90_OP_RAS_HANGUP: {
+            req.status = eng.rasHangUp(callerPid, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_M90_OP_RAS_GET_STATUS: {
+            uint32_t stState = 0u;
+            req.status = eng.rasGetStatus(callerPid, req.handle, req.textA, sizeof(req.textA),
+                                          req.textB, sizeof(req.textB), stState);
+            req.param1 = stState;
+            return 0u;
+        }
+        case micant::abi::MICA_M90_OP_RAS_ENUM_CONNS: {
+            uint64_t hs[16]{};
+            uint32_t cnt = 0u;
+            req.status = eng.rasEnumConns(callerPid, hs, 16u, req.textA, sizeof(req.textA), cnt);
+            req.param1 = cnt;
+            uint32_t copyCnt = (cnt > 16u) ? 16u : cnt;
+            uint32_t need = copyCnt * 8u;
+            req.outLen = need;
+            if (req.status == 0u && kOut && need > 0u && need <= outCap) {
+                std::memcpy(kOut, hs, need);
+                outBytes = need;
+            }
+            return 0u;
+        }
+        case micant::abi::MICA_M90_OP_NORM_NOTE_OP: {
+            eng.noteNormOp(req.flags != 0u);
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_M90_OP_CMS_OPEN_PROFILE: {
+            uint64_t h = 0ULL;
+            req.status = eng.cmsOpenProfile(callerPid, req.textA, req.param1, h);
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_M90_OP_CMS_CLOSE_PROFILE:
+        case micant::abi::MICA_M90_OP_CMS_DELETE_XFORM: {
+            req.status = eng.cmsCloseHandle(callerPid, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_M90_OP_CMS_GET_HEADER: {
+            uint32_t cs = 0u;
+            req.status = eng.cmsIsProfileValid(callerPid, req.handle, cs) ? 0u : 6u;
+            req.param1 = cs;
+            return 0u;
+        }
+        case micant::abi::MICA_M90_OP_CMS_CREATE_XFORM: {
+            uint64_t h = 0ULL;
+            req.status = eng.cmsCreateTransform(callerPid, req.handle, req.param1, h);
+            req.handle2 = h;
+            return 0u;
+        }
+        case micant::abi::MICA_M90_OP_CMS_NOTE_TRANSLATE: {
+            req.status = eng.cmsNoteTranslate(callerPid, req.handle, req.param2);
+            return 0u;
+        }
+        case micant::abi::MICA_M90_OP_VHD_CREATE:
+        case micant::abi::MICA_M90_OP_VHD_OPEN: {
+            uint64_t h = 0ULL;
+            req.status = eng.vhdCreateOrOpen(callerPid, req.op == micant::abi::MICA_M90_OP_VHD_CREATE,
+                                             req.flags, req.textA, req.val64, req.param1, req.param2, h);
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_M90_OP_VHD_CLOSE: {
+            req.status = eng.vhdClose(callerPid, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_M90_OP_VHD_ATTACH: {
+            uint32_t dnum = 0u;
+            req.status = eng.vhdAttach(callerPid, req.handle, dnum);
+            req.param2 = dnum;
+            return 0u;
+        }
+        case micant::abi::MICA_M90_OP_VHD_DETACH: {
+            req.status = eng.vhdDetach(callerPid, req.handle);
+            return 0u;
+        }
+        case micant::abi::MICA_M90_OP_VHD_GET_INFO: {
+            uint64_t vs = 0ULL, ps = 0ULL;
+            uint32_t bs = 0u, ss = 0u;
+            uint8_t gd[16]{};
+            req.status  = eng.vhdGetInfo(callerPid, req.handle, vs, ps, bs, ss, gd);
+            req.val64   = vs;
+            req.handle2 = ps;
+            req.param1  = bs;
+            req.param2  = ss;
+            req.outLen  = 16u;
+            if (req.status == 0u && kOut && outCap >= 16u) {
+                std::memcpy(kOut, gd, 16u);
+                outBytes = 16u;
+            }
+            return 0u;
+        }
+        case micant::abi::MICA_M90_OP_VHD_SET_INFO: {
+            const uint8_t* gd = (kIn && inBytes >= 16u) ? kIn : nullptr;
+            req.status = eng.vhdSetInfo(callerPid, req.handle, req.param2, gd);
+            return 0u;
+        }
+        case micant::abi::MICA_M90_OP_VHD_GET_PHYS_PATH: {
+            req.status = eng.vhdGetPhysicalPath(callerPid, req.handle, req.textA, sizeof(req.textA));
+            return 0u;
+        }
+        case micant::abi::MICA_M90_OP_VHD_COMPACT: {
+            uint64_t np = 0ULL;
+            req.status = eng.vhdCompact(callerPid, req.handle, np);
+            req.val64  = np;
             return 0u;
         }
         default:

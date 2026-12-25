@@ -55,6 +55,7 @@
 #include "micant/shared/abi/propsys_wer_cryptnet_oleacc87.hpp"
 #include "micant/shared/abi/net_wlan_bth88.hpp"
 #include "micant/shared/abi/http_url_cred_scard89.hpp"
+#include "micant/shared/abi/ras_norm_cms_vhd90.hpp"
 
 extern "C" {
 
@@ -369,6 +370,7 @@ __declspec(dllimport) uint64_t NtPropWerCryptAccOpMica(micant::abi::MicaPropWerC
 __declspec(dllimport) uint64_t NtQueryM87Telemetry(micant::abi::MicaM87Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryM88Telemetry(micant::abi::MicaM88Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryM89Telemetry(micant::abi::MicaM89Telemetry* outTel, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtQueryM90Telemetry(micant::abi::MicaM90Telemetry* outTel, uint32_t outLen) noexcept;
 
 static void K32EnsureCwdInit() noexcept;
 static void K32WideToAsciiPath(const wchar_t* src, char* dst, size_t dstCap) noexcept;
@@ -8797,6 +8799,16 @@ __declspec(dllexport) int32_t QueryM89TelemetryMica(
 ) noexcept {
     if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
     uint64_t st = NtQueryM89Telemetry(outTel, sizeof(micant::abi::MicaM89Telemetry));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryM90TelemetryMica(
+    micant::abi::MicaM90Telemetry* outTel
+) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryM90Telemetry(outTel, sizeof(micant::abi::MicaM90Telemetry));
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;

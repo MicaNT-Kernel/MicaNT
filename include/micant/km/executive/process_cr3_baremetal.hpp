@@ -2784,8 +2784,8 @@ public:
 
         uint64_t f = lockSchedIrqSave();
         int nextIdx = findNextReadySlotForBspLocked(m_currentIdx);
-        bool apActive = hasAnyApProcessActiveOrReadyLocked();
-        if ((nextIdx >= 0 && static_cast<size_t>(nextIdx) != m_currentIdx) || apActive) {
+        bool apOrTimedActive = hasAnyApProcessActiveOrReadyLocked() || hasAnyTimedWaiterLocked();
+        if ((nextIdx >= 0 && static_cast<size_t>(nextIdx) != m_currentIdx) || apOrTimedActive) {
             frame->rip -= 2ULL; // Re-execute 2-byte `syscall` (0F 05) upon wakeup!
             cur.trapFrame = *frame;
             if (fxBuf) {
@@ -3297,7 +3297,7 @@ public:
             writeGsBase(nextTeb, nextFs);
             return true;
         }
-        bool apActive = hasAnyApProcessActiveOrReadyLocked();
+        bool apActive = hasAnyApProcessActiveOrReadyLocked() || hasAnyTimedWaiterLocked();
         unlockSchedIrqRestore(f);
 
         // Single-runnable-BSP-process wait with finite timeout, armed HPET Waitable Timer,
@@ -3376,7 +3376,7 @@ public:
                     writeGsBase(nextTeb, nextFs);
                     return true;
                 }
-                bool apStillActive = hasAnyApProcessActiveOrReadyLocked();
+                bool apStillActive = hasAnyApProcessActiveOrReadyLocked() || hasAnyTimedWaiterLocked();
                 unlockSchedIrqRestore(f);
 
                 bool peersNow = (hasActivePeersFn ? hasActivePeersFn(cur.pid) : false) || apStillActive;

@@ -65,6 +65,7 @@
 #include "micant/shared/abi/propsys_wer_cryptnet_oleacc87.hpp"
 #include "micant/shared/abi/net_wlan_bth88.hpp"
 #include "micant/shared/abi/http_url_cred_scard89.hpp"
+#include "micant/shared/abi/ras_norm_cms_vhd90.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -4901,6 +4902,26 @@ __declspec(dllexport) uint64_t NtQueryM89Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaM89Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x123, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 90: RAS/VPN, Unicode Norm/IDNA, WCS/ICC & VHD/VHDX Gateways (0x124 & 0x125)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtRasNormCmsVhdOpMica(
+    micant::abi::MicaRasNormCmsVhdOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaRasNormCmsVhdOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x124, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryM90Telemetry(
+    micant::abi::MicaM90Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaM90Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x125, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).
