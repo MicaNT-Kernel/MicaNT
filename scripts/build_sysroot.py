@@ -359,6 +359,10 @@ def main():
         ("tools/dlls/icm32.cpp", "icm32.dll"),
         ("tools/dlls/txfw32.cpp", "txfw32.dll"),
         ("tools/dlls/gpedit.cpp", "gpedit.dll"),
+        ("tools/dlls/avicap32.cpp", "avicap32.dll"),
+        ("tools/dlls/shfolder.cpp", "shfolder.dll"),
+        ("tools/dlls/url.cpp", "url.dll"),
+        ("tools/dlls/rasdlg.cpp", "rasdlg.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -1491,6 +1495,37 @@ def main():
                     cmd.append(str(ntdll_implib))
                 gpedit_implib = repo_root / "build" / "libgpedit.a"
                 cmd.append(f"-Wl,--out-implib,{gpedit_implib}")
+            elif name == "avicap32.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                avicap_implib = repo_root / "build" / "libavicap32.a"
+                cmd.append(f"-Wl,--out-implib,{avicap_implib}")
+            elif name == "shfolder.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                shfolder_implib = repo_root / "build" / "libshfolder.a"
+                cmd.append(f"-Wl,--out-implib,{shfolder_implib}")
+            elif name == "url.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                url_implib = repo_root / "build" / "liburl.a"
+                cmd.append(f"-Wl,--out-implib,{url_implib}")
+            elif name == "rasdlg.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                rasdlg_implib = repo_root / "build" / "librasdlg.a"
+                cmd.append(f"-Wl,--out-implib,{rasdlg_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -3177,6 +3212,39 @@ def main():
         ]
         run_command(cmd_m104, "win32_m104_test.exe")
         print(f"      {GREEN}Compiled win32_m104_test.exe ({m104_out.stat().st_size:,} bytes, dynamic KERNEL32+OLE32+HLINK+ICM32+TXFW32+GPEDIT IAT){RESET}")
+
+    # Milestone 105: 134 Known DLLs (avicap32/shfolder/url/rasdlg) + 0xFFxx Extended 16-Bit Handle Tags + 149 API-Sets + LANDMARK 472 WDK!
+    unmod_m105_src = repo_root / "tools" / "unmod_m105_cxx23.cpp"
+    if unmod_m105_src.exists():
+        unmod_m105_out = system32 / "unmod_m105_cxx23.exe"
+        cmd_um105 = [
+            cxx, "-std=c++23", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m105_src), "-lavicap32", "-lshfolder", "-lurl", "-lrasdlg", "-o", str(unmod_m105_out)
+        ]
+        run_command(cmd_um105, "unmod_m105_cxx23.exe (Unmodified Retail C++23 AVICAP32+SHFOLDER+URL+RASDLG)")
+        print(f"      {GREEN}Compiled unmod_m105_cxx23.exe ({unmod_m105_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 AVICAP32+SHFOLDER+URL+RASDLG){RESET}")
+
+    avicap_implib   = repo_root / "build" / "libavicap32.a"
+    shfolder_implib = repo_root / "build" / "libshfolder.a"
+    url_implib      = repo_root / "build" / "liburl.a"
+    rasdlg_implib   = repo_root / "build" / "librasdlg.a"
+    ntdll_implib_m105 = repo_root / "build" / "libntdll.a"
+    m105_src = repo_root / "tools" / "win32_m105_test.cpp"
+    if (kernel32_implib.exists() and ntdll_implib_m105.exists() and avicap_implib.exists()
+            and shfolder_implib.exists() and url_implib.exists() and rasdlg_implib.exists() and m105_src.exists()):
+        m105_out = system32 / "win32_m105_test.exe"
+        cmd_m105 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m105_src),
+            str(kernel32_implib), str(ntdll_implib_m105), str(avicap_implib), str(shfolder_implib),
+            str(url_implib), str(rasdlg_implib),
+            "-o", str(m105_out)
+        ]
+        run_command(cmd_m105, "win32_m105_test.exe")
+        print(f"      {GREEN}Compiled win32_m105_test.exe ({m105_out.stat().st_size:,} bytes, dynamic KERNEL32+NTDLL+AVICAP32+SHFOLDER+URL+RASDLG IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

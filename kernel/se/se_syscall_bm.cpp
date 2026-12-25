@@ -2236,6 +2236,30 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x142) { // NtAviShfUrlRasOpMica (Milestone 105, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaAviShfUrlRasOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaAviShfUrlRasOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.text[sizeof(req.text) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t st = HalpExecuteM105Op(callerPid, false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x143) { // NtQueryM105Telemetry (Milestone 105, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM105Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaM105Telemetry tel{};
+        HalpFillM105Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -4717,6 +4741,50 @@ uint32_t HalpExecuteM104Op(
         }
         case micant::abi::MICA_M104_OP_GP_NOTE:
             eng.gpoNoteOp(isAp); req.statusOut = 0u; return 0u;
+        default:
+            req.statusOut = 87u; return 0xC000000Du;
+    }
+}
+
+uint32_t HalpExecuteM105Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaAviShfUrlRasOpReq& req
+) noexcept {
+    if (req.magic != micant::abi::MICA_M105_MAGIC) { req.statusOut = 87u; return 0xC000000Du; }
+    auto& eng = micant::km::avicap_shf_url_ras105_baremetal::BareMetalM105Engine::get();
+    switch (req.op) {
+        case micant::abi::MICA_M105_OP_AVICAP_OPEN: {
+            uint64_t h = eng.avicapOpen(callerPid, isAp, req.arg0, req.flags, req.text);
+            req.handle = h; req.result0 = h; req.statusOut = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M105_OP_AVICAP_CLOSE: {
+            bool ok = eng.avicapClose(callerPid, isAp, req.handle);
+            req.statusOut = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M105_OP_AVICAP_NOTE:
+            eng.avicapNote(isAp); req.statusOut = 0u; return 0u;
+        case micant::abi::MICA_M105_OP_SHF_QUERY:
+            eng.shfolderNote(isAp); req.statusOut = 0u; return 0u;
+        case micant::abi::MICA_M105_OP_URL_OPEN: {
+            uint64_t h = eng.urlOpen(callerPid, isAp, req.arg0, req.flags, req.text);
+            req.handle = h; req.result0 = h; req.statusOut = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M105_OP_URL_CLOSE: {
+            bool ok = eng.urlClose(callerPid, isAp, req.handle);
+            req.statusOut = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M105_OP_URL_NOTE:
+            eng.urlNote(isAp); req.statusOut = 0u; return 0u;
+        case micant::abi::MICA_M105_OP_RASDLG_OPEN: {
+            uint64_t h = eng.rasdlgOpen(callerPid, isAp, req.arg0, req.flags, req.text);
+            req.handle = h; req.result0 = h; req.statusOut = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M105_OP_RASDLG_CLOSE: {
+            bool ok = eng.rasdlgClose(callerPid, isAp, req.handle);
+            req.statusOut = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M105_OP_RASDLG_NOTE:
+            eng.rasdlgNote(isAp); req.statusOut = 0u; return 0u;
         default:
             req.statusOut = 87u; return 0xC000000Du;
     }

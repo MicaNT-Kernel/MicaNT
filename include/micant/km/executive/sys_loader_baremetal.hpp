@@ -264,6 +264,7 @@ private:
     volatile uint32_t             m_wdkVerOemCalls{0};
     volatile uint32_t             m_wdkRunOnceSdCalls{0};
     volatile uint32_t             m_wdkTimeAclSaclCalls{0};
+    volatile uint32_t             m_wdkFragAclMathCalls{0};
 
     struct RtlRegKvEntry {
         bool     inUse;
@@ -8267,6 +8268,116 @@ private:
         return 0;
     }
 
+    // Milestone 105: LANDMARK 472-Export Unique WDK (+8 Fragment Decomp, FreeSid, Query/SetAclInfo & 64-bit Math)
+    // RtlDecompressFragment, RtlFreeSid, RtlQueryInformationAcl, RtlSetInformationAcl,
+    // RtlExtendedIntegerMultiply, RtlExtendedLargeIntegerDivide, RtlEnlargedIntegerMultiply, RtlEnlargedUnsignedDivide
+    static int32_t kRtlDecompressFragment(
+        uint16_t format, uint8_t* uncompFrag, uint32_t uncompFragSize,
+        const uint8_t* compBuf, uint32_t compSize, uint32_t fragOffset,
+        uint32_t* finalUncompSize, void* /*workSpace*/
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkFragAclMathCalls, 1u, __ATOMIC_RELAXED);
+        if (!uncompFrag || !compBuf || !finalUncompSize) return static_cast<int32_t>(0xC000000Du);
+        uint16_t fmt = static_cast<uint16_t>(format & 0x00FFu);
+        if (fmt < 2u || fmt > 4u) return static_cast<int32_t>(0xC000025Fu);
+        uint8_t scratch[512]{};
+        uint32_t fullLen = 0u;
+        uint32_t err = micant::km::cab_mpr_xinput_dsound86_baremetal::BareMetalM86Engine::decompressBufferRle(
+            compBuf, compSize, scratch, sizeof(scratch), fullLen
+        );
+        if (err != 0u) return static_cast<int32_t>(0xC0000242u); // STATUS_BAD_COMPRESSION_BUFFER
+        if (fragOffset >= fullLen) { *finalUncompSize = 0u; return 0; }
+        uint32_t avail = fullLen - fragOffset;
+        uint32_t toCopy = (uncompFragSize < avail) ? uncompFragSize : avail;
+        for (uint32_t i = 0; i < toCopy; ++i) uncompFrag[i] = scratch[fragOffset + i];
+        *finalUncompSize = toCopy;
+        return 0;
+    }
+
+    static void* kRtlFreeSid(void* /*sid*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkFragAclMathCalls, 1u, __ATOMIC_RELAXED);
+        return nullptr; // Per WDK: returns NULL on success
+    }
+
+    static int32_t kRtlQueryInformationAcl(
+        const void* acl, void* aclInfo, uint32_t aclInfoLen, uint32_t infoClass
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkFragAclMathCalls, 1u, __ATOMIC_RELAXED);
+        if (!acl || !aclInfo) return static_cast<int32_t>(0xC000000Du);
+        const auto* p = static_cast<const uint8_t*>(acl);
+        uint8_t rev = p[0];
+        uint16_t aclSize = static_cast<uint16_t>(p[2]) | static_cast<uint16_t>(static_cast<uint16_t>(p[3]) << 8);
+        uint16_t aceCnt  = static_cast<uint16_t>(p[4]) | static_cast<uint16_t>(static_cast<uint16_t>(p[5]) << 8);
+        if (aclSize < 8u) return static_cast<int32_t>(0xC0000077u); // STATUS_INVALID_ACL
+        if (infoClass == 1u) { // AclRevisionInformation
+            if (aclInfoLen < sizeof(micant::abi::MicaAclRevisionInfo)) return static_cast<int32_t>(0xC0000023u);
+            auto* out = static_cast<micant::abi::MicaAclRevisionInfo*>(aclInfo);
+            out->aclRevision = static_cast<uint32_t>(rev);
+            return 0;
+        }
+        if (infoClass == 2u) { // AclSizeInformation
+            if (aclInfoLen < sizeof(micant::abi::MicaAclSizeInfo)) return static_cast<int32_t>(0xC0000023u);
+            uint32_t off = 8u;
+            for (uint16_t i = 0; i < aceCnt; ++i) {
+                if (off + 4u > aclSize) return static_cast<int32_t>(0xC0000077u);
+                uint16_t sz = static_cast<uint16_t>(p[off + 2u]) | static_cast<uint16_t>(static_cast<uint16_t>(p[off + 3u]) << 8);
+                if (sz < 4u || off + sz > aclSize) return static_cast<int32_t>(0xC0000077u);
+                off += sz;
+            }
+            auto* out = static_cast<micant::abi::MicaAclSizeInfo*>(aclInfo);
+            out->aceCount      = aceCnt;
+            out->aclBytesInUse = off;
+            out->aclBytesFree  = static_cast<uint32_t>(aclSize) - off;
+            return 0;
+        }
+        return static_cast<int32_t>(0xC0000003u); // STATUS_INVALID_INFO_CLASS
+    }
+
+    static int32_t kRtlSetInformationAcl(
+        void* acl, const void* aclInfo, uint32_t aclInfoLen, uint32_t infoClass
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkFragAclMathCalls, 1u, __ATOMIC_RELAXED);
+        if (!acl || !aclInfo) return static_cast<int32_t>(0xC000000Du);
+        if (infoClass != 1u) return static_cast<int32_t>(0xC0000003u);
+        if (aclInfoLen < sizeof(micant::abi::MicaAclRevisionInfo)) return static_cast<int32_t>(0xC0000023u);
+        const auto* in = static_cast<const micant::abi::MicaAclRevisionInfo*>(aclInfo);
+        if (in->aclRevision != 2u && in->aclRevision != 4u) return static_cast<int32_t>(0xC000000Du);
+        static_cast<uint8_t*>(acl)[0] = static_cast<uint8_t>(in->aclRevision);
+        return 0;
+    }
+
+    static int64_t kRtlExtendedIntegerMultiply(int64_t multiplicand, int32_t multiplier) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkFragAclMathCalls, 1u, __ATOMIC_RELAXED);
+        return multiplicand * static_cast<int64_t>(multiplier);
+    }
+
+    static uint64_t kRtlExtendedLargeIntegerDivide(uint64_t dividend, uint32_t divisor, uint32_t* remainder) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkFragAclMathCalls, 1u, __ATOMIC_RELAXED);
+        if (divisor == 0u) { if (remainder) *remainder = 0u; return 0ULL; }
+        if (remainder) *remainder = static_cast<uint32_t>(dividend % static_cast<uint64_t>(divisor));
+        return dividend / static_cast<uint64_t>(divisor);
+    }
+
+    static int64_t kRtlEnlargedIntegerMultiply(int32_t a, int32_t b) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkFragAclMathCalls, 1u, __ATOMIC_RELAXED);
+        return static_cast<int64_t>(a) * static_cast<int64_t>(b);
+    }
+
+    static uint32_t kRtlEnlargedUnsignedDivide(uint64_t dividend, uint32_t divisor, uint32_t* remainder) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkFragAclMathCalls, 1u, __ATOMIC_RELAXED);
+        if (divisor == 0u) { if (remainder) *remainder = 0u; return 0u; }
+        if (remainder) *remainder = static_cast<uint32_t>(dividend % static_cast<uint64_t>(divisor));
+        return static_cast<uint32_t>(dividend / static_cast<uint64_t>(divisor));
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -8733,6 +8844,14 @@ private:
         if (equalExact(funcName, "RtlSetSaclSecurityDescriptor"))       return reinterpret_cast<uint64_t>(&kRtlSetSaclSecurityDescriptor);
         if (equalExact(funcName, "RtlGetSaclSecurityDescriptor"))       return reinterpret_cast<uint64_t>(&kRtlGetSaclSecurityDescriptor);
         if (equalExact(funcName, "RtlLargeIntegerToChar"))              return reinterpret_cast<uint64_t>(&kRtlLargeIntegerToChar);
+        if (equalExact(funcName, "RtlDecompressFragment"))              return reinterpret_cast<uint64_t>(&kRtlDecompressFragment);
+        if (equalExact(funcName, "RtlFreeSid"))                         return reinterpret_cast<uint64_t>(&kRtlFreeSid);
+        if (equalExact(funcName, "RtlQueryInformationAcl"))             return reinterpret_cast<uint64_t>(&kRtlQueryInformationAcl);
+        if (equalExact(funcName, "RtlSetInformationAcl"))               return reinterpret_cast<uint64_t>(&kRtlSetInformationAcl);
+        if (equalExact(funcName, "RtlExtendedIntegerMultiply"))         return reinterpret_cast<uint64_t>(&kRtlExtendedIntegerMultiply);
+        if (equalExact(funcName, "RtlExtendedLargeIntegerDivide"))      return reinterpret_cast<uint64_t>(&kRtlExtendedLargeIntegerDivide);
+        if (equalExact(funcName, "RtlEnlargedIntegerMultiply"))         return reinterpret_cast<uint64_t>(&kRtlEnlargedIntegerMultiply);
+        if (equalExact(funcName, "RtlEnlargedUnsignedDivide"))          return reinterpret_cast<uint64_t>(&kRtlEnlargedUnsignedDivide);
         return 0;
     }
 
@@ -9014,6 +9133,7 @@ public:
     [[nodiscard]] uint32_t getWdkVerOemCalls() const noexcept      { return __atomic_load_n(&m_wdkVerOemCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkRunOnceSdCalls() const noexcept   { return __atomic_load_n(&m_wdkRunOnceSdCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkTimeAclSaclCalls() const noexcept { return __atomic_load_n(&m_wdkTimeAclSaclCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkFragAclMathCalls() const noexcept { return __atomic_load_n(&m_wdkFragAclMathCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

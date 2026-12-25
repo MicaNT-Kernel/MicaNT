@@ -80,6 +80,7 @@
 #include "micant/shared/abi/ndev_lperf_odbcc_pt102.hpp"
 #include "micant/shared/abi/dmo_dd_dc_dci103.hpp"
 #include "micant/shared/abi/hlink_icm_txf_gp104.hpp"
+#include "micant/shared/abi/avicap_shf_url_ras105.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5216,6 +5217,26 @@ __declspec(dllexport) uint64_t NtQueryM104Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaM104Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x141, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 105: 134 Known DLLs (avicap32/shfolder/url/rasdlg) + 0xFFxx Ext Tags + 472 WDK (0x142 & 0x143)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtAviShfUrlRasOpMica(
+    micant::abi::MicaAviShfUrlRasOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaAviShfUrlRasOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x142, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryM105Telemetry(
+    micant::abi::MicaM105Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaM105Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x143, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).
