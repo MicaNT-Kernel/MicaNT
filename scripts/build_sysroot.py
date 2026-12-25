@@ -343,6 +343,10 @@ def main():
         ("tools/dlls/rtutils.cpp", "rtutils.dll"),
         ("tools/dlls/mgmtapi.cpp", "mgmtapi.dll"),
         ("tools/dlls/srclient.cpp", "srclient.dll"),
+        ("tools/dlls/tbs.cpp", "tbs.dll"),
+        ("tools/dlls/wscapi.cpp", "wscapi.dll"),
+        ("tools/dlls/davclnt.cpp", "davclnt.dll"),
+        ("tools/dlls/cscapi.cpp", "cscapi.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -1339,6 +1343,37 @@ def main():
                     cmd.append(str(ntdll_implib))
                 srclient_implib = repo_root / "build" / "libsrclient.a"
                 cmd.append(f"-Wl,--out-implib,{srclient_implib}")
+            elif name == "tbs.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                tbs_implib = repo_root / "build" / "libtbs.a"
+                cmd.append(f"-Wl,--out-implib,{tbs_implib}")
+            elif name == "wscapi.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                wsc_implib = repo_root / "build" / "libwscapi.a"
+                cmd.append(f"-Wl,--out-implib,{wsc_implib}")
+            elif name == "davclnt.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                dav_implib = repo_root / "build" / "libdavclnt.a"
+                cmd.append(f"-Wl,--out-implib,{dav_implib}")
+            elif name == "cscapi.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                csc_implib = repo_root / "build" / "libcscapi.a"
+                cmd.append(f"-Wl,--out-implib,{csc_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -2896,6 +2931,38 @@ def main():
         ]
         run_command(cmd_m100, "win32_m100_test.exe")
         print(f"      {GREEN}Compiled win32_m100_test.exe ({m100_out.stat().st_size:,} bytes, dynamic KERNEL32+OLEDLG+RTUTILS+MGMTAPI+SRCLIENT IAT){RESET}")
+
+    # Milestone 101: 118 Known DLLs (tbs/wscapi/davclnt/cscapi) + 133 API-Sets + LANDMARK 440 WDK!
+    unmod_m101_src = repo_root / "tools" / "unmod_m101_cxx23.cpp"
+    if unmod_m101_src.exists():
+        unmod_m101_out = system32 / "unmod_m101_cxx23.exe"
+        cmd_um101 = [
+            cxx, "-std=c++23", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m101_src), "-ltbs", "-lwscapi", "-ldavclnt", "-lcscapi", "-o", str(unmod_m101_out)
+        ]
+        run_command(cmd_um101, "unmod_m101_cxx23.exe (Unmodified Retail C++23 TBS+WSCAPI+DAVCLNT+CSCAPI)")
+        print(f"      {GREEN}Compiled unmod_m101_cxx23.exe ({unmod_m101_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 TBS+WSCAPI+DAVCLNT+CSCAPI){RESET}")
+
+    tbs_implib = repo_root / "build" / "libtbs.a"
+    wsc_implib = repo_root / "build" / "libwscapi.a"
+    dav_implib = repo_root / "build" / "libdavclnt.a"
+    csc_implib = repo_root / "build" / "libcscapi.a"
+    m101_src = repo_root / "tools" / "win32_m101_test.cpp"
+    if (kernel32_implib.exists() and tbs_implib.exists() and wsc_implib.exists()
+            and dav_implib.exists() and csc_implib.exists() and m101_src.exists()):
+        m101_out = system32 / "win32_m101_test.exe"
+        cmd_m101 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m101_src),
+            str(kernel32_implib), str(tbs_implib), str(wsc_implib),
+            str(dav_implib), str(csc_implib),
+            "-o", str(m101_out)
+        ]
+        run_command(cmd_m101, "win32_m101_test.exe")
+        print(f"      {GREEN}Compiled win32_m101_test.exe ({m101_out.stat().st_size:,} bytes, dynamic KERNEL32+TBS+WSCAPI+DAVCLNT+CSCAPI IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

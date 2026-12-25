@@ -260,6 +260,19 @@ private:
     volatile uint32_t             m_wdkPrefixCalls{0};
     volatile uint32_t             m_wdkPfxCalls{0};
     volatile uint32_t             m_wdkCpNlsCalls{0};
+    volatile uint32_t             m_wdkRegAltCalls{0};
+
+    struct RtlRegKvEntry {
+        bool     inUse;
+        bool     hasValue;
+        uint32_t relativeTo;
+        uint32_t valueType;
+        uint32_t valueLen;
+        char     path[64];
+        char     valName[32];
+        uint8_t  data[64];
+    };
+    RtlRegKvEntry m_rtlRegKv[32]{};
     uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
@@ -7535,6 +7548,261 @@ private:
         return 0;
     }
 
+    // Milestone 101: LANDMARK 440-Export Unique WDK (+8 RTL Registry Runtime, AnsiChar, Altitudes & Counted OEM):
+    // RtlCreateRegistryKey, RtlCheckRegistryKey, RtlWriteRegistryValue, RtlDeleteRegistryValue,
+    // RtlQueryRegistryValues, RtlAnsiCharToUnicodeChar, RtlCompareAltitudes, RtlUnicodeStringToCountedOemString
+    static void wideToAsciiLower(char* dst, size_t cap, const uint16_t* src) noexcept {
+        size_t i = 0u;
+        if (src) {
+            while (i + 1u < cap && src[i] != 0u) {
+                uint16_t c = src[i];
+                char ch = (c < 128u) ? static_cast<char>(c) : '?';
+                dst[i] = toLowerAscii(ch);
+                ++i;
+            }
+        }
+        dst[i] = '\0';
+    }
+
+    static bool asciiEqExact(const char* a, const char* b) noexcept {
+        if (!a || !b) return false;
+        while (*a && *b) { if (*a != *b) return false; ++a; ++b; }
+        return *a == *b;
+    }
+
+    static int32_t kRtlCreateRegistryKey(uint32_t relativeTo, const uint16_t* path) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRegAltCalls, 1u, __ATOMIC_RELAXED);
+        if (!path) return static_cast<int32_t>(0xC000000Du);
+        char pBuf[64]{};
+        wideToAsciiLower(pBuf, sizeof(pBuf), path);
+        for (size_t i = 0; i < 32u; ++i) {
+            if (self.m_rtlRegKv[i].inUse && !self.m_rtlRegKv[i].hasValue &&
+                self.m_rtlRegKv[i].relativeTo == relativeTo && asciiEqExact(self.m_rtlRegKv[i].path, pBuf)) {
+                return 0;
+            }
+        }
+        for (size_t i = 0; i < 32u; ++i) {
+            if (!self.m_rtlRegKv[i].inUse) {
+                self.m_rtlRegKv[i] = RtlRegKvEntry{};
+                self.m_rtlRegKv[i].inUse      = true;
+                self.m_rtlRegKv[i].hasValue   = false;
+                self.m_rtlRegKv[i].relativeTo = relativeTo;
+                for (size_t k = 0; k < sizeof(pBuf); ++k) self.m_rtlRegKv[i].path[k] = pBuf[k];
+                return 0;
+            }
+        }
+        return static_cast<int32_t>(0xC000009Au);
+    }
+
+    static int32_t kRtlCheckRegistryKey(uint32_t relativeTo, const uint16_t* path) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRegAltCalls, 1u, __ATOMIC_RELAXED);
+        if (!path) return static_cast<int32_t>(0xC000000Du);
+        char pBuf[64]{};
+        wideToAsciiLower(pBuf, sizeof(pBuf), path);
+        for (size_t i = 0; i < 32u; ++i) {
+            if (self.m_rtlRegKv[i].inUse && self.m_rtlRegKv[i].relativeTo == relativeTo &&
+                asciiEqExact(self.m_rtlRegKv[i].path, pBuf)) {
+                return 0;
+            }
+        }
+        return static_cast<int32_t>(0xC0000034u); // STATUS_OBJECT_NAME_NOT_FOUND
+    }
+
+    static int32_t kRtlWriteRegistryValue(
+        uint32_t relativeTo,
+        const uint16_t* path,
+        const uint16_t* valueName,
+        uint32_t valueType,
+        void* valueData,
+        uint32_t valueLength
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRegAltCalls, 1u, __ATOMIC_RELAXED);
+        if (!path || !valueName || (!valueData && valueLength > 0u) || valueLength > 64u) {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        char pBuf[64]{}, vBuf[32]{};
+        wideToAsciiLower(pBuf, sizeof(pBuf), path);
+        wideToAsciiLower(vBuf, sizeof(vBuf), valueName);
+        int freeIdx = -1;
+        for (size_t i = 0; i < 32u; ++i) {
+            if (self.m_rtlRegKv[i].inUse && self.m_rtlRegKv[i].hasValue &&
+                self.m_rtlRegKv[i].relativeTo == relativeTo &&
+                asciiEqExact(self.m_rtlRegKv[i].path, pBuf) &&
+                asciiEqExact(self.m_rtlRegKv[i].valName, vBuf)) {
+                freeIdx = static_cast<int>(i);
+                break;
+            }
+            if (!self.m_rtlRegKv[i].inUse && freeIdx < 0) freeIdx = static_cast<int>(i);
+        }
+        if (freeIdx < 0) return static_cast<int32_t>(0xC000009Au);
+        auto& e = self.m_rtlRegKv[freeIdx];
+        e = RtlRegKvEntry{};
+        e.inUse      = true;
+        e.hasValue   = true;
+        e.relativeTo = relativeTo;
+        e.valueType  = valueType;
+        e.valueLen   = valueLength;
+        for (size_t k = 0; k < sizeof(pBuf); ++k) e.path[k] = pBuf[k];
+        for (size_t k = 0; k < sizeof(vBuf); ++k) e.valName[k] = vBuf[k];
+        const auto* srcBytes = static_cast<const uint8_t*>(valueData);
+        for (uint32_t k = 0; k < valueLength; ++k) e.data[k] = srcBytes[k];
+        return 0;
+    }
+
+    static int32_t kRtlDeleteRegistryValue(
+        uint32_t relativeTo,
+        const uint16_t* path,
+        const uint16_t* valueName
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRegAltCalls, 1u, __ATOMIC_RELAXED);
+        if (!path || !valueName) return static_cast<int32_t>(0xC000000Du);
+        char pBuf[64]{}, vBuf[32]{};
+        wideToAsciiLower(pBuf, sizeof(pBuf), path);
+        wideToAsciiLower(vBuf, sizeof(vBuf), valueName);
+        for (size_t i = 0; i < 32u; ++i) {
+            if (self.m_rtlRegKv[i].inUse && self.m_rtlRegKv[i].hasValue &&
+                self.m_rtlRegKv[i].relativeTo == relativeTo &&
+                asciiEqExact(self.m_rtlRegKv[i].path, pBuf) &&
+                asciiEqExact(self.m_rtlRegKv[i].valName, vBuf)) {
+                self.m_rtlRegKv[i] = RtlRegKvEntry{};
+                return 0;
+            }
+        }
+        return static_cast<int32_t>(0xC0000034u);
+    }
+
+    static int32_t kRtlQueryRegistryValues(
+        uint32_t relativeTo,
+        const uint16_t* path,
+        micant::abi::MicaRtlQueryRegTable* queryTable,
+        void* context,
+        void* /*environment*/
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRegAltCalls, 1u, __ATOMIC_RELAXED);
+        if (!path || !queryTable) return static_cast<int32_t>(0xC000000Du);
+        char pBuf[64]{};
+        wideToAsciiLower(pBuf, sizeof(pBuf), path);
+        for (size_t qi = 0; qi < 16u; ++qi) {
+            auto& row = queryTable[qi];
+            if (!row.queryRoutine && !row.name) break;
+            char vBuf[32]{};
+            wideToAsciiLower(vBuf, sizeof(vBuf), row.name);
+            RtlRegKvEntry* found = nullptr;
+            for (size_t i = 0; i < 32u; ++i) {
+                if (self.m_rtlRegKv[i].inUse && self.m_rtlRegKv[i].hasValue &&
+                    self.m_rtlRegKv[i].relativeTo == relativeTo &&
+                    asciiEqExact(self.m_rtlRegKv[i].path, pBuf) &&
+                    asciiEqExact(self.m_rtlRegKv[i].valName, vBuf)) {
+                    found = &self.m_rtlRegKv[i];
+                    break;
+                }
+            }
+            uint32_t vType = found ? found->valueType : row.defaultType;
+            void*    vData = found ? static_cast<void*>(found->data) : row.defaultData;
+            uint32_t vLen  = found ? found->valueLen : row.defaultLength;
+            if ((row.flags & 0x20u) != 0u) { // RTL_QUERY_REGISTRY_DIRECT
+                if (row.entryContext && vData && vLen > 0u) {
+                    auto* dst = static_cast<uint8_t*>(row.entryContext);
+                    const auto* src = static_cast<const uint8_t*>(vData);
+                    for (uint32_t k = 0; k < vLen; ++k) dst[k] = src[k];
+                }
+            } else if (row.queryRoutine && vData) {
+                int32_t cbSt = row.queryRoutine(row.name, vType, vData, vLen, context, row.entryContext);
+                if (cbSt < 0) return cbSt;
+            }
+        }
+        return 0;
+    }
+
+    static uint16_t kRtlAnsiCharToUnicodeChar(uint8_t** sourceCharacter) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRegAltCalls, 1u, __ATOMIC_RELAXED);
+        if (!sourceCharacter || !*sourceCharacter) return 0u;
+        uint8_t b = **sourceCharacter;
+        ++(*sourceCharacter);
+        return static_cast<uint16_t>(b);
+    }
+
+    static int32_t kRtlCompareAltitudes(
+        const micant::abi::MicaDdkUnicodeString* alt1,
+        const micant::abi::MicaDdkUnicodeString* alt2
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRegAltCalls, 1u, __ATOMIC_RELAXED);
+        auto parseAlt = [](const micant::abi::MicaDdkUnicodeString* s, uint64_t& intPart,
+                           const uint16_t*& fracPtr, uint32_t& fracLen) noexcept {
+            intPart = 0ULL; fracPtr = nullptr; fracLen = 0u;
+            if (!s || !s->buffer) return;
+            uint32_t chars = s->length >> 1;
+            uint32_t i = 0u;
+            while (i < chars && s->buffer[i] >= '0' && s->buffer[i] <= '9') {
+                intPart = intPart * 10ULL + static_cast<uint64_t>(s->buffer[i] - '0');
+                ++i;
+            }
+            if (i < chars && s->buffer[i] == '.') {
+                ++i;
+                fracPtr = &s->buffer[i];
+                uint32_t fl = 0u;
+                while (i + fl < chars && s->buffer[i + fl] >= '0' && s->buffer[i + fl] <= '9') ++fl;
+                while (fl > 0u && fracPtr[fl - 1u] == '0') --fl;
+                fracLen = fl;
+            }
+        };
+        uint64_t i1 = 0ULL, i2 = 0ULL;
+        const uint16_t* f1 = nullptr; const uint16_t* f2 = nullptr;
+        uint32_t l1 = 0u, l2 = 0u;
+        parseAlt(alt1, i1, f1, l1);
+        parseAlt(alt2, i2, f2, l2);
+        if (i1 < i2) return -1;
+        if (i1 > i2) return 1;
+        uint32_t mn = (l1 < l2) ? l1 : l2;
+        for (uint32_t k = 0u; k < mn; ++k) {
+            if (f1[k] < f2[k]) return -1;
+            if (f1[k] > f2[k]) return 1;
+        }
+        if (l1 < l2) return -1;
+        if (l1 > l2) return 1;
+        return 0;
+    }
+
+    static int32_t kRtlUnicodeStringToCountedOemString(
+        micant::abi::MicaDdkAnsiString* dst,
+        const micant::abi::MicaDdkUnicodeString* src,
+        uint8_t allocateDestinationString
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkRegAltCalls, 1u, __ATOMIC_RELAXED);
+        if (!dst || !src) return static_cast<int32_t>(0xC000000Du);
+        uint32_t chars = src->buffer ? static_cast<uint32_t>(src->length >> 1) : 0u;
+        if (chars == 0u) {
+            dst->length = 0u;
+            if (allocateDestinationString) { dst->maximumLength = 0u; dst->buffer = nullptr; }
+            return 0;
+        }
+        if (allocateDestinationString != 0u) {
+            auto* buf = static_cast<char*>(kExAllocatePoolWithTag(0u, static_cast<size_t>(chars), 0x434F454Du));
+            if (!buf) return static_cast<int32_t>(0xC000009Au);
+            dst->buffer        = buf;
+            dst->maximumLength = static_cast<uint16_t>(chars);
+            dst->reserved      = 0u;
+        } else {
+            if (!dst->buffer || static_cast<uint32_t>(dst->maximumLength) < chars) {
+                return static_cast<int32_t>(0xC0000023u);
+            }
+        }
+        for (uint32_t i = 0u; i < chars; ++i) {
+            uint16_t w = src->buffer[i];
+            dst->buffer[i] = (w < 256u) ? static_cast<char>(w & 0xFFu) : '?';
+        }
+        dst->length = static_cast<uint16_t>(chars);
+        return 0;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -7969,6 +8237,14 @@ private:
         if (equalExact(funcName, "RtlUnicodeToCustomCPN"))              return reinterpret_cast<uint64_t>(&kRtlUnicodeToCustomCPN);
         if (equalExact(funcName, "RtlIsValidOemCharacter"))             return reinterpret_cast<uint64_t>(&kRtlIsValidOemCharacter);
         if (equalExact(funcName, "RtlUpcaseUnicodeStringToOemString"))  return reinterpret_cast<uint64_t>(&kRtlUpcaseUnicodeStringToOemString);
+        if (equalExact(funcName, "RtlCreateRegistryKey"))               return reinterpret_cast<uint64_t>(&kRtlCreateRegistryKey);
+        if (equalExact(funcName, "RtlCheckRegistryKey"))                return reinterpret_cast<uint64_t>(&kRtlCheckRegistryKey);
+        if (equalExact(funcName, "RtlWriteRegistryValue"))              return reinterpret_cast<uint64_t>(&kRtlWriteRegistryValue);
+        if (equalExact(funcName, "RtlDeleteRegistryValue"))             return reinterpret_cast<uint64_t>(&kRtlDeleteRegistryValue);
+        if (equalExact(funcName, "RtlQueryRegistryValues"))             return reinterpret_cast<uint64_t>(&kRtlQueryRegistryValues);
+        if (equalExact(funcName, "RtlAnsiCharToUnicodeChar"))           return reinterpret_cast<uint64_t>(&kRtlAnsiCharToUnicodeChar);
+        if (equalExact(funcName, "RtlCompareAltitudes"))                return reinterpret_cast<uint64_t>(&kRtlCompareAltitudes);
+        if (equalExact(funcName, "RtlUnicodeStringToCountedOemString")) return reinterpret_cast<uint64_t>(&kRtlUnicodeStringToCountedOemString);
         return 0;
     }
 
@@ -8246,6 +8522,7 @@ public:
     [[nodiscard]] uint32_t getWdkPrefixCalls() const noexcept      { return __atomic_load_n(&m_wdkPrefixCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkPfxCalls() const noexcept         { return __atomic_load_n(&m_wdkPfxCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkCpNlsCalls() const noexcept       { return __atomic_load_n(&m_wdkCpNlsCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkRegAltCalls() const noexcept      { return __atomic_load_n(&m_wdkRegAltCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

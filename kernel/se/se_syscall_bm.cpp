@@ -2140,6 +2140,30 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x13A) { // NtTbsWscDavCscOpMica (Milestone 101, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaTbsWscDavCscOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaTbsWscDavCscOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.text[sizeof(req.text) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t st = HalpExecuteM101Op(callerPid, false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x13B) { // NtQueryM101Telemetry (Milestone 101, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM101Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaM101Telemetry tel{};
+        HalpFillM101Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -4407,6 +4431,53 @@ uint32_t HalpExecuteM100Op(
             bool ok = eng.srCloseSnapshot(callerPid, isAp, req.handle);
             req.statusOut = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
         }
+        default:
+            req.statusOut = 87u; return 0xC000000Du;
+    }
+}
+
+uint32_t HalpExecuteM101Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaTbsWscDavCscOpReq& req
+) noexcept {
+    auto& eng = micant::km::tbs_wsc_dav_csc101_baremetal::BareMetalM101Engine::get();
+    switch (req.op) {
+        case micant::abi::MICA_M101_OP_TBS_OPEN: {
+            uint64_t h = eng.tbsOpen(callerPid, isAp, req.arg0);
+            req.handle = h; req.result0 = h; req.statusOut = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M101_OP_TBS_CLOSE: {
+            bool ok = eng.tbsClose(callerPid, isAp, req.handle);
+            req.statusOut = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M101_OP_TBS_SUBMIT:
+            eng.tbsNoteSubmit(isAp); req.statusOut = 0u; return 0u;
+        case micant::abi::MICA_M101_OP_TBS_INFO:
+            eng.tbsNoteInfo(isAp); req.statusOut = 0u; return 0u;
+        case micant::abi::MICA_M101_OP_WSC_REG: {
+            uint64_t h = eng.wscReg(callerPid, isAp, req.flags);
+            req.handle = h; req.result0 = h; req.statusOut = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M101_OP_WSC_UNREG: {
+            bool ok = eng.wscUnreg(callerPid, isAp, req.handle);
+            req.statusOut = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M101_OP_WSC_HEALTH:
+            eng.wscNoteHealth(isAp); req.result1 = 0u; req.statusOut = 0u; return 0u;
+        case micant::abi::MICA_M101_OP_DAV_REG: {
+            uint64_t h = eng.davReg(callerPid, isAp, req.arg0);
+            req.handle = h; req.result0 = h; req.statusOut = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M101_OP_DAV_UNREG: {
+            bool ok = eng.davUnreg(callerPid, isAp, req.handle);
+            req.statusOut = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M101_OP_DAV_NOTE:
+            eng.davNoteOp(isAp); req.statusOut = 0u; return 0u;
+        case micant::abi::MICA_M101_OP_CSC_SET_STATE:
+            req.result1 = eng.cscSetEnabled(isAp, req.arg0); req.statusOut = 0u; return 0u;
+        case micant::abi::MICA_M101_OP_CSC_QUERY:
+            req.result1 = eng.cscQuery(isAp); req.statusOut = 0u; return 0u;
         default:
             req.statusOut = 87u; return 0xC000000Du;
     }
