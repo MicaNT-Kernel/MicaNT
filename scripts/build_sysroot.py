@@ -447,6 +447,10 @@ def main():
         ("tools/dlls/mfplay.cpp", "mfplay.dll"),
         ("tools/dlls/bcryptprimitives.cpp", "bcryptprimitives.dll"),
         ("tools/dlls/xinputuap.cpp", "xinputuap.dll"),
+        ("tools/dlls/d3dx11_43.cpp", "d3dx11_43.dll"),
+        ("tools/dlls/directml.cpp", "directml.dll"),
+        ("tools/dlls/d3dx10_43.cpp", "d3dx10_43.dll"),
+        ("tools/dlls/cryptbase.cpp", "cryptbase.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -2345,6 +2349,43 @@ def main():
                     cmd.append(str(ntdll_implib))
                 xinputuap_implib = repo_root / "build" / "libxinputuap.a"
                 cmd.append(f"-Wl,--out-implib,{xinputuap_implib}")
+            elif name == "d3dx11_43.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                d3dx1143_implib = repo_root / "build" / "libd3dx11_43.a"
+                cmd.append(f"-Wl,--out-implib,{d3dx1143_implib}")
+            elif name == "directml.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                directml_implib = repo_root / "build" / "libdirectml.a"
+                cmd.append(f"-Wl,--out-implib,{directml_implib}")
+            elif name == "d3dx10_43.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                d3dx1043_implib = repo_root / "build" / "libd3dx10_43.a"
+                cmd.append(f"-Wl,--out-implib,{d3dx1043_implib}")
+            elif name == "cryptbase.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                cryptbase_implib = repo_root / "build" / "libcryptbase.a"
+                cmd.append(f"-Wl,--out-implib,{cryptbase_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -4736,6 +4777,38 @@ def main():
         ]
         run_command(cmd_m126, "win32_m126_test.exe")
         print(f"      {GREEN}Compiled win32_m126_test.exe ({m126_out.stat().st_size:,} bytes, dynamic KERNEL32+D3DX9_38+MFPLAY+BCRYPTPRIMITIVES+XINPUTUAP IAT){RESET}")
+
+    # Milestone 127 LANDMARK: #220+ -> 222 Known DLLs (d3dx11_43/directml #220!/d3dx10_43/cryptbase) | 237 API-Sets | 648 WDK | 685/685!
+    unmod_m127_src = repo_root / "tools" / "unmod_m127_cxx23.cpp"
+    if unmod_m127_src.exists():
+        unmod_m127_out = system32 / "unmod_m127_cxx23.exe"
+        cmd_um127 = [
+            cxx, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m127_src), "-ld3dx11_43", "-ldirectml", "-ld3dx10_43", "-lcryptbase", "-luuid", "-o", str(unmod_m127_out)
+        ]
+        run_command(cmd_um127, "unmod_m127_cxx23.exe (Unmodified Retail C++23 D3DX11_43+DIRECTML+D3DX10_43+CRYPTBASE)")
+        print(f"      {GREEN}Compiled unmod_m127_cxx23.exe ({unmod_m127_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 D3DX11_43+DIRECTML+D3DX10_43+CRYPTBASE){RESET}")
+
+    d3dx1143_implib  = repo_root / "build" / "libd3dx11_43.a"
+    directml_implib  = repo_root / "build" / "libdirectml.a"
+    d3dx1043_implib  = repo_root / "build" / "libd3dx10_43.a"
+    cryptbase_implib = repo_root / "build" / "libcryptbase.a"
+    m127_src = repo_root / "tools" / "win32_m127_test.cpp"
+    if (kernel32_implib.exists() and d3dx1143_implib.exists() and directml_implib.exists()
+            and d3dx1043_implib.exists() and cryptbase_implib.exists() and m127_src.exists()):
+        m127_out = system32 / "win32_m127_test.exe"
+        cmd_m127 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m127_src),
+            str(kernel32_implib), str(d3dx1143_implib), str(directml_implib),
+            str(d3dx1043_implib), str(cryptbase_implib),
+            "-o", str(m127_out)
+        ]
+        run_command(cmd_m127, "win32_m127_test.exe")
+        print(f"      {GREEN}Compiled win32_m127_test.exe ({m127_out.stat().st_size:,} bytes, dynamic KERNEL32+D3DX11_43+DIRECTML+D3DX10_43+CRYPTBASE IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

@@ -102,6 +102,7 @@
 #include "micant/shared/abi/dx940_whve_drm_dism124.hpp"
 #include "micant/shared/abi/dx939_wsl_xapo_x3d125.hpp"
 #include "micant/shared/abi/dx938_mfp_bcprim_xiuap126.hpp"
+#include "micant/shared/abi/dx1143_dml_dx1043_cbase127.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5684,6 +5685,27 @@ __declspec(dllexport) uint64_t NtQueryM126Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaM126Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x16D, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 127 LANDMARK: d3dx11_43/directml(#220!)/d3dx10_43/cryptbase (#222 DLLs!)
+//   + 237 API-Sets + 648 Unique WDK Exports (0x16E & 0x16F)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtDx1143DmlDx1043CbaseOpMica(
+    micant::abi::MicaDx1143DmlDx1043CbaseOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaDx1143DmlDx1043CbaseOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x16E, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryM127Telemetry(
+    micant::abi::MicaM127Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaM127Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x16F, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

@@ -313,6 +313,7 @@ private:
     alignas(4096) uint8_t         m_reservedMapBuf[4096]{};
     bool                          m_reservedMapInUse{false};
     volatile uint32_t             m_wdk640Calls{0};
+    volatile uint32_t             m_wdk648Calls{0};
     volatile uint32_t             m_infoHardErrors{0};
     uint64_t                      m_synthEprocessObj{0xFFFFF80000004000ULL};
     volatile uint64_t             m_unbiasedInterruptTime{1000000ULL};
@@ -10332,6 +10333,60 @@ private:
         return process ? reinterpret_cast<void*>(0x0000008000001000ULL) : nullptr;
     }
 
+    // Milestone 127 LANDMARK: 648-Export Unique WDK (PsInherited/CurThread/ExitStatus/CreateTime/DebugPort/SecBase!)
+    static void* kPsGetProcessInheritedFromUniqueProcessId(void* process) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk648Calls, 1u, __ATOMIC_RELAXED);
+        return process ? reinterpret_cast<void*>(4ULL) : nullptr;
+    }
+
+    static void* kPsGetCurrentThreadProcess() noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk648Calls, 1u, __ATOMIC_RELAXED);
+        return &self.m_synthEprocessObj;
+    }
+
+    static void* kPsGetCurrentThreadProcessId() noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk648Calls, 1u, __ATOMIC_RELAXED);
+        uint64_t pid = self.m_curPidSink ? static_cast<uint64_t>(self.m_curPidSink()) : 2004ULL;
+        return reinterpret_cast<void*>(pid ? pid : 4ULL);
+    }
+
+    static int32_t kPsGetThreadExitStatus(void* thread) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk648Calls, 1u, __ATOMIC_RELAXED);
+        return thread ? 0x00000103 : static_cast<int32_t>(0xC000000Du); // STATUS_PENDING
+    }
+
+    static int64_t kPsGetProcessCreateTimeQuadPart(void* process) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk648Calls, 1u, __ATOMIC_RELAXED);
+        if (!process) return 0LL;
+        uint64_t ft = self.m_sysTimeFileTimeSink ? self.m_sysTimeFileTimeSink() : 134421120000000000ULL;
+        return static_cast<int64_t>(ft ? ft : 134421120000000000ULL);
+    }
+
+    static int64_t kPsGetThreadCreateTime(void* thread) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk648Calls, 1u, __ATOMIC_RELAXED);
+        if (!thread) return 0LL;
+        uint64_t ft = self.m_sysTimeFileTimeSink ? self.m_sysTimeFileTimeSink() : 134421120000000000ULL;
+        return static_cast<int64_t>(ft ? ft : 134421120000000000ULL);
+    }
+
+    static void* kPsGetProcessDebugPort(void* /*process*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk648Calls, 1u, __ATOMIC_RELAXED);
+        return nullptr; // No kernel debugger port attached
+    }
+
+    static void* kPsGetProcessSectionBaseAddress(void* process) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk648Calls, 1u, __ATOMIC_RELAXED);
+        return process ? reinterpret_cast<void*>(0x0000000140000000ULL) : nullptr;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -10974,6 +11029,14 @@ private:
         if (equalExact(funcName, "PsGetThreadProcessId"))                     return reinterpret_cast<uint64_t>(&kPsGetThreadProcessId);
         if (equalExact(funcName, "PsGetThreadProcess"))                       return reinterpret_cast<uint64_t>(&kPsGetThreadProcess);
         if (equalExact(funcName, "PsGetProcessPeb"))                          return reinterpret_cast<uint64_t>(&kPsGetProcessPeb);
+        if (equalExact(funcName, "PsGetProcessInheritedFromUniqueProcessId")) return reinterpret_cast<uint64_t>(&kPsGetProcessInheritedFromUniqueProcessId);
+        if (equalExact(funcName, "PsGetCurrentThreadProcess"))                return reinterpret_cast<uint64_t>(&kPsGetCurrentThreadProcess);
+        if (equalExact(funcName, "PsGetCurrentThreadProcessId"))              return reinterpret_cast<uint64_t>(&kPsGetCurrentThreadProcessId);
+        if (equalExact(funcName, "PsGetThreadExitStatus"))                    return reinterpret_cast<uint64_t>(&kPsGetThreadExitStatus);
+        if (equalExact(funcName, "PsGetProcessCreateTimeQuadPart"))           return reinterpret_cast<uint64_t>(&kPsGetProcessCreateTimeQuadPart);
+        if (equalExact(funcName, "PsGetThreadCreateTime"))                    return reinterpret_cast<uint64_t>(&kPsGetThreadCreateTime);
+        if (equalExact(funcName, "PsGetProcessDebugPort"))                    return reinterpret_cast<uint64_t>(&kPsGetProcessDebugPort);
+        if (equalExact(funcName, "PsGetProcessSectionBaseAddress"))           return reinterpret_cast<uint64_t>(&kPsGetProcessSectionBaseAddress);
         return 0;
     }
 
@@ -11277,6 +11340,7 @@ public:
     [[nodiscard]] uint32_t getWdk624Calls() const noexcept { return __atomic_load_n(&m_wdk624Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk632Calls() const noexcept { return __atomic_load_n(&m_wdk632Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk640Calls() const noexcept { return __atomic_load_n(&m_wdk640Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk648Calls() const noexcept { return __atomic_load_n(&m_wdk648Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }
