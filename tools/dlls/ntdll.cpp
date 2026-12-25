@@ -97,6 +97,7 @@
 #include "micant/shared/abi/d3dc40_dsui_rich_bcp119.hpp"
 #include "micant/shared/abi/d3dc39_icmp_vss_iprop120.hpp"
 #include "micant/shared/abi/d3dc38_d3dx9_pst_msft121.hpp"
+#include "micant/shared/abi/d3dc37_dx942_hcs_hcn122.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5574,6 +5575,27 @@ __declspec(dllexport) uint64_t NtQueryM121Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaM121Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x163, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 122 DOUBLE-CENTURY LANDMARK: d3dcompiler_37/d3dx9_42(#200!)/computecore/computenetwork
+//   (202 DLLs!!) + 217 API-Sets + 608 Unique WDK Exports (0x164 & 0x165)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtD3dc37Dx942HcsHcnOpMica(
+    micant::abi::MicaD3dc37Dx942HcsHcnOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaD3dc37Dx942HcsHcnOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x164, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryM122Telemetry(
+    micant::abi::MicaM122Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaM122Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x165, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

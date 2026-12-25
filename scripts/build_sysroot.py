@@ -427,6 +427,10 @@ def main():
         ("tools/dlls/d3dx9_43.cpp", "d3dx9_43.dll"),
         ("tools/dlls/pstorec.cpp", "pstorec.dll"),
         ("tools/dlls/msftedit.cpp", "msftedit.dll"),
+        ("tools/dlls/d3dcompiler_37.cpp", "d3dcompiler_37.dll"),
+        ("tools/dlls/d3dx9_42.cpp", "d3dx9_42.dll"),
+        ("tools/dlls/computecore.cpp", "computecore.dll"),
+        ("tools/dlls/computenetwork.cpp", "computenetwork.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -2155,6 +2159,40 @@ def main():
                     cmd.append(str(kernel32_implib_d))
                 msftedit_implib = repo_root / "build" / "libmsftedit.a"
                 cmd.append(f"-Wl,--out-implib,{msftedit_implib}")
+            elif name == "d3dcompiler_37.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                d3dc37_implib = repo_root / "build" / "libd3dcompiler_37.a"
+                cmd.append(f"-Wl,--out-implib,{d3dc37_implib}")
+            elif name == "d3dx9_42.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                d3dx942_implib = repo_root / "build" / "libd3dx9_42.a"
+                cmd.append(f"-Wl,--out-implib,{d3dx942_implib}")
+            elif name == "computecore.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                computecore_implib = repo_root / "build" / "libcomputecore.a"
+                cmd.append(f"-Wl,--out-implib,{computecore_implib}")
+            elif name == "computenetwork.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                computenetwork_implib = repo_root / "build" / "libcomputenetwork.a"
+                cmd.append(f"-Wl,--out-implib,{computenetwork_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -4386,6 +4424,38 @@ def main():
         ]
         run_command(cmd_m121, "win32_m121_test.exe")
         print(f"      {GREEN}Compiled win32_m121_test.exe ({m121_out.stat().st_size:,} bytes, dynamic KERNEL32+D3DCOMPILER_38+D3DX9_43+PSTOREC+MSFTEDIT IAT){RESET}")
+
+    # Milestone 122 DOUBLE-CENTURY LANDMARK: #200+ Known DLLs -> 202 DLLs!! | 217 API-Sets | 608 WDK | 645/645!
+    unmod_m122_src = repo_root / "tools" / "unmod_m122_cxx23.cpp"
+    if unmod_m122_src.exists():
+        unmod_m122_out = system32 / "unmod_m122_cxx23.exe"
+        cmd_um122 = [
+            cxx, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m122_src), "-ld3dcompiler_37", "-ld3dx9_42", "-lcomputecore", "-lcomputenetwork", "-luuid", "-o", str(unmod_m122_out)
+        ]
+        run_command(cmd_um122, "unmod_m122_cxx23.exe (Unmodified Retail C++23 D3DCOMPILER_37+D3DX9_42+COMPUTECORE+COMPUTENETWORK)")
+        print(f"      {GREEN}Compiled unmod_m122_cxx23.exe ({unmod_m122_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 D3DCOMPILER_37+D3DX9_42+COMPUTECORE+COMPUTENETWORK){RESET}")
+
+    d3dc37_implib         = repo_root / "build" / "libd3dcompiler_37.a"
+    d3dx942_implib        = repo_root / "build" / "libd3dx9_42.a"
+    computecore_implib    = repo_root / "build" / "libcomputecore.a"
+    computenetwork_implib = repo_root / "build" / "libcomputenetwork.a"
+    m122_src = repo_root / "tools" / "win32_m122_test.cpp"
+    if (kernel32_implib.exists() and d3dc37_implib.exists() and d3dx942_implib.exists()
+            and computecore_implib.exists() and computenetwork_implib.exists() and m122_src.exists()):
+        m122_out = system32 / "win32_m122_test.exe"
+        cmd_m122 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m122_src),
+            str(kernel32_implib), str(d3dc37_implib), str(d3dx942_implib),
+            str(computecore_implib), str(computenetwork_implib),
+            "-o", str(m122_out)
+        ]
+        run_command(cmd_m122, "win32_m122_test.exe")
+        print(f"      {GREEN}Compiled win32_m122_test.exe ({m122_out.stat().st_size:,} bytes, dynamic KERNEL32+D3DCOMPILER_37+D3DX9_42+COMPUTECORE+COMPUTENETWORK IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

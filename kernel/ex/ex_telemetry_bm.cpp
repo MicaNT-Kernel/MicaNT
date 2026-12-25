@@ -1152,6 +1152,13 @@ void HalpFillM121Telemetry(micant::abi::MicaM121Telemetry& tel) noexcept {
     );
 }
 
+void HalpFillM122Telemetry(micant::abi::MicaM122Telemetry& tel) noexcept {
+    micant::km::m122_baremetal::BareMetalM122Engine::get().queryTelemetry(
+        tel,
+        micant::km::sys_loader::BareMetalSysDriverLoader::get().getWdk608Calls()
+    );
+}
+
 KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
 }

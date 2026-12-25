@@ -291,6 +291,10 @@ private:
     volatile uint32_t             m_wdk600Calls{0};
     volatile uint64_t             m_tickCount{1000ULL};
     micant::km::smp_baremetal::TicketSpinLock m_shareAccessLock{};
+    volatile uint32_t             m_wdk608Calls{0};
+    micant::km::smp_baremetal::TicketSpinLock m_dmaLock{};
+    micant::abi::MicaDmaAdapter   m_dmaAdapter{0x444D4132u, 3u, 16u, 0u, 0u, 0u, 0ULL, 0u, 0u};
+    uint8_t                       m_drvExtBuf[256]{};
     volatile uint64_t             m_unbiasedInterruptTime{1000000ULL};
     micant::km::smp_baremetal::TicketSpinLock m_slistLock{};
 
@@ -9871,6 +9875,112 @@ private:
         self.m_shareAccessLock.unlock();
     }
 
+    // Milestone 122 DOUBLE-CENTURY LANDMARK: 608-Export Unique WDK (DMA Adapter + BootDisk + DriverExt!)
+    static micant::abi::MicaDmaAdapter* kIoGetDmaAdapter(void* /*pdo*/, const void* /*desc*/, uint32_t* numMapRegs) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk608Calls, 1u, __ATOMIC_RELAXED);
+        self.m_dmaLock.lock();
+        self.m_dmaAdapter.magic = 0x444D4132u;
+        self.m_dmaAdapter.version = 3u;
+        self.m_dmaAdapter.maxMapRegs = 16u;
+        if (numMapRegs) *numMapRegs = self.m_dmaAdapter.maxMapRegs;
+        self.m_dmaLock.unlock();
+        return &self.m_dmaAdapter;
+    }
+
+    static int32_t kIoAllocateAdapterChannel(
+        micant::abi::MicaDmaAdapter* adapter, void* /*devObj*/, uint32_t numMapRegs,
+        int32_t (*execRoutine)(void*, void*, void*, void*) noexcept, void* context
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk608Calls, 1u, __ATOMIC_RELAXED);
+        if (!adapter || adapter->magic != 0x444D4132u || numMapRegs == 0u || numMapRegs > adapter->maxMapRegs) {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        self.m_dmaLock.lock();
+        adapter->channelBusy = 1u;
+        adapter->activeRegs  = numMapRegs;
+        self.m_dmaLock.unlock();
+        if (execRoutine) {
+            (void)execRoutine(nullptr, nullptr, reinterpret_cast<void*>(0xD0A01220ULL), context);
+        }
+        return 0;
+    }
+
+    static int64_t kIoMapTransfer(
+        micant::abi::MicaDmaAdapter* adapter, void* /*mdl*/, void* mapRegBase,
+        void* currentVa, uint32_t* length, uint8_t /*writeToDevice*/
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk608Calls, 1u, __ATOMIC_RELAXED);
+        if (!adapter || !length || *length == 0u) return 0LL;
+        uint64_t pa = (reinterpret_cast<uint64_t>(currentVa) & 0x0FFFFFFFULL) | 0x00100000ULL;
+        if (mapRegBase) pa ^= (reinterpret_cast<uint64_t>(mapRegBase) & 0xF000ULL);
+        self.m_dmaLock.lock();
+        adapter->lastMappedPa  = pa;
+        adapter->lastMappedLen = *length;
+        self.m_dmaLock.unlock();
+        return static_cast<int64_t>(pa);
+    }
+
+    static uint8_t kIoFlushAdapterBuffers(
+        micant::abi::MicaDmaAdapter* adapter, void* /*mdl*/, void* /*mapRegBase*/,
+        void* /*currentVa*/, uint32_t length, uint8_t /*writeToDevice*/
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk608Calls, 1u, __ATOMIC_RELAXED);
+        if (!adapter || adapter->magic != 0x444D4132u || length == 0u) return 0u;
+        self.m_dmaLock.lock();
+        ++adapter->flushCount;
+        self.m_dmaLock.unlock();
+        return 1u;
+    }
+
+    static void kIoFreeAdapterChannel(micant::abi::MicaDmaAdapter* adapter) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk608Calls, 1u, __ATOMIC_RELAXED);
+        if (!adapter) return;
+        self.m_dmaLock.lock();
+        adapter->channelBusy = 0u;
+        self.m_dmaLock.unlock();
+    }
+
+    static void kIoFreeMapRegisters(micant::abi::MicaDmaAdapter* adapter, void* /*mapRegBase*/, uint32_t numRegs) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk608Calls, 1u, __ATOMIC_RELAXED);
+        if (!adapter) return;
+        self.m_dmaLock.lock();
+        if (adapter->activeRegs >= numRegs) adapter->activeRegs -= numRegs;
+        else adapter->activeRegs = 0u;
+        self.m_dmaLock.unlock();
+    }
+
+    static int32_t kIoGetBootDiskInformation(micant::abi::MicaBootDiskInfo* info, uint32_t size) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk608Calls, 1u, __ATOMIC_RELAXED);
+        if (!info || size < sizeof(micant::abi::MicaBootDiskInfo)) return static_cast<int32_t>(0xC000000Du);
+        info->bootPartitionOffset   = 0x00100000ULL;
+        info->systemPartitionOffset = 0x00100000ULL;
+        info->bootDeviceSignature   = 0x4D494341u; // 'MICA'
+        info->systemDeviceSignature = 0x4D494341u;
+        return 0;
+    }
+
+    static int32_t kIoAllocateDriverObjectExtension(
+        void* drvObj, void* clientId, uint32_t extSize, void** outExt
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk608Calls, 1u, __ATOMIC_RELAXED);
+        if (!drvObj || !clientId || !outExt || extSize == 0u || extSize > sizeof(self.m_drvExtBuf)) {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        self.m_dmaLock.lock();
+        for (uint32_t i = 0; i < extSize; ++i) self.m_drvExtBuf[i] = 0u;
+        *outExt = self.m_drvExtBuf;
+        self.m_dmaLock.unlock();
+        return 0;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -10473,6 +10583,14 @@ private:
         if (equalExact(funcName, "IoCheckShareAccess"))                       return reinterpret_cast<uint64_t>(&kIoCheckShareAccess);
         if (equalExact(funcName, "IoUpdateShareAccess"))                      return reinterpret_cast<uint64_t>(&kIoUpdateShareAccess);
         if (equalExact(funcName, "IoRemoveShareAccess"))                      return reinterpret_cast<uint64_t>(&kIoRemoveShareAccess);
+        if (equalExact(funcName, "IoGetDmaAdapter"))                          return reinterpret_cast<uint64_t>(&kIoGetDmaAdapter);
+        if (equalExact(funcName, "IoAllocateAdapterChannel"))                 return reinterpret_cast<uint64_t>(&kIoAllocateAdapterChannel);
+        if (equalExact(funcName, "IoMapTransfer"))                            return reinterpret_cast<uint64_t>(&kIoMapTransfer);
+        if (equalExact(funcName, "IoFlushAdapterBuffers"))                    return reinterpret_cast<uint64_t>(&kIoFlushAdapterBuffers);
+        if (equalExact(funcName, "IoFreeAdapterChannel"))                     return reinterpret_cast<uint64_t>(&kIoFreeAdapterChannel);
+        if (equalExact(funcName, "IoFreeMapRegisters"))                       return reinterpret_cast<uint64_t>(&kIoFreeMapRegisters);
+        if (equalExact(funcName, "IoGetBootDiskInformation"))                 return reinterpret_cast<uint64_t>(&kIoGetBootDiskInformation);
+        if (equalExact(funcName, "IoAllocateDriverObjectExtension"))          return reinterpret_cast<uint64_t>(&kIoAllocateDriverObjectExtension);
         return 0;
     }
 
@@ -10771,6 +10889,7 @@ public:
     [[nodiscard]] uint32_t getWdk584Calls() const noexcept { return __atomic_load_n(&m_wdk584Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk592Calls() const noexcept { return __atomic_load_n(&m_wdk592Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk600Calls() const noexcept { return __atomic_load_n(&m_wdk600Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk608Calls() const noexcept { return __atomic_load_n(&m_wdk608Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }
