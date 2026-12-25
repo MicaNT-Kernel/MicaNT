@@ -1377,6 +1377,86 @@ void HalpFillCpuSec130Telemetry(
     tel.apCpuSec130Calls       = __atomic_load_n(&s_apCpuSec130Calls, __ATOMIC_ACQUIRE);
 }
 
+void HalpFillUefi131Telemetry(
+    micant::abi::MicaUefi131Telemetry& tel,
+    bool isAp
+) noexcept {
+    static volatile uint32_t s_apUefi131Calls = 0u;
+    if (isAp) __atomic_add_fetch(&s_apUefi131Calls, 1u, __ATOMIC_RELAXED);
+
+    std::memset(&tel, 0, sizeof(tel));
+    tel.magic = micant::abi::MICA_M131_UEFI_MAGIC;
+
+    const auto& tpm2   = micant::km::tpm2_baremetal::BareMetalTpm2Engine::get();
+    const auto& hiber  = micant::km::hiber_baremetal::BareMetalHiberEngine::get();
+    const auto& sysLdr = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+
+    tel.handoverValid = tpm2.isHandoverLoaded() ? 1u : 0u;
+    if (tpm2.isHandoverLoaded()) {
+        const auto& h = tpm2.getHandover();
+        tel.authenticodeDirPresent         = h.authenticodeDirPresent;
+        tel.authenticodeCertSize           = h.authenticodeCertSize;
+        tel.authenticodeRsaBits            = h.authenticodeRsaBits;
+        tel.authenticodeHashMatched        = h.authenticodeHashMatched;
+        tel.authenticodeRsaVerified        = h.authenticodeRsaVerified;
+        tel.authenticodeX509Valid          = h.authenticodeX509Valid;
+        tel.authenticodeDbAllowed          = h.authenticodeDbAllowed;
+        tel.authenticodeDbxClean           = h.authenticodeDbxClean;
+        tel.authenticodeTamperRejected     = h.authenticodeTamperRejected;
+        tel.authenticodeDbxRevokeRejected  = h.authenticodeDbxRevokeRejected;
+        tel.dbEntryCount                   = h.dbEntryCount;
+        tel.dbxEntryCount                  = h.dbxEntryCount;
+        uint64_t dp = 0ULL, cp = 0ULL;
+        for (int i = 0; i < 8; ++i) {
+            dp = (dp << 8) | h.authenticodePeDigest[i];
+            cp = (cp << 8) | h.authenticodeCertSha256[i];
+        }
+        tel.authenticodeDigestPrefix   = dp;
+        tel.authenticodeCertHashPrefix = cp;
+        std::memcpy(tel.authenticodeSignerSubject, h.authenticodeSignerSubject, sizeof(tel.authenticodeSignerSubject));
+
+        tel.tcg2ProtocolPresent = h.tcg2ProtocolPresent;
+        tel.tcg2EventCount      = h.tcg2EventCount;
+        tel.tcg2PcrMask         = h.tcg2PcrMask;
+
+        tel.gopTotalModes           = h.gopTotalModes;
+        tel.gopSelectedMode         = h.gopSelectedMode;
+        tel.gopCapturedModes        = h.gopCapturedModes;
+        tel.bootDevicePathNodeCount = h.bootDevicePathNodeCount;
+        tel.loadedImageBase         = h.loadedImageBase;
+        tel.loadedImageSize         = h.loadedImageSize;
+        std::memcpy(tel.bootDevicePathText, h.bootDevicePathText, sizeof(tel.bootDevicePathText));
+        for (size_t i = 0; i + 1u < sizeof(tel.bootFilePath) && h.bootFilePath[i]; ++i) {
+            tel.bootFilePath[i] = h.bootFilePath[i];
+        }
+    }
+
+    tel.tpm2MmioProbed       = tpm2.isMmioProbed() ? 1u : 0u;
+    tel.tpm2InterfaceType    = tpm2.getInterfaceType();
+    tel.tpm2RawDidVid        = tpm2.getRawDidVid();
+    tel.tcg2ReplayVerified   = tpm2.isReplayVerified() ? 1u : 0u;
+    tel.tcg2ReplayMatchCount = tpm2.getReplayMatchCount();
+    tel.tcg2Pcr8ReplayPrefix = tpm2.getPcr8ReplayPrefix();
+    tel.tbsContextsCreated   = tpm2.getTbsContextsCreated();
+    tel.tbsCommandsSubmitted = tpm2.getTbsCommandsSubmitted();
+
+    tel.hiberSupported        = 1u;
+    tel.hiberWriteOk          = hiber.isWriteOk() ? 1u : 0u;
+    tel.hiberResumeVerifyOk   = hiber.isResumeVerifyOk() ? 1u : 0u;
+    tel.hiberCleanedUp        = hiber.isCleanedUp() ? 1u : 0u;
+    tel.hiberImageBytes       = static_cast<uint32_t>(micant::km::hiber_baremetal::HIBER_IMAGE_BYTES);
+    tel.hiberHeaderCrc32      = hiber.getLastCrc32();
+    tel.hiberLastSig          = hiber.getLastSig();
+    tel.hiberRangeCount       = hiber.getRangeCount();
+    tel.hiberRoundtripsTotal  = hiber.getRoundtripsTotal();
+    tel.hiberContextMatchMask = hiber.getContextMatchMask();
+
+    tel.wdk680Calls          = sysLdr.getWdk680Calls();
+    tel.apUefi131Calls       = __atomic_load_n(&s_apUefi131Calls, __ATOMIC_ACQUIRE);
+    tel.authVerifyCallsTotal = sysLdr.getM131AuthVerifyCalls();
+    tel.entropyBytesProvided = sysLdr.getM131EntropyBytes();
+}
+
 KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
 }

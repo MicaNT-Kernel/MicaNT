@@ -19,7 +19,9 @@
 #include "micant/km/executive/ntoskrnl_loader.hpp"
 #include "micant/shared/abi/boot_hal_sec.hpp"
 #include "micant/shared/abi/uefi_hardening128.hpp"
+#include "micant/shared/abi/uefi_closure131.hpp"
 #include "micant/shared/crypto/ed25519_boot.hpp"
+#include "micant/shared/crypto/authenticode_pe.hpp"
 #include "../test/unmodified_fixture.hpp"
 #include <new>
 
@@ -1319,6 +1321,9 @@ static micant::km::executive::NtoskrnlLoadedImageInfo s_loadedNtoskrnlInfo{};
 alignas(16) static micant::abi::MicaBootSecurityBlock s_bootSecBlock{};
 alignas(16) static micant::abi::MicaBootScaleExtension s_bootScaleExt{};
 alignas(16) static micant::abi::MicaUefiHandover128 s_uefiHandover128{};
+alignas(16) static micant::abi::MicaUefiHandover131 s_uefiHandover131{};
+alignas(16) static uint8_t s_sbDbBuffer[4096]{};
+alignas(16) static uint8_t s_sbDbxBuffer[4096]{};
 
 // Milestone 44: Sovereign 100% Clean-Room winload.efi Boot Assets & 4-Level Boot Page Tables
 inline constexpr uint64_t kBootHighHalfBase   = 0xFFFFF80000000000ULL; // PML4[496]: Canonical NT Kernel High-Half
@@ -1693,8 +1698,8 @@ struct BootSha256 {
     }
 };
 
-// Milestone 52: Authentic TCG 2.0 SHA-256 PCR Extend (PCR_new = SHA-256(PCR_old || SHA-256(event)))
-static void extendBootPcrSha256(uint32_t pcrIndex, const uint8_t* data, size_t len) noexcept {
+// Milestone 52 + Milestone 131: Authentic TCG 2.0 SHA-256 PCR Extend + Crypto-Agile Event Log Recording
+static void extendBootPcrSha256(uint32_t pcrIndex, const uint8_t* data, size_t len, const char* desc = nullptr) noexcept {
     if (pcrIndex >= 9u || !data || len == 0u) return;
     uint8_t eventDigest[32]{};
     {
@@ -1712,6 +1717,20 @@ static void extendBootPcrSha256(uint32_t pcrIndex, const uint8_t* data, size_t l
     std::memcpy(s_bootScaleExt.pcrBank[pcrIndex], nextPcr, 32u);
     s_bootScaleExt.pcrValidMask |= (1u << pcrIndex);
     s_bootScaleExt.pcrExtendCount++;
+
+    // Record into TCG PC Client 2.0 Crypto-Agile Event Log for Ring-0 cryptographic replay!
+    if (s_uefiHandover131.tcg2EventCount < micant::abi::MICA_UEFI131_MAX_TCG2_EVENTS) {
+        auto& ev = s_uefiHandover131.tcg2Events[s_uefiHandover131.tcg2EventCount++];
+        ev.pcrIndex  = pcrIndex;
+        ev.eventType = (pcrIndex == 0u) ? 0x00000008u /*EV_S_CRTM_VERSION*/
+                     : (pcrIndex == 7u) ? 0x80000001u /*EV_EFI_VARIABLE_DRIVER_CONFIG*/
+                     : (pcrIndex == 8u) ? 0x0000000Du /*EV_IPL*/
+                     : 0x80000003u /*EV_EFI_BOOT_SERVICES_APPLICATION*/;
+        std::memcpy(ev.digest, eventDigest, 32u);
+        const char* label = desc ? desc : ((pcrIndex == 0u) ? "CRTM/Firmware" : (pcrIndex == 2u) ? "BootDriver" : (pcrIndex == 4u) ? "BootManager" : (pcrIndex == 5u) ? "SystemHive" : (pcrIndex == 7u) ? "SecureBootPolicy" : (pcrIndex == 8u) ? "ntoskrnl.exe" : "AcpiMemMap");
+        copyStr(ev.description, label, sizeof(ev.description));
+    }
+    s_uefiHandover131.tcg2PcrMask |= (1u << pcrIndex);
 }
 
 static inline bool tryHwRdrand64(uint64_t& out) noexcept {
@@ -2132,10 +2151,19 @@ public:
             UartSerial::printDec(bestH);
             UartSerial::print("):\r\n");
 
+            s_uefiHandover131.gopTotalModes    = maxMode;
+            s_uefiHandover131.gopCapturedModes = 0u;
             for (uint32_t m = 0; m < maxMode; ++m) {
                 uint64_t infoSize = sizeof(uefi::EfiGraphicsOutputModeInformation);
                 uefi::EfiGraphicsOutputModeInformation* info = nullptr;
                 if (m_gop->queryMode(m_gop, m, &infoSize, &info) == uefi::EFI_SUCCESS && info) {
+                    if (s_uefiHandover131.gopCapturedModes < micant::abi::MICA_UEFI131_MAX_GOP_MODES) {
+                        auto& gm = s_uefiHandover131.gopModes[s_uefiHandover131.gopCapturedModes++];
+                        gm.modeIndex         = m;
+                        gm.width             = info->horizontalResolution;
+                        gm.height            = info->verticalResolution;
+                        gm.pixelsPerScanLine = info->pixelsPerScanLine;
+                    }
                     UartSerial::print("  -> GOP Mode ");
                     UartSerial::printDec(m);
                     UartSerial::print(": ");
@@ -2177,6 +2205,7 @@ public:
                 UartSerial::print(")...\r\n");
                 m_gop->setMode(m_gop, bestMode);
             }
+            s_uefiHandover131.gopSelectedMode = bestMode;
         }
 
         if (m_gop && m_gop->mode && m_gop->mode->info) {
@@ -3025,7 +3054,178 @@ extern "C" micant::uefi::EfiStatus EfiMain(
                     micant::bootloader::UartSerial::print("[MicaNT TPM2] EFI_TCG2_PROTOCOL active! PCR8 extended=");
                     micant::bootloader::UartSerial::printDec(micant::bootloader::s_bootSecBlock.tpm2PcrExtended);
                     micant::bootloader::UartSerial::print("\r\n");
+                    micant::bootloader::s_uefiHandover131.tcg2ProtocolPresent = 1u;
                 }
+            }
+
+            // Milestone 131: Verify Embedded PE/COFF Authenticode RSA-2048/PKCS#7 X.509 Chain + UEFI Secure Boot db/dbx!
+            {
+                micant::bootloader::s_uefiHandover131.magic   = micant::abi::MICA_UEFI_HANDOVER131_MAGIC;
+                micant::bootloader::s_uefiHandover131.version = 1u;
+
+                // Capture EFI_LOADED_IMAGE_PROTOCOL & EFI_DEVICE_PATH_PROTOCOL canonical boot path
+                if (systemTable->bootServices->handleProtocol && imageHandle) {
+                    micant::uefi::EfiLoadedImageProtocol* li = nullptr;
+                    if (systemTable->bootServices->handleProtocol(
+                            imageHandle, &micant::uefi::EFI_LOADED_IMAGE_PROTOCOL_GUID,
+                            reinterpret_cast<void**>(&li)) == micant::uefi::EFI_SUCCESS && li) {
+                        micant::bootloader::s_uefiHandover131.loadedImageBase = reinterpret_cast<uint64_t>(li->imageBase);
+                        micant::bootloader::s_uefiHandover131.loadedImageSize = li->imageSize;
+                        // Extract Media FilePath (Type 4, SubType 4) UTF-16LE from li->filePath
+                        if (li->filePath) {
+                            const auto* dp = static_cast<const uint8_t*>(li->filePath);
+                            size_t outPos = 0u;
+                            for (int guard = 0; guard < 16; ++guard) {
+                                uint8_t ty = dp[0], sub = dp[1];
+                                uint16_t ln = static_cast<uint16_t>(dp[2]) | (static_cast<uint16_t>(dp[3]) << 8);
+                                if (ty == 0x7Fu && sub == 0xFFu) break;
+                                if (ln < 4u) break;
+                                if (ty == 4u && sub == 4u && ln > 4u) {
+                                    size_t chars = (ln - 4u) / 2u;
+                                    for (size_t ci = 0; ci < chars && outPos + 1u < sizeof(micant::bootloader::s_uefiHandover131.bootFilePath); ++ci) {
+                                        uint16_t ch = static_cast<uint16_t>(dp[4u + ci * 2u]) | (static_cast<uint16_t>(dp[5u + ci * 2u]) << 8);
+                                        if (ch == 0u) break;
+                                        micant::bootloader::s_uefiHandover131.bootFilePath[outPos++] = (ch < 128u) ? static_cast<char>(ch) : '?';
+                                    }
+                                    micant::bootloader::s_uefiHandover131.bootFilePath[outPos] = '\0';
+                                }
+                                dp += ln;
+                            }
+                        }
+                        if (micant::bootloader::s_uefiHandover131.bootFilePath[0] == '\0') {
+                            micant::bootloader::copyStr(micant::bootloader::s_uefiHandover131.bootFilePath, "\\EFI\\BOOT\\BOOTX64.EFI", sizeof(micant::bootloader::s_uefiHandover131.bootFilePath));
+                        }
+                        // Walk DevicePath on li->deviceHandle (ACPI / PCI / Messaging / Media HD nodes)
+                        static constexpr micant::uefi::EfiGuid kDevPathGuid = {
+                            0x09576E91u, 0x6D3Fu, 0x11D2u, { 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B }
+                        };
+                        void* devPathIf = nullptr;
+                        if (li->deviceHandle &&
+                            systemTable->bootServices->handleProtocol(li->deviceHandle, &kDevPathGuid, &devPathIf) == micant::uefi::EFI_SUCCESS &&
+                            devPathIf) {
+                            const auto* dp = static_cast<const uint8_t*>(devPathIf);
+                            size_t outPos = 0u;
+                            uint32_t nodes = 0u;
+                            auto appendStr = [&](const char* s) noexcept {
+                                for (size_t i = 0; s[i] && outPos + 1u < sizeof(micant::bootloader::s_uefiHandover131.bootDevicePathText); ++i) {
+                                    micant::bootloader::s_uefiHandover131.bootDevicePathText[outPos++] = s[i];
+                                }
+                                micant::bootloader::s_uefiHandover131.bootDevicePathText[outPos] = '\0';
+                            };
+                            for (int guard = 0; guard < 16; ++guard) {
+                                uint8_t ty = dp[0], sub = dp[1];
+                                uint16_t ln = static_cast<uint16_t>(dp[2]) | (static_cast<uint16_t>(dp[3]) << 8);
+                                if (ty == 0x7Fu && sub == 0xFFu) break;
+                                if (ln < 4u) break;
+                                if (nodes > 0u) appendStr("/");
+                                if (ty == 2u)      appendStr("Acpi");
+                                else if (ty == 1u) appendStr("Pci");
+                                else if (ty == 3u) appendStr("Msg");
+                                else if (ty == 4u) appendStr("HD");
+                                else               appendStr("Dev");
+                                nodes++;
+                                dp += ln;
+                            }
+                            micant::bootloader::s_uefiHandover131.bootDevicePathNodeCount = nodes;
+                        }
+                    }
+                }
+
+                // Load UEFI EFI_SIGNATURE_LIST Secure Boot db & dbx from ESP (\EFI\MicaNT\)
+                size_t dbSz = loadFileFromEfiSystemPartition(
+                    imageHandle, systemTable->bootServices,
+                    L"\\EFI\\MicaNT\\secureboot_db.esl",
+                    micant::bootloader::s_sbDbBuffer, sizeof(micant::bootloader::s_sbDbBuffer));
+                if (dbSz == 0u) {
+                    dbSz = loadFileFromEfiSystemPartition(
+                        imageHandle, systemTable->bootServices,
+                        L"EFI\\MicaNT\\secureboot_db.esl",
+                        micant::bootloader::s_sbDbBuffer, sizeof(micant::bootloader::s_sbDbBuffer));
+                }
+                size_t dbxSz = loadFileFromEfiSystemPartition(
+                    imageHandle, systemTable->bootServices,
+                    L"\\EFI\\MicaNT\\secureboot_dbx.esl",
+                    micant::bootloader::s_sbDbxBuffer, sizeof(micant::bootloader::s_sbDbxBuffer));
+                if (dbxSz == 0u) {
+                    dbxSz = loadFileFromEfiSystemPartition(
+                        imageHandle, systemTable->bootServices,
+                        L"EFI\\MicaNT\\secureboot_dbx.esl",
+                        micant::bootloader::s_sbDbxBuffer, sizeof(micant::bootloader::s_sbDbxBuffer));
+                }
+
+                micant::crypto::authenticode::AuthenticodeVerifyResult ar{};
+                bool authOk = micant::crypto::authenticode::verifyPeAuthenticodeWithDb(
+                    rawKrnl.data(), rawKrnl.size(),
+                    micant::bootloader::s_sbDbBuffer, dbSz,
+                    micant::bootloader::s_sbDbxBuffer, dbxSz,
+                    ar
+                );
+                auto& h131 = micant::bootloader::s_uefiHandover131;
+                h131.authenticodeDirPresent  = ar.secDirPresent ? 1u : 0u;
+                h131.authenticodeCertSize    = ar.certSizeBytes;
+                h131.authenticodeRsaBits     = ar.rsaKeyBits;
+                h131.authenticodeHashMatched = ar.peHashMatched ? 1u : 0u;
+                h131.authenticodeRsaVerified = ar.rsaSigVerified ? 1u : 0u;
+                h131.authenticodeX509Valid   = ar.x509CertParsed ? 1u : 0u;
+                h131.authenticodeDbAllowed   = ar.dbAllowed ? 1u : 0u;
+                h131.authenticodeDbxClean    = ar.dbxClean ? 1u : 0u;
+                h131.dbEntryCount            = ar.dbEntriesChecked;
+                h131.dbxEntryCount           = ar.dbxEntriesChecked;
+                std::memcpy(h131.authenticodePeDigest, ar.computedPeSha256, 32u);
+                std::memcpy(h131.authenticodeCertSha256, ar.certSha256, 32u);
+                micant::bootloader::copyStr(h131.authenticodeSignerSubject, ar.signerSubject, sizeof(h131.authenticodeSignerSubject));
+
+                // Negative Self-Test 1: 1-bit tamper in ntoskrnl.exe .text MUST fail Authenticode hash check!
+                if (authOk && rawKrnl.size() > 0x2000u) {
+                    uint8_t* mutableKrnl = const_cast<uint8_t*>(rawKrnl.data());
+                    mutableKrnl[0x1200] ^= 0x01u;
+                    micant::crypto::authenticode::AuthenticodeVerifyResult tamperRes{};
+                    bool tamperPassed = micant::crypto::authenticode::verifyPeAuthenticodeWithDb(
+                        rawKrnl.data(), rawKrnl.size(),
+                        micant::bootloader::s_sbDbBuffer, dbSz,
+                        micant::bootloader::s_sbDbxBuffer, dbxSz,
+                        tamperRes
+                    );
+                    mutableKrnl[0x1200] ^= 0x01u; // Immediately restore exact byte!
+                    h131.authenticodeTamperRejected = (!tamperPassed && !tamperRes.peHashMatched) ? 1u : 0u;
+                }
+
+                // Negative Self-Test 2: Synthetic dbx entry containing ntoskrnl.exe's PE SHA-256 MUST revoke even when signer is in db!
+                if (authOk) {
+                    uint8_t fakeDbx[76]{};
+                    std::memcpy(fakeDbx + 0u,  &micant::crypto::authenticode::kEfiCertSha256Guid, 16u);
+                    uint32_t listSz = 76u, hdrSz = 0u, sigSz = 48u;
+                    std::memcpy(fakeDbx + 16u, &listSz, 4u);
+                    std::memcpy(fakeDbx + 20u, &hdrSz,  4u);
+                    std::memcpy(fakeDbx + 24u, &sigSz,  4u);
+                    std::memcpy(fakeDbx + 44u, ar.computedPeSha256, 32u);
+                    micant::crypto::authenticode::AuthenticodeVerifyResult revRes{};
+                    bool revPassed = micant::crypto::authenticode::verifyPeAuthenticodeWithDb(
+                        rawKrnl.data(), rawKrnl.size(),
+                        micant::bootloader::s_sbDbBuffer, dbSz,
+                        fakeDbx, sizeof(fakeDbx),
+                        revRes
+                    );
+                    h131.authenticodeDbxRevokeRejected = (!revPassed && !revRes.dbxClean && !revRes.dbAllowed) ? 1u : 0u;
+                }
+
+                micant::bootloader::UartSerial::print("[MicaNT Authenticode] PE-PKCS7 RSA-2048=");
+                micant::bootloader::UartSerial::printDec(h131.authenticodeRsaVerified);
+                micant::bootloader::UartSerial::print(" Hash=");
+                micant::bootloader::UartSerial::printDec(h131.authenticodeHashMatched);
+                micant::bootloader::UartSerial::print(" X509=");
+                micant::bootloader::UartSerial::printDec(h131.authenticodeX509Valid);
+                micant::bootloader::UartSerial::print(" db=");
+                micant::bootloader::UartSerial::printDec(h131.authenticodeDbAllowed);
+                micant::bootloader::UartSerial::print(" dbxClean=");
+                micant::bootloader::UartSerial::printDec(h131.authenticodeDbxClean);
+                micant::bootloader::UartSerial::print(" TamperRej=");
+                micant::bootloader::UartSerial::printDec(h131.authenticodeTamperRejected);
+                micant::bootloader::UartSerial::print(" DbxRej=");
+                micant::bootloader::UartSerial::printDec(h131.authenticodeDbxRevokeRejected);
+                micant::bootloader::UartSerial::print(" Subject='");
+                micant::bootloader::UartSerial::print(h131.authenticodeSignerSubject);
+                micant::bootloader::UartSerial::print("'\r\n");
             }
 
             // Preload Boot-Start SYSTEM Binary Registry Hive (\EFI\MicaNT\SYSTEM) BEFORE ExitBootServices()
@@ -3164,6 +3364,19 @@ extern "C" micant::uefi::EfiStatus EfiMain(
                     .fullDllName = L"\\MicaUefi128",
                     .dllBase     = micant::bootloader::kBootHighHalfBase + reinterpret_cast<uint64_t>(&micant::bootloader::s_uefiHandover128),
                     .sizeOfImage = sizeof(micant::bootloader::s_uefiHandover128),
+                    .entryPoint  = 0
+                });
+                // Snapshot final SHA-256 PCR digests (0, 2, 4, 7, 8) into MicaUefi131 for Ring-0 TCG 2.0 Event Log Replay!
+                std::memcpy(micant::bootloader::s_uefiHandover131.tcg2Pcr0Digest, micant::bootloader::s_bootScaleExt.pcrBank[0], 32u);
+                std::memcpy(micant::bootloader::s_uefiHandover131.tcg2Pcr2Digest, micant::bootloader::s_bootScaleExt.pcrBank[2], 32u);
+                std::memcpy(micant::bootloader::s_uefiHandover131.tcg2Pcr4Digest, micant::bootloader::s_bootScaleExt.pcrBank[4], 32u);
+                std::memcpy(micant::bootloader::s_uefiHandover131.tcg2Pcr7Digest, micant::bootloader::s_bootScaleExt.pcrBank[7], 32u);
+                std::memcpy(micant::bootloader::s_uefiHandover131.tcg2Pcr8Digest, micant::bootloader::s_bootScaleExt.pcrBank[8], 32u);
+                engine.getLpb().bootModules.push_back({
+                    .baseDllName = L"MicaUefi131",
+                    .fullDllName = L"\\MicaUefi131",
+                    .dllBase     = micant::bootloader::kBootHighHalfBase + reinterpret_cast<uint64_t>(&micant::bootloader::s_uefiHandover131),
+                    .sizeOfImage = sizeof(micant::bootloader::s_uefiHandover131),
                     .entryPoint  = 0
                 });
                 micant::bootloader::UartSerial::print("[MicaNT Boot52] Multi-Entry BCD Entries=");

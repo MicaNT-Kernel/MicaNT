@@ -90,6 +90,170 @@ def _ed25519_sign_manifest(kernel_bytes: bytes) -> bytes:
     assert len(manifest) == 128
     return manifest
 
+# ============================================================================
+# Milestone 131: Clean-Room PE/COFF Authenticode RSA-2048/SHA-256 + X.509/PKCS#7
+#                & UEFI 2.10 EFI_SIGNATURE_LIST (db / dbx) Signer (Zero third-party deps)
+# ============================================================================
+_AUTH_RSA_N = int(
+    "cfc5157463a897b4fd92fc5d682dbafb9226e3f1dc2eea6e256bdf01c91eb977"
+    "bf8ba0bbfc64da69d2c79ab39f46ad05215c3801fff1a3c73a86e3fc52a80777"
+    "22b02e13af093e5d9fc4206527289ff6e7ed782dc40efbf64a73bd196c8082c0"
+    "01f7aa00e9ebf45d7233557d7ca0f7d8b58dc8b5751062a743a7a227906d949d"
+    "04505dca50eafd413b869ad2fb9cb9b5f526dac5d9fa61a886489087f67a81fe"
+    "6d53bc4550900ad808eb1e3ee566055f8d79930d8220a1a7fa8fdcf6b702d784"
+    "8688db4647e449583cd1e0d377ba6620b6ecb67b1ff77b4b7bcadc6cf41bc02d"
+    "27dfa58c1531e91cb863a13a1368b1f15b7b4efbcdc396ed062ba3c15aa64f61", 16
+)
+_AUTH_RSA_D = int(
+    "175bc8f5b4de976fb9b274bceba1788c1ffa4f5639b2ec98458cc31da846d403"
+    "2a7dc02c624bd46261581f84623bc7e7f3c0326bc7229b8f227d57d45e5695c0"
+    "471e17900ef5b3154389013b5e13ab284f1adb9009a2c5a102edd02cb38e1f25"
+    "07139901514b3dc5e3b8f1bb91ef66edee3b6a7d3c1403835a8fd6232c91a54b"
+    "6dfca47c32053078075898b647498d72009e79a72cee3d1f898c6c169ac8f69e"
+    "de23fdfa8273b9db81c6d906819dafc958847712dac2a83373cfc1249300df22"
+    "4a92fe15f093e31a7a6ed70d2ef75380641ca8bb76818e150e49ec3da9b6ecb9"
+    "3f979b743127f1ff9f8273f9cd84e9e74c10a8d03921ca01fbe2856897cebd81", 16
+)
+_AUTH_RSA_E = 65537
+
+def _der_len(n: int) -> bytes:
+    if n < 0x80:
+        return bytes([n])
+    b = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(b)]) + b
+
+def _der_tlv(tag: int, body: bytes) -> bytes:
+    return bytes([tag]) + _der_len(len(body)) + body
+
+def _der_int(val: int) -> bytes:
+    if val == 0:
+        b = b"\x00"
+    else:
+        b = val.to_bytes((val.bit_length() + 7) // 8, "big")
+        if b[0] & 0x80:
+            b = b"\x00" + b
+    return _der_tlv(0x02, b)
+
+def _rsa2048_pkcs1_sign_sha256(digest32: bytes) -> bytes:
+    assert len(digest32) == 32
+    di_prefix = bytes([
+        0x30, 0x31, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86,
+        0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
+        0x00, 0x04, 0x20
+    ])
+    ps = b"\xFF" * (256 - 3 - len(di_prefix) - 32)
+    em = b"\x00\x01" + ps + b"\x00" + di_prefix + digest32
+    m = int.from_bytes(em, "big")
+    s = pow(m, _AUTH_RSA_D, _AUTH_RSA_N)
+    return s.to_bytes(256, "big")
+
+def _build_micant_x509_cert() -> tuple[bytes, bytes]:
+    """Build a canonical DER X.509 v3 certificate for MicaNT Boot Root CA (RSA-2048/SHA-256)."""
+    oid_sha256_rsa = _der_tlv(0x06, bytes([0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x01,0x0B]))
+    oid_rsa_enc    = _der_tlv(0x06, bytes([0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x01,0x01]))
+    oid_cn         = _der_tlv(0x06, bytes([0x55,0x04,0x03]))
+    der_null       = b"\x05\x00"
+    sig_alg        = _der_tlv(0x30, oid_sha256_rsa + der_null)
+    cn_val         = _der_tlv(0x0C, b"MicaNT Clean-Room Boot Root CA 2026")
+    dn_seq         = _der_tlv(0x30, _der_tlv(0x31, _der_tlv(0x30, oid_cn + cn_val)))
+    validity       = _der_tlv(0x30, _der_tlv(0x17, b"260101000000Z") + _der_tlv(0x17, b"361231235959Z"))
+    rsa_pub_seq    = _der_tlv(0x30, _der_int(_AUTH_RSA_N) + _der_int(_AUTH_RSA_E))
+    spki           = _der_tlv(0x30, _der_tlv(0x30, oid_rsa_enc + der_null) + _der_tlv(0x03, b"\x00" + rsa_pub_seq))
+    tbs = _der_tlv(0x30,
+        _der_tlv(0xA0, _der_int(2)) +  # v3
+        _der_int(0x4D4943410131) +     # serialNumber
+        sig_alg +
+        dn_seq +                       # issuer
+        validity +
+        dn_seq +                       # subject
+        spki
+    )
+    cert_sig = _rsa2048_pkcs1_sign_sha256(hashlib.sha256(tbs).digest())
+    x509_der = _der_tlv(0x30, tbs + sig_alg + _der_tlv(0x03, b"\x00" + cert_sig))
+    return x509_der, dn_seq
+
+def _compute_pe_authenticode_sha256(pe: bytes) -> bytes:
+    pe_off = struct.unpack_from("<I", pe, 0x3C)[0]
+    num_secs = struct.unpack_from("<H", pe, pe_off + 6)[0]
+    opt_sz = struct.unpack_from("<H", pe, pe_off + 20)[0]
+    opt_off = pe_off + 24
+    checksum_off = opt_off + 64
+    sec_dir_off = opt_off + 112 + 4 * 8
+    size_of_hdrs = struct.unpack_from("<I", pe, opt_off + 60)[0]
+    h = hashlib.sha256()
+    h.update(pe[:checksum_off])
+    h.update(pe[checksum_off + 4 : sec_dir_off])
+    h.update(pe[sec_dir_off + 8 : size_of_hdrs])
+    spans = []
+    sh_off = opt_off + opt_sz
+    for i in range(num_secs):
+        rsz, rptr = struct.unpack_from("<II", pe, sh_off + i * 40 + 16)
+        if rsz > 0 and rptr > 0:
+            spans.append((rptr, rsz))
+    spans.sort(key=lambda x: x[0])
+    sum_bytes = size_of_hdrs
+    for rptr, rsz in spans:
+        h.update(pe[rptr : rptr + rsz])
+        if rptr + rsz > sum_bytes:
+            sum_bytes = rptr + rsz
+    if len(pe) > sum_bytes:
+        h.update(pe[sum_bytes:])
+    return h.digest()
+
+def _authenticode_sign_pe(pe_bytes: bytes) -> tuple[bytes, bytes, bytes]:
+    """Embed a canonical PE/COFF Authenticode PKCS#7 RSA-2048 WIN_CERTIFICATE + build UEFI db/dbx ESLs."""
+    # Pad PE image to 8-byte alignment before computing Authenticode digest & appending WIN_CERTIFICATE
+    pe = bytearray(pe_bytes)
+    if len(pe) % 8 != 0:
+        pe.extend(b"\x00" * (8 - (len(pe) % 8)))
+
+    pe_digest = _compute_pe_authenticode_sha256(bytes(pe))
+    x509_der, dn_seq = _build_micant_x509_cert()
+
+    oid_signed_data  = _der_tlv(0x06, bytes([0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x07,0x02]))
+    oid_spc_indirect = _der_tlv(0x06, bytes([0x2B,0x06,0x01,0x04,0x01,0x82,0x37,0x02,0x01,0x04]))
+    oid_spc_pe_data  = _der_tlv(0x06, bytes([0x2B,0x06,0x01,0x04,0x01,0x82,0x37,0x02,0x01,0x0F]))
+    oid_sha256       = _der_tlv(0x06, bytes([0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01]))
+    oid_rsa_enc      = _der_tlv(0x06, bytes([0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x01,0x01]))
+    der_null         = b"\x05\x00"
+    sha256_alg       = _der_tlv(0x30, oid_sha256 + der_null)
+    rsa_alg          = _der_tlv(0x30, oid_rsa_enc + der_null)
+
+    spc_data         = _der_tlv(0x30, oid_spc_pe_data + _der_tlv(0x30, b""))
+    msg_digest       = _der_tlv(0x30, sha256_alg + _der_tlv(0x04, pe_digest))
+    spc_body         = spc_data + msg_digest
+    spc_tlv          = _der_tlv(0x30, spc_body)
+
+    # RFC 2315 / Authenticode: RSA-2048 PKCS#1 v1.5 sign SHA-256(SpcIndirectDataContent inner DER body)
+    sig256 = _rsa2048_pkcs1_sign_sha256(hashlib.sha256(spc_body).digest())
+
+    issuer_and_sn    = _der_tlv(0x30, dn_seq + _der_int(0x4D4943410131))
+    signer_info      = _der_tlv(0x30, _der_int(1) + issuer_and_sn + sha256_alg + rsa_alg + _der_tlv(0x04, sig256))
+    encap_ci         = _der_tlv(0x30, oid_spc_indirect + _der_tlv(0xA0, spc_tlv))
+    signed_data      = _der_tlv(0x30, _der_int(1) + _der_tlv(0x31, sha256_alg) + encap_ci + _der_tlv(0xA0, x509_der) + _der_tlv(0x31, signer_info))
+    pkcs7_der        = _der_tlv(0x30, oid_signed_data + _der_tlv(0xA0, signed_data))
+
+    cert_raw_len = 8 + len(pkcs7_der)
+    cert_pad = (8 - (cert_raw_len % 8)) % 8
+    win_cert = struct.pack("<IHH", cert_raw_len + cert_pad, 0x0200, 0x0002) + pkcs7_der + (b"\x00" * cert_pad)
+
+    sec_off = len(pe)
+    pe.extend(win_cert)
+    pe_off = struct.unpack_from("<I", pe, 0x3C)[0]
+    opt_off = pe_off + 24
+    sec_dir_off = opt_off + 112 + 4 * 8
+    struct.pack_into("<II", pe, sec_dir_off, sec_off, len(win_cert))
+
+    # Build UEFI 2.10 EFI_SIGNATURE_LIST for db (EFI_CERT_X509_GUID) & dbx (EFI_CERT_SHA256_GUID)
+    owner_guid = struct.pack("<IHH8B", 0x4D494341, 0x1310, 0x4E54, 0xA1,0xB2,0xC3,0xD4,0xE5,0xF6,0x13,0x31)
+    x509_guid  = struct.pack("<IHH8B", 0xA5C059A1, 0x94E4, 0x4AA7, 0x87,0xB5,0xAB,0x15,0x5C,0x2B,0xF0,0x72)
+    sha256_guid= struct.pack("<IHH8B", 0xC1C41626, 0x504C, 0x4092, 0xAC,0xA9,0x41,0xF9,0x36,0x93,0x43,0x28)
+    db_sig_sz  = 16 + len(x509_der)
+    db_esl     = x509_guid + struct.pack("<III", 28 + db_sig_sz, 0, db_sig_sz) + owner_guid + x509_der
+    rev_hash   = hashlib.sha256(b"MicaNT-Revoked-Test-Image-DBX-M131").digest()
+    dbx_esl    = sha256_guid + struct.pack("<III", 28 + 48, 0, 48) + owner_guid + rev_hash
+    return bytes(pe), db_esl, dbx_esl
+
 # ANSI colors for status logging
 CYAN = "\033[96m"
 GREEN = "\033[92m"
@@ -216,15 +380,20 @@ def main():
     sz = krnl_out.stat().st_size
     print(f"      {GREEN}ntoskrnl.exe ready: {sz:,} bytes (linked from {len(krnl_tus)} modular freestanding TUs){RESET}")
 
-    # Also deploy to EFI/MicaNT for UEFI loader pre-boot resolution + RFC 8032 Ed25519 signing
+    # Milestone 131: Embed canonical PE/COFF Authenticode RSA-2048/PKCS#7 X.509 WIN_CERTIFICATE + UEFI db/dbx ESLs,
+    # THEN deploy to EFI/MicaNT and sign RFC 8032 Ed25519 manifest over the Authenticode-signed ntoskrnl.exe!
+    signed_krnl_bytes, sb_db_esl, sb_dbx_esl = _authenticode_sign_pe(krnl_out.read_bytes())
+    krnl_out.write_bytes(signed_krnl_bytes)
     micant_efi_dir = sysroot / "EFI" / "MicaNT"
     micant_efi_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(krnl_out, micant_efi_dir / "ntoskrnl.exe")
-    manifest_bytes = _ed25519_sign_manifest(krnl_out.read_bytes())
+    (micant_efi_dir / "secureboot_db.esl").write_bytes(sb_db_esl)
+    (micant_efi_dir / "secureboot_dbx.esl").write_bytes(sb_dbx_esl)
+    manifest_bytes = _ed25519_sign_manifest(signed_krnl_bytes)
     sig_out = micant_efi_dir / "ntoskrnl.sig"
     sig_out.write_bytes(manifest_bytes)
     (system32 / "ntoskrnl.sig").write_bytes(manifest_bytes)
-    print(f"      {GREEN}ntoskrnl.exe deployed & RFC 8032 Ed25519-signed -> EFI/MicaNT/ntoskrnl.sig & System32/ntoskrnl.sig (128 B){RESET}")
+    print(f"      {GREEN}ntoskrnl.exe Authenticode RSA-2048/PKCS#7-signed + RFC 8032 Ed25519-signed ({len(signed_krnl_bytes):,} B | db={len(sb_db_esl)} B | dbx={len(sb_dbx_esl)} B){RESET}")
 
     # 4. Build Known DLLs
     print(f"{YELLOW}[3/6] Compiling Known DLLs into System32...{RESET}")
@@ -4851,6 +5020,20 @@ def main():
         ]
         run_command(cmd_m130_sec, "win32_cpusec100_test.exe")
         print(f"      {GREEN}Compiled win32_cpusec100_test.exe ({m130_sec_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT — CPU Security 100% Parity){RESET}")
+
+    # Milestone 131: UEFI Boot 100% Parity Closure (Authenticode RSA-2048/PKCS#7 + db/dbx + TPM 2.0 CRB/TCG2 + hiberfil.sys S4 + GOP Multi-Mode + 680 WDK!)
+    m131_uefi_src = repo_root / "tools" / "win32_uefi131_test.cpp"
+    if kernel32_implib.exists() and m131_uefi_src.exists():
+        m131_uefi_out = system32 / "win32_uefi131_test.exe"
+        cmd_m131_uefi = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m131_uefi_src), str(kernel32_implib), "-o", str(m131_uefi_out)
+        ]
+        run_command(cmd_m131_uefi, "win32_uefi131_test.exe")
+        print(f"      {GREEN}Compiled win32_uefi131_test.exe ({m131_uefi_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT — UEFI Boot 100% Closure){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

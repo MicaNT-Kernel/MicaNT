@@ -96,6 +96,7 @@
 #include "micant/shared/abi/uefi_hardening128.hpp"
 #include "micant/shared/abi/hal_hardening129.hpp"
 #include "micant/shared/abi/cpusec_hardening130.hpp"
+#include "micant/shared/abi/uefi_closure131.hpp"
 
 extern "C" {
 
@@ -453,6 +454,8 @@ __declspec(dllimport) uint64_t NtFirmwareEnvAndTableOp128(micant::abi::MicaFirmw
 __declspec(dllimport) uint64_t NtQueryHalHardening129(micant::abi::MicaHal129Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryCpuSecHardening130(micant::abi::MicaCpuSec130Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtCpuSecControl130(micant::abi::MicaCpuSec130OpReq* req, uint32_t reqLen) noexcept;
+__declspec(dllimport) uint64_t NtQueryUefiClosure131(micant::abi::MicaUefi131Telemetry* outTel, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtUefiClosureControl131(micant::abi::MicaUefi131OpReq* req, uint32_t reqLen) noexcept;
 
 static void K32EnsureCwdInit() noexcept;
 static void K32WideToAsciiPath(const wchar_t* src, char* dst, size_t dstCap) noexcept;
@@ -9946,6 +9949,40 @@ __declspec(dllexport) int32_t CpuSecControl130Mica(
         return 0;
     }
     uint64_t nt = NtCpuSecControl130(req, reqLen);
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryUefiClosure131Mica(
+    micant::abi::MicaUefi131Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaUefi131Telemetry)) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    uint64_t nt = NtQueryUefiClosure131(outTel, outLen);
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t UefiClosureControl131Mica(
+    micant::abi::MicaUefi131OpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaUefi131OpReq)) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    uint64_t nt = NtUefiClosureControl131(req, reqLen);
     if (!NtSucceeded(nt)) {
         K32SetLastErrorRaw(K32NtStatusToWin32(nt));
         return 0;

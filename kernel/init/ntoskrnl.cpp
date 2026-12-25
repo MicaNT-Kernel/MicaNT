@@ -7384,6 +7384,46 @@ extern "C" micant::NtStatus KiSystemStartup(
                 UartSerial::print("\r\n");
                 LogKernel("[UEFI-100] PML4[502] MAT W^X + Post-Boot RT + PAT4 GOP WC + SMBIOS3 Active!");
             }
+        } else if (mod.baseDllName == L"MicaUefi131" && mod.dllBase != 0 && mod.sizeOfImage >= sizeof(micant::abi::MicaUefiHandover131)) {
+            uint64_t curCr3 = 0ULL;
+#if defined(__x86_64__)
+            __asm__ __volatile__("mov %%cr3, %0" : "=r"(curCr3));
+#endif
+            auto& tpm2 = micant::km::tpm2_baremetal::BareMetalTpm2Engine::get();
+            const auto& bs131 = micant::km::sec_baremetal::BareMetalKernelSec::get().getBootSec();
+            if (tpm2.initializeFromHandover(curCr3, reinterpret_cast<const micant::abi::MicaUefiHandover131*>(mod.dllBase), bs131.bootEntropySeed)) {
+                const auto& h131 = tpm2.getHandover();
+                UartSerial::print("[UEFI-131] Authenticode RSA-2048=");
+                UartSerial::printDec(h131.authenticodeRsaVerified);
+                UartSerial::print(" Hash=");
+                UartSerial::printDec(h131.authenticodeHashMatched);
+                UartSerial::print(" db=");
+                UartSerial::printDec(h131.authenticodeDbAllowed);
+                UartSerial::print(" dbxClean=");
+                UartSerial::printDec(h131.authenticodeDbxClean);
+                UartSerial::print(" TamperRej=");
+                UartSerial::printDec(h131.authenticodeTamperRejected);
+                UartSerial::print(" DbxRej=");
+                UartSerial::printDec(h131.authenticodeDbxRevokeRejected);
+                UartSerial::print(" | TPM2(Probed=");
+                UartSerial::printDec(tpm2.isMmioProbed() ? 1u : 0u);
+                UartSerial::print(" If=");
+                UartSerial::printDec(tpm2.getInterfaceType());
+                UartSerial::print(" TCG2Ev=");
+                UartSerial::printDec(h131.tcg2EventCount);
+                UartSerial::print(" Replay=");
+                UartSerial::printDec(tpm2.isReplayVerified() ? 1u : 0u);
+                UartSerial::print("(");
+                UartSerial::printDec(tpm2.getReplayMatchCount());
+                UartSerial::print("/5)) | GOPModes=");
+                UartSerial::printDec(h131.gopTotalModes);
+                UartSerial::print(" Sel=");
+                UartSerial::printDec(h131.gopSelectedMode);
+                UartSerial::print(" DevPath='");
+                UartSerial::print(h131.bootDevicePathText);
+                UartSerial::print("'\r\n");
+                LogKernel("[UEFI-131] Authenticode RSA-2048/PKCS#7 + db/dbx + TPM2 CRB/TCG2 Replay + GOP Modes Active!");
+            }
         } else if (mod.baseDllName == L"BootSystemHive" && mod.dllBase != 0 && mod.sizeOfImage >= 4096u) {
             const auto* hb = reinterpret_cast<const uint8_t*>(mod.dllBase);
             if (hb[0] == 'r' && hb[1] == 'e' && hb[2] == 'g' && hb[3] == 'f') {
@@ -9403,6 +9443,29 @@ extern "C" micant::NtStatus KiSystemStartup(
         UartSerial::printHex32(hwSmp.getPkeCoresMask());
         UartSerial::print("\r\n");
         LogKernel("[CPUSEC-100] True Minimal-Trampoline .kvacode KVA Shadow + Live AMD-V SVM VMRUN + NPT HVCI + PKU Active!");
+
+        // Milestone 131: Register Kernel Hiber Range & Verify Live Windows NT S4 hiberfil.sys Roundtrip on NVMe NTFS 3.1!
+        {
+            auto& hiber = micant::km::hiber_baremetal::BareMetalHiberEngine::get();
+            (void)hiber.registerHiberRange(1u, reinterpret_cast<void*>(ksec.getBootSec().kernelImageBase), 4096u, 0x31333155u);
+            auto& ntfsVol = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
+            bool hibOk = hiber.executeLiveHiberRoundtrip(
+                ntfsVol,
+                ksec.getKppTextHashPrefix(),
+                ksec.getKppIdtHashPrefix(),
+                hwOnlineCores,
+                acpiHal.queryPerformanceCounter()
+            );
+            UartSerial::print("[UEFI-131] S4 hiberfil.sys PO_MEMORY_IMAGE Roundtrip=");
+            UartSerial::printDec(hibOk ? 1u : 0u);
+            UartSerial::print(" CRC32=0x");
+            UartSerial::printHex32(hiber.getLastCrc32());
+            UartSerial::print(" CtxMask=0x");
+            UartSerial::printHex32(hiber.getContextMatchMask());
+            UartSerial::print(" Cleaned=");
+            UartSerial::printDec(hiber.isCleanedUp() ? 1u : 0u);
+            UartSerial::print("\r\n");
+        }
 
         UartSerial::print("[Sec] Kernel W^X=");
         UartSerial::printDec(wxOk ? 1u : 0u);

@@ -2854,6 +2854,27 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return static_cast<uint64_t>(st);
     }
 
+    if (ssn == 0x175) { // NtQueryUefiClosure131 (Milestone 131 UEFI Boot 100% Closure, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaUefi131Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaUefi131Telemetry tel{};
+        HalpFillUefi131Telemetry(tel, false);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
+    if (ssn == 0x176) { // NtUefiClosureControl131 (Authenticode / TCG2 Replay / S4 hiberfil.sys / GOP Mode / TBS!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaUefi131OpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaUefi131OpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        uint32_t st = HalpExecuteUefi131Op(false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -2914,6 +2935,96 @@ uint32_t HalpExecuteCpuSecOp130(
             req.outAux64 = exitCode;
             req.param2   = c130.getSvmVmrunCount();
             req.status   = ok ? 0u : 0xC00000BBu;
+            return req.status;
+        }
+        default:
+            req.status = 0xC000000Du;
+            return 0xC000000Du;
+    }
+}
+
+uint32_t HalpExecuteUefi131Op(
+    bool /*isAp*/,
+    micant::abi::MicaUefi131OpReq& req
+) noexcept {
+    auto& tpm2  = micant::km::tpm2_baremetal::BareMetalTpm2Engine::get();
+    auto& hiber = micant::km::hiber_baremetal::BareMetalHiberEngine::get();
+    req.status     = 0u;
+    req.outVal64   = 0ULL;
+    req.outAux64   = 0ULL;
+    req.outExtra64 = 0ULL;
+
+    switch (req.op) {
+        case micant::abi::MICA_UEFI131_OP_VERIFY_AUTHENTICODE: {
+            if (!tpm2.isHandoverLoaded()) { req.status = 0xC0000001u; return req.status; }
+            const auto& h = tpm2.getHandover();
+            bool ok = (h.authenticodeDirPresent == 1u && h.authenticodeRsaVerified == 1u &&
+                       h.authenticodeHashMatched == 1u && h.authenticodeX509Valid == 1u &&
+                       h.authenticodeDbAllowed == 1u && h.authenticodeDbxClean == 1u &&
+                       h.authenticodeTamperRejected == 1u && h.authenticodeDbxRevokeRejected == 1u);
+            uint64_t dp = 0ULL;
+            for (int i = 0; i < 8; ++i) dp = (dp << 8) | h.authenticodePeDigest[i];
+            req.outVal64   = dp;
+            req.outAux64   = h.authenticodeCertSize;
+            req.outExtra64 = h.authenticodeRsaBits;
+            req.status     = ok ? 0u : 0xC0000428u;
+            return req.status;
+        }
+        case micant::abi::MICA_UEFI131_OP_REPLAY_TCG2_LOG: {
+            uint32_t matches = 0u; uint64_t pcr8 = 0ULL;
+            bool ok = tpm2.replayTcg2EventLog(matches, pcr8);
+            req.outVal64   = pcr8;
+            req.outAux64   = matches;
+            req.outExtra64 = tpm2.getHandover().tcg2EventCount;
+            req.status     = ok ? 0u : 0xC0000001u;
+            return req.status;
+        }
+        case micant::abi::MICA_UEFI131_OP_HIBER_ROUNDTRIP: {
+            const auto& ksec = micant::km::sec_baremetal::BareMetalKernelSec::get();
+            const auto& smp  = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+            auto& ntfs       = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
+            uint64_t ticks   = micant::km::acpi_baremetal::BareMetalAcpiHal::get().queryPerformanceCounter();
+            bool ok = hiber.executeLiveHiberRoundtrip(
+                ntfs,
+                ksec.getKppTextHashPrefix(),
+                ksec.getKppIdtHashPrefix(),
+                smp.getOnlineCoreCount(),
+                ticks
+            );
+            req.outVal64   = hiber.getLastCrc32();
+            req.outAux64   = hiber.getContextMatchMask();
+            req.outExtra64 = hiber.getRoundtripsTotal();
+            req.status     = ok ? 0u : 0xC0000001u;
+            return req.status;
+        }
+        case micant::abi::MICA_UEFI131_OP_QUERY_GOP_MODE: {
+            if (!tpm2.isHandoverLoaded()) { req.status = 0xC0000001u; return req.status; }
+            const auto& h = tpm2.getHandover();
+            for (uint32_t i = 0u; i < h.gopCapturedModes && i < micant::abi::MICA_UEFI131_MAX_GOP_MODES; ++i) {
+                const auto& gm = h.gopModes[i];
+                if (gm.modeIndex == req.param1) {
+                    req.outVal64   = (static_cast<uint64_t>(gm.width) << 32) | gm.height;
+                    req.outAux64   = gm.pixelsPerScanLine;
+                    req.outExtra64 = h.gopTotalModes;
+                    return 0u;
+                }
+            }
+            req.status = 0xC000000Du;
+            return req.status;
+        }
+        case micant::abi::MICA_UEFI131_OP_TBS_PROBE: {
+            uint32_t ctx = 0u;
+            uint32_t st1 = tpm2.tbsCreateContext(&ctx);
+            static constexpr uint8_t kGetCapCmd[22] = {
+                0x80,0x01, 0x00,0x00,0x00,0x16, 0x00,0x00,0x01,0x7A,
+                0x00,0x00,0x00,0x06, 0x00,0x00,0x01,0x00, 0x00,0x00,0x00,0x01
+            };
+            uint8_t rsp[64]{}; uint32_t rspLen = sizeof(rsp);
+            uint32_t st2 = (st1 == 0u) ? tpm2.tbsSubmitCommand(ctx, kGetCapCmd, sizeof(kGetCapCmd), rsp, &rspLen) : st1;
+            req.outVal64   = ctx;
+            req.outAux64   = rspLen;
+            req.outExtra64 = tpm2.getInterfaceType();
+            req.status     = (st1 == 0u && st2 == 0u && rspLen >= 27u) ? 0u : 0xC0000001u;
             return req.status;
         }
         default:

@@ -106,6 +106,7 @@
 #include "micant/shared/abi/uefi_hardening128.hpp"
 #include "micant/shared/abi/hal_hardening129.hpp"
 #include "micant/shared/abi/cpusec_hardening130.hpp"
+#include "micant/shared/abi/uefi_closure131.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5765,6 +5766,28 @@ __declspec(dllexport) uint64_t NtCpuSecControl130(
 ) noexcept {
     if (!req || reqLen < sizeof(micant::abi::MicaCpuSec130OpReq)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x174, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+// ============================================================================
+// Milestone 131: UEFI Boot 100% Parity Closure (Authenticode RSA-2048/PKCS#7
+//   + UEFI db/dbx + TPM 2.0 CRB/TCG2 Replay + S4 hiberfil.sys + GOP Modes)
+//   SSNs 0x175 & 0x176
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtQueryUefiClosure131(
+    micant::abi::MicaUefi131Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaUefi131Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x175, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtUefiClosureControl131(
+    micant::abi::MicaUefi131OpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaUefi131OpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x176, reinterpret_cast<uint64_t>(req), reqLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

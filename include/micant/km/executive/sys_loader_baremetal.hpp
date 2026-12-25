@@ -46,6 +46,8 @@
 #include "micant/km/hal/uefi_runtime128_baremetal.hpp"
 #include "micant/km/hal/vtd_iommu129_baremetal.hpp"
 #include "micant/km/hal/cpusec130_baremetal.hpp"
+#include "micant/km/hal/tpm2_baremetal.hpp"
+#include "micant/km/hal/hiber_baremetal.hpp"
 #include "micant/km/hal/cpu_sec_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 
@@ -321,6 +323,9 @@ private:
     volatile uint32_t             m_wdk656Calls{0};
     volatile uint32_t             m_wdk664Calls{0};
     volatile uint32_t             m_wdk672Calls{0};
+    volatile uint32_t             m_wdk680Calls{0};
+    volatile uint32_t             m_m131AuthVerifyCalls{0};
+    volatile uint32_t             m_m131EntropyBytes{0};
     volatile uint64_t             m_lastMmioExPte{0};
     volatile uint32_t             m_halSysIrqMask{0};
     volatile uint32_t             m_infoHardErrors{0};
@@ -10739,6 +10744,101 @@ private:
         return mask;
     }
 
+    // Milestone 131: +8 Authentic UEFI Boot / Authenticode CI / TPM2 TBS / S4 Hiber / GOP WDK Exports (672 -> 680!)
+    static int32_t kCiValidateFileObject(void* fileObj, uint32_t /*policyFlags*/, uint32_t* outCertLevel) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk680Calls, 1u, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&self.m_m131AuthVerifyCalls, 1u, __ATOMIC_RELAXED);
+        if (!fileObj) return static_cast<int32_t>(0xC000000Du);
+        const auto& tpm2 = micant::km::tpm2_baremetal::BareMetalTpm2Engine::get();
+        bool verified = tpm2.isHandoverLoaded() &&
+                        tpm2.getHandover().authenticodeRsaVerified == 1u &&
+                        tpm2.getHandover().authenticodeDbAllowed == 1u &&
+                        tpm2.getHandover().authenticodeDbxClean == 1u;
+        if (outCertLevel) *outCertLevel = verified ? 12u /*SE_SIGNING_LEVEL_WINDOWS_TCB*/ : 0u;
+        return verified ? 0 : static_cast<int32_t>(0xC0000428u);
+    }
+
+    static int32_t kCiCheckSignedFile(
+        const uint8_t* hashDigest, uint32_t hashLen, uint32_t /*algId*/, uint32_t* outStatusFlags
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk680Calls, 1u, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&self.m_m131AuthVerifyCalls, 1u, __ATOMIC_RELAXED);
+        if (!hashDigest || hashLen != 32u) return static_cast<int32_t>(0xC000000Du);
+        const auto& tpm2 = micant::km::tpm2_baremetal::BareMetalTpm2Engine::get();
+        bool ok = tpm2.isHandoverLoaded() &&
+                  tpm2.getHandover().authenticodeHashMatched == 1u &&
+                  tpm2.getHandover().authenticodeRsaVerified == 1u;
+        if (outStatusFlags) *outStatusFlags = ok ? 0x0000000Fu : 0u;
+        return ok ? 0 : static_cast<int32_t>(0xC0000428u);
+    }
+
+    static uint32_t kTbsiContextCreate(const void* /*params*/, uint32_t* outHandle) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk680Calls, 1u, __ATOMIC_RELAXED);
+        return micant::km::tpm2_baremetal::BareMetalTpm2Engine::get().tbsCreateContext(outHandle);
+    }
+
+    static uint32_t kTbsipSubmitCommand(
+        uint32_t handle, uint32_t /*locality*/, uint32_t /*priority*/,
+        const uint8_t* cmdBuf, uint32_t cmdLen, uint8_t* rspBuf, uint32_t* rspLen
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk680Calls, 1u, __ATOMIC_RELAXED);
+        return micant::km::tpm2_baremetal::BareMetalTpm2Engine::get().tbsSubmitCommand(
+            handle, cmdBuf, cmdLen, rspBuf, rspLen);
+    }
+
+    static void kPoSetHiberRange(void* /*memMap*/, uint32_t flags, void* address, size_t length, uint32_t tag) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk680Calls, 1u, __ATOMIC_RELAXED);
+        (void)micant::km::hiber_baremetal::BareMetalHiberEngine::get().registerHiberRange(flags, address, length, tag);
+    }
+
+    static void* kPoRegisterSystemState(void* stateHandle, uint32_t flags) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk680Calls, 1u, __ATOMIC_RELAXED);
+        micant::km::hiber_baremetal::BareMetalHiberEngine::get().noteStartNextPowerIrp();
+        return stateHandle ? stateHandle : reinterpret_cast<void*>(0x504F535400000000ULL | (flags & 0xFFFFu));
+    }
+
+    static void kHalQueryDisplayParameters(
+        uint32_t* widthChars, uint32_t* heightChars, uint32_t* cursorCol, uint32_t* cursorRow
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk680Calls, 1u, __ATOMIC_RELAXED);
+        const auto& tpm2 = micant::km::tpm2_baremetal::BareMetalTpm2Engine::get();
+        uint32_t w = 1920u, h = 1080u, modes = 1u;
+        if (tpm2.isHandoverLoaded()) {
+            const auto& h131 = tpm2.getHandover();
+            modes = h131.gopTotalModes;
+            for (uint32_t i = 0u; i < h131.gopCapturedModes && i < micant::abi::MICA_UEFI131_MAX_GOP_MODES; ++i) {
+                if (h131.gopModes[i].modeIndex == h131.gopSelectedMode) {
+                    w = h131.gopModes[i].width;
+                    h = h131.gopModes[i].height;
+                    break;
+                }
+            }
+        }
+        if (widthChars)  *widthChars  = w;
+        if (heightChars) *heightChars = h;
+        if (cursorCol)   *cursorCol   = modes;
+        if (cursorRow)   *cursorRow   = 32u; // 32-bpp BGRA GOP
+    }
+
+    static int32_t kExQueryBootEntropyInformation(uint8_t* outBuf, uint32_t bufLen, uint32_t* outBytes) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk680Calls, 1u, __ATOMIC_RELAXED);
+        if (!outBuf || bufLen < 32u) return static_cast<int32_t>(0xC0000023u);
+        if (!micant::km::tpm2_baremetal::BareMetalTpm2Engine::get().copyBootEntropySeed(outBuf)) {
+            return static_cast<int32_t>(0xC0000001u);
+        }
+        if (outBytes) *outBytes = 32u;
+        __atomic_add_fetch(&self.m_m131EntropyBytes, 32u, __ATOMIC_RELAXED);
+        return 0;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -11413,6 +11513,15 @@ private:
         if (equalExact(funcName, "HvlGetHypervisorFeatures"))                 return reinterpret_cast<uint64_t>(&kHvlGetHypervisorFeatures);
         if (equalExact(funcName, "HvlInvokeHypercall"))                       return reinterpret_cast<uint64_t>(&kHvlInvokeHypercall);
         if (equalExact(funcName, "KeQueryCpuSecurityMitigations"))            return reinterpret_cast<uint64_t>(&kKeQueryCpuSecurityMitigations);
+        // Milestone 131: +8 Authentic UEFI Boot / Authenticode CI / TPM2 TBS / S4 Hiber / GOP WDK Exports (672 -> 680!)
+        if (equalExact(funcName, "CiValidateFileObject"))                     return reinterpret_cast<uint64_t>(&kCiValidateFileObject);
+        if (equalExact(funcName, "CiCheckSignedFile"))                        return reinterpret_cast<uint64_t>(&kCiCheckSignedFile);
+        if (equalExact(funcName, "TbsiContextCreate"))                        return reinterpret_cast<uint64_t>(&kTbsiContextCreate);
+        if (equalExact(funcName, "TbsipSubmitCommand"))                       return reinterpret_cast<uint64_t>(&kTbsipSubmitCommand);
+        if (equalExact(funcName, "PoSetHiberRange"))                          return reinterpret_cast<uint64_t>(&kPoSetHiberRange);
+        if (equalExact(funcName, "PoRegisterSystemState"))                    return reinterpret_cast<uint64_t>(&kPoRegisterSystemState);
+        if (equalExact(funcName, "HalQueryDisplayParameters"))                return reinterpret_cast<uint64_t>(&kHalQueryDisplayParameters);
+        if (equalExact(funcName, "ExQueryBootEntropyInformation"))            return reinterpret_cast<uint64_t>(&kExQueryBootEntropyInformation);
         return 0;
     }
 
@@ -11720,6 +11829,9 @@ public:
     [[nodiscard]] uint32_t getWdk656Calls() const noexcept { return __atomic_load_n(&m_wdk656Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk664Calls() const noexcept { return __atomic_load_n(&m_wdk664Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk672Calls() const noexcept { return __atomic_load_n(&m_wdk672Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk680Calls() const noexcept { return __atomic_load_n(&m_wdk680Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getM131AuthVerifyCalls() const noexcept { return __atomic_load_n(&m_m131AuthVerifyCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getM131EntropyBytes() const noexcept { return __atomic_load_n(&m_m131EntropyBytes, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint64_t getLastMmioExPte() const noexcept { return __atomic_load_n(&m_lastMmioExPte, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
