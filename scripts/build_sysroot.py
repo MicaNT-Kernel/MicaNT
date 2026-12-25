@@ -311,6 +311,10 @@ def main():
         ("tools/dlls/msi.cpp", "msi.dll"),
         ("tools/dlls/tapi32.cpp", "tapi32.dll"),
         ("tools/dlls/snmpapi.cpp", "snmpapi.dll"),
+        ("tools/dlls/d3dcompiler_47.cpp", "d3dcompiler_47.dll"),
+        ("tools/dlls/xmllite.cpp", "xmllite.dll"),
+        ("tools/dlls/fltlib.cpp", "fltlib.dll"),
+        ("tools/dlls/fwpuclnt.cpp", "fwpuclnt.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -1041,6 +1045,40 @@ def main():
                     cmd.append(str(k32_implib))
                 snmpapi_implib = repo_root / "build" / "libsnmpapi.a"
                 cmd.append(f"-Wl,--out-implib,{snmpapi_implib}")
+            elif name == "d3dcompiler_47.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                d3dcompiler_implib = repo_root / "build" / "libd3dcompiler_47.a"
+                cmd.append(f"-Wl,--out-implib,{d3dcompiler_implib}")
+            elif name == "xmllite.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                xmllite_implib = repo_root / "build" / "libxmllite.a"
+                cmd.append(f"-Wl,--out-implib,{xmllite_implib}")
+            elif name == "fltlib.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                fltlib_implib = repo_root / "build" / "libfltlib.a"
+                cmd.append(f"-Wl,--out-implib,{fltlib_implib}")
+            elif name == "fwpuclnt.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                fwpuclnt_implib = repo_root / "build" / "libfwpuclnt.a"
+                cmd.append(f"-Wl,--out-implib,{fwpuclnt_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -2345,6 +2383,37 @@ def main():
         ]
         run_command(cmd_m92, "win32_m92_test.exe")
         print(f"      {GREEN}Compiled win32_m92_test.exe ({m92_out.stat().st_size:,} bytes, dynamic KERNEL32+MFPLAT+MSI+TAPI32+SNMPAPI IAT){RESET}")
+
+    # Milestone 93: 86 Known DLLs (d3dcompiler_47/xmllite/fltlib/fwpuclnt) + LANDMARK 101 API-Sets + Unmodified Retail C++23 4-DLL Utility + M93 8-Test Suite (Landmark 376 WDK!)
+    unmod_m93_src = repo_root / "tools" / "unmod_m93_cxx23.cpp"
+    if unmod_m93_src.exists():
+        unmod_m93_out = system32 / "unmod_m93_cxx23.exe"
+        cmd_um93 = [
+            cxx, "-std=c++23", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m93_src), "-ld3dcompiler_47", "-lxmllite", "-lfltlib", "-lfwpuclnt", "-luuid", "-o", str(unmod_m93_out)
+        ]
+        run_command(cmd_um93, "unmod_m93_cxx23.exe (Unmodified Retail C++23 D3DCOMPILER_47+XMLLITE+FLTLIB+FWPUCLNT)")
+        print(f"      {GREEN}Compiled unmod_m93_cxx23.exe ({unmod_m93_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 D3DCOMPILER_47+XMLLITE+FLTLIB+FWPUCLNT){RESET}")
+
+    d3dc_implib = repo_root / "build" / "libd3dcompiler_47.a"
+    xml_implib  = repo_root / "build" / "libxmllite.a"
+    flt_implib  = repo_root / "build" / "libfltlib.a"
+    wfp_implib  = repo_root / "build" / "libfwpuclnt.a"
+    m93_src = repo_root / "tools" / "win32_m93_test.cpp"
+    if (kernel32_implib.exists() and d3dc_implib.exists() and xml_implib.exists()
+            and flt_implib.exists() and wfp_implib.exists() and m93_src.exists()):
+        m93_out = system32 / "win32_m93_test.exe"
+        cmd_m93 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m93_src),
+            str(kernel32_implib), str(d3dc_implib), str(xml_implib), str(flt_implib), str(wfp_implib),
+            "-o", str(m93_out)
+        ]
+        run_command(cmd_m93, "win32_m93_test.exe")
+        print(f"      {GREEN}Compiled win32_m93_test.exe ({m93_out.stat().st_size:,} bytes, dynamic KERNEL32+D3DCOMPILER_47+XMLLITE+FLTLIB+FWPUCLNT IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

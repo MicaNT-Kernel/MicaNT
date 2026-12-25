@@ -252,6 +252,7 @@ private:
     volatile uint32_t             m_wdkUtf8RadixCalls{0};
     volatile uint32_t             m_wdkLuidRangeCalls{0};
     volatile uint32_t             m_wdkStrMaskLuidCalls{0};
+    volatile uint32_t             m_wdkHashTableCalls{0};
     uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
@@ -6049,6 +6050,178 @@ private:
         for (uint32_t i = 0u; i < count; ++i) dst[i] = src[i];
     }
 
+    // Milestone 93: Landmark 376-Export Unique WDK (+8 NT Kernel Dynamic Hash Table):
+    // RtlCreateHashTable, RtlDeleteHashTable, RtlInsertEntryHashTable, RtlLookupEntryHashTable,
+    // RtlRemoveEntryHashTable, RtlInitEnumerationHashTable, RtlEnumerateEntryHashTable, RtlEndEnumerationHashTable
+    static uint8_t kRtlCreateHashTable(
+        micant::abi::MicaRtlDynamicHashTable** hashTable,
+        uint32_t shift,
+        uint32_t flags
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkHashTableCalls, 1u, __ATOMIC_RELAXED);
+        if (!hashTable || flags != 0u) return 0u;
+        micant::abi::MicaRtlDynamicHashTable* tbl = *hashTable;
+        bool allocatedTbl = false;
+        if (!tbl) {
+            tbl = static_cast<micant::abi::MicaRtlDynamicHashTable*>(
+                kExAllocatePoolWithTag(0u, sizeof(micant::abi::MicaRtlDynamicHashTable), 0x74487452u) // 'RtHt'
+            );
+            if (!tbl) return 0u;
+            allocatedTbl = true;
+        }
+        std::memset(tbl, 0, sizeof(*tbl));
+        constexpr uint32_t kBuckets = 16u;
+        auto* dir = static_cast<micant::abi::MicaRtlHashEntry*>(
+            kExAllocatePoolWithTag(0u, kBuckets * sizeof(micant::abi::MicaRtlHashEntry), 0x64487452u) // 'RtHd'
+        );
+        if (!dir) {
+            if (allocatedTbl) kExFreePool(tbl);
+            return 0u;
+        }
+        for (uint32_t i = 0u; i < kBuckets; ++i) {
+            dir[i].flink = &dir[i];
+            dir[i].blink = &dir[i];
+            dir[i].signature = 0ULL;
+        }
+        tbl->flags          = allocatedTbl ? 1u : 0u;
+        tbl->shift          = shift;
+        tbl->tableSize      = kBuckets;
+        tbl->divisorMask    = kBuckets - 1u;
+        tbl->directory      = dir;
+        *hashTable          = tbl;
+        return 1u;
+    }
+
+    static void kRtlDeleteHashTable(micant::abi::MicaRtlDynamicHashTable* hashTable) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkHashTableCalls, 1u, __ATOMIC_RELAXED);
+        if (!hashTable) return;
+        if (hashTable->directory) {
+            kExFreePool(hashTable->directory);
+            hashTable->directory = nullptr;
+        }
+        bool freeSelf = ((hashTable->flags & 1u) != 0u);
+        hashTable->tableSize = 0u;
+        hashTable->numEntries = 0u;
+        if (freeSelf) kExFreePool(hashTable);
+    }
+
+    static uint32_t hashBucketIdx(const micant::abi::MicaRtlDynamicHashTable* tbl, uint64_t sig) noexcept {
+        uint64_t h = (sig >> (tbl->shift & 31u)) ^ (sig >> 16) ^ (sig * 0x9E3779B97F4A7C15ULL >> 48);
+        return static_cast<uint32_t>(h) & tbl->divisorMask;
+    }
+
+    static uint8_t kRtlInsertEntryHashTable(
+        micant::abi::MicaRtlDynamicHashTable* tbl,
+        micant::abi::MicaRtlHashEntry* entry,
+        uint64_t signature,
+        micant::abi::MicaRtlHashContext* ctx
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkHashTableCalls, 1u, __ATOMIC_RELAXED);
+        if (!tbl || !tbl->directory || !entry || signature == 0ULL) return 0u;
+        uint32_t b = hashBucketIdx(tbl, signature);
+        auto* head = &tbl->directory[b];
+        bool wasEmpty = (head->flink == head);
+        entry->signature = signature;
+        auto* first = head->flink;
+        entry->flink = first;
+        entry->blink = head;
+        first->blink = entry;
+        head->flink  = entry;
+        ++tbl->numEntries;
+        if (wasEmpty) ++tbl->nonEmptyBuckets;
+        if (ctx) { ctx->chainHead = head; ctx->prevLinkage = head; ctx->signature = signature; }
+        return 1u;
+    }
+
+    static micant::abi::MicaRtlHashEntry* kRtlLookupEntryHashTable(
+        micant::abi::MicaRtlDynamicHashTable* tbl,
+        uint64_t signature,
+        micant::abi::MicaRtlHashContext* ctx
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkHashTableCalls, 1u, __ATOMIC_RELAXED);
+        if (!tbl || !tbl->directory || signature == 0ULL) return nullptr;
+        uint32_t b = hashBucketIdx(tbl, signature);
+        auto* head = &tbl->directory[b];
+        auto* prev = head;
+        for (auto* cur = head->flink; cur != head; prev = cur, cur = cur->flink) {
+            if (cur->signature == signature) {
+                if (ctx) { ctx->chainHead = head; ctx->prevLinkage = prev; ctx->signature = signature; }
+                return cur;
+            }
+        }
+        if (ctx) { ctx->chainHead = head; ctx->prevLinkage = head; ctx->signature = signature; }
+        return nullptr;
+    }
+
+    static uint8_t kRtlRemoveEntryHashTable(
+        micant::abi::MicaRtlDynamicHashTable* tbl,
+        micant::abi::MicaRtlHashEntry* entry,
+        micant::abi::MicaRtlHashContext* /*ctx*/
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkHashTableCalls, 1u, __ATOMIC_RELAXED);
+        if (!tbl || !tbl->directory || !entry || !entry->flink || !entry->blink) return 0u;
+        uint32_t b = hashBucketIdx(tbl, entry->signature);
+        auto* head = &tbl->directory[b];
+        entry->blink->flink = entry->flink;
+        entry->flink->blink = entry->blink;
+        entry->flink = nullptr;
+        entry->blink = nullptr;
+        if (tbl->numEntries > 0u) --tbl->numEntries;
+        if (head->flink == head && tbl->nonEmptyBuckets > 0u) --tbl->nonEmptyBuckets;
+        return 1u;
+    }
+
+    static uint8_t kRtlInitEnumerationHashTable(
+        micant::abi::MicaRtlDynamicHashTable* tbl,
+        micant::abi::MicaRtlHashEnumerator* enumerator
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkHashTableCalls, 1u, __ATOMIC_RELAXED);
+        if (!tbl || !tbl->directory || !enumerator) return 0u;
+        std::memset(enumerator, 0, sizeof(*enumerator));
+        enumerator->bucketIndex = 0u;
+        enumerator->hashEntry.flink = tbl->directory[0].flink;
+        ++tbl->numEnumerators;
+        return 1u;
+    }
+
+    static micant::abi::MicaRtlHashEntry* kRtlEnumerateEntryHashTable(
+        micant::abi::MicaRtlDynamicHashTable* tbl,
+        micant::abi::MicaRtlHashEnumerator* enumerator
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkHashTableCalls, 1u, __ATOMIC_RELAXED);
+        if (!tbl || !tbl->directory || !enumerator) return nullptr;
+        while (enumerator->bucketIndex < tbl->tableSize) {
+            auto* head = &tbl->directory[enumerator->bucketIndex];
+            auto* cur  = enumerator->hashEntry.flink;
+            if (cur && cur != head) {
+                enumerator->hashEntry.flink = cur->flink;
+                return cur;
+            }
+            ++enumerator->bucketIndex;
+            if (enumerator->bucketIndex < tbl->tableSize) {
+                enumerator->hashEntry.flink = tbl->directory[enumerator->bucketIndex].flink;
+            }
+        }
+        return nullptr;
+    }
+
+    static void kRtlEndEnumerationHashTable(
+        micant::abi::MicaRtlDynamicHashTable* tbl,
+        micant::abi::MicaRtlHashEnumerator* enumerator
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkHashTableCalls, 1u, __ATOMIC_RELAXED);
+        if (tbl && tbl->numEnumerators > 0u) --tbl->numEnumerators;
+        if (enumerator) std::memset(enumerator, 0, sizeof(*enumerator));
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -6419,6 +6592,14 @@ private:
         if (equalExact(funcName, "RtlMapGenericMask"))                  return reinterpret_cast<uint64_t>(&kRtlMapGenericMask);
         if (equalExact(funcName, "RtlEqualLuid"))                       return reinterpret_cast<uint64_t>(&kRtlEqualLuid);
         if (equalExact(funcName, "RtlCopyLuidAndAttributesArray"))      return reinterpret_cast<uint64_t>(&kRtlCopyLuidAndAttributesArray);
+        if (equalExact(funcName, "RtlCreateHashTable"))                 return reinterpret_cast<uint64_t>(&kRtlCreateHashTable);
+        if (equalExact(funcName, "RtlDeleteHashTable"))                 return reinterpret_cast<uint64_t>(&kRtlDeleteHashTable);
+        if (equalExact(funcName, "RtlInsertEntryHashTable"))            return reinterpret_cast<uint64_t>(&kRtlInsertEntryHashTable);
+        if (equalExact(funcName, "RtlLookupEntryHashTable"))            return reinterpret_cast<uint64_t>(&kRtlLookupEntryHashTable);
+        if (equalExact(funcName, "RtlRemoveEntryHashTable"))            return reinterpret_cast<uint64_t>(&kRtlRemoveEntryHashTable);
+        if (equalExact(funcName, "RtlInitEnumerationHashTable"))        return reinterpret_cast<uint64_t>(&kRtlInitEnumerationHashTable);
+        if (equalExact(funcName, "RtlEnumerateEntryHashTable"))         return reinterpret_cast<uint64_t>(&kRtlEnumerateEntryHashTable);
+        if (equalExact(funcName, "RtlEndEnumerationHashTable"))         return reinterpret_cast<uint64_t>(&kRtlEndEnumerationHashTable);
         return 0;
     }
 
@@ -6688,6 +6869,7 @@ public:
     [[nodiscard]] uint32_t getWdkUtf8RadixCalls() const noexcept   { return __atomic_load_n(&m_wdkUtf8RadixCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkLuidRangeCalls() const noexcept   { return __atomic_load_n(&m_wdkLuidRangeCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkStrMaskLuidCalls() const noexcept { return __atomic_load_n(&m_wdkStrMaskLuidCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkHashTableCalls() const noexcept   { return __atomic_load_n(&m_wdkHashTableCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

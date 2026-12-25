@@ -68,6 +68,7 @@
 #include "micant/shared/abi/ras_norm_cms_vhd90.hpp"
 #include "micant/shared/abi/gl_d3d9_di_img91.hpp"
 #include "micant/shared/abi/mf_msi_tapi_snmp92.hpp"
+#include "micant/shared/abi/d3dc_xml_flt_wfp93.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -4964,6 +4965,26 @@ __declspec(dllexport) uint64_t NtQueryM92Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaM92Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x129, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 93: D3DCompiler, XmlLite, FltLib & WFP Firewall (0x12A & 0x12B)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtD3dcXmlFltWfpOpMica(
+    micant::abi::MicaD3dcXmlFltWfpOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaD3dcXmlFltWfpOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x12A, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryM93Telemetry(
+    micant::abi::MicaM93Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaM93Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x12B, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

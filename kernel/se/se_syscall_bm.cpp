@@ -1947,6 +1947,31 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x12A) { // NtD3dcXmlFltWfpOpMica (Milestone 93, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaD3dcXmlFltWfpOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaD3dcXmlFltWfpOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.text[sizeof(req.text) - 1]   = '\0';
+        req.extra[sizeof(req.extra) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t st = HalpExecuteM93Op(callerPid, false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x12B) { // NtQueryM93Telemetry (Milestone 93, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM93Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaM93Telemetry tel{};
+        HalpFillM93Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -3770,6 +3795,61 @@ uint32_t HalpExecuteM92Op(
         default:
             req.status = 87u;
             return 0u;
+    }
+}
+
+uint32_t HalpExecuteM93Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaD3dcXmlFltWfpOpReq& req
+) noexcept {
+    auto& eng = micant::km::d3dc_xml_flt_wfp93_baremetal::BareMetalM93Engine::get();
+    switch (req.op) {
+        case micant::abi::MICA_M93_OP_D3DC_NOTE_COMPILE:
+            eng.d3dcNoteCompile(isAp); req.status = 0u; return 0u;
+        case micant::abi::MICA_M93_OP_XML_NOTE_PARSE:
+            eng.xmlNoteParse(isAp); req.status = 0u; return 0u;
+        case micant::abi::MICA_M93_OP_D3DC_ALLOC_CTX: {
+            uint64_t h = eng.d3dcAllocCtx(callerPid, isAp, req.param1);
+            req.handle = h; req.status = h ? 0u : 14u; return 0u;
+        }
+        case micant::abi::MICA_M93_OP_D3DC_FREE_CTX:
+            req.status = eng.d3dcFreeCtx(callerPid, isAp, req.handle) ? 0u : 6u; return 0u;
+        case micant::abi::MICA_M93_OP_FLT_CONNECT_PORT: {
+            uint64_t h = eng.fltAllocHandle(callerPid, isAp, 1u);
+            req.handle = h; req.status = h ? 0u : 14u; return 0u;
+        }
+        case micant::abi::MICA_M93_OP_FLT_SEND_MSG: {
+            uint32_t rep = 0u;
+            bool ok = eng.fltSendMsg(callerPid, isAp, req.handle, req.param1, rep);
+            req.outVal1 = rep; req.status = ok ? 0u : 6u; return 0u;
+        }
+        case micant::abi::MICA_M93_OP_FLT_FIND_FIRST: {
+            uint64_t h = eng.fltAllocHandle(callerPid, isAp, 2u);
+            req.handle = h; req.outVal1 = 1u; req.status = h ? 0u : 14u; return 0u;
+        }
+        case micant::abi::MICA_M93_OP_FLT_CLOSE_HANDLE:
+            req.status = eng.fltCloseHandle(callerPid, isAp, req.handle) ? 0u : 6u; return 0u;
+        case micant::abi::MICA_M93_OP_WFP_OPEN_ENGINE: {
+            uint64_t h = eng.wfpOpenEngine(callerPid, isAp, req.param1);
+            req.handle = h; req.status = h ? 0u : 14u; return 0u;
+        }
+        case micant::abi::MICA_M93_OP_WFP_CLOSE_ENGINE:
+            req.status = eng.wfpCloseEngine(callerPid, isAp, req.handle) ? 0u : 6u; return 0u;
+        case micant::abi::MICA_M93_OP_WFP_TX_BEGIN:
+            req.status = eng.wfpTxOp(callerPid, isAp, req.handle, 1u) ? 0u : 87u; return 0u;
+        case micant::abi::MICA_M93_OP_WFP_TX_COMMIT:
+            req.status = eng.wfpTxOp(callerPid, isAp, req.handle, 2u) ? 0u : 87u; return 0u;
+        case micant::abi::MICA_M93_OP_WFP_TX_ABORT:
+            req.status = eng.wfpTxOp(callerPid, isAp, req.handle, 3u) ? 0u : 87u; return 0u;
+        case micant::abi::MICA_M93_OP_WFP_FILTER_ADD: {
+            uint64_t fid = 0ULL;
+            bool ok = eng.wfpFilterAdd(callerPid, isAp, req.handle, req.param1, fid);
+            req.val64 = fid; req.status = ok ? 0u : 6u; return 0u;
+        }
+        case micant::abi::MICA_M93_OP_WFP_FILTER_DELETE:
+            req.status = eng.wfpFilterDelete(callerPid, isAp, req.handle, req.val64) ? 0u : 6u; return 0u;
+        default:
+            req.status = 87u; return 0u;
     }
 }
 

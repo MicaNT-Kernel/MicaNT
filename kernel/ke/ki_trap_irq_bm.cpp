@@ -651,6 +651,7 @@ static uint64_t KiDispatchHardwareExceptionImpl(
             micant::km::ras_norm_cms_vhd90_baremetal::BareMetalM90Engine::get().cleanupProcess(dyingPid);
             micant::km::gl_d3d9_di_img91_baremetal::BareMetalM91Engine::get().cleanupProcess(dyingPid);
             micant::km::mf_msi_tapi_snmp92_baremetal::BareMetalM92Engine::get().cleanupProcess(dyingPid);
+            micant::km::d3dc_xml_flt_wfp93_baremetal::BareMetalM93Engine::get().cleanupProcess(dyingPid);
                 {
                     uint32_t orphans[16]{};
                     size_t orphanCnt = 0;
