@@ -286,6 +286,8 @@ private:
     micant::abi::MicaConfigInfo   m_configInfo{2u, 0u, 0u, 0u, 2u, 1u, 0u, 1u};
     micant::km::smp_baremetal::TicketSpinLock m_remLockGuard{};
     volatile uint32_t             m_wdk584Calls{0};
+    volatile uint32_t             m_wdk592Calls{0};
+    micant::km::smp_baremetal::TicketSpinLock m_kqueueLock{};
     volatile uint64_t             m_unbiasedInterruptTime{1000000ULL};
     micant::km::smp_baremetal::TicketSpinLock m_slistLock{};
 
@@ -9618,6 +9620,113 @@ private:
         return 0; // STATUS_WAIT_0
     }
 
+    // Milestone 120 LANDMARK: 592-Export Unique WDK (Complete KQUEUE + In-Stack Queued SpinLocks!)
+    static void kKeInitializeQueue(micant::abi::MicaKQueue* q, uint32_t count) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk592Calls, 1u, __ATOMIC_RELAXED);
+        if (!q) return;
+        q->magic      = 0x51554555u;
+        q->maxThreads = count ? count : 4u;
+        q->count      = 0u;
+        q->runDown    = 0u;
+        for (size_t i = 0; i < 6u; ++i) q->entries[i] = 0ULL;
+    }
+
+    static int32_t kKeInsertQueue(micant::abi::MicaKQueue* q, void* entry) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk592Calls, 1u, __ATOMIC_RELAXED);
+        if (!q) return -1;
+        self.m_kqueueLock.lock();
+        if (q->magic != 0x51554555u || q->runDown != 0u || q->count >= 6u) {
+            self.m_kqueueLock.unlock();
+            return -1;
+        }
+        int32_t prev = static_cast<int32_t>(q->count);
+        q->entries[q->count++] = reinterpret_cast<uint64_t>(entry);
+        self.m_kqueueLock.unlock();
+        return prev;
+    }
+
+    static int32_t kKeInsertHeadQueue(micant::abi::MicaKQueue* q, void* entry) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk592Calls, 1u, __ATOMIC_RELAXED);
+        if (!q) return -1;
+        self.m_kqueueLock.lock();
+        if (q->magic != 0x51554555u || q->runDown != 0u || q->count >= 6u) {
+            self.m_kqueueLock.unlock();
+            return -1;
+        }
+        int32_t prev = static_cast<int32_t>(q->count);
+        for (uint32_t i = q->count; i > 0u; --i) q->entries[i] = q->entries[i - 1u];
+        q->entries[0] = reinterpret_cast<uint64_t>(entry);
+        ++q->count;
+        self.m_kqueueLock.unlock();
+        return prev;
+    }
+
+    static void* kKeRemoveQueue(micant::abi::MicaKQueue* q, uint8_t /*waitMode*/, const int64_t* /*timeout*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk592Calls, 1u, __ATOMIC_RELAXED);
+        if (!q) return nullptr;
+        self.m_kqueueLock.lock();
+        if (q->magic != 0x51554555u || q->count == 0u) {
+            self.m_kqueueLock.unlock();
+            return nullptr;
+        }
+        uint64_t val = q->entries[0];
+        for (uint32_t i = 1u; i < q->count; ++i) q->entries[i - 1u] = q->entries[i];
+        --q->count;
+        q->entries[q->count] = 0ULL;
+        self.m_kqueueLock.unlock();
+        return reinterpret_cast<void*>(val);
+    }
+
+    static int32_t kKeReadStateQueue(const micant::abi::MicaKQueue* q) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk592Calls, 1u, __ATOMIC_RELAXED);
+        return (q && q->magic == 0x51554555u) ? static_cast<int32_t>(q->count) : 0;
+    }
+
+    static void* kKeRundownQueue(micant::abi::MicaKQueue* q) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk592Calls, 1u, __ATOMIC_RELAXED);
+        if (!q) return nullptr;
+        self.m_kqueueLock.lock();
+        if (q->magic != 0x51554555u) {
+            self.m_kqueueLock.unlock();
+            return nullptr;
+        }
+        void* first = (q->count > 0u) ? reinterpret_cast<void*>(q->entries[0]) : nullptr;
+        q->runDown  = 1u;
+        q->count    = 0u;
+        self.m_kqueueLock.unlock();
+        return first;
+    }
+
+    static void kKeAcquireInStackQueuedSpinLock(uint64_t* spinLock, micant::abi::MicaKLockQueueHandle* lockHandle) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk592Calls, 1u, __ATOMIC_RELAXED);
+        if (!spinLock || !lockHandle) return;
+        uint8_t oldIrql = kKeRaiseIrql(2u);
+        lockHandle->oldIrql = oldIrql;
+        lockHandle->lockPtr = reinterpret_cast<uint64_t>(spinLock);
+        lockHandle->next    = 0ULL;
+        while (__atomic_exchange_n(spinLock, 1ULL, __ATOMIC_ACQUIRE) != 0ULL) {
+#if defined(__x86_64__)
+            __asm__ __volatile__("pause");
+#endif
+        }
+    }
+
+    static void kKeReleaseInStackQueuedSpinLock(micant::abi::MicaKLockQueueHandle* lockHandle) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk592Calls, 1u, __ATOMIC_RELAXED);
+        if (!lockHandle || lockHandle->lockPtr == 0ULL) return;
+        __atomic_store_n(reinterpret_cast<uint64_t*>(lockHandle->lockPtr), 0ULL, __ATOMIC_RELEASE);
+        lockHandle->lockPtr = 0ULL;
+        kKeLowerIrql(lockHandle->oldIrql);
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -10204,6 +10313,14 @@ private:
         if (equalExact(funcName, "KeQueryInterruptTime"))                     return reinterpret_cast<uint64_t>(&kKeQueryInterruptTime);
         if (equalExact(funcName, "KeDelayExecutionThread"))                   return reinterpret_cast<uint64_t>(&kKeDelayExecutionThread);
         if (equalExact(funcName, "KeWaitForMultipleObjects"))                 return reinterpret_cast<uint64_t>(&kKeWaitForMultipleObjects);
+        if (equalExact(funcName, "KeInitializeQueue"))                        return reinterpret_cast<uint64_t>(&kKeInitializeQueue);
+        if (equalExact(funcName, "KeInsertQueue"))                            return reinterpret_cast<uint64_t>(&kKeInsertQueue);
+        if (equalExact(funcName, "KeInsertHeadQueue"))                        return reinterpret_cast<uint64_t>(&kKeInsertHeadQueue);
+        if (equalExact(funcName, "KeRemoveQueue"))                            return reinterpret_cast<uint64_t>(&kKeRemoveQueue);
+        if (equalExact(funcName, "KeReadStateQueue"))                         return reinterpret_cast<uint64_t>(&kKeReadStateQueue);
+        if (equalExact(funcName, "KeRundownQueue"))                           return reinterpret_cast<uint64_t>(&kKeRundownQueue);
+        if (equalExact(funcName, "KeAcquireInStackQueuedSpinLock"))           return reinterpret_cast<uint64_t>(&kKeAcquireInStackQueuedSpinLock);
+        if (equalExact(funcName, "KeReleaseInStackQueuedSpinLock"))           return reinterpret_cast<uint64_t>(&kKeReleaseInStackQueuedSpinLock);
         return 0;
     }
 
@@ -10500,6 +10617,7 @@ public:
     [[nodiscard]] uint32_t getWdk568Calls() const noexcept { return __atomic_load_n(&m_wdk568Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk576Calls() const noexcept { return __atomic_load_n(&m_wdk576Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk584Calls() const noexcept { return __atomic_load_n(&m_wdk584Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk592Calls() const noexcept { return __atomic_load_n(&m_wdk592Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

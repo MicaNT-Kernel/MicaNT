@@ -2596,6 +2596,30 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x160) { // NtD3dc39IcmpVssIpropOpMica (Milestone 120, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaD3dc39IcmpVssIpropOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaD3dc39IcmpVssIpropOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.text[sizeof(req.text) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t st = HalpExecuteM120Op(callerPid, false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x161) { // NtQueryM120Telemetry (Milestone 120, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM120Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaM120Telemetry tel{};
+        HalpFillM120Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -5543,6 +5567,15 @@ uint32_t HalpExecuteM119Op(
     if (req.magic != micant::abi::MICA_M119_MAGIC) { req.statusOut = 87u; return 0xC000000Du; }
     return static_cast<uint32_t>(
         micant::km::m119_baremetal::BareMetalM119Engine::get().handleOp(req, callerPid, isAp));
+}
+
+uint32_t HalpExecuteM120Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaD3dc39IcmpVssIpropOpReq& req
+) noexcept {
+    if (req.magic != micant::abi::MICA_M120_MAGIC) { req.statusOut = 87u; return 0xC000000Du; }
+    return static_cast<uint32_t>(
+        micant::km::m120_baremetal::BareMetalM120Engine::get().handleOp(req, callerPid, isAp));
 }
 
 uint32_t HalpExecutePnpPwrOp76(
