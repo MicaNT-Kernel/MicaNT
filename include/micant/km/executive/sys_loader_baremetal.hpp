@@ -251,6 +251,7 @@ private:
     volatile uint32_t             m_wdkSwapTimeBitCalls{0};
     volatile uint32_t             m_wdkUtf8RadixCalls{0};
     volatile uint32_t             m_wdkLuidRangeCalls{0};
+    volatile uint32_t             m_wdkStrMaskLuidCalls{0};
     uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
@@ -5916,6 +5917,138 @@ private:
         return cnt;
     }
 
+    // Milestone 92: Landmark 368-Export Unique WDK (+8 Unicode, IPv4W, AccessMask & LUID Array):
+    // RtlCompareUnicodeStrings, RtlValidateUnicodeString, RtlIpv4StringToAddressW,
+    // RtlAreAllAccessesGranted, RtlAreAnyAccessesGranted, RtlMapGenericMask,
+    // RtlEqualLuid, RtlCopyLuidAndAttributesArray
+    static int32_t kRtlCompareUnicodeStrings(
+        const uint16_t* s1, size_t len1,
+        const uint16_t* s2, size_t len2,
+        uint8_t caseInsensitive
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkStrMaskLuidCalls, 1u, __ATOMIC_RELAXED);
+        size_t minLen = (len1 < len2) ? len1 : len2;
+        for (size_t i = 0; i < minLen; ++i) {
+            uint16_t c1 = s1 ? s1[i] : 0u;
+            uint16_t c2 = s2 ? s2[i] : 0u;
+            if (caseInsensitive) {
+                if (c1 >= 'a' && c1 <= 'z') c1 = static_cast<uint16_t>(c1 - 32u);
+                if (c2 >= 'a' && c2 <= 'z') c2 = static_cast<uint16_t>(c2 - 32u);
+            }
+            if (c1 != c2) return static_cast<int32_t>(c1) - static_cast<int32_t>(c2);
+        }
+        if (len1 < len2) return -1;
+        if (len1 > len2) return 1;
+        return 0;
+    }
+
+    static int32_t kRtlValidateUnicodeString(
+        uint32_t flags,
+        const micant::abi::MicaDdkUnicodeString* str
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkStrMaskLuidCalls, 1u, __ATOMIC_RELAXED);
+        if (flags != 0u) return static_cast<int32_t>(0xC000000Du); // STATUS_INVALID_PARAMETER
+        if (!str) return 0; // NULL UNICODE_STRING is valid per MSDN
+        if ((str->length & 1u) != 0u || (str->maximumLength & 1u) != 0u) return static_cast<int32_t>(0xC000000Du);
+        if (str->length > str->maximumLength) return static_cast<int32_t>(0xC000000Du);
+        if (str->maximumLength > 0u && str->buffer == nullptr) return static_cast<int32_t>(0xC000000Du);
+        return 0;
+    }
+
+    static int32_t kRtlIpv4StringToAddressW(
+        const uint16_t* s,
+        uint8_t /*strict*/,
+        const uint16_t** terminator,
+        uint32_t* addrOut
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkStrMaskLuidCalls, 1u, __ATOMIC_RELAXED);
+        if (!s || !addrOut) return static_cast<int32_t>(0xC000000Du);
+        uint8_t octets[4]{};
+        const uint16_t* p = s;
+        for (int o = 0; o < 4; ++o) {
+            if (*p < '0' || *p > '9') {
+                if (terminator) *terminator = p;
+                return static_cast<int32_t>(0xC000000Du);
+            }
+            uint32_t val = 0u;
+            while (*p >= '0' && *p <= '9') {
+                val = val * 10u + static_cast<uint32_t>(*p - '0');
+                if (val > 255u) {
+                    if (terminator) *terminator = p;
+                    return static_cast<int32_t>(0xC000000Du);
+                }
+                ++p;
+            }
+            octets[o] = static_cast<uint8_t>(val);
+            if (o < 3) {
+                if (*p != '.') {
+                    if (terminator) *terminator = p;
+                    return static_cast<int32_t>(0xC000000Du);
+                }
+                ++p;
+            }
+        }
+        if (terminator) *terminator = p;
+        // Network byte order (a.b.c.d -> bytes [a, b, c, d] in memory -> LE uint32 a|(b<<8)|(c<<16)|(d<<24))
+        *addrOut = static_cast<uint32_t>(octets[0]) |
+                   (static_cast<uint32_t>(octets[1]) << 8) |
+                   (static_cast<uint32_t>(octets[2]) << 16) |
+                   (static_cast<uint32_t>(octets[3]) << 24);
+        return 0;
+    }
+
+    static uint8_t kRtlAreAllAccessesGranted(uint32_t grantedAccess, uint32_t desiredAccess) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkStrMaskLuidCalls, 1u, __ATOMIC_RELAXED);
+        return ((~grantedAccess) & desiredAccess) == 0u ? 1u : 0u;
+    }
+
+    static uint8_t kRtlAreAnyAccessesGranted(uint32_t grantedAccess, uint32_t desiredAccess) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkStrMaskLuidCalls, 1u, __ATOMIC_RELAXED);
+        return (grantedAccess & desiredAccess) != 0u ? 1u : 0u;
+    }
+
+    static void kRtlMapGenericMask(
+        uint32_t* accessMask,
+        const micant::abi::MicaGenericMapping* genericMapping
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkStrMaskLuidCalls, 1u, __ATOMIC_RELAXED);
+        if (!accessMask || !genericMapping) return;
+        uint32_t m = *accessMask;
+        if (m & 0x80000000u) m |= genericMapping->genericRead;
+        if (m & 0x40000000u) m |= genericMapping->genericWrite;
+        if (m & 0x20000000u) m |= genericMapping->genericExecute;
+        if (m & 0x10000000u) m |= genericMapping->genericAll;
+        m &= ~0xF0000000u;
+        *accessMask = m;
+    }
+
+    static uint8_t kRtlEqualLuid(
+        const micant::abi::MicaDdkLuid* l1,
+        const micant::abi::MicaDdkLuid* l2
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkStrMaskLuidCalls, 1u, __ATOMIC_RELAXED);
+        if (!l1 || !l2) return 0u;
+        return (l1->lowPart == l2->lowPart && l1->highPart == l2->highPart) ? 1u : 0u;
+    }
+
+    static void kRtlCopyLuidAndAttributesArray(
+        uint32_t count,
+        const micant::abi::MicaDdkLuidAndAttributes* src,
+        micant::abi::MicaDdkLuidAndAttributes* dst
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkStrMaskLuidCalls, 1u, __ATOMIC_RELAXED);
+        if (!src || !dst) return;
+        for (uint32_t i = 0u; i < count; ++i) dst[i] = src[i];
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -6278,6 +6411,14 @@ private:
         if (equalExact(funcName, "RtlFindClearRuns"))                   return reinterpret_cast<uint64_t>(&kRtlFindClearRuns);
         if (equalExact(funcName, "RtlNumberOfSetBitsInRange"))          return reinterpret_cast<uint64_t>(&kRtlNumberOfSetBitsInRange);
         if (equalExact(funcName, "RtlNumberOfClearBitsInRange"))        return reinterpret_cast<uint64_t>(&kRtlNumberOfClearBitsInRange);
+        if (equalExact(funcName, "RtlCompareUnicodeStrings"))           return reinterpret_cast<uint64_t>(&kRtlCompareUnicodeStrings);
+        if (equalExact(funcName, "RtlValidateUnicodeString"))           return reinterpret_cast<uint64_t>(&kRtlValidateUnicodeString);
+        if (equalExact(funcName, "RtlIpv4StringToAddressW"))            return reinterpret_cast<uint64_t>(&kRtlIpv4StringToAddressW);
+        if (equalExact(funcName, "RtlAreAllAccessesGranted"))           return reinterpret_cast<uint64_t>(&kRtlAreAllAccessesGranted);
+        if (equalExact(funcName, "RtlAreAnyAccessesGranted"))           return reinterpret_cast<uint64_t>(&kRtlAreAnyAccessesGranted);
+        if (equalExact(funcName, "RtlMapGenericMask"))                  return reinterpret_cast<uint64_t>(&kRtlMapGenericMask);
+        if (equalExact(funcName, "RtlEqualLuid"))                       return reinterpret_cast<uint64_t>(&kRtlEqualLuid);
+        if (equalExact(funcName, "RtlCopyLuidAndAttributesArray"))      return reinterpret_cast<uint64_t>(&kRtlCopyLuidAndAttributesArray);
         return 0;
     }
 
@@ -6546,6 +6687,7 @@ public:
     [[nodiscard]] uint32_t getWdkSwapTimeBitCalls() const noexcept { return __atomic_load_n(&m_wdkSwapTimeBitCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkUtf8RadixCalls() const noexcept   { return __atomic_load_n(&m_wdkUtf8RadixCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkLuidRangeCalls() const noexcept   { return __atomic_load_n(&m_wdkLuidRangeCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkStrMaskLuidCalls() const noexcept { return __atomic_load_n(&m_wdkStrMaskLuidCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

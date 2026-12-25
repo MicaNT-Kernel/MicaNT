@@ -1922,6 +1922,31 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x128) { // NtMfMsiTapiSnmpOpMica (Milestone 92, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaMfMsiTapiSnmpOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaMfMsiTapiSnmpOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.text[sizeof(req.text) - 1]   = '\0';
+        req.extra[sizeof(req.extra) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t st = HalpExecuteM92Op(callerPid, false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x129) { // NtQueryM92Telemetry (Milestone 92, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM92Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaM92Telemetry tel{};
+        HalpFillM92Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -3671,6 +3696,74 @@ uint32_t HalpExecuteM91Op(
         }
         case micant::abi::MICA_M91_OP_IMG_NOTE_CHECKSUM: {
             eng.imgNoteChecksum(req.param1);
+            req.status = 0u;
+            return 0u;
+        }
+        default:
+            req.status = 87u;
+            return 0u;
+    }
+}
+
+uint32_t HalpExecuteM92Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaMfMsiTapiSnmpOpReq& req
+) noexcept {
+    auto& eng = micant::km::mf_msi_tapi_snmp92_baremetal::BareMetalM92Engine::get();
+    switch (req.op) {
+        case micant::abi::MICA_M92_OP_MF_STARTUP: {
+            uint64_t h = eng.mfStartup(callerPid, isAp, req.param1);
+            req.handle = h;
+            req.status = h ? 0u : 14u;
+            return 0u;
+        }
+        case micant::abi::MICA_M92_OP_MF_SHUTDOWN: {
+            req.status = eng.mfShutdown(callerPid, isAp, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_M92_OP_MF_NOTE_SAMPLE: {
+            eng.mfNoteSample(callerPid, isAp, req.handle, req.param1);
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_M92_OP_MSI_CREATE_REC: {
+            uint64_t h = eng.msiCreateRecord(callerPid, isAp, req.param1);
+            req.handle = h;
+            req.status = h ? 0u : 14u;
+            return 0u;
+        }
+        case micant::abi::MICA_M92_OP_MSI_CLOSE_HANDLE: {
+            req.status = eng.msiCloseHandle(callerPid, isAp, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_M92_OP_MSI_NOTE_FORMAT: {
+            eng.msiNoteFormat(isAp);
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_M92_OP_TAPI_INIT_APP: {
+            uint64_t h = eng.tapiAllocHandle(callerPid, isAp, 1u, 0u);
+            req.handle = h;
+            req.outVal1 = 2u; // 2 virtual sovereign telephony lines (VoIP + SoftModem)
+            req.status = h ? 0u : 14u;
+            return 0u;
+        }
+        case micant::abi::MICA_M92_OP_TAPI_SHUTDOWN: {
+            req.status = eng.tapiCloseHandle(callerPid, isAp, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_M92_OP_TAPI_OPEN_LINE: {
+            uint64_t h = eng.tapiAllocHandle(callerPid, isAp, 2u, req.param1);
+            req.handle = h;
+            req.status = h ? 0u : 14u;
+            return 0u;
+        }
+        case micant::abi::MICA_M92_OP_TAPI_CLOSE_LINE: {
+            req.status = eng.tapiCloseHandle(callerPid, isAp, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_M92_OP_SNMP_NOTE_OP: {
+            eng.snmpNoteOp(isAp);
             req.status = 0u;
             return 0u;
         }

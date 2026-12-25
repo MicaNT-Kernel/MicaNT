@@ -307,6 +307,10 @@ def main():
         ("tools/dlls/d3d9.cpp", "d3d9.dll"),
         ("tools/dlls/dinput8.cpp", "dinput8.dll"),
         ("tools/dlls/imagehlp.cpp", "imagehlp.dll"),
+        ("tools/dlls/mfplat.cpp", "mfplat.dll"),
+        ("tools/dlls/msi.cpp", "msi.dll"),
+        ("tools/dlls/tapi32.cpp", "tapi32.dll"),
+        ("tools/dlls/snmpapi.cpp", "snmpapi.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -1003,6 +1007,40 @@ def main():
                     cmd.append(str(k32_implib))
                 imagehlp_implib = repo_root / "build" / "libimagehlp.a"
                 cmd.append(f"-Wl,--out-implib,{imagehlp_implib}")
+            elif name == "mfplat.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                mfplat_implib = repo_root / "build" / "libmfplat.a"
+                cmd.append(f"-Wl,--out-implib,{mfplat_implib}")
+            elif name == "msi.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                msi_implib = repo_root / "build" / "libmsi.a"
+                cmd.append(f"-Wl,--out-implib,{msi_implib}")
+            elif name == "tapi32.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                tapi32_implib = repo_root / "build" / "libtapi32.a"
+                cmd.append(f"-Wl,--out-implib,{tapi32_implib}")
+            elif name == "snmpapi.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                snmpapi_implib = repo_root / "build" / "libsnmpapi.a"
+                cmd.append(f"-Wl,--out-implib,{snmpapi_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -2276,6 +2314,37 @@ def main():
         ]
         run_command(cmd_m91, "win32_m91_test.exe")
         print(f"      {GREEN}Compiled win32_m91_test.exe ({m91_out.stat().st_size:,} bytes, dynamic KERNEL32+OPENGL32+D3D9+DINPUT8+IMAGEHLP IAT){RESET}")
+
+    # Milestone 92: LANDMARK 82 Known DLLs (mfplat/msi-80th!/tapi32/snmpapi) + Unmodified Retail C++23 4-DLL Utility + M92 8-Test Suite (97 API-Sets, Landmark 368 WDK!)
+    unmod_m92_src = repo_root / "tools" / "unmod_m92_cxx23.cpp"
+    if unmod_m92_src.exists():
+        unmod_m92_out = system32 / "unmod_m92_cxx23.exe"
+        cmd_um92 = [
+            cxx, "-std=c++23", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m92_src), "-lmfplat", "-lmsi", "-ltapi32", "-lsnmpapi", "-luuid", "-o", str(unmod_m92_out)
+        ]
+        run_command(cmd_um92, "unmod_m92_cxx23.exe (Unmodified Retail C++23 MFPLAT+MSI+TAPI32+SNMPAPI)")
+        print(f"      {GREEN}Compiled unmod_m92_cxx23.exe ({unmod_m92_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 MFPLAT+MSI+TAPI32+SNMPAPI){RESET}")
+
+    mfplat_implib  = repo_root / "build" / "libmfplat.a"
+    msi_implib     = repo_root / "build" / "libmsi.a"
+    tapi32_implib  = repo_root / "build" / "libtapi32.a"
+    snmpapi_implib = repo_root / "build" / "libsnmpapi.a"
+    m92_src = repo_root / "tools" / "win32_m92_test.cpp"
+    if (kernel32_implib.exists() and mfplat_implib.exists() and msi_implib.exists()
+            and tapi32_implib.exists() and snmpapi_implib.exists() and m92_src.exists()):
+        m92_out = system32 / "win32_m92_test.exe"
+        cmd_m92 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m92_src),
+            str(kernel32_implib), str(mfplat_implib), str(msi_implib), str(tapi32_implib), str(snmpapi_implib),
+            "-o", str(m92_out)
+        ]
+        run_command(cmd_m92, "win32_m92_test.exe")
+        print(f"      {GREEN}Compiled win32_m92_test.exe ({m92_out.stat().st_size:,} bytes, dynamic KERNEL32+MFPLAT+MSI+TAPI32+SNMPAPI IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

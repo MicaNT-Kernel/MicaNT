@@ -67,6 +67,7 @@
 #include "micant/shared/abi/http_url_cred_scard89.hpp"
 #include "micant/shared/abi/ras_norm_cms_vhd90.hpp"
 #include "micant/shared/abi/gl_d3d9_di_img91.hpp"
+#include "micant/shared/abi/mf_msi_tapi_snmp92.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -4943,6 +4944,26 @@ __declspec(dllexport) uint64_t NtQueryM91Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaM91Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x127, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 92: Media Foundation, Windows Installer, TAPI 2.2 & SNMP (0x128 & 0x129)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtMfMsiTapiSnmpOpMica(
+    micant::abi::MicaMfMsiTapiSnmpOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaMfMsiTapiSnmpOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x128, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryM92Telemetry(
+    micant::abi::MicaM92Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaM92Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x129, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).
