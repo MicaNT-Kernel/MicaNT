@@ -439,6 +439,10 @@ def main():
         ("tools/dlls/winhvemulation.cpp", "winhvemulation.dll"),
         ("tools/dlls/msdrm.cpp", "msdrm.dll"),
         ("tools/dlls/dismapi.cpp", "dismapi.dll"),
+        ("tools/dlls/d3dx9_39.cpp", "d3dx9_39.dll"),
+        ("tools/dlls/wslapi.cpp", "wslapi.dll"),
+        ("tools/dlls/xapofx1_5.cpp", "xapofx1_5.dll"),
+        ("tools/dlls/x3daudio1_7.cpp", "x3daudio1_7.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -2269,6 +2273,40 @@ def main():
                     cmd.append(str(kernel32_implib_d))
                 dismapi_implib = repo_root / "build" / "libdismapi.a"
                 cmd.append(f"-Wl,--out-implib,{dismapi_implib}")
+            elif name == "d3dx9_39.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                d3dx939_implib = repo_root / "build" / "libd3dx9_39.a"
+                cmd.append(f"-Wl,--out-implib,{d3dx939_implib}")
+            elif name == "wslapi.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                wslapi_implib = repo_root / "build" / "libwslapi.a"
+                cmd.append(f"-Wl,--out-implib,{wslapi_implib}")
+            elif name == "xapofx1_5.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                xapofx15_implib = repo_root / "build" / "libxapofx1_5.a"
+                cmd.append(f"-Wl,--out-implib,{xapofx15_implib}")
+            elif name == "x3daudio1_7.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                x3daudio17_implib = repo_root / "build" / "libx3daudio1_7.a"
+                cmd.append(f"-Wl,--out-implib,{x3daudio17_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -4596,6 +4634,38 @@ def main():
         ]
         run_command(cmd_m124, "win32_m124_test.exe")
         print(f"      {GREEN}Compiled win32_m124_test.exe ({m124_out.stat().st_size:,} bytes, dynamic KERNEL32+D3DX9_40+WINHVEMULATION+MSDRM+DISMAPI IAT){RESET}")
+
+    # Milestone 125: 214 Known DLLs (d3dx9_39/wslapi/xapofx1_5/x3daudio1_7) | 229 API-Sets | 632 WDK | 669/669!
+    unmod_m125_src = repo_root / "tools" / "unmod_m125_cxx23.cpp"
+    if unmod_m125_src.exists():
+        unmod_m125_out = system32 / "unmod_m125_cxx23.exe"
+        cmd_um125 = [
+            cxx, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m125_src), "-ld3dx9_39", "-lwslapi", "-lxapofx1_5", "-lx3daudio1_7", "-luuid", "-o", str(unmod_m125_out)
+        ]
+        run_command(cmd_um125, "unmod_m125_cxx23.exe (Unmodified Retail C++23 D3DX9_39+WSLAPI+XAPOFX1_5+X3DAUDIO1_7)")
+        print(f"      {GREEN}Compiled unmod_m125_cxx23.exe ({unmod_m125_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 D3DX9_39+WSLAPI+XAPOFX1_5+X3DAUDIO1_7){RESET}")
+
+    d3dx939_implib    = repo_root / "build" / "libd3dx9_39.a"
+    wslapi_implib     = repo_root / "build" / "libwslapi.a"
+    xapofx15_implib   = repo_root / "build" / "libxapofx1_5.a"
+    x3daudio17_implib = repo_root / "build" / "libx3daudio1_7.a"
+    m125_src = repo_root / "tools" / "win32_m125_test.cpp"
+    if (kernel32_implib.exists() and d3dx939_implib.exists() and wslapi_implib.exists()
+            and xapofx15_implib.exists() and x3daudio17_implib.exists() and m125_src.exists()):
+        m125_out = system32 / "win32_m125_test.exe"
+        cmd_m125 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m125_src),
+            str(kernel32_implib), str(d3dx939_implib), str(wslapi_implib),
+            str(xapofx15_implib), str(x3daudio17_implib),
+            "-o", str(m125_out)
+        ]
+        run_command(cmd_m125, "win32_m125_test.exe")
+        print(f"      {GREEN}Compiled win32_m125_test.exe ({m125_out.stat().st_size:,} bytes, dynamic KERNEL32+D3DX9_39+WSLAPI+XAPOFX1_5+X3DAUDIO1_7 IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

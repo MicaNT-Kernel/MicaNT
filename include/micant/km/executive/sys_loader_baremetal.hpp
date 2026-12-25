@@ -309,6 +309,9 @@ private:
     bool                          m_pagedLookasideInUse[8]{};
     volatile uint32_t             m_targetDevChanges{0};
     micant::abi::MicaDeviceObject* m_deviceToVerify{nullptr};
+    volatile uint32_t             m_wdk632Calls{0};
+    alignas(4096) uint8_t         m_reservedMapBuf[4096]{};
+    bool                          m_reservedMapInUse{false};
     volatile uint64_t             m_unbiasedInterruptTime{1000000ULL};
     micant::km::smp_baremetal::TicketSpinLock m_slistLock{};
 
@@ -10178,6 +10181,102 @@ private:
         self.m_dmaLock.unlock();
     }
 
+    // Milestone 125: 632-Export Unique WDK (ErrorUserInduced + ReservedMapping + MDL Utilities!)
+    static uint8_t kIoIsErrorUserInduced(int32_t status) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk632Calls, 1u, __ATOMIC_RELAXED);
+        uint32_t st = static_cast<uint32_t>(status);
+        switch (st) {
+            case 0x80000013u: // STATUS_DEVICE_NOT_READY
+            case 0xC0000013u: // STATUS_NO_MEDIA_IN_DEVICE
+            case 0xC0000014u: // STATUS_UNRECOGNIZED_MEDIA
+            case 0xC00000A2u: // STATUS_MEDIA_WRITE_PROTECTED
+            case 0xC0000185u: // STATUS_IO_DEVICE_ERROR
+                return 1u;
+            default:
+                return 0u;
+        }
+    }
+
+    static void* kMmAllocateMappingAddress(size_t numBytes, uint32_t /*poolTag*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk632Calls, 1u, __ATOMIC_RELAXED);
+        if (numBytes == 0u || numBytes > sizeof(self.m_reservedMapBuf)) return nullptr;
+        void* out = nullptr;
+        self.m_dmaLock.lock();
+        if (!self.m_reservedMapInUse) {
+            self.m_reservedMapInUse = true;
+            out = self.m_reservedMapBuf;
+        }
+        self.m_dmaLock.unlock();
+        return out;
+    }
+
+    static void kMmFreeMappingAddress(void* baseAddress, uint32_t /*poolTag*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk632Calls, 1u, __ATOMIC_RELAXED);
+        self.m_dmaLock.lock();
+        if (baseAddress == self.m_reservedMapBuf) self.m_reservedMapInUse = false;
+        self.m_dmaLock.unlock();
+    }
+
+    static void* kMmMapLockedPagesWithReservedMapping(
+        void* mappingAddress, uint32_t /*poolTag*/, micant::abi::MicaWdkMdl* mdl, uint32_t /*cacheType*/
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk632Calls, 1u, __ATOMIC_RELAXED);
+        if (!mappingAddress || !mdl) return nullptr;
+        self.m_dmaLock.lock();
+        mdl->flags |= 0x0001u; // MDL_MAPPED_TO_SYSTEM_VA
+        self.m_dmaLock.unlock();
+        return mappingAddress;
+    }
+
+    static void kMmUnmapReservedMapping(void* /*baseAddress*/, uint32_t /*poolTag*/, micant::abi::MicaWdkMdl* mdl) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk632Calls, 1u, __ATOMIC_RELAXED);
+        if (!mdl) return;
+        self.m_dmaLock.lock();
+        mdl->flags &= ~0x0001u;
+        self.m_dmaLock.unlock();
+    }
+
+    static void kMmInitializeMdl(micant::abi::MicaWdkMdl* mdl, void* baseVa, size_t length) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk632Calls, 1u, __ATOMIC_RELAXED);
+        if (!mdl) return;
+        uint64_t va = reinterpret_cast<uint64_t>(baseVa);
+        self.m_dmaLock.lock();
+        mdl->magic      = 0x4D444C36u;
+        mdl->flags      = 0u;
+        mdl->startVa    = va & ~0xFFFULL;
+        mdl->byteOffset = static_cast<uint32_t>(va & 0xFFFULL);
+        mdl->byteCount  = static_cast<uint32_t>(length);
+        mdl->pageCount  = static_cast<uint32_t>((mdl->byteOffset + length + 4095u) >> 12);
+        self.m_dmaLock.unlock();
+    }
+
+    static int32_t kMmAdvanceMdl(micant::abi::MicaWdkMdl* mdl, uint32_t numBytes) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk632Calls, 1u, __ATOMIC_RELAXED);
+        if (!mdl || numBytes > mdl->byteCount) return static_cast<int32_t>(0xC000000Du);
+        self.m_dmaLock.lock();
+        mdl->byteOffset += numBytes;
+        mdl->byteCount  -= numBytes;
+        self.m_dmaLock.unlock();
+        return 0;
+    }
+
+    static int32_t kMmProtectMdlSystemAddress(micant::abi::MicaWdkMdl* mdl, uint32_t newProtect) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk632Calls, 1u, __ATOMIC_RELAXED);
+        if (!mdl || newProtect == 0u) return static_cast<int32_t>(0xC000000Du);
+        self.m_dmaLock.lock();
+        mdl->flags |= 0x0008u; // MDL_PROTECTED
+        self.m_dmaLock.unlock();
+        return 0;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -10804,6 +10903,14 @@ private:
         if (equalExact(funcName, "IoSetHardErrorOrVerifyDevice"))             return reinterpret_cast<uint64_t>(&kIoSetHardErrorOrVerifyDevice);
         if (equalExact(funcName, "IoGetDeviceToVerify"))                      return reinterpret_cast<uint64_t>(&kIoGetDeviceToVerify);
         if (equalExact(funcName, "IoSetDeviceToVerify"))                      return reinterpret_cast<uint64_t>(&kIoSetDeviceToVerify);
+        if (equalExact(funcName, "IoIsErrorUserInduced"))                     return reinterpret_cast<uint64_t>(&kIoIsErrorUserInduced);
+        if (equalExact(funcName, "MmAllocateMappingAddress"))                 return reinterpret_cast<uint64_t>(&kMmAllocateMappingAddress);
+        if (equalExact(funcName, "MmFreeMappingAddress"))                     return reinterpret_cast<uint64_t>(&kMmFreeMappingAddress);
+        if (equalExact(funcName, "MmMapLockedPagesWithReservedMapping"))      return reinterpret_cast<uint64_t>(&kMmMapLockedPagesWithReservedMapping);
+        if (equalExact(funcName, "MmUnmapReservedMapping"))                   return reinterpret_cast<uint64_t>(&kMmUnmapReservedMapping);
+        if (equalExact(funcName, "MmInitializeMdl"))                          return reinterpret_cast<uint64_t>(&kMmInitializeMdl);
+        if (equalExact(funcName, "MmAdvanceMdl"))                             return reinterpret_cast<uint64_t>(&kMmAdvanceMdl);
+        if (equalExact(funcName, "MmProtectMdlSystemAddress"))                return reinterpret_cast<uint64_t>(&kMmProtectMdlSystemAddress);
         return 0;
     }
 
@@ -11105,6 +11212,7 @@ public:
     [[nodiscard]] uint32_t getWdk608Calls() const noexcept { return __atomic_load_n(&m_wdk608Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk616Calls() const noexcept { return __atomic_load_n(&m_wdk616Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk624Calls() const noexcept { return __atomic_load_n(&m_wdk624Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk632Calls() const noexcept { return __atomic_load_n(&m_wdk632Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }
