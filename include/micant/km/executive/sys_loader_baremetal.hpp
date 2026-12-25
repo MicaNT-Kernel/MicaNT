@@ -265,6 +265,7 @@ private:
     volatile uint32_t             m_wdkRunOnceSdCalls{0};
     volatile uint32_t             m_wdkTimeAclSaclCalls{0};
     volatile uint32_t             m_wdkFragAclMathCalls{0};
+    volatile uint32_t             m_wdkLargeIntCalls{0};
 
     struct RtlRegKvEntry {
         bool     inUse;
@@ -8378,6 +8379,55 @@ private:
         return static_cast<uint32_t>(dividend / static_cast<uint64_t>(divisor));
     }
 
+    // Milestone 106: LANDMARK 480-Export Unique WDK (+8 Complete Large Integer Arithmetic Suite)
+    static uint64_t kRtlEnlargedUnsignedMultiply(uint32_t a, uint32_t b) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkLargeIntCalls, 1u, __ATOMIC_RELAXED);
+        return static_cast<uint64_t>(a) * static_cast<uint64_t>(b);
+    }
+
+    static int64_t kRtlLargeIntegerAdd(int64_t a, int64_t b) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkLargeIntCalls, 1u, __ATOMIC_RELAXED);
+        return static_cast<int64_t>(static_cast<uint64_t>(a) + static_cast<uint64_t>(b));
+    }
+
+    static int64_t kRtlLargeIntegerSubtract(int64_t a, int64_t b) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkLargeIntCalls, 1u, __ATOMIC_RELAXED);
+        return static_cast<int64_t>(static_cast<uint64_t>(a) - static_cast<uint64_t>(b));
+    }
+
+    static int64_t kRtlLargeIntegerShiftLeft(int64_t val, uint8_t shift) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkLargeIntCalls, 1u, __ATOMIC_RELAXED);
+        return static_cast<int64_t>(static_cast<uint64_t>(val) << (shift & 63u));
+    }
+
+    static uint64_t kRtlLargeIntegerShiftRight(uint64_t val, uint8_t shift) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkLargeIntCalls, 1u, __ATOMIC_RELAXED);
+        return val >> (shift & 63u);
+    }
+
+    static int64_t kRtlLargeIntegerArithmeticShift(int64_t val, uint8_t shift) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkLargeIntCalls, 1u, __ATOMIC_RELAXED);
+        return val >> (shift & 63u);
+    }
+
+    static int64_t kRtlLargeIntegerNegate(int64_t val) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkLargeIntCalls, 1u, __ATOMIC_RELAXED);
+        return static_cast<int64_t>(0ULL - static_cast<uint64_t>(val));
+    }
+
+    static int64_t kRtlConvertLongToLargeInteger(int32_t val) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkLargeIntCalls, 1u, __ATOMIC_RELAXED);
+        return static_cast<int64_t>(val);
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -8852,6 +8902,14 @@ private:
         if (equalExact(funcName, "RtlExtendedLargeIntegerDivide"))      return reinterpret_cast<uint64_t>(&kRtlExtendedLargeIntegerDivide);
         if (equalExact(funcName, "RtlEnlargedIntegerMultiply"))         return reinterpret_cast<uint64_t>(&kRtlEnlargedIntegerMultiply);
         if (equalExact(funcName, "RtlEnlargedUnsignedDivide"))          return reinterpret_cast<uint64_t>(&kRtlEnlargedUnsignedDivide);
+        if (equalExact(funcName, "RtlEnlargedUnsignedMultiply"))        return reinterpret_cast<uint64_t>(&kRtlEnlargedUnsignedMultiply);
+        if (equalExact(funcName, "RtlLargeIntegerAdd"))                 return reinterpret_cast<uint64_t>(&kRtlLargeIntegerAdd);
+        if (equalExact(funcName, "RtlLargeIntegerSubtract"))            return reinterpret_cast<uint64_t>(&kRtlLargeIntegerSubtract);
+        if (equalExact(funcName, "RtlLargeIntegerShiftLeft"))           return reinterpret_cast<uint64_t>(&kRtlLargeIntegerShiftLeft);
+        if (equalExact(funcName, "RtlLargeIntegerShiftRight"))          return reinterpret_cast<uint64_t>(&kRtlLargeIntegerShiftRight);
+        if (equalExact(funcName, "RtlLargeIntegerArithmeticShift"))     return reinterpret_cast<uint64_t>(&kRtlLargeIntegerArithmeticShift);
+        if (equalExact(funcName, "RtlLargeIntegerNegate"))              return reinterpret_cast<uint64_t>(&kRtlLargeIntegerNegate);
+        if (equalExact(funcName, "RtlConvertLongToLargeInteger"))       return reinterpret_cast<uint64_t>(&kRtlConvertLongToLargeInteger);
         return 0;
     }
 
@@ -9134,6 +9192,7 @@ public:
     [[nodiscard]] uint32_t getWdkRunOnceSdCalls() const noexcept   { return __atomic_load_n(&m_wdkRunOnceSdCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkTimeAclSaclCalls() const noexcept { return __atomic_load_n(&m_wdkTimeAclSaclCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkFragAclMathCalls() const noexcept { return __atomic_load_n(&m_wdkFragAclMathCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkLargeIntCalls() const noexcept { return __atomic_load_n(&m_wdkLargeIntCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

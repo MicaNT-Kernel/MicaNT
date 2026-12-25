@@ -1053,6 +1053,7 @@ bool HalpTerminateNonCurrentProcessFull(uint32_t targetPid, uint32_t exitCode, b
     micant::km::dmo_dd_dc_dci103_baremetal::BareMetalM103Engine::get().cleanupProcess(targetPid);
     micant::km::hlink_icm_txf_gp104_baremetal::BareMetalM104Engine::get().cleanupProcess(targetPid);
     micant::km::avicap_shf_url_ras105_baremetal::BareMetalM105Engine::get().cleanupProcess(targetPid);
+    micant::km::scard_mq_qos_ndf106_baremetal::BareMetalM106Engine::get().cleanupProcess(targetPid);
     {
         uint32_t orphans[16]{};
         size_t orphanCnt = 0;
@@ -3108,6 +3109,12 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                     return micant::km::avicap_shf_url_ras105_baremetal::BareMetalM105Engine::get().urlClose(callerPid, false, arg1) ? 0ULL : 0xC0000008ULL;
                 if (subTag == micant::abi::MICA_RASDLG_HANDLE_TAG)
                     return micant::km::avicap_shf_url_ras105_baremetal::BareMetalM105Engine::get().rasdlgClose(callerPid, false, arg1) ? 0ULL : 0xC0000008ULL;
+                if (subTag == micant::abi::MICA_MQRT_HANDLE_TAG)
+                    return micant::km::scard_mq_qos_ndf106_baremetal::BareMetalM106Engine::get().mqClose(callerPid, false, arg1) ? 0ULL : 0xC0000008ULL;
+                if (subTag == micant::abi::MICA_QOS_HANDLE_TAG)
+                    return micant::km::scard_mq_qos_ndf106_baremetal::BareMetalM106Engine::get().qosClose(callerPid, false, arg1) ? 0ULL : 0xC0000008ULL;
+                if (subTag == micant::abi::MICA_NDF_HANDLE_TAG)
+                    return micant::km::scard_mq_qos_ndf106_baremetal::BareMetalM106Engine::get().ndfClose(callerPid, false, arg1) ? 0ULL : 0xC0000008ULL;
                 return 0xC0000008ULL;
             }
             if (tag == micant::abi::MICA_TOKEN_HANDLE_TAG) {
@@ -4827,6 +4834,7 @@ uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFrame64* fr
             micant::km::dmo_dd_dc_dci103_baremetal::BareMetalM103Engine::get().cleanupProcess(dyingPid);
             micant::km::hlink_icm_txf_gp104_baremetal::BareMetalM104Engine::get().cleanupProcess(dyingPid);
             micant::km::avicap_shf_url_ras105_baremetal::BareMetalM105Engine::get().cleanupProcess(dyingPid);
+            micant::km::scard_mq_qos_ndf106_baremetal::BareMetalM106Engine::get().cleanupProcess(dyingPid);
             {
                 uint32_t orphans[16]{};
                 size_t orphanCnt = 0;
@@ -4954,6 +4962,7 @@ uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFrame64* fr
             micant::km::dmo_dd_dc_dci103_baremetal::BareMetalM103Engine::get().cleanupProcess(dyingPid);
             micant::km::hlink_icm_txf_gp104_baremetal::BareMetalM104Engine::get().cleanupProcess(dyingPid);
             micant::km::avicap_shf_url_ras105_baremetal::BareMetalM105Engine::get().cleanupProcess(dyingPid);
+            micant::km::scard_mq_qos_ndf106_baremetal::BareMetalM106Engine::get().cleanupProcess(dyingPid);
                 {
                     uint32_t orphans[16]{};
                     size_t orphanCnt = 0;
@@ -8038,6 +8047,7 @@ extern "C" micant::NtStatus KiSystemStartup(
             // Milestone 104: Initialize Ring-0 Hlink, ICM32, TxFW32 & GPEdit Engine (LANDMARK 130 Known DLLs + 145 API-Sets + 464 WDK + 501 LIVE TESTS!)
             micant::km::hlink_icm_txf_gp104_baremetal::BareMetalM104Engine::get().initialize();
             micant::km::avicap_shf_url_ras105_baremetal::BareMetalM105Engine::get().initialize();
+            micant::km::scard_mq_qos_ndf106_baremetal::BareMetalM106Engine::get().initialize();
             sysLdr.setKtm82Sinks(
                 [](uint64_t* outH, const uint8_t* optUow, uint32_t isoLvl, uint32_t isoFlg, uint32_t toMs, const char* desc) noexcept -> int32_t {
                     if (!outH) return static_cast<int32_t>(0xC000000Du);

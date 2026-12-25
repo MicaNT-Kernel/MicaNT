@@ -363,6 +363,10 @@ def main():
         ("tools/dlls/shfolder.cpp", "shfolder.dll"),
         ("tools/dlls/url.cpp", "url.dll"),
         ("tools/dlls/rasdlg.cpp", "rasdlg.dll"),
+        ("tools/dlls/scarddlg.cpp", "scarddlg.dll"),
+        ("tools/dlls/mqrt.cpp", "mqrt.dll"),
+        ("tools/dlls/qwave.cpp", "qwave.dll"),
+        ("tools/dlls/ndfapi.cpp", "ndfapi.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -1526,6 +1530,34 @@ def main():
                     cmd.append(str(ntdll_implib))
                 rasdlg_implib = repo_root / "build" / "librasdlg.a"
                 cmd.append(f"-Wl,--out-implib,{rasdlg_implib}")
+            elif name == "scarddlg.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                scarddlg_implib = repo_root / "build" / "libscarddlg.a"
+                cmd.append(f"-Wl,--out-implib,{scarddlg_implib}")
+            elif name == "mqrt.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                mqrt_implib = repo_root / "build" / "libmqrt.a"
+                cmd.append(f"-Wl,--out-implib,{mqrt_implib}")
+            elif name == "qwave.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                qwave_implib = repo_root / "build" / "libqwave.a"
+                cmd.append(f"-Wl,--out-implib,{qwave_implib}")
+            elif name == "ndfapi.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                ndfapi_implib = repo_root / "build" / "libndfapi.a"
+                cmd.append(f"-Wl,--out-implib,{ndfapi_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -3245,6 +3277,38 @@ def main():
         ]
         run_command(cmd_m105, "win32_m105_test.exe")
         print(f"      {GREEN}Compiled win32_m105_test.exe ({m105_out.stat().st_size:,} bytes, dynamic KERNEL32+NTDLL+AVICAP32+SHFOLDER+URL+RASDLG IAT){RESET}")
+
+    # Milestone 106: 138 Known DLLs (scarddlg/mqrt/qwave/ndfapi) + LANDMARK 153 API-Sets (150+!) + LANDMARK 480 WDK!
+    unmod_m106_src = repo_root / "tools" / "unmod_m106_cxx23.cpp"
+    if unmod_m106_src.exists():
+        unmod_m106_out = system32 / "unmod_m106_cxx23.exe"
+        cmd_um106 = [
+            cxx, "-std=c++23", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m106_src), "-lscarddlg", "-lmqrt", "-lqwave", "-lndfapi", "-o", str(unmod_m106_out)
+        ]
+        run_command(cmd_um106, "unmod_m106_cxx23.exe (Unmodified Retail C++23 SCARDDLG+MQRT+QWAVE+NDFAPI)")
+        print(f"      {GREEN}Compiled unmod_m106_cxx23.exe ({unmod_m106_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 SCARDDLG+MQRT+QWAVE+NDFAPI){RESET}")
+
+    scarddlg_implib = repo_root / "build" / "libscarddlg.a"
+    mqrt_implib     = repo_root / "build" / "libmqrt.a"
+    qwave_implib    = repo_root / "build" / "libqwave.a"
+    ndfapi_implib   = repo_root / "build" / "libndfapi.a"
+    m106_src = repo_root / "tools" / "win32_m106_test.cpp"
+    if (kernel32_implib.exists() and scarddlg_implib.exists() and mqrt_implib.exists()
+            and qwave_implib.exists() and ndfapi_implib.exists() and m106_src.exists()):
+        m106_out = system32 / "win32_m106_test.exe"
+        cmd_m106 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m106_src),
+            str(kernel32_implib), str(scarddlg_implib), str(mqrt_implib),
+            str(qwave_implib), str(ndfapi_implib),
+            "-o", str(m106_out)
+        ]
+        run_command(cmd_m106, "win32_m106_test.exe")
+        print(f"      {GREEN}Compiled win32_m106_test.exe ({m106_out.stat().st_size:,} bytes, dynamic KERNEL32+SCARDDLG+MQRT+QWAVE+NDFAPI IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

@@ -81,6 +81,7 @@
 #include "micant/shared/abi/dmo_dd_dc_dci103.hpp"
 #include "micant/shared/abi/hlink_icm_txf_gp104.hpp"
 #include "micant/shared/abi/avicap_shf_url_ras105.hpp"
+#include "micant/shared/abi/scard_mq_qos_ndf106.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5237,6 +5238,26 @@ __declspec(dllexport) uint64_t NtQueryM105Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaM105Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x143, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 106: 138 Known DLLs (scarddlg/mqrt/qwave/ndfapi) + LANDMARK 153 API-Sets + LANDMARK 480 WDK (0x144 & 0x145)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtScMqQosNdfOpMica(
+    micant::abi::MicaScMqQosNdfOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaScMqQosNdfOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x144, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryM106Telemetry(
+    micant::abi::MicaM106Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaM106Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x145, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).
