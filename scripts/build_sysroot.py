@@ -383,6 +383,10 @@ def main():
         ("tools/dlls/ntlanman.cpp", "ntlanman.dll"),
         ("tools/dlls/sti.cpp", "sti.dll"),
         ("tools/dlls/samlib.cpp", "samlib.dll"),
+        ("tools/dlls/p2pgraph.cpp", "p2pgraph.dll"),
+        ("tools/dlls/mprapi.cpp", "mprapi.dll"),
+        ("tools/dlls/dpapi.cpp", "dpapi.dll"),
+        ("tools/dlls/dhcpcsvc6.cpp", "dhcpcsvc6.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -1710,6 +1714,46 @@ def main():
                     cmd.append(str(kernel32_implib_d))
                 samlib_implib = repo_root / "build" / "libsamlib.a"
                 cmd.append(f"-Wl,--out-implib,{samlib_implib}")
+            elif name == "p2pgraph.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                p2pgraph_implib = repo_root / "build" / "libp2pgraph.a"
+                cmd.append(f"-Wl,--out-implib,{p2pgraph_implib}")
+            elif name == "mprapi.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                mprapi_implib = repo_root / "build" / "libmprapi.a"
+                cmd.append(f"-Wl,--out-implib,{mprapi_implib}")
+            elif name == "dpapi.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                dpapi_implib = repo_root / "build" / "libdpapi.a"
+                cmd.append(f"-Wl,--out-implib,{dpapi_implib}")
+            elif name == "dhcpcsvc6.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                dhcpcsvc6_implib = repo_root / "build" / "libdhcpcsvc6.a"
+                cmd.append(f"-Wl,--out-implib,{dhcpcsvc6_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -3589,6 +3633,38 @@ def main():
         ]
         run_command(cmd_m110, "win32_m110_test.exe")
         print(f"      {GREEN}Compiled win32_m110_test.exe ({m110_out.stat().st_size:,} bytes, dynamic KERNEL32+MF+NTLANMAN+STI+SAMLIB IAT){RESET}")
+
+    # Milestone 111: 158 Known DLLs (p2pgraph/mprapi/dpapi/dhcpcsvc6) + 173 API-Sets + LANDMARK 520 WDK
+    unmod_m111_src = repo_root / "tools" / "unmod_m111_cxx23.cpp"
+    if unmod_m111_src.exists():
+        unmod_m111_out = system32 / "unmod_m111_cxx23.exe"
+        cmd_um111 = [
+            cxx, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m111_src), "-lp2pgraph", "-lmprapi", "-ldpapi", "-ldhcpcsvc6", "-o", str(unmod_m111_out)
+        ]
+        run_command(cmd_um111, "unmod_m111_cxx23.exe (Unmodified Retail C++23 P2PGRAPH+MPRAPI+DPAPI+DHCPCSVC6)")
+        print(f"      {GREEN}Compiled unmod_m111_cxx23.exe ({unmod_m111_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 P2PGRAPH+MPRAPI+DPAPI+DHCPCSVC6){RESET}")
+
+    p2pgraph_implib  = repo_root / "build" / "libp2pgraph.a"
+    mprapi_implib    = repo_root / "build" / "libmprapi.a"
+    dpapi_implib     = repo_root / "build" / "libdpapi.a"
+    dhcpcsvc6_implib = repo_root / "build" / "libdhcpcsvc6.a"
+    m111_src = repo_root / "tools" / "win32_m111_test.cpp"
+    if (kernel32_implib.exists() and p2pgraph_implib.exists() and mprapi_implib.exists()
+            and dpapi_implib.exists() and dhcpcsvc6_implib.exists() and m111_src.exists()):
+        m111_out = system32 / "win32_m111_test.exe"
+        cmd_m111 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m111_src),
+            str(kernel32_implib), str(p2pgraph_implib), str(mprapi_implib),
+            str(dpapi_implib), str(dhcpcsvc6_implib),
+            "-o", str(m111_out)
+        ]
+        run_command(cmd_m111, "win32_m111_test.exe")
+        print(f"      {GREEN}Compiled win32_m111_test.exe ({m111_out.stat().st_size:,} bytes, dynamic KERNEL32+P2PGRAPH+MPRAPI+DPAPI+DHCPCSVC6 IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

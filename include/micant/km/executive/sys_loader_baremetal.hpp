@@ -270,6 +270,7 @@ private:
     volatile uint32_t             m_wdkSListAlignCalls{0};
     volatile uint32_t             m_wdk504LandmarkCalls{0};
     volatile uint32_t             m_wdk512LandmarkCalls{0};
+    volatile uint32_t             m_wdk520Calls{0};
     volatile uint64_t             m_unbiasedInterruptTime{1000000ULL};
     micant::km::smp_baremetal::TicketSpinLock m_slistLock{};
 
@@ -8828,6 +8829,115 @@ private:
         return kMdlHeaderBytes + static_cast<size_t>(pages) * sizeof(uint64_t);
     }
 
+    // Milestone 111 LANDMARK: 520-Export Unique WDK!
+    static int32_t kRtlGenerate8dot3Name(
+        const micant::abi::MicaDdkUnicodeString* name,
+        uint8_t /*allowExtendedChars*/,
+        void* /*ctx*/,
+        micant::abi::MicaDdkUnicodeString* name8dot3
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk520Calls, 1u, __ATOMIC_RELAXED);
+        if (!name || !name->buffer || !name8dot3 || !name8dot3->buffer || name8dot3->maximumLength < 24u) {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        size_t chars = name->length / 2u;
+        size_t lastDot = chars;
+        for (size_t i = 0; i < chars; ++i) {
+            if (name->buffer[i] == '.') lastDot = i;
+        }
+        size_t outPos = 0u;
+        auto toUp = [](uint16_t c) noexcept -> uint16_t {
+            return (c >= 'a' && c <= 'z') ? static_cast<uint16_t>(c - ('a' - 'A')) : c;
+        };
+        size_t baseSrc = 0u;
+        for (size_t i = 0; i < lastDot && baseSrc < 6u; ++i) {
+            uint16_t c = name->buffer[i];
+            if (c == ' ' || c == '.') continue;
+            name8dot3->buffer[outPos++] = toUp(c);
+            ++baseSrc;
+        }
+        if (outPos == 0u) name8dot3->buffer[outPos++] = 'M';
+        name8dot3->buffer[outPos++] = '~';
+        name8dot3->buffer[outPos++] = '1';
+        if (lastDot < chars && (lastDot + 1u) < chars) {
+            name8dot3->buffer[outPos++] = '.';
+            size_t extCnt = 0u;
+            for (size_t i = lastDot + 1u; i < chars && extCnt < 3u; ++i) {
+                uint16_t c = name->buffer[i];
+                if (c == ' ' || c == '.') continue;
+                name8dot3->buffer[outPos++] = toUp(c);
+                ++extCnt;
+            }
+        }
+        name8dot3->length = static_cast<uint16_t>(outPos * 2u);
+        return 0;
+    }
+
+    static int32_t kRtlUpcaseUnicodeStringToCountedOemString(
+        micant::abi::MicaDdkAnsiString* dst,
+        const micant::abi::MicaDdkUnicodeString* src,
+        uint8_t allocateDst
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk520Calls, 1u, __ATOMIC_RELAXED);
+        if (!dst || !src || (src->length > 0u && !src->buffer)) return static_cast<int32_t>(0xC000000Du);
+        size_t chars = src->length / 2u;
+        if (allocateDst != 0u) {
+            char* mem = static_cast<char*>(kExAllocatePoolWithTag(0u, chars + 1u, 0x3131314Du));
+            if (!mem) return static_cast<int32_t>(0xC0000017u);
+            dst->buffer = mem;
+            dst->maximumLength = static_cast<uint16_t>(chars);
+        }
+        if (!dst->buffer || dst->maximumLength < chars) return static_cast<int32_t>(0x80000005u);
+        for (size_t i = 0; i < chars; ++i) {
+            uint16_t c = src->buffer[i];
+            if (c >= 'a' && c <= 'z') c = static_cast<uint16_t>(c - ('a' - 'A'));
+            dst->buffer[i] = static_cast<char>(c & 0x7Fu);
+        }
+        dst->length = static_cast<uint16_t>(chars);
+        return 0;
+    }
+
+    static uint32_t kRtlOemStringToUnicodeSize(const micant::abi::MicaDdkAnsiString* oem) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk520Calls, 1u, __ATOMIC_RELAXED);
+        if (!oem) return 2u;
+        return (static_cast<uint32_t>(oem->length) + 1u) * 2u;
+    }
+
+    static uint32_t kRtlUnicodeStringToOemSize(const micant::abi::MicaDdkUnicodeString* uni) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk520Calls, 1u, __ATOMIC_RELAXED);
+        if (!uni) return 1u;
+        return (static_cast<uint32_t>(uni->length) / 2u) + 1u;
+    }
+
+    static uint32_t kKeQueryRuntimeThread(void* /*thread*/, uint32_t* userTime) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk520Calls, 1u, __ATOMIC_RELAXED);
+        if (userTime) *userTime = 24u;
+        return 12u; // Kernel-mode tick runtime
+    }
+
+    static uint32_t kMmGetMdlByteCount(const micant::abi::MicaWdkMdl* mdl) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk520Calls, 1u, __ATOMIC_RELAXED);
+        return mdl ? mdl->byteCount : 0u;
+    }
+
+    static uint32_t kMmGetMdlByteOffset(const micant::abi::MicaWdkMdl* mdl) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk520Calls, 1u, __ATOMIC_RELAXED);
+        return mdl ? mdl->byteOffset : 0u;
+    }
+
+    static void* kMmGetMdlVirtualAddress(const micant::abi::MicaWdkMdl* mdl) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk520Calls, 1u, __ATOMIC_RELAXED);
+        return mdl ? reinterpret_cast<void*>(mdl->startVa + static_cast<uint64_t>(mdl->byteOffset)) : nullptr;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -9340,8 +9450,16 @@ private:
         if (equalExact(funcName, "RtlUnicodeStringToAnsiSize"))         return reinterpret_cast<uint64_t>(&kRtlUnicodeStringToAnsiSize);
         if (equalExact(funcName, "ExVerifySuite"))                      return reinterpret_cast<uint64_t>(&kExVerifySuite);
         if (equalExact(funcName, "KeGetPreviousMode"))                  return reinterpret_cast<uint64_t>(&kKeGetPreviousMode);
-        if (equalExact(funcName, "KeQueryUnbiasedInterruptTime"))       return reinterpret_cast<uint64_t>(&kKeQueryUnbiasedInterruptTime);
-        if (equalExact(funcName, "MmSizeOfMdl"))                        return reinterpret_cast<uint64_t>(&kMmSizeOfMdl);
+        if (equalExact(funcName, "KeQueryUnbiasedInterruptTime"))             return reinterpret_cast<uint64_t>(&kKeQueryUnbiasedInterruptTime);
+        if (equalExact(funcName, "MmSizeOfMdl"))                              return reinterpret_cast<uint64_t>(&kMmSizeOfMdl);
+        if (equalExact(funcName, "RtlGenerate8dot3Name"))                     return reinterpret_cast<uint64_t>(&kRtlGenerate8dot3Name);
+        if (equalExact(funcName, "RtlUpcaseUnicodeStringToCountedOemString")) return reinterpret_cast<uint64_t>(&kRtlUpcaseUnicodeStringToCountedOemString);
+        if (equalExact(funcName, "RtlOemStringToUnicodeSize"))                return reinterpret_cast<uint64_t>(&kRtlOemStringToUnicodeSize);
+        if (equalExact(funcName, "RtlUnicodeStringToOemSize"))                return reinterpret_cast<uint64_t>(&kRtlUnicodeStringToOemSize);
+        if (equalExact(funcName, "KeQueryRuntimeThread"))                     return reinterpret_cast<uint64_t>(&kKeQueryRuntimeThread);
+        if (equalExact(funcName, "MmGetMdlByteCount"))                        return reinterpret_cast<uint64_t>(&kMmGetMdlByteCount);
+        if (equalExact(funcName, "MmGetMdlByteOffset"))                       return reinterpret_cast<uint64_t>(&kMmGetMdlByteOffset);
+        if (equalExact(funcName, "MmGetMdlVirtualAddress"))                   return reinterpret_cast<uint64_t>(&kMmGetMdlVirtualAddress);
         return 0;
     }
 
@@ -9629,6 +9747,7 @@ public:
     [[nodiscard]] uint32_t getWdkSListAlignCalls() const noexcept { return __atomic_load_n(&m_wdkSListAlignCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk504LandmarkCalls() const noexcept { return __atomic_load_n(&m_wdk504LandmarkCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk512LandmarkCalls() const noexcept { return __atomic_load_n(&m_wdk512LandmarkCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk520Calls() const noexcept { return __atomic_load_n(&m_wdk520Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

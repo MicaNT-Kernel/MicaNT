@@ -86,6 +86,7 @@
 #include "micant/shared/abi/ws_cps_wsk_mfrw108.hpp"
 #include "micant/shared/abi/wds_evr_p2p_sch109.hpp"
 #include "micant/shared/abi/mf_lan_sti_sam110.hpp"
+#include "micant/shared/abi/p2pg_mpr_dp_dh6_111.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5342,6 +5343,26 @@ __declspec(dllexport) uint64_t NtQueryM110Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaM110Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x14D, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 111: 158 Known DLLs (p2pgraph/mprapi/dpapi/dhcpcsvc6) + 173 API-Sets + LANDMARK 520 WDK (0x14E & 0x14F)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtP2pgMprDpDh6OpMica(
+    micant::abi::MicaP2pgMprDpDh6OpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaP2pgMprDpDh6OpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x14E, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryM111Telemetry(
+    micant::abi::MicaM111Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaM111Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x14F, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).
