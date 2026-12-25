@@ -742,6 +742,23 @@ extern "C" __attribute__((naked)) void KiApClockInterruptStub() {
     return ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? static_cast<uint64_t>(st) : 0xC0000005ULL;
 }
 
+[[gnu::noinline]] static uint64_t KiApHandleM98Op(
+    const micant::km::smp_baremetal::SmpThreadSlot* th,
+    const micant::km::ps_baremetal::Cr3ProcessSlot* ownerProc,
+    uint32_t apPid,
+    uint64_t arg1,
+    uint64_t arg2
+) noexcept {
+    if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaEseTdhDxvaWicOpReq)) {
+        return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+    }
+    micant::abi::MicaEseTdhDxvaWicOpReq req{};
+    if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) return 0xC0000005ULL;
+    req.text[sizeof(req.text) - 1] = '\0';
+    uint32_t st = HalpExecuteM98Op(apPid, true, req);
+    return ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? static_cast<uint64_t>(st) : 0xC0000005ULL;
+}
+
 static uint64_t KiApSyscallDispatchImpl(
     micant::km::smp_baremetal::KpcrBareMetal64* kpcr,
     micant::km::ps_baremetal::TrapFrame64* frame,
@@ -1546,6 +1563,20 @@ static uint64_t KiApSyscallDispatchImpl(
         }
         micant::abi::MicaM97Telemetry tel{};
         HalpFillM97Telemetry(tel);
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0x134) { // Milestone 98: NtEseTdhDxvaWicOpMica from any AP core (isolated frame)!
+        frame->rax = KiApHandleM98Op(th, ownerProc, apPid, arg1, arg2);
+        return 0;
+    }
+    if (ssn == 0x135) { // Milestone 98: NtQueryM98Telemetry from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM98Telemetry)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaM98Telemetry tel{};
+        HalpFillM98Telemetry(tel);
         frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         return 0;
     }
@@ -2495,6 +2526,18 @@ static uint64_t KiApSyscallDispatchImpl(
         }
         if ((arg1 & 0xFF000000ULL) == micant::abi::MICA_SENS_HANDLE_TAG) {
             frame->rax = micant::km::rm_slc_sfc_sens97_baremetal::BareMetalM97Engine::get().sensClose(apPid, true, arg1) ? 0ULL : micant::abi::MICA_STATUS_INVALID_HANDLE;
+            return 0;
+        }
+        if ((arg1 & 0xFF000000ULL) == micant::abi::MICA_ESENT_HANDLE_TAG) {
+            frame->rax = micant::km::ese_tdh_dxva_wic98_baremetal::BareMetalM98Engine::get().eseTerm(apPid, true, arg1) ? 0ULL : micant::abi::MICA_STATUS_INVALID_HANDLE;
+            return 0;
+        }
+        if ((arg1 & 0xFF000000ULL) == micant::abi::MICA_DXVA2_HANDLE_TAG) {
+            frame->rax = micant::km::ese_tdh_dxva_wic98_baremetal::BareMetalM98Engine::get().dxvaClose(apPid, true, arg1) ? 0ULL : micant::abi::MICA_STATUS_INVALID_HANDLE;
+            return 0;
+        }
+        if ((arg1 & 0xFF000000ULL) == micant::abi::MICA_WIC_HANDLE_TAG) {
+            frame->rax = micant::km::ese_tdh_dxva_wic98_baremetal::BareMetalM98Engine::get().wicClose(apPid, true, arg1) ? 0ULL : micant::abi::MICA_STATUS_INVALID_HANDLE;
             return 0;
         }
         if (micant::km::net_stack::BareMetalNdisAfdEngine::isAfdHandle(arg1)) {

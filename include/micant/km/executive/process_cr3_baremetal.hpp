@@ -77,7 +77,7 @@ inline constexpr size_t   PROC_STACK_SIZE           = 64 * 1024;  // 64 KB (16 x
 inline constexpr uint64_t PROC_VA_STACK_TOP         = PROC_VA_STACK_BASE + PROC_STACK_SIZE - 8; // RSP % 16 == 8
 
 inline constexpr uint64_t PROC_VA_TEB_BASE   = 0x00000080'00300000ULL;
-inline constexpr size_t   PROC_TEB_SIZE      = 32 * 1024;  // 32 KB (8 x 4KB pages: PEB/TEB + Cmd/Env + 32-mod Ldr + TLS + API-Set v6)
+inline constexpr size_t   PROC_TEB_SIZE      = 64 * 1024;  // 64 KB (16 x 4KB pages: PEB/TEB + Cmd/Env + 32-mod Ldr + TLS + 48 KiB API-Set v6)
 inline constexpr uint64_t PROC_VA_PEB        = PROC_VA_TEB_BASE + 0x0000ULL;
 inline constexpr uint64_t PROC_VA_TEB        = PROC_VA_TEB_BASE + 0x0200ULL;
 
@@ -2086,8 +2086,8 @@ public:
         (void)wow64_baremetal::writeWow64U32(wowPdpt0, peb32 + micant::abi::PEB32_STD_OUT_OFF,    0x11u);
         (void)wow64_baremetal::writeWow64U32(wowPdpt0, peb32 + micant::abi::PEB32_STD_ERR_OFF,    0x12u);
 
-        // Serialize Windows 10/11 binary API-Set Schema v6 directly into PEB32+0x4000!
-        static uint8_t s_apiSet32Tmp[16384];
+        // Serialize Windows 10/11 binary API-Set Schema v6 directly into PEB32+0x4000 (48 KiB capacity)!
+        static uint8_t s_apiSet32Tmp[49152];
         size_t apiSz = micant::abi::buildApiSetNamespaceV6(s_apiSet32Tmp, sizeof(s_apiSet32Tmp));
         if (apiSz > 0) {
             (void)wow64_baremetal::writeWow64Bytes(wowPdpt0, peb32 + micant::abi::PEB32_APISET_TABLE_OFF, s_apiSet32Tmp, apiSz);

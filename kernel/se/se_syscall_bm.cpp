@@ -2068,6 +2068,30 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x134) { // NtEseTdhDxvaWicOpMica (Milestone 98, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaEseTdhDxvaWicOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaEseTdhDxvaWicOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.text[sizeof(req.text) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t st = HalpExecuteM98Op(callerPid, false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x135) { // NtQueryM98Telemetry (Milestone 98, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM98Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaM98Telemetry tel{};
+        HalpFillM98Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -4178,6 +4202,67 @@ uint32_t HalpExecuteM97Op(
             uint32_t flg = 0u, spd = 0u;
             bool ok = eng.sensProbe(isAp, req.text, flg, spd);
             req.outVal1 = flg; req.outVal2 = spd; req.status = ok ? 0u : 1231u; return 0u;
+        }
+        default:
+            req.status = 87u; return 0xC000000Du;
+    }
+}
+
+uint32_t HalpExecuteM98Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaEseTdhDxvaWicOpReq& req
+) noexcept {
+    auto& eng = micant::km::ese_tdh_dxva_wic98_baremetal::BareMetalM98Engine::get();
+    switch (req.op) {
+        case micant::abi::MICA_M98_OP_ESE_CREATE_INST: {
+            uint64_t h = eng.eseCreate(callerPid, isAp, req.text);
+            req.handle = h; req.status = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M98_OP_ESE_TERM_INST: {
+            bool ok = eng.eseTerm(callerPid, isAp, req.handle);
+            req.status = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M98_OP_ESE_PUT_ROW: {
+            bool ok = eng.esePutRow(callerPid, isAp, req.handle, req.param1, req.payload, req.param2);
+            req.status = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M98_OP_ESE_GET_ROW: {
+            uint32_t len = 0u;
+            bool ok = eng.eseGetRow(callerPid, isAp, req.handle, req.payload, len);
+            req.outVal1 = len; req.status = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M98_OP_TDH_ENUM: {
+            eng.tdhNoteEnum(isAp);
+            req.status = 0u; return 0u;
+        }
+        case micant::abi::MICA_M98_OP_DXVA_OPEN_MON: {
+            uint64_t h = eng.dxvaOpen(callerPid, isAp);
+            req.handle = h; req.status = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M98_OP_DXVA_CLOSE_MON: {
+            bool ok = eng.dxvaClose(callerPid, isAp, req.handle);
+            req.status = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M98_OP_DXVA_GET_BRIGHT: {
+            uint32_t v = 0u;
+            bool ok = eng.dxvaGetBrightOrContrast(callerPid, isAp, req.handle, req.param1 != 0u, v);
+            req.outVal1 = v; req.status = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M98_OP_DXVA_SET_BRIGHT: {
+            bool ok = eng.dxvaSetBrightOrContrast(callerPid, isAp, req.handle, req.param1 != 0u, req.param2);
+            req.status = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M98_OP_WIC_OPEN_CTX: {
+            uint64_t h = eng.wicOpen(callerPid, isAp, req.param1, req.param2);
+            req.handle = h; req.status = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M98_OP_WIC_CLOSE_CTX: {
+            bool ok = eng.wicClose(callerPid, isAp, req.handle);
+            req.status = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M98_OP_WIC_NOTE_OP: {
+            eng.wicNoteOp(isAp);
+            req.status = 0u; return 0u;
         }
         default:
             req.status = 87u; return 0xC000000Du;

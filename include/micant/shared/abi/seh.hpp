@@ -150,7 +150,7 @@ inline constexpr uint32_t MICA_PEB_LDR_TABLE_OFFSET     = 0x1800u;
 inline constexpr uint32_t MICA_PEB_TLS_ARRAY_OFFSET     = 0x3800u;
 inline constexpr uint32_t MICA_PEB_TLS_DATA_OFFSET      = 0x3880u;
 inline constexpr uint32_t MICA_PEB_APISET_TABLE_OFFSET  = 0x4000u;
-inline constexpr uint32_t MICA_PEB_APISET_TABLE_SIZE    = 16384u;
+inline constexpr uint32_t MICA_PEB_APISET_TABLE_SIZE    = 49152u; // 48 KiB (PEB+0x4000..0xFFFF, scales to 350+ API-Set v6 contracts)
 inline constexpr uint32_t MICA_PEB_LDR_MAGIC            = 0x52444C4Du; // "MLDR"
 inline constexpr uint32_t MICA_PEB_LDR_MAX_MODULES      = 32u;
 

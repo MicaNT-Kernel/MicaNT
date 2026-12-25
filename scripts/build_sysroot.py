@@ -331,6 +331,10 @@ def main():
         ("tools/dlls/slc.cpp", "slc.dll"),
         ("tools/dlls/sfc.cpp", "sfc.dll"),
         ("tools/dlls/sensapi.cpp", "sensapi.dll"),
+        ("tools/dlls/esent.cpp", "esent.dll"),
+        ("tools/dlls/tdh.cpp", "tdh.dll"),
+        ("tools/dlls/dxva2.cpp", "dxva2.dll"),
+        ("tools/dlls/windowscodecs.cpp", "windowscodecs.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -1228,6 +1232,40 @@ def main():
                     cmd.append(str(ntdll_implib))
                 sens_implib = repo_root / "build" / "libsensapi.a"
                 cmd.append(f"-Wl,--out-implib,{sens_implib}")
+            elif name == "esent.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                ese_implib = repo_root / "build" / "libesent.a"
+                cmd.append(f"-Wl,--out-implib,{ese_implib}")
+            elif name == "tdh.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                tdh_implib = repo_root / "build" / "libtdh.a"
+                cmd.append(f"-Wl,--out-implib,{tdh_implib}")
+            elif name == "dxva2.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                dxva_implib = repo_root / "build" / "libdxva2.a"
+                cmd.append(f"-Wl,--out-implib,{dxva_implib}")
+            elif name == "windowscodecs.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                wic_implib = repo_root / "build" / "libwindowscodecs.a"
+                cmd.append(f"-Wl,--out-implib,{wic_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -2689,6 +2727,37 @@ def main():
         ]
         run_command(cmd_m97, "win32_m97_test.exe")
         print(f"      {GREEN}Compiled win32_m97_test.exe ({m97_out.stat().st_size:,} bytes, dynamic KERNEL32+NTDLL+RSTRTMGR+SLC+SFC+SENSAPI IAT){RESET}")
+
+    # Milestone 98: 106 Known DLLs (esent/tdh/dxva2/windowscodecs) + 121 API-Sets + LANDMARK 416 WDK!
+    unmod_m98_src = repo_root / "tools" / "unmod_m98_cxx23.cpp"
+    if unmod_m98_src.exists():
+        unmod_m98_out = system32 / "unmod_m98_cxx23.exe"
+        cmd_um98 = [
+            cxx, "-std=c++23", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m98_src), "-lesent", "-ltdh", "-ldxva2", "-lwindowscodecs", "-luuid", "-o", str(unmod_m98_out)
+        ]
+        run_command(cmd_um98, "unmod_m98_cxx23.exe (Unmodified Retail C++23 ESENT+TDH+DXVA2+WINDOWSCODECS)")
+        print(f"      {GREEN}Compiled unmod_m98_cxx23.exe ({unmod_m98_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 ESENT+TDH+DXVA2+WINDOWSCODECS){RESET}")
+
+    ese_implib  = repo_root / "build" / "libesent.a"
+    tdh_implib  = repo_root / "build" / "libtdh.a"
+    dxva_implib = repo_root / "build" / "libdxva2.a"
+    wic_implib  = repo_root / "build" / "libwindowscodecs.a"
+    m98_src = repo_root / "tools" / "win32_m98_test.cpp"
+    if (kernel32_implib.exists() and ese_implib.exists() and tdh_implib.exists()
+            and dxva_implib.exists() and wic_implib.exists() and m98_src.exists()):
+        m98_out = system32 / "win32_m98_test.exe"
+        cmd_m98 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m98_src),
+            str(kernel32_implib), str(ese_implib), str(tdh_implib), str(dxva_implib), str(wic_implib),
+            "-o", str(m98_out)
+        ]
+        run_command(cmd_m98, "win32_m98_test.exe")
+        print(f"      {GREEN}Compiled win32_m98_test.exe ({m98_out.stat().st_size:,} bytes, dynamic KERNEL32+ESENT+TDH+DXVA2+WINDOWSCODECS IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
