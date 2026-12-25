@@ -266,6 +266,7 @@ private:
     volatile uint32_t             m_wdkTimeAclSaclCalls{0};
     volatile uint32_t             m_wdkFragAclMathCalls{0};
     volatile uint32_t             m_wdkLargeIntCalls{0};
+    volatile uint32_t             m_wdkMemRandTimeCalls{0};
 
     struct RtlRegKvEntry {
         bool     inUse;
@@ -8428,6 +8429,79 @@ private:
         return static_cast<int64_t>(val);
     }
 
+    // Milestone 107: LANDMARK 488-Export Unique WDK (+8 MagicDivide / Bytes / MoveMem / Random / TimeIncrement)
+    static int64_t kRtlExtendedMagicDivide(int64_t dividend, int64_t magicDivisor, int8_t shiftCount) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkMemRandTimeCalls, 1u, __ATOMIC_RELAXED);
+        bool neg = (dividend < 0);
+        uint64_t absDiv = neg ? (0ULL - static_cast<uint64_t>(dividend)) : static_cast<uint64_t>(dividend);
+        unsigned __int128 prod = static_cast<unsigned __int128>(absDiv) * static_cast<unsigned __int128>(static_cast<uint64_t>(magicDivisor));
+        uint64_t hi = static_cast<uint64_t>(prod >> 64);
+        uint64_t q  = hi >> (static_cast<uint32_t>(static_cast<uint8_t>(shiftCount)) & 63u);
+        return neg ? static_cast<int64_t>(0ULL - q) : static_cast<int64_t>(q);
+    }
+
+    static uint64_t kRtlConvertUlongToLargeInteger(uint32_t val) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkMemRandTimeCalls, 1u, __ATOMIC_RELAXED);
+        return static_cast<uint64_t>(val);
+    }
+
+    static void kRtlCopyBytes(void* dst, const void* src, size_t len) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkMemRandTimeCalls, 1u, __ATOMIC_RELAXED);
+        if (!dst || !src) return;
+        volatile uint8_t* d = static_cast<volatile uint8_t*>(dst);
+        const uint8_t* s = static_cast<const uint8_t*>(src);
+        for (size_t i = 0; i < len; ++i) d[i] = s[i];
+    }
+
+    static void kRtlZeroBytes(void* dst, size_t len) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkMemRandTimeCalls, 1u, __ATOMIC_RELAXED);
+        if (!dst) return;
+        volatile uint8_t* d = static_cast<volatile uint8_t*>(dst);
+        for (size_t i = 0; i < len; ++i) d[i] = 0u;
+    }
+
+    static void kRtlFillBytes(void* dst, size_t len, uint8_t fill) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkMemRandTimeCalls, 1u, __ATOMIC_RELAXED);
+        if (!dst) return;
+        volatile uint8_t* d = static_cast<volatile uint8_t*>(dst);
+        for (size_t i = 0; i < len; ++i) d[i] = fill;
+    }
+
+    static void kRtlMoveMemory(void* dst, const void* src, size_t len) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkMemRandTimeCalls, 1u, __ATOMIC_RELAXED);
+        if (!dst || !src || len == 0u || dst == src) return;
+        uintptr_t da = reinterpret_cast<uintptr_t>(dst);
+        uintptr_t sa = reinterpret_cast<uintptr_t>(src);
+        volatile uint8_t* d = static_cast<volatile uint8_t*>(dst);
+        const volatile uint8_t* s = static_cast<const volatile uint8_t*>(src);
+        if (da < sa || da >= sa + len) {
+            for (size_t i = 0; i < len; ++i) d[i] = s[i];
+        } else {
+            for (size_t i = len; i > 0u; --i) d[i - 1u] = s[i - 1u];
+        }
+    }
+
+    static uint32_t kRtlRandom(uint32_t* seed) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkMemRandTimeCalls, 1u, __ATOMIC_RELAXED);
+        if (!seed) return 0u;
+        uint64_t next = (static_cast<uint64_t>(*seed) * 0x7FFFFFEDULL + 0x7FFFFFC3ULL) % 0x7FFFFFFFULL;
+        *seed = static_cast<uint32_t>(next);
+        return static_cast<uint32_t>(next);
+    }
+
+    static uint32_t kKeQueryTimeIncrement() noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkMemRandTimeCalls, 1u, __ATOMIC_RELAXED);
+        return 156250u; // Canonical NT 15.625 ms clock tick in 100ns units
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -8910,6 +8984,14 @@ private:
         if (equalExact(funcName, "RtlLargeIntegerArithmeticShift"))     return reinterpret_cast<uint64_t>(&kRtlLargeIntegerArithmeticShift);
         if (equalExact(funcName, "RtlLargeIntegerNegate"))              return reinterpret_cast<uint64_t>(&kRtlLargeIntegerNegate);
         if (equalExact(funcName, "RtlConvertLongToLargeInteger"))       return reinterpret_cast<uint64_t>(&kRtlConvertLongToLargeInteger);
+        if (equalExact(funcName, "RtlExtendedMagicDivide"))             return reinterpret_cast<uint64_t>(&kRtlExtendedMagicDivide);
+        if (equalExact(funcName, "RtlConvertUlongToLargeInteger"))      return reinterpret_cast<uint64_t>(&kRtlConvertUlongToLargeInteger);
+        if (equalExact(funcName, "RtlCopyBytes"))                       return reinterpret_cast<uint64_t>(&kRtlCopyBytes);
+        if (equalExact(funcName, "RtlZeroBytes"))                       return reinterpret_cast<uint64_t>(&kRtlZeroBytes);
+        if (equalExact(funcName, "RtlFillBytes"))                       return reinterpret_cast<uint64_t>(&kRtlFillBytes);
+        if (equalExact(funcName, "RtlMoveMemory"))                      return reinterpret_cast<uint64_t>(&kRtlMoveMemory);
+        if (equalExact(funcName, "RtlRandom"))                          return reinterpret_cast<uint64_t>(&kRtlRandom);
+        if (equalExact(funcName, "KeQueryTimeIncrement"))               return reinterpret_cast<uint64_t>(&kKeQueryTimeIncrement);
         return 0;
     }
 
@@ -9193,6 +9275,7 @@ public:
     [[nodiscard]] uint32_t getWdkTimeAclSaclCalls() const noexcept { return __atomic_load_n(&m_wdkTimeAclSaclCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkFragAclMathCalls() const noexcept { return __atomic_load_n(&m_wdkFragAclMathCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkLargeIntCalls() const noexcept { return __atomic_load_n(&m_wdkLargeIntCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkMemRandTimeCalls() const noexcept { return __atomic_load_n(&m_wdkMemRandTimeCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

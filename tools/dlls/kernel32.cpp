@@ -72,6 +72,7 @@
 #include "micant/shared/abi/hlink_icm_txf_gp104.hpp"
 #include "micant/shared/abi/avicap_shf_url_ras105.hpp"
 #include "micant/shared/abi/scard_mq_qos_ndf106.hpp"
+#include "micant/shared/abi/acl_ads_clus_tc107.hpp"
 
 extern "C" {
 
@@ -403,6 +404,7 @@ __declspec(dllimport) uint64_t NtQueryM103Telemetry(micant::abi::MicaM103Telemet
 __declspec(dllimport) uint64_t NtQueryM104Telemetry(micant::abi::MicaM104Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryM105Telemetry(micant::abi::MicaM105Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryM106Telemetry(micant::abi::MicaM106Telemetry* outTel, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtQueryM107Telemetry(micant::abi::MicaM107Telemetry* outTel, uint32_t outLen) noexcept;
 
 static void K32EnsureCwdInit() noexcept;
 static void K32WideToAsciiPath(const wchar_t* src, char* dst, size_t dstCap) noexcept;
@@ -9001,6 +9003,16 @@ __declspec(dllexport) int32_t QueryM106TelemetryMica(
 ) noexcept {
     if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
     uint64_t st = NtQueryM106Telemetry(outTel, sizeof(micant::abi::MicaM106Telemetry));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryM107TelemetryMica(
+    micant::abi::MicaM107Telemetry* outTel
+) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryM107Telemetry(outTel, sizeof(micant::abi::MicaM107Telemetry));
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;

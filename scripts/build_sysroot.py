@@ -367,6 +367,10 @@ def main():
         ("tools/dlls/mqrt.cpp", "mqrt.dll"),
         ("tools/dlls/qwave.cpp", "qwave.dll"),
         ("tools/dlls/ndfapi.cpp", "ndfapi.dll"),
+        ("tools/dlls/aclui.cpp", "aclui.dll"),
+        ("tools/dlls/activeds.cpp", "activeds.dll"),
+        ("tools/dlls/clusapi.cpp", "clusapi.dll"),
+        ("tools/dlls/traffic.cpp", "traffic.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -1558,6 +1562,37 @@ def main():
                     cmd.append(str(ntdll_implib))
                 ndfapi_implib = repo_root / "build" / "libndfapi.a"
                 cmd.append(f"-Wl,--out-implib,{ndfapi_implib}")
+            elif name == "aclui.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                aclui_implib = repo_root / "build" / "libaclui.a"
+                cmd.append(f"-Wl,--out-implib,{aclui_implib}")
+            elif name == "activeds.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                activeds_implib = repo_root / "build" / "libactiveds.a"
+                cmd.append(f"-Wl,--out-implib,{activeds_implib}")
+            elif name == "clusapi.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                clusapi_implib = repo_root / "build" / "libclusapi.a"
+                cmd.append(f"-Wl,--out-implib,{clusapi_implib}")
+            elif name == "traffic.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                traffic_implib = repo_root / "build" / "libtraffic.a"
+                cmd.append(f"-Wl,--out-implib,{traffic_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -3309,6 +3344,38 @@ def main():
         ]
         run_command(cmd_m106, "win32_m106_test.exe")
         print(f"      {GREEN}Compiled win32_m106_test.exe ({m106_out.stat().st_size:,} bytes, dynamic KERNEL32+SCARDDLG+MQRT+QWAVE+NDFAPI IAT){RESET}")
+
+    # Milestone 107: LANDMARK 142 Known DLLs (140+! aclui/activeds/clusapi/traffic) + 157 API-Sets + LANDMARK 488 WDK!
+    unmod_m107_src = repo_root / "tools" / "unmod_m107_cxx23.cpp"
+    if unmod_m107_src.exists():
+        unmod_m107_out = system32 / "unmod_m107_cxx23.exe"
+        cmd_um107 = [
+            cxx, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m107_src), "-laclui", "-lactiveds", "-lclusapi", "-ltraffic", "-luuid", "-o", str(unmod_m107_out)
+        ]
+        run_command(cmd_um107, "unmod_m107_cxx23.exe (Unmodified Retail C++23 ACLUI+ACTIVEDS+CLUSAPI+TRAFFIC)")
+        print(f"      {GREEN}Compiled unmod_m107_cxx23.exe ({unmod_m107_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 ACLUI+ACTIVEDS+CLUSAPI+TRAFFIC){RESET}")
+
+    aclui_implib    = repo_root / "build" / "libaclui.a"
+    activeds_implib = repo_root / "build" / "libactiveds.a"
+    clusapi_implib  = repo_root / "build" / "libclusapi.a"
+    traffic_implib  = repo_root / "build" / "libtraffic.a"
+    m107_src = repo_root / "tools" / "win32_m107_test.cpp"
+    if (kernel32_implib.exists() and aclui_implib.exists() and activeds_implib.exists()
+            and clusapi_implib.exists() and traffic_implib.exists() and m107_src.exists()):
+        m107_out = system32 / "win32_m107_test.exe"
+        cmd_m107 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m107_src),
+            str(kernel32_implib), str(aclui_implib), str(activeds_implib),
+            str(clusapi_implib), str(traffic_implib),
+            "-o", str(m107_out)
+        ]
+        run_command(cmd_m107, "win32_m107_test.exe")
+        print(f"      {GREEN}Compiled win32_m107_test.exe ({m107_out.stat().st_size:,} bytes, dynamic KERNEL32+ACLUI+ACTIVEDS+CLUSAPI+TRAFFIC IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

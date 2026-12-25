@@ -82,6 +82,7 @@
 #include "micant/shared/abi/hlink_icm_txf_gp104.hpp"
 #include "micant/shared/abi/avicap_shf_url_ras105.hpp"
 #include "micant/shared/abi/scard_mq_qos_ndf106.hpp"
+#include "micant/shared/abi/acl_ads_clus_tc107.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5258,6 +5259,26 @@ __declspec(dllexport) uint64_t NtQueryM106Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaM106Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x145, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 107: LANDMARK 142 Known DLLs (140+! aclui/activeds/clusapi/traffic) + 157 API-Sets + LANDMARK 488 WDK (0x146 & 0x147)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtAclAdsClusTcOpMica(
+    micant::abi::MicaAclAdsClusTcOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaAclAdsClusTcOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x146, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryM107Telemetry(
+    micant::abi::MicaM107Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaM107Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x147, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

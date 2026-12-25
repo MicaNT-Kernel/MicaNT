@@ -2284,6 +2284,30 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x146) { // NtAclAdsClusTcOpMica (Milestone 107, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaAclAdsClusTcOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaAclAdsClusTcOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.text[sizeof(req.text) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t st = HalpExecuteM107Op(callerPid, false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x147) { // NtQueryM107Telemetry (Milestone 107, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM107Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaM107Telemetry tel{};
+        HalpFillM107Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -4868,6 +4892,50 @@ uint32_t HalpExecuteM106Op(
             bool ok = eng.ndfDiag(callerPid, isAp, req.handle);
             req.statusOut = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
         }
+        default:
+            req.statusOut = 87u; return 0xC000000Du;
+    }
+}
+
+uint32_t HalpExecuteM107Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaAclAdsClusTcOpReq& req
+) noexcept {
+    if (req.magic != micant::abi::MICA_M107_MAGIC) { req.statusOut = 87u; return 0xC000000Du; }
+    auto& eng = micant::km::acl_ads_clus_tc107_baremetal::BareMetalM107Engine::get();
+    switch (req.op) {
+        case micant::abi::MICA_M107_OP_ACL_CREATE_PAGE: {
+            uint64_t h = eng.aclCreatePage(callerPid, isAp, req.arg0, req.flags, req.text);
+            req.handle = h; req.result0 = h; req.statusOut = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M107_OP_ACL_CLOSE_PAGE: {
+            bool ok = eng.aclClosePage(callerPid, isAp, req.handle);
+            req.statusOut = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M107_OP_ACL_EDIT_NOTE:
+            eng.aclEditNote(isAp); req.statusOut = 0u; return 0u;
+        case micant::abi::MICA_M107_OP_ADS_NOTE:
+            eng.adsNote(isAp); req.statusOut = 0u; return 0u;
+        case micant::abi::MICA_M107_OP_CLUS_OPEN: {
+            uint64_t h = eng.clusOpen(callerPid, isAp, req.arg0, req.flags, req.text);
+            req.handle = h; req.result0 = h; req.statusOut = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M107_OP_CLUS_CLOSE: {
+            bool ok = eng.clusClose(callerPid, isAp, req.handle);
+            req.statusOut = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M107_OP_CLUS_NOTE:
+            eng.clusNote(isAp); req.statusOut = 0u; return 0u;
+        case micant::abi::MICA_M107_OP_TC_OPEN: {
+            uint64_t h = eng.tcOpen(callerPid, isAp, req.arg0, req.flags, req.text);
+            req.handle = h; req.result0 = h; req.statusOut = h ? 0u : 14u; return h ? 0u : 0xC0000017u;
+        }
+        case micant::abi::MICA_M107_OP_TC_CLOSE: {
+            bool ok = eng.tcClose(callerPid, isAp, req.handle);
+            req.statusOut = ok ? 0u : 6u; return ok ? 0u : 0xC0000008u;
+        }
+        case micant::abi::MICA_M107_OP_TC_NOTE:
+            eng.tcNote(isAp); req.statusOut = 0u; return 0u;
         default:
             req.statusOut = 87u; return 0xC000000Du;
     }
