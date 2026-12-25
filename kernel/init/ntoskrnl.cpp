@@ -1060,6 +1060,7 @@ bool HalpTerminateNonCurrentProcessFull(uint32_t targetPid, uint32_t exitCode, b
     micant::km::mf_lan_sti_sam110_baremetal::BareMetalM110Engine::get().cleanupProcess(targetPid);
     micant::km::p2pg_mpr_dp_dh6_111_baremetal::BareMetalM111Engine::get().cleanupProcess(targetPid);
     micant::km::ks_dbg_avi_rns112_baremetal::BareMetalM112Engine::get().cleanupProcess(targetPid);
+    micant::km::rtm_pat_mapi_xi9_113_baremetal::BareMetalM113Engine::get().cleanupProcess(targetPid);
     {
         uint32_t orphans[16]{};
         size_t orphanCnt = 0;
@@ -3157,6 +3158,12 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                     return micant::km::ks_dbg_avi_rns112_baremetal::BareMetalM112Engine::get().dbgClose(callerPid, false, arg1) ? 0ULL : 0xC0000008ULL;
                 if (subTag == micant::abi::MICA_RPCNS_HANDLE_TAG)
                     return micant::km::ks_dbg_avi_rns112_baremetal::BareMetalM112Engine::get().rnsClose(callerPid, false, arg1) ? 0ULL : 0xC0000008ULL;
+                if (subTag == micant::abi::MICA_RTM_HANDLE_TAG)
+                    return micant::km::rtm_pat_mapi_xi9_113_baremetal::BareMetalM113Engine::get().rtmClose(callerPid, false, arg1) ? 0ULL : 0xC0000008ULL;
+                if (subTag == micant::abi::MICA_MAPI_HANDLE_TAG)
+                    return micant::km::rtm_pat_mapi_xi9_113_baremetal::BareMetalM113Engine::get().mapiClose(callerPid, false, arg1) ? 0ULL : 0xC0000008ULL;
+                if (subTag == micant::abi::MICA_RTMENUM_HANDLE_TAG)
+                    return micant::km::rtm_pat_mapi_xi9_113_baremetal::BareMetalM113Engine::get().rtmeClose(callerPid, false, arg1) ? 0ULL : 0xC0000008ULL;
                 return 0xC0000008ULL;
             }
             if (tag == micant::abi::MICA_TOKEN_HANDLE_TAG) {
@@ -4883,6 +4890,7 @@ uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFrame64* fr
             micant::km::mf_lan_sti_sam110_baremetal::BareMetalM110Engine::get().cleanupProcess(dyingPid);
             micant::km::p2pg_mpr_dp_dh6_111_baremetal::BareMetalM111Engine::get().cleanupProcess(dyingPid);
             micant::km::ks_dbg_avi_rns112_baremetal::BareMetalM112Engine::get().cleanupProcess(dyingPid);
+            micant::km::rtm_pat_mapi_xi9_113_baremetal::BareMetalM113Engine::get().cleanupProcess(dyingPid);
             {
                 uint32_t orphans[16]{};
                 size_t orphanCnt = 0;
@@ -5017,6 +5025,7 @@ uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFrame64* fr
             micant::km::mf_lan_sti_sam110_baremetal::BareMetalM110Engine::get().cleanupProcess(dyingPid);
             micant::km::p2pg_mpr_dp_dh6_111_baremetal::BareMetalM111Engine::get().cleanupProcess(dyingPid);
             micant::km::ks_dbg_avi_rns112_baremetal::BareMetalM112Engine::get().cleanupProcess(dyingPid);
+            micant::km::rtm_pat_mapi_xi9_113_baremetal::BareMetalM113Engine::get().cleanupProcess(dyingPid);
                 {
                     uint32_t orphans[16]{};
                     size_t orphanCnt = 0;
@@ -8108,6 +8117,7 @@ extern "C" micant::NtStatus KiSystemStartup(
             micant::km::mf_lan_sti_sam110_baremetal::BareMetalM110Engine::get().initialize();
             micant::km::p2pg_mpr_dp_dh6_111_baremetal::BareMetalM111Engine::get().initialize();
             micant::km::ks_dbg_avi_rns112_baremetal::BareMetalM112Engine::get().initialize();
+            micant::km::rtm_pat_mapi_xi9_113_baremetal::BareMetalM113Engine::get().initialize();
             sysLdr.setKtm82Sinks(
                 [](uint64_t* outH, const uint8_t* optUow, uint32_t isoLvl, uint32_t isoFlg, uint32_t toMs, const char* desc) noexcept -> int32_t {
                     if (!outH) return static_cast<int32_t>(0xC000000Du);

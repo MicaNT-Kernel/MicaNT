@@ -272,6 +272,8 @@ private:
     volatile uint32_t             m_wdk512LandmarkCalls{0};
     volatile uint32_t             m_wdk520Calls{0};
     volatile uint32_t             m_wdk528Calls{0};
+    volatile uint32_t             m_wdk536Calls{0};
+    micant::abi::MicaIrp*         m_topLevelIrp{nullptr};
     volatile uint64_t             m_unbiasedInterruptTime{1000000ULL};
     micant::km::smp_baremetal::TicketSpinLock m_slistLock{};
 
@@ -9050,6 +9052,82 @@ private:
         return irp;
     }
 
+    // Milestone 113 LANDMARK: 536-Export Unique WDK (MDL PFN, IRP Pending/TopLevel/Reuse/Cancel & PID/TID!)
+    static uint64_t* kMmGetMdlPfnArray(micant::abi::MicaWdkMdl* mdl) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk536Calls, 1u, __ATOMIC_RELAXED);
+        return mdl ? mdl->pfnArray : nullptr;
+    }
+
+    static void kIoMarkIrpPending(micant::abi::MicaIrp* irp) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk536Calls, 1u, __ATOMIC_RELAXED);
+        if (!irp) return;
+        if (auto* sp = micant::abi::MicaIoGetCurrentIrpStackLocation(irp)) {
+            sp->control |= micant::abi::MICA_SL_PENDING_RETURNED;
+        }
+        irp->pendingReturned = 1u;
+    }
+
+    static micant::abi::MicaIrp* kIoGetTopLevelIrp() noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk536Calls, 1u, __ATOMIC_RELAXED);
+        return __atomic_load_n(&self.m_topLevelIrp, __ATOMIC_ACQUIRE);
+    }
+
+    static void kIoSetTopLevelIrp(micant::abi::MicaIrp* irp) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk536Calls, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&self.m_topLevelIrp, irp, __ATOMIC_RELEASE);
+    }
+
+    static uint32_t kIoGetRequestorProcessId(const micant::abi::MicaIrp* /*irp*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk536Calls, 1u, __ATOMIC_RELAXED);
+        uint32_t pid = self.m_curPidSink ? self.m_curPidSink() : 4u;
+        return pid >= 4u ? pid : 4u;
+    }
+
+    static void kIoReuseIrp(micant::abi::MicaIrp* irp, int32_t status) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk536Calls, 1u, __ATOMIC_RELAXED);
+        if (!irp) return;
+        uint8_t sc = (irp->stackCount > 0u && irp->stackCount <= micant::abi::MICA_IRP_MAX_STACK_LOCATIONS)
+                     ? irp->stackCount : 1u;
+        irp->completed           = 0u;
+        irp->cancel              = 0u;
+        irp->pendingReturned     = 0u;
+        irp->currentLocation     = static_cast<uint8_t>(sc + 1u);
+        irp->ioStatus.status     = status;
+        irp->ioStatus.information = 0ULL;
+        for (uint8_t i = 0u; i < sc; ++i) {
+            std::memset(&irp->stack[i], 0, sizeof(micant::abi::MicaIoStackFrame));
+        }
+    }
+
+    static uint8_t kIoCancelIrp(micant::abi::MicaIrp* irp) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk536Calls, 1u, __ATOMIC_RELAXED);
+        if (!irp) return 0u;
+        irp->cancel = 1u;
+        return 1u;
+    }
+
+    static uint64_t kPsGetThreadId(void* thread) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk536Calls, 1u, __ATOMIC_RELAXED);
+        if (thread) {
+            uint64_t tv = reinterpret_cast<uint64_t>(thread);
+            if ((tv & 0xFFFFFA8000000000ULL) == 0xFFFFFA8000000000ULL) {
+                uint64_t tid = (tv & 0x000000000FFFFFFFULL) >> 4;
+                if (tid != 0ULL) return tid;
+            }
+            uint64_t derived = (tv & 0xFFFFULL) | 4ULL;
+            return derived;
+        }
+        return self.m_curTidSink ? static_cast<uint64_t>(self.m_curTidSink()) : 4ULL;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -9580,6 +9658,14 @@ private:
         if (equalExact(funcName, "IoBuildSynchronousFsdRequest"))             return reinterpret_cast<uint64_t>(&kIoBuildSynchronousFsdRequest);
         if (equalExact(funcName, "IoBuildAsynchronousFsdRequest"))            return reinterpret_cast<uint64_t>(&kIoBuildAsynchronousFsdRequest);
         if (equalExact(funcName, "IoBuildDeviceIoControlRequest"))            return reinterpret_cast<uint64_t>(&kIoBuildDeviceIoControlRequest);
+        if (equalExact(funcName, "MmGetMdlPfnArray"))                         return reinterpret_cast<uint64_t>(&kMmGetMdlPfnArray);
+        if (equalExact(funcName, "IoMarkIrpPending"))                         return reinterpret_cast<uint64_t>(&kIoMarkIrpPending);
+        if (equalExact(funcName, "IoGetTopLevelIrp"))                         return reinterpret_cast<uint64_t>(&kIoGetTopLevelIrp);
+        if (equalExact(funcName, "IoSetTopLevelIrp"))                         return reinterpret_cast<uint64_t>(&kIoSetTopLevelIrp);
+        if (equalExact(funcName, "IoGetRequestorProcessId"))                  return reinterpret_cast<uint64_t>(&kIoGetRequestorProcessId);
+        if (equalExact(funcName, "IoReuseIrp"))                               return reinterpret_cast<uint64_t>(&kIoReuseIrp);
+        if (equalExact(funcName, "IoCancelIrp"))                              return reinterpret_cast<uint64_t>(&kIoCancelIrp);
+        if (equalExact(funcName, "PsGetThreadId"))                            return reinterpret_cast<uint64_t>(&kPsGetThreadId);
         return 0;
     }
 
@@ -9869,6 +9955,7 @@ public:
     [[nodiscard]] uint32_t getWdk512LandmarkCalls() const noexcept { return __atomic_load_n(&m_wdk512LandmarkCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk520Calls() const noexcept { return __atomic_load_n(&m_wdk520Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk528Calls() const noexcept { return __atomic_load_n(&m_wdk528Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk536Calls() const noexcept { return __atomic_load_n(&m_wdk536Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

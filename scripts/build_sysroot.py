@@ -391,6 +391,10 @@ def main():
         ("tools/dlls/dbgeng.cpp", "dbgeng.dll"),
         ("tools/dlls/avifil32.cpp", "avifil32.dll"),
         ("tools/dlls/rpcns4.cpp", "rpcns4.dll"),
+        ("tools/dlls/rtm.cpp", "rtm.dll"),
+        ("tools/dlls/mspatcha.cpp", "mspatcha.dll"),
+        ("tools/dlls/mapi32.cpp", "mapi32.dll"),
+        ("tools/dlls/xinput9_1_0.cpp", "xinput9_1_0.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -1792,6 +1796,40 @@ def main():
                     cmd.append(str(ntdll_implib))
                 rpcns4_implib = repo_root / "build" / "librpcns4.a"
                 cmd.append(f"-Wl,--out-implib,{rpcns4_implib}")
+            elif name == "rtm.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                rtm_implib = repo_root / "build" / "librtm.a"
+                cmd.append(f"-Wl,--out-implib,{rtm_implib}")
+            elif name == "mspatcha.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                mspatcha_implib = repo_root / "build" / "libmspatcha.a"
+                cmd.append(f"-Wl,--out-implib,{mspatcha_implib}")
+            elif name == "mapi32.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                mapi32_implib = repo_root / "build" / "libmapi32.a"
+                cmd.append(f"-Wl,--out-implib,{mapi32_implib}")
+            elif name == "xinput9_1_0.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                xinput9_1_0_implib = repo_root / "build" / "libxinput9_1_0.a"
+                cmd.append(f"-Wl,--out-implib,{xinput9_1_0_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -3735,6 +3773,38 @@ def main():
         ]
         run_command(cmd_m112, "win32_m112_test.exe")
         print(f"      {GREEN}Compiled win32_m112_test.exe ({m112_out.stat().st_size:,} bytes, dynamic KERNEL32+KSUSER+DBGENG+AVIFIL32+RPCNS4 IAT){RESET}")
+
+    # Milestone 113: 166 Known DLLs (rtm/mspatcha/mapi32/xinput9_1_0) + 181 API-Sets + LANDMARK 536 WDK
+    unmod_m113_src = repo_root / "tools" / "unmod_m113_cxx23.cpp"
+    if unmod_m113_src.exists():
+        unmod_m113_out = system32 / "unmod_m113_cxx23.exe"
+        cmd_um113 = [
+            cxx, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m113_src), "-lrtm", "-lmspatcha", "-lmapi32", "-lxinput9_1_0", "-o", str(unmod_m113_out)
+        ]
+        run_command(cmd_um113, "unmod_m113_cxx23.exe (Unmodified Retail C++23 RTM+MSPATCHA+MAPI32+XINPUT9_1_0)")
+        print(f"      {GREEN}Compiled unmod_m113_cxx23.exe ({unmod_m113_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 RTM+MSPATCHA+MAPI32+XINPUT9_1_0){RESET}")
+
+    rtm_implib         = repo_root / "build" / "librtm.a"
+    mspatcha_implib    = repo_root / "build" / "libmspatcha.a"
+    mapi32_implib      = repo_root / "build" / "libmapi32.a"
+    xinput9_1_0_implib = repo_root / "build" / "libxinput9_1_0.a"
+    m113_src = repo_root / "tools" / "win32_m113_test.cpp"
+    if (kernel32_implib.exists() and rtm_implib.exists() and mspatcha_implib.exists()
+            and mapi32_implib.exists() and xinput9_1_0_implib.exists() and m113_src.exists()):
+        m113_out = system32 / "win32_m113_test.exe"
+        cmd_m113 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m113_src),
+            str(kernel32_implib), str(rtm_implib), str(mspatcha_implib),
+            str(mapi32_implib), str(xinput9_1_0_implib),
+            "-o", str(m113_out)
+        ]
+        run_command(cmd_m113, "win32_m113_test.exe")
+        print(f"      {GREEN}Compiled win32_m113_test.exe ({m113_out.stat().st_size:,} bytes, dynamic KERNEL32+RTM+MSPATCHA+MAPI32+XINPUT9_1_0 IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
