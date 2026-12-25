@@ -41,6 +41,7 @@
 #include "micant/km/executive/pnp_power76_baremetal.hpp"
 #include "micant/km/executive/dns_trust77_baremetal.hpp"
 #include "micant/km/executive/com_runtime78_baremetal.hpp"
+#include "micant/km/executive/cab_mpr_xinput_dsound86_baremetal.hpp"
 #include "micant/km/executive/pe_loader_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 
@@ -244,6 +245,7 @@ private:
     volatile uint32_t             m_wdkListSidCalls{0};
     volatile uint32_t             m_wdkAclSidCalls{0};
     volatile uint32_t             m_wdkSecDescCalls{0};
+    volatile uint32_t             m_wdkCompSplayCalls{0};
     uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
@@ -4854,6 +4856,197 @@ private:
         return (std::memcmp(a, b, prefixBytes) == 0) ? 1u : 0u;
     }
 
+    // Milestone 86: Landmark 320-Export Unique WDK (+8 NT Kernel Compression, Splay Tree & PRNG Helpers):
+    // RtlGetCompressionWorkSpaceSize, RtlCompressBuffer, RtlDecompressBuffer,
+    // RtlSplay, RtlDelete, RtlSubtreePredecessor, RtlSubtreeSuccessor, RtlRandomEx
+    static int32_t kRtlGetCompressionWorkSpaceSize(
+        uint16_t formatAndEngine,
+        uint32_t* compressBufferWorkSpaceSize,
+        uint32_t* compressFragmentWorkSpaceSize
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkCompSplayCalls, 1u, __ATOMIC_RELAXED);
+        if (!compressBufferWorkSpaceSize || !compressFragmentWorkSpaceSize) {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        uint16_t fmt = static_cast<uint16_t>(formatAndEngine & 0x00FFu);
+        if (fmt < 2u || fmt > 4u) return static_cast<int32_t>(0xC000025Fu); // STATUS_UNSUPPORTED_COMPRESSION
+        *compressBufferWorkSpaceSize   = 4096u;
+        *compressFragmentWorkSpaceSize = 1024u;
+        return 0;
+    }
+
+    static int32_t kRtlCompressBuffer(
+        uint16_t formatAndEngine,
+        const uint8_t* uncompressedBuf, uint32_t uncompressedSize,
+        uint8_t* compressedBuf, uint32_t compressedSize,
+        uint32_t /*chunkSize*/,
+        uint32_t* finalCompressedSize,
+        void* /*workSpace*/
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkCompSplayCalls, 1u, __ATOMIC_RELAXED);
+        if (!finalCompressedSize || (uncompressedSize > 0u && !uncompressedBuf)) {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        uint16_t fmt = static_cast<uint16_t>(formatAndEngine & 0x00FFu);
+        if (fmt < 2u || fmt > 4u) return static_cast<int32_t>(0xC000025Fu);
+        uint32_t outLen = 0u;
+        uint32_t err = micant::km::cab_mpr_xinput_dsound86_baremetal::BareMetalM86Engine::compressBufferRle(
+            uncompressedBuf, uncompressedSize, compressedBuf, compressedSize, outLen
+        );
+        *finalCompressedSize = outLen;
+        if (err == 0u) return 0;
+        if (err == 122u) return static_cast<int32_t>(0xC0000023u); // STATUS_BUFFER_TOO_SMALL
+        return static_cast<int32_t>(0xC000000Du);
+    }
+
+    static int32_t kRtlDecompressBuffer(
+        uint16_t format,
+        uint8_t* uncompressedBuf, uint32_t uncompressedSize,
+        const uint8_t* compressedBuf, uint32_t compressedSize,
+        uint32_t* finalUncompressedSize
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkCompSplayCalls, 1u, __ATOMIC_RELAXED);
+        if (!finalUncompressedSize || !compressedBuf || compressedSize < 8u) {
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        uint16_t fmt = static_cast<uint16_t>(format & 0x00FFu);
+        if (fmt < 2u || fmt > 4u) return static_cast<int32_t>(0xC000025Fu);
+        uint32_t outLen = 0u;
+        uint32_t err = micant::km::cab_mpr_xinput_dsound86_baremetal::BareMetalM86Engine::decompressBufferRle(
+            compressedBuf, compressedSize, uncompressedBuf, uncompressedSize, outLen
+        );
+        *finalUncompressedSize = outLen;
+        if (err == 0u) return 0;
+        if (err == 122u) return static_cast<int32_t>(0xC0000023u); // STATUS_BUFFER_TOO_SMALL
+        return static_cast<int32_t>(0xC0000242u); // STATUS_BAD_COMPRESSION_BUFFER
+    }
+
+    static void splayRotateRight(micant::abi::MicaRtlSplayLinks* x) noexcept {
+        auto* y = x->leftChild;
+        if (!y) return;
+        auto* p = x->parent;
+        bool xWasRoot = (p == x);
+        x->leftChild = y->rightChild;
+        if (y->rightChild) y->rightChild->parent = x;
+        y->rightChild = x;
+        x->parent = y;
+        if (xWasRoot) {
+            y->parent = y;
+        } else {
+            y->parent = p;
+            if (p->leftChild == x) p->leftChild = y;
+            else                   p->rightChild = y;
+        }
+    }
+
+    static void splayRotateLeft(micant::abi::MicaRtlSplayLinks* x) noexcept {
+        auto* y = x->rightChild;
+        if (!y) return;
+        auto* p = x->parent;
+        bool xWasRoot = (p == x);
+        x->rightChild = y->leftChild;
+        if (y->leftChild) y->leftChild->parent = x;
+        y->leftChild = x;
+        x->parent = y;
+        if (xWasRoot) {
+            y->parent = y;
+        } else {
+            y->parent = p;
+            if (p->leftChild == x) p->leftChild = y;
+            else                   p->rightChild = y;
+        }
+    }
+
+    static micant::abi::MicaRtlSplayLinks* splayInternal(micant::abi::MicaRtlSplayLinks* links) noexcept {
+        if (!links) return nullptr;
+        uint32_t guard = 0u;
+        while (links->parent && links->parent != links && guard++ < 1024u) {
+            auto* p = links->parent;
+            if (!p->parent || p->parent == p) {
+                if (p->leftChild == links) splayRotateRight(p);
+                else                       splayRotateLeft(p);
+            } else {
+                auto* g = p->parent;
+                if (p->leftChild == links && g->leftChild == p) {
+                    splayRotateRight(g);
+                    splayRotateRight(p);
+                } else if (p->rightChild == links && g->rightChild == p) {
+                    splayRotateLeft(g);
+                    splayRotateLeft(p);
+                } else if (p->rightChild == links && g->leftChild == p) {
+                    splayRotateLeft(p);
+                    splayRotateRight(g);
+                } else {
+                    splayRotateRight(p);
+                    splayRotateLeft(g);
+                }
+            }
+        }
+        links->parent = links;
+        return links;
+    }
+
+    static micant::abi::MicaRtlSplayLinks* kRtlSplay(micant::abi::MicaRtlSplayLinks* links) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkCompSplayCalls, 1u, __ATOMIC_RELAXED);
+        return splayInternal(links);
+    }
+
+    static micant::abi::MicaRtlSplayLinks* kRtlSubtreePredecessor(micant::abi::MicaRtlSplayLinks* links) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkCompSplayCalls, 1u, __ATOMIC_RELAXED);
+        if (!links || !links->leftChild) return nullptr;
+        auto* cur = links->leftChild;
+        uint32_t guard = 0u;
+        while (cur->rightChild && guard++ < 1024u) cur = cur->rightChild;
+        return cur;
+    }
+
+    static micant::abi::MicaRtlSplayLinks* kRtlSubtreeSuccessor(micant::abi::MicaRtlSplayLinks* links) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkCompSplayCalls, 1u, __ATOMIC_RELAXED);
+        if (!links || !links->rightChild) return nullptr;
+        auto* cur = links->rightChild;
+        uint32_t guard = 0u;
+        while (cur->leftChild && guard++ < 1024u) cur = cur->leftChild;
+        return cur;
+    }
+
+    static micant::abi::MicaRtlSplayLinks* kRtlDelete(micant::abi::MicaRtlSplayLinks* links) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkCompSplayCalls, 1u, __ATOMIC_RELAXED);
+        if (!links) return nullptr;
+        splayInternal(links);
+        auto* l = links->leftChild;
+        auto* r = links->rightChild;
+        links->leftChild  = nullptr;
+        links->rightChild = nullptr;
+        links->parent     = links;
+        if (!l && !r) return nullptr;
+        if (!l) { r->parent = r; return r; }
+        if (!r) { l->parent = l; return l; }
+        l->parent = l;
+        auto* pred = l;
+        uint32_t guard = 0u;
+        while (pred->rightChild && guard++ < 1024u) pred = pred->rightChild;
+        splayInternal(pred);
+        pred->rightChild = r;
+        r->parent        = pred;
+        return pred;
+    }
+
+    static uint32_t kRtlRandomEx(uint32_t* seed) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkCompSplayCalls, 1u, __ATOMIC_RELAXED);
+        if (!seed) return 0u;
+        uint64_t next = (2147483629ULL * static_cast<uint64_t>(*seed) + 2147483587ULL) % 2147483647ULL;
+        *seed = static_cast<uint32_t>(next);
+        return *seed;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -5168,6 +5361,14 @@ private:
         if (equalExact(funcName, "RtlGetGroupSecurityDescriptor"))      return reinterpret_cast<uint64_t>(&kRtlGetGroupSecurityDescriptor);
         if (equalExact(funcName, "RtlCopySid"))                         return reinterpret_cast<uint64_t>(&kRtlCopySid);
         if (equalExact(funcName, "RtlEqualPrefixSid"))                  return reinterpret_cast<uint64_t>(&kRtlEqualPrefixSid);
+        if (equalExact(funcName, "RtlCompressBuffer"))                  return reinterpret_cast<uint64_t>(&kRtlCompressBuffer);
+        if (equalExact(funcName, "RtlDecompressBuffer"))                return reinterpret_cast<uint64_t>(&kRtlDecompressBuffer);
+        if (equalExact(funcName, "RtlGetCompressionWorkSpaceSize"))     return reinterpret_cast<uint64_t>(&kRtlGetCompressionWorkSpaceSize);
+        if (equalExact(funcName, "RtlSplay"))                           return reinterpret_cast<uint64_t>(&kRtlSplay);
+        if (equalExact(funcName, "RtlDelete"))                          return reinterpret_cast<uint64_t>(&kRtlDelete);
+        if (equalExact(funcName, "RtlSubtreePredecessor"))              return reinterpret_cast<uint64_t>(&kRtlSubtreePredecessor);
+        if (equalExact(funcName, "RtlSubtreeSuccessor"))                return reinterpret_cast<uint64_t>(&kRtlSubtreeSuccessor);
+        if (equalExact(funcName, "RtlRandomEx"))                        return reinterpret_cast<uint64_t>(&kRtlRandomEx);
         return 0;
     }
 
@@ -5430,6 +5631,7 @@ public:
     [[nodiscard]] uint32_t getWdkListSidCalls() const noexcept   { return __atomic_load_n(&m_wdkListSidCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkAclSidCalls() const noexcept    { return __atomic_load_n(&m_wdkAclSidCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkSecDescCalls() const noexcept   { return __atomic_load_n(&m_wdkSecDescCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkCompSplayCalls() const noexcept { return __atomic_load_n(&m_wdkCompSplayCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

@@ -105,6 +105,8 @@
 #include "micant/km/executive/cfg_hid_authz_pdh84_baremetal.hpp"
 #include "micant/shared/abi/wininet_avrt_imm_msimg85.hpp"
 #include "micant/km/executive/wininet_avrt_imm_msimg85_baremetal.hpp"
+#include "micant/shared/abi/cab_mpr_xinput_dsound86.hpp"
+#include "micant/km/executive/cab_mpr_xinput_dsound86_baremetal.hpp"
 #include "micant/km/hal/ioapic_rtc_baremetal.hpp"
 #include "micant/km/hal/hal_pci_dma_baremetal.hpp"
 #include "micant/km/hal/hal_clock_irq_baremetal.hpp"
@@ -558,6 +560,7 @@ void HalpFillKtmWnfKsp82Telemetry(micant::abi::MicaKtmWnfKsp82Telemetry& tel) no
 void HalpFillIoRingVmTheme83Telemetry(micant::abi::MicaIoRingVmTheme83Telemetry& tel) noexcept;
 void HalpFillCfgHidAuthzPdh84Telemetry(micant::abi::MicaCfgHidAuthzPdh84Telemetry& tel) noexcept;
 void HalpFillM85Telemetry(micant::abi::MicaM85Telemetry& tel) noexcept;
+void HalpFillM86Telemetry(micant::abi::MicaM86Telemetry& tel) noexcept;
 uint64_t HalpComputeProcessCommittedBytes(const micant::km::ps_baremetal::Cr3ProcessSlot& sl, bool isCurrent) noexcept;
 void HalpFillSysInfoBasic(micant::abi::MicaSystemBasicInfo& out) noexcept;
 void HalpFillSysInfoTimeOfDay(micant::abi::MicaSystemTimeOfDayInfo& out) noexcept;
@@ -673,6 +676,12 @@ uint32_t HalpExecuteCfgHidAuthzPdhOp84(
 uint32_t HalpExecuteM85Op(
     uint32_t callerPid, bool isAp,
     micant::abi::MicaWinInetAvrtImmMsImgOpReq& req,
+    const uint8_t* kIn, uint32_t inBytes,
+    uint8_t* kOut, uint32_t outCap, uint32_t& outBytes
+) noexcept;
+uint32_t HalpExecuteM86Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaCabMprXInputDsoundOpReq& req,
     const uint8_t* kIn, uint32_t inBytes,
     uint8_t* kOut, uint32_t outCap, uint32_t& outBytes
 ) noexcept;

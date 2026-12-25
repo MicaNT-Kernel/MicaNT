@@ -1690,6 +1690,49 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x11C) { // NtCabMprXInputDsoundOpMica (Milestone 86, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaCabMprXInputDsoundOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaCabMprXInputDsoundOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.textA[sizeof(req.textA) - 1] = '\0';
+        req.textB[sizeof(req.textB) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+
+        uint8_t kIn[1024]{};
+        uint32_t inBytes = 0u;
+        if (req.inBufVa != 0ULL && req.inBufBytes > 0u) {
+            if (req.inBufBytes > sizeof(kIn)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            if (!micant::km::smap::copyFromUser(kIn, req.inBufVa, req.inBufBytes)) return 0xC0000005ULL;
+            inBytes = req.inBufBytes;
+        }
+        uint8_t kOut[1024]{};
+        uint32_t outCap = (req.outBufBytes <= sizeof(kOut)) ? req.outBufBytes : static_cast<uint32_t>(sizeof(kOut));
+        uint32_t outBytes = 0u;
+        uint32_t st = HalpExecuteM86Op(
+            callerPid, false, req,
+            (inBytes > 0u) ? kIn : nullptr, inBytes,
+            (req.outBufVa != 0ULL) ? kOut : nullptr, outCap, outBytes
+        );
+        if (req.outBufVa != 0ULL && outBytes > 0u && outBytes <= outCap) {
+            if (!micant::km::smap::copyToUser(req.outBufVa, kOut, outBytes)) return 0xC0000005ULL;
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x11D) { // NtQueryM86Telemetry (Milestone 86, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM86Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaM86Telemetry tel{};
+        HalpFillM86Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -2662,6 +2705,183 @@ uint32_t HalpExecuteM85Op(
         case micant::abi::MICA_M85_OP_MSIMG_RECORD_BLT: {
             eng.recordMsImgBlt(req.param1, req.param2);
             req.status = 0u;
+            return 0u;
+        }
+        default:
+            req.status = 87u;
+            return 0u;
+    }
+}
+
+uint32_t HalpExecuteM86Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaCabMprXInputDsoundOpReq& req,
+    const uint8_t* kIn, uint32_t inBytes,
+    uint8_t* kOut, uint32_t outCap, uint32_t& outBytes
+) noexcept {
+    auto& eng = micant::km::cab_mpr_xinput_dsound86_baremetal::BareMetalM86Engine::get();
+    if (isAp) eng.noteApOp();
+    outBytes = 0u;
+
+    switch (req.op) {
+        case micant::abi::MICA_M86_OP_CAB_CREATE_COMP: {
+            uint64_t h = 0ULL;
+            req.status = eng.cabCreate(callerPid, false, req.param1, h);
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_CAB_COMPRESS: {
+            uint32_t ol = 0u;
+            req.status = eng.cabCompress(callerPid, req.handle, kIn, inBytes, kOut, outCap, ol);
+            req.outLen = ol;
+            if (req.status == 0u && kOut && ol <= outCap) outBytes = ol;
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_CAB_CLOSE_COMP:
+        case micant::abi::MICA_M86_OP_CAB_CLOSE_DECOMP: {
+            req.status = eng.cabClose(callerPid, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_CAB_CREATE_DECOMP: {
+            uint64_t h = 0ULL;
+            req.status = eng.cabCreate(callerPid, true, req.param1, h);
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_CAB_DECOMPRESS: {
+            uint32_t ol = 0u;
+            req.status = eng.cabDecompress(callerPid, req.handle, kIn, inBytes, kOut, outCap, ol);
+            req.outLen = ol;
+            if (req.status == 0u && kOut && ol <= outCap) outBytes = ol;
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_CAB_RESET: {
+            req.status = eng.cabReset(callerPid, req.handle);
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_CAB_QUERY_INFO: {
+            uint32_t val = 0u;
+            req.status = eng.cabQueryInfo(callerPid, req.handle, req.param1, val);
+            req.param3 = val;
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_MPR_ADD_CONN: {
+            req.status = eng.mprAddConnection(callerPid, req.textA, req.textB, req.param1, req.flags);
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_MPR_CANCEL_CONN: {
+            req.status = eng.mprCancelConnection(callerPid, req.textA);
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_MPR_GET_CONN: {
+            req.status = eng.mprGetConnection(callerPid, req.textA, req.textB, sizeof(req.textB));
+            size_t len = 0u;
+            while (len < sizeof(req.textB) && req.textB[len]) ++len;
+            req.outLen = static_cast<uint32_t>(len + 1u);
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_MPR_OPEN_ENUM: {
+            uint64_t h = 0ULL;
+            req.status = eng.mprOpenEnum(callerPid, req.param1, req.param2, req.flags, h);
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_MPR_ENUM_NEXT: {
+            uint32_t tp = 0u, sc = 0u, us = 0u;
+            req.status = eng.mprEnumNext(callerPid, req.handle, req.textA, sizeof(req.textA), req.textB, sizeof(req.textB), tp, sc, us);
+            req.param1 = tp;
+            req.param2 = sc;
+            req.param3 = us;
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_MPR_CLOSE_ENUM: {
+            req.status = eng.mprCloseEnum(callerPid, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_XINPUT_GET_STATE: {
+            uint32_t pkt = 0u, bt = 0u;
+            uint64_t stk = 0ULL;
+            req.status  = eng.xinputGetState(req.param1, pkt, bt, stk);
+            req.param2  = pkt;
+            req.param3  = bt;
+            req.handle2 = stk;
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_XINPUT_SET_STATE: {
+            uint16_t lm = static_cast<uint16_t>(req.param2 & 0xFFFFu);
+            uint16_t rm = static_cast<uint16_t>((req.param2 >> 16) & 0xFFFFu);
+            req.status = eng.xinputSetState(req.param1, lm, rm);
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_XINPUT_GET_CAPS: {
+            uint32_t tsf = 0u, vm = 0u;
+            req.status = eng.xinputGetCaps(req.param1, tsf, vm);
+            req.param2 = tsf;
+            req.param3 = vm;
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_XINPUT_GET_BATT: {
+            uint32_t tl = 0u;
+            req.status = eng.xinputGetBattery(req.param1, tl);
+            req.param2 = tl;
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_XINPUT_ENABLE: {
+            eng.xinputEnable(req.param1 != 0u);
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_DSOUND_CREATE_DEV: {
+            uint64_t h = 0ULL;
+            req.status = eng.dsoundCreateDev(callerPid, h);
+            req.handle = h;
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_DSOUND_CLOSE_DEV:
+        case micant::abi::MICA_M86_OP_DSOUND_CLOSE_BUF: {
+            req.status = eng.dsoundCloseHandle(callerPid, req.handle) ? 0u : 6u;
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_DSOUND_SET_COOP: {
+            req.status = eng.dsoundSetCoop(callerPid, req.handle, req.handle2, req.param1);
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_DSOUND_CREATE_BUF: {
+            uint64_t bh = 0ULL;
+            uint16_t ch = static_cast<uint16_t>(req.param3 & 0xFFFFu);
+            uint16_t bps = static_cast<uint16_t>((req.param3 >> 16) & 0xFFFFu);
+            req.status  = eng.dsoundCreateBuf(callerPid, req.handle, req.param1, req.param2, ch, bps, req.flags, bh);
+            req.handle2 = bh;
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_DSOUND_PLAY: {
+            req.status = eng.dsoundPlay(callerPid, req.handle, req.flags);
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_DSOUND_STOP: {
+            req.status = eng.dsoundStop(callerPid, req.handle);
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_DSOUND_SET_VOL: {
+            req.status = eng.dsoundSetVolume(callerPid, req.handle, static_cast<int32_t>(req.param1));
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_DSOUND_GET_VOL: {
+            int32_t v = 0;
+            req.status = eng.dsoundGetVolume(callerPid, req.handle, v);
+            req.param1 = static_cast<uint32_t>(v);
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_DSOUND_GET_POS: {
+            uint32_t pc = 0u, wc = 0u, sf = 0u;
+            req.status = eng.dsoundGetPos(callerPid, req.handle, pc, wc, sf);
+            req.param1 = pc;
+            req.param2 = wc;
+            req.param3 = sf;
+            return 0u;
+        }
+        case micant::abi::MICA_M86_OP_DSOUND_COMMIT_PCM: {
+            req.status = eng.dsoundCommitPcm(callerPid, req.handle, req.param2, req.param3);
             return 0u;
         }
         default:

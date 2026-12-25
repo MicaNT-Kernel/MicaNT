@@ -283,6 +283,10 @@ def main():
         ("tools/dlls/avrt.cpp", "avrt.dll"),
         ("tools/dlls/imm32.cpp", "imm32.dll"),
         ("tools/dlls/msimg32.cpp", "msimg32.dll"),
+        ("tools/dlls/cabinet.cpp", "cabinet.dll"),
+        ("tools/dlls/mpr.cpp", "mpr.dll"),
+        ("tools/dlls/xinput1_4.cpp", "xinput1_4.dll"),
+        ("tools/dlls/dsound.cpp", "dsound.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -751,6 +755,46 @@ def main():
                     cmd.append(str(k32_implib))
                 msimg32_implib = repo_root / "build" / "libmsimg32.a"
                 cmd.append(f"-Wl,--out-implib,{msimg32_implib}")
+            elif name == "cabinet.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                cabinet_implib = repo_root / "build" / "libcabinet.a"
+                cmd.append(f"-Wl,--out-implib,{cabinet_implib}")
+            elif name == "mpr.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                mpr_implib = repo_root / "build" / "libmpr.a"
+                cmd.append(f"-Wl,--out-implib,{mpr_implib}")
+            elif name == "xinput1_4.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                xinput1_4_implib = repo_root / "build" / "libxinput1_4.a"
+                cmd.append(f"-Wl,--out-implib,{xinput1_4_implib}")
+            elif name == "dsound.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                dsound_implib = repo_root / "build" / "libdsound.a"
+                cmd.append(f"-Wl,--out-implib,{dsound_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -1835,6 +1879,37 @@ def main():
         ]
         run_command(cmd_m85, "win32_m85_test.exe")
         print(f"      {GREEN}Compiled win32_m85_test.exe ({m85_out.stat().st_size:,} bytes, dynamic KERNEL32+WININET+AVRT+IMM32+MSIMG32 IAT){RESET}")
+
+    # Milestone 86: 58 Known DLLs (cabinet/mpr/xinput1_4/dsound) + Unmodified Retail C++23 4-DLL Utility + M86 8-Test Suite (73 API-Sets, Landmark 320 WDK!)
+    unmod_m86_src = repo_root / "tools" / "unmod_m86_cxx23.cpp"
+    if unmod_m86_src.exists():
+        unmod_m86_out = system32 / "unmod_m86_cxx23.exe"
+        cmd_um86 = [
+            cxx, "-std=c++23", "-O2", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m86_src), "-lcabinet", "-lmpr", "-lxinput1_4", "-ldsound", "-o", str(unmod_m86_out)
+        ]
+        run_command(cmd_um86, "unmod_m86_cxx23.exe (Unmodified Retail C++23 CABINET+MPR+XINPUT1_4+DSOUND)")
+        print(f"      {GREEN}Compiled unmod_m86_cxx23.exe ({unmod_m86_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 CABINET+MPR+XINPUT1_4+DSOUND){RESET}")
+
+    cabinet_implib   = repo_root / "build" / "libcabinet.a"
+    mpr_implib       = repo_root / "build" / "libmpr.a"
+    xinput1_4_implib = repo_root / "build" / "libxinput1_4.a"
+    dsound_implib    = repo_root / "build" / "libdsound.a"
+    m86_src = repo_root / "tools" / "win32_m86_test.cpp"
+    if (kernel32_implib.exists() and cabinet_implib.exists() and mpr_implib.exists()
+            and xinput1_4_implib.exists() and dsound_implib.exists() and m86_src.exists()):
+        m86_out = system32 / "win32_m86_test.exe"
+        cmd_m86 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m86_src),
+            str(kernel32_implib), str(cabinet_implib), str(mpr_implib), str(xinput1_4_implib), str(dsound_implib),
+            "-o", str(m86_out)
+        ]
+        run_command(cmd_m86, "win32_m86_test.exe")
+        print(f"      {GREEN}Compiled win32_m86_test.exe ({m86_out.stat().st_size:,} bytes, dynamic KERNEL32+CABINET+MPR+XINPUT1_4+DSOUND IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

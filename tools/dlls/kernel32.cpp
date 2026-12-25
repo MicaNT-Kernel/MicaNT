@@ -51,6 +51,7 @@
 #include "micant/shared/abi/ioring_vm_theme83.hpp"
 #include "micant/shared/abi/cfg_hid_authz_pdh84.hpp"
 #include "micant/shared/abi/wininet_avrt_imm_msimg85.hpp"
+#include "micant/shared/abi/cab_mpr_xinput_dsound86.hpp"
 
 extern "C" {
 
@@ -360,6 +361,7 @@ __declspec(dllimport) uint64_t NtIoRingVmThemeOpMica(micant::abi::MicaIoRingVmTh
 __declspec(dllimport) uint64_t NtQueryIoRingVmTheme83Telemetry(micant::abi::MicaIoRingVmTheme83Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryCfgHidAuthzPdh84Telemetry(micant::abi::MicaCfgHidAuthzPdh84Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryM85Telemetry(micant::abi::MicaM85Telemetry* outTel, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtQueryM86Telemetry(micant::abi::MicaM86Telemetry* outTel, uint32_t outLen) noexcept;
 
 static void K32EnsureCwdInit() noexcept;
 static void K32WideToAsciiPath(const wchar_t* src, char* dst, size_t dstCap) noexcept;
@@ -8748,6 +8750,16 @@ __declspec(dllexport) int32_t QueryM85TelemetryMica(
 ) noexcept {
     if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
     uint64_t st = NtQueryM85Telemetry(outTel, sizeof(micant::abi::MicaM85Telemetry));
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryM86TelemetryMica(
+    micant::abi::MicaM86Telemetry* outTel
+) noexcept {
+    if (!outTel) { K32SetLastErrorRaw(87u); return 0; }
+    uint64_t st = NtQueryM86Telemetry(outTel, sizeof(micant::abi::MicaM86Telemetry));
     if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
     K32SetLastErrorRaw(0u);
     return 1;

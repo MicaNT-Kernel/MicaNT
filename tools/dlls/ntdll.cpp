@@ -61,6 +61,7 @@
 #include "micant/shared/abi/ioring_vm_theme83.hpp"
 #include "micant/shared/abi/cfg_hid_authz_pdh84.hpp"
 #include "micant/shared/abi/wininet_avrt_imm_msimg85.hpp"
+#include "micant/shared/abi/cab_mpr_xinput_dsound86.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -4817,6 +4818,26 @@ __declspec(dllexport) uint64_t NtQueryM85Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaM85Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x11B, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 86: Compression, WNet MPR, XInput & DirectSound Gateways (0x11C & 0x11D)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtCabMprXInputDsoundOpMica(
+    micant::abi::MicaCabMprXInputDsoundOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaCabMprXInputDsoundOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x11C, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryM86Telemetry(
+    micant::abi::MicaM86Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaM86Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x11D, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).
