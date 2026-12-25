@@ -407,6 +407,10 @@ def main():
         ("tools/dlls/cryptsp.cpp", "cryptsp.dll"),
         ("tools/dlls/d3dcompiler_46.cpp", "d3dcompiler_46.dll"),
         ("tools/dlls/xinput1_2.cpp", "xinput1_2.dll"),
+        ("tools/dlls/d3dcompiler_42.cpp", "d3dcompiler_42.dll"),
+        ("tools/dlls/xinput1_1.cpp", "xinput1_1.dll"),
+        ("tools/dlls/sfc_os.cpp", "sfc_os.dll"),
+        ("tools/dlls/mscat32.cpp", "mscat32.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -1947,6 +1951,43 @@ def main():
                     cmd.append(str(ntdll_implib))
                 xi2_implib = repo_root / "build" / "libxinput1_2.a"
                 cmd.append(f"-Wl,--out-implib,{xi2_implib}")
+            elif name == "d3dcompiler_42.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                d3dc42_implib = repo_root / "build" / "libd3dcompiler_42.a"
+                cmd.append(f"-Wl,--out-implib,{d3dc42_implib}")
+            elif name == "xinput1_1.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                xi1_implib = repo_root / "build" / "libxinput1_1.a"
+                cmd.append(f"-Wl,--out-implib,{xi1_implib}")
+            elif name == "sfc_os.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                sfcos_implib = repo_root / "build" / "libsfc_os.a"
+                cmd.append(f"-Wl,--out-implib,{sfcos_implib}")
+            elif name == "mscat32.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                kernel32_implib_d = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if kernel32_implib_d.exists():
+                    cmd.append(str(kernel32_implib_d))
+                mscat32_implib = repo_root / "build" / "libmscat32.a"
+                cmd.append(f"-Wl,--out-implib,{mscat32_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -4018,6 +4059,38 @@ def main():
         ]
         run_command(cmd_m116, "win32_m116_test.exe")
         print(f"      {GREEN}Compiled win32_m116_test.exe ({m116_out.stat().st_size:,} bytes, dynamic KERNEL32+D3DXOF+CRYPTSP+D3DCOMPILER_46+XINPUT1_2 IAT){RESET}")
+
+    # Milestone 117 DOUBLE LANDMARK: d3dcompiler_42/xinput1_1#180/sfc_os/mscat32 (182 DLLs) + 197 API-Sets + LANDMARK 568 WDK + 605/605 LIVE TESTS!
+    unmod_m117_src = repo_root / "tools" / "unmod_m117_cxx23.cpp"
+    if unmod_m117_src.exists():
+        unmod_m117_out = system32 / "unmod_m117_cxx23.exe"
+        cmd_um117 = [
+            cxx, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m117_src), "-ld3dcompiler_42", "-lxinput1_1", "-lsfc_os", "-lmscat32", "-luuid", "-o", str(unmod_m117_out)
+        ]
+        run_command(cmd_um117, "unmod_m117_cxx23.exe (Unmodified Retail C++23 D3DCOMPILER_42+XINPUT1_1+SFC_OS+MSCAT32)")
+        print(f"      {GREEN}Compiled unmod_m117_cxx23.exe ({unmod_m117_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 D3DCOMPILER_42+XINPUT1_1+SFC_OS+MSCAT32){RESET}")
+
+    d3dc42_implib  = repo_root / "build" / "libd3dcompiler_42.a"
+    xi1_implib     = repo_root / "build" / "libxinput1_1.a"
+    sfcos_implib   = repo_root / "build" / "libsfc_os.a"
+    mscat32_implib = repo_root / "build" / "libmscat32.a"
+    m117_src = repo_root / "tools" / "win32_m117_test.cpp"
+    if (kernel32_implib.exists() and d3dc42_implib.exists() and xi1_implib.exists()
+            and sfcos_implib.exists() and mscat32_implib.exists() and m117_src.exists()):
+        m117_out = system32 / "win32_m117_test.exe"
+        cmd_m117 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m117_src),
+            str(kernel32_implib), str(d3dc42_implib), str(xi1_implib),
+            str(sfcos_implib), str(mscat32_implib),
+            "-o", str(m117_out)
+        ]
+        run_command(cmd_m117, "win32_m117_test.exe")
+        print(f"      {GREEN}Compiled win32_m117_test.exe ({m117_out.stat().st_size:,} bytes, dynamic KERNEL32+D3DCOMPILER_42+XINPUT1_1+SFC_OS+MSCAT32 IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

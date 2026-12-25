@@ -280,6 +280,8 @@ private:
     volatile uint32_t             m_pnpInvalidations{0};
     micant::km::smp_baremetal::TicketSpinLock m_cancelSpinLock{};
     volatile uint32_t             m_wdk560Calls{0};
+    volatile uint32_t             m_wdk568Calls{0};
+    bool                          m_pnpNotifySlots[16]{};
     volatile uint64_t             m_unbiasedInterruptTime{1000000ULL};
     micant::km::smp_baremetal::TicketSpinLock m_slistLock{};
 
@@ -9366,6 +9368,77 @@ private:
         unlockKObj(&ev->spinLock);
     }
 
+    // Milestone 117 DOUBLE LANDMARK: 568-Export Unique WDK (NonPagedVa, ThreadToProcess, WdmVersion, NUMA Node/CPU Index & PnP Notification!)
+    static uint8_t kMmIsNonPagedSystemAddressValid(void* virtualAddress) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk568Calls, 1u, __ATOMIC_RELAXED);
+        uint64_t va = reinterpret_cast<uint64_t>(virtualAddress);
+        return (va >= 0xFFFF800000000000ULL) ? 1u : 0u;
+    }
+
+    static void* kIoThreadToProcess(void* thread) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk568Calls, 1u, __ATOMIC_RELAXED);
+        if (!thread) return nullptr;
+        return self.m_curProcSink ? self.m_curProcSink() : reinterpret_cast<void*>(0xFFFFF80000000004ULL);
+    }
+
+    static uint8_t kIoIsWdmVersionAvailable(uint8_t majorVersion, uint8_t minorVersion) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk568Calls, 1u, __ATOMIC_RELAXED);
+        return ((majorVersion < 6u) || (majorVersion == 6u && minorVersion <= 0x20u)) ? 1u : 0u;
+    }
+
+    static uint16_t kKeGetCurrentNodeNumber() noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk568Calls, 1u, __ATOMIC_RELAXED);
+        uint32_t cpu = kKeGetCurrentProcessorNumber();
+        return static_cast<uint16_t>((cpu >= 2u) ? 1u : 0u);
+    }
+
+    static uint16_t kKeQueryHighestNodeNumber() noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk568Calls, 1u, __ATOMIC_RELAXED);
+        return 1u; // 2-node ACPI SRAT NUMA topology (Node 0 & Node 1)
+    }
+
+    static uint32_t kKeGetCurrentProcessorIndex() noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk568Calls, 1u, __ATOMIC_RELAXED);
+        return kKeGetCurrentProcessorNumber();
+    }
+
+    using IoPnpNotifyCbFn = int32_t (*)(void* notificationStruct, void* context) noexcept;
+
+    static int32_t kIoRegisterPlugPlayNotification(
+        uint32_t /*eventCategory*/, uint32_t /*eventCategoryFlags*/, void* /*eventCategoryData*/,
+        micant::abi::MicaDriverObject* driverObject, IoPnpNotifyCbFn callbackRoutine,
+        void* /*context*/, void** notificationEntry
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk568Calls, 1u, __ATOMIC_RELAXED);
+        if (!driverObject || !callbackRoutine || !notificationEntry) return static_cast<int32_t>(0xC000000Du);
+        for (size_t i = 0; i < 16u; ++i) {
+            if (!self.m_pnpNotifySlots[i]) {
+                self.m_pnpNotifySlots[i] = true;
+                *notificationEntry = reinterpret_cast<void*>(0xFFFFF88056800000ULL | static_cast<uint64_t>(i + 1u));
+                return 0;
+            }
+        }
+        return static_cast<int32_t>(0xC000009Au);
+    }
+
+    static int32_t kIoUnregisterPlugPlayNotification(void* notificationEntry) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk568Calls, 1u, __ATOMIC_RELAXED);
+        uint64_t val = reinterpret_cast<uint64_t>(notificationEntry);
+        if ((val & 0xFFFFFFFFFFFFFF00ULL) != 0xFFFFF88056800000ULL) return static_cast<int32_t>(0xC000000Du);
+        uint64_t slot = (val & 0xFFULL);
+        if (slot == 0u || slot > 16u || !self.m_pnpNotifySlots[slot - 1u]) return static_cast<int32_t>(0xC000000Du);
+        self.m_pnpNotifySlots[slot - 1u] = false;
+        return 0;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -9928,6 +10001,14 @@ private:
         if (equalExact(funcName, "KeReadStateEvent"))                         return reinterpret_cast<uint64_t>(&kKeReadStateEvent);
         if (equalExact(funcName, "KeReadStateMutex"))                         return reinterpret_cast<uint64_t>(&kKeReadStateMutex);
         if (equalExact(funcName, "KeClearEvent"))                             return reinterpret_cast<uint64_t>(&kKeClearEvent);
+        if (equalExact(funcName, "MmIsNonPagedSystemAddressValid"))           return reinterpret_cast<uint64_t>(&kMmIsNonPagedSystemAddressValid);
+        if (equalExact(funcName, "IoThreadToProcess"))                        return reinterpret_cast<uint64_t>(&kIoThreadToProcess);
+        if (equalExact(funcName, "IoIsWdmVersionAvailable"))                  return reinterpret_cast<uint64_t>(&kIoIsWdmVersionAvailable);
+        if (equalExact(funcName, "KeGetCurrentNodeNumber"))                   return reinterpret_cast<uint64_t>(&kKeGetCurrentNodeNumber);
+        if (equalExact(funcName, "KeQueryHighestNodeNumber"))                 return reinterpret_cast<uint64_t>(&kKeQueryHighestNodeNumber);
+        if (equalExact(funcName, "KeGetCurrentProcessorIndex"))               return reinterpret_cast<uint64_t>(&kKeGetCurrentProcessorIndex);
+        if (equalExact(funcName, "IoRegisterPlugPlayNotification"))           return reinterpret_cast<uint64_t>(&kIoRegisterPlugPlayNotification);
+        if (equalExact(funcName, "IoUnregisterPlugPlayNotification"))         return reinterpret_cast<uint64_t>(&kIoUnregisterPlugPlayNotification);
         return 0;
     }
 
@@ -10221,6 +10302,7 @@ public:
     [[nodiscard]] uint32_t getWdk544Calls() const noexcept { return __atomic_load_n(&m_wdk544Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk552Calls() const noexcept { return __atomic_load_n(&m_wdk552Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk560Calls() const noexcept { return __atomic_load_n(&m_wdk560Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk568Calls() const noexcept { return __atomic_load_n(&m_wdk568Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }

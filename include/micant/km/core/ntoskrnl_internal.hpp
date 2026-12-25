@@ -167,6 +167,8 @@
 #include "micant/km/executive/mi_uia_di_qtz115_baremetal.hpp"
 #include "micant/shared/abi/dxof_csp_d3dc46_xi2_116.hpp"
 #include "micant/km/executive/dxof_csp_d3dc46_xi2_116_baremetal.hpp"
+#include "micant/shared/abi/d3dc42_xi1_sfc_cat117.hpp"
+#include "micant/km/executive/d3dc42_xi1_sfc_cat117_baremetal.hpp"
 #include "micant/km/hal/ioapic_rtc_baremetal.hpp"
 #include "micant/km/hal/hal_pci_dma_baremetal.hpp"
 #include "micant/km/hal/hal_clock_irq_baremetal.hpp"
@@ -651,6 +653,7 @@ void HalpFillM113Telemetry(micant::abi::MicaM113Telemetry& tel) noexcept;
 void HalpFillM114Telemetry(micant::abi::MicaM114Telemetry& tel) noexcept;
 void HalpFillM115Telemetry(micant::abi::MicaM115Telemetry& tel) noexcept;
 void HalpFillM116Telemetry(micant::abi::MicaM116Telemetry& tel) noexcept;
+void HalpFillM117Telemetry(micant::abi::MicaM117Telemetry& tel) noexcept;
 uint64_t HalpComputeProcessCommittedBytes(const micant::km::ps_baremetal::Cr3ProcessSlot& sl, bool isCurrent) noexcept;
 void HalpFillSysInfoBasic(micant::abi::MicaSystemBasicInfo& out) noexcept;
 void HalpFillSysInfoTimeOfDay(micant::abi::MicaSystemTimeOfDayInfo& out) noexcept;
@@ -901,6 +904,10 @@ uint32_t HalpExecuteM115Op(
 uint32_t HalpExecuteM116Op(
     uint32_t callerPid, bool isAp,
     micant::abi::MicaDxofCspD3dc46Xi2OpReq& req
+) noexcept;
+uint32_t HalpExecuteM117Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaD3dc42Xi1SfcCatOpReq& req
 ) noexcept;
 KernelTuSingletonAddrs SeDbgProbeTuSingletons74() noexcept;
 
