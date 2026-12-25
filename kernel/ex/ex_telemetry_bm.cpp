@@ -967,6 +967,16 @@ void HalpFillM95Telemetry(micant::abi::MicaM95Telemetry& tel) noexcept {
     );
 }
 
+void HalpFillM96Telemetry(micant::abi::MicaM96Telemetry& tel) noexcept {
+    micant::km::usp_vfw_ntds_lz96_baremetal::BareMetalM96Engine::get().fillTelemetry(
+        micant::abi::MICA_APISET_CONTRACT_COUNT,
+        micant::km::sys_loader::BareMetalSysDriverLoader::get().getWdkNetAddrExCalls(),
+        98u,
+        400u,
+        tel
+    );
+}
+
 KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
 }

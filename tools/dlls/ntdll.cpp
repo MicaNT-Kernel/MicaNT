@@ -71,6 +71,7 @@
 #include "micant/shared/abi/d3dc_xml_flt_wfp93.hpp"
 #include "micant/shared/abi/xa2_ldap_odbc_wusb94.hpp"
 #include "micant/shared/abi/acm_glu_d3d10_clfs95.hpp"
+#include "micant/shared/abi/usp_vfw_ntds_lz96.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5027,6 +5028,26 @@ __declspec(dllexport) uint64_t NtQueryM95Telemetry(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaM95Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x12F, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 96: Uniscribe, VFW, NTDSAPI & LZ32 — 98 DLLs + 400 WDK! (0x130 & 0x131)
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtUspVfwNtdsLzOpMica(
+    micant::abi::MicaUspVfwNtdsLzOpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaUspVfwNtdsLzOpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x130, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryM96Telemetry(
+    micant::abi::MicaM96Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaM96Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x131, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

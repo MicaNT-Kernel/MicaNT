@@ -323,6 +323,10 @@ def main():
         ("tools/dlls/glu32.cpp", "glu32.dll"),
         ("tools/dlls/d3d10.cpp", "d3d10.dll"),
         ("tools/dlls/clfsw32.cpp", "clfsw32.dll"),
+        ("tools/dlls/usp10.cpp", "usp10.dll"),
+        ("tools/dlls/msvfw32.cpp", "msvfw32.dll"),
+        ("tools/dlls/ntdsapi.cpp", "ntdsapi.dll"),
+        ("tools/dlls/lz32.cpp", "lz32.dll"),
     ]
     for rel_src, name in dll_list:
         src_path = repo_root / rel_src
@@ -1155,6 +1159,40 @@ def main():
                     cmd.append(str(ntdll_implib))
                 clfs_implib = repo_root / "build" / "libclfsw32.a"
                 cmd.append(f"-Wl,--out-implib,{clfs_implib}")
+            elif name == "usp10.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                usp10_implib = repo_root / "build" / "libusp10.a"
+                cmd.append(f"-Wl,--out-implib,{usp10_implib}")
+            elif name == "msvfw32.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                msvfw_implib = repo_root / "build" / "libmsvfw32.a"
+                cmd.append(f"-Wl,--out-implib,{msvfw_implib}")
+            elif name == "ntdsapi.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
+                ntds_implib = repo_root / "build" / "libntdsapi.a"
+                cmd.append(f"-Wl,--out-implib,{ntds_implib}")
+            elif name == "lz32.dll":
+                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                ntdll_implib = repo_root / "build" / "libntdll.a"
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
+                lz32_implib = repo_root / "build" / "liblz32.a"
+                cmd.append(f"-Wl,--out-implib,{lz32_implib}")
             cmd.extend(["-o", str(out_path)])
             run_command(cmd, name)
             print(f"      {GRAY}Compiled {name} ({out_path.stat().st_size:,} bytes){RESET}")
@@ -2552,6 +2590,37 @@ def main():
         ]
         run_command(cmd_m95, "win32_m95_test.exe")
         print(f"      {GREEN}Compiled win32_m95_test.exe ({m95_out.stat().st_size:,} bytes, dynamic KERNEL32+MSACM32+GLU32+D3D10+CLFSW32 IAT){RESET}")
+
+    # Milestone 96: 98 Known DLLs (usp10/msvfw32/ntdsapi/lz32) + 113 API-Sets + Unmodified Retail C++23 4-DLL Utility + M96 8-Test Suite (LANDMARK 400 WDK!)
+    unmod_m96_src = repo_root / "tools" / "unmod_m96_cxx23.cpp"
+    if unmod_m96_src.exists():
+        unmod_m96_out = system32 / "unmod_m96_cxx23.exe"
+        cmd_um96 = [
+            cxx, "-std=c++23", "-O2", "-D_WIN32_WINNT=0x0A00", "-static-libstdc++", "-static-libgcc", "-Wl,-s",
+            str(unmod_m96_src), "-lusp10", "-lmsvfw32", "-lntdsapi", "-llz32", "-o", str(unmod_m96_out)
+        ]
+        run_command(cmd_um96, "unmod_m96_cxx23.exe (Unmodified Retail C++23 USP10+MSVFW32+NTDSAPI+LZ32)")
+        print(f"      {GREEN}Compiled unmod_m96_cxx23.exe ({unmod_m96_out.stat().st_size:,} bytes, UNMODIFIED RETAIL C++23 USP10+MSVFW32+NTDSAPI+LZ32){RESET}")
+
+    usp10_implib = repo_root / "build" / "libusp10.a"
+    msvfw_implib = repo_root / "build" / "libmsvfw32.a"
+    ntds_implib  = repo_root / "build" / "libntdsapi.a"
+    lz32_implib  = repo_root / "build" / "liblz32.a"
+    m96_src = repo_root / "tools" / "win32_m96_test.cpp"
+    if (kernel32_implib.exists() and usp10_implib.exists() and msvfw_implib.exists()
+            and ntds_implib.exists() and lz32_implib.exists() and m96_src.exists()):
+        m96_out = system32 / "win32_m96_test.exe"
+        cmd_m96 = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m96_src),
+            str(kernel32_implib), str(usp10_implib), str(msvfw_implib), str(ntds_implib), str(lz32_implib),
+            "-o", str(m96_out)
+        ]
+        run_command(cmd_m96, "win32_m96_test.exe")
+        print(f"      {GREEN}Compiled win32_m96_test.exe ({m96_out.stat().st_size:,} bytes, dynamic KERNEL32+USP10+MSVFW32+NTDSAPI+LZ32 IAT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

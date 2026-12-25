@@ -2020,6 +2020,30 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x130) { // NtUspVfwNtdsLzOpMica (Milestone 96, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaUspVfwNtdsLzOpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaUspVfwNtdsLzOpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        req.text[sizeof(req.text) - 1] = '\0';
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint32_t st = HalpExecuteM96Op(callerPid, false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x131) { // NtQueryM96Telemetry (Milestone 96, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaM96Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaM96Telemetry tel{};
+        HalpFillM96Telemetry(tel);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -4012,6 +4036,49 @@ uint32_t HalpExecuteM95Op(
             uint64_t lsn = 0ULL;
             bool ok = eng.clfsAppendLog(callerPid, isAp, req.handle, req.param1, lsn);
             req.val64 = lsn; req.status = ok ? 0u : 6u; return 0u;
+        }
+        default:
+            req.status = 87u; return 0u;
+    }
+}
+
+uint32_t HalpExecuteM96Op(
+    uint32_t callerPid, bool isAp,
+    micant::abi::MicaUspVfwNtdsLzOpReq& req
+) noexcept {
+    auto& eng = micant::km::usp_vfw_ntds_lz96_baremetal::BareMetalM96Engine::get();
+    switch (req.op) {
+        case micant::abi::MICA_M96_OP_USP_NOTE_SHAPE:
+            eng.uspNoteShape(isAp); req.status = 0u; return 0u;
+        case micant::abi::MICA_M96_OP_VFW_OPEN: {
+            uint64_t h = eng.vfwOpen(callerPid, isAp, req.param1);
+            req.handle = h; req.status = h ? 0u : 14u; return 0u;
+        }
+        case micant::abi::MICA_M96_OP_VFW_CLOSE:
+            req.status = eng.vfwClose(callerPid, isAp, req.handle) ? 0u : 6u; return 0u;
+        case micant::abi::MICA_M96_OP_NTDS_BIND: {
+            uint64_t h = eng.ntdsBind(callerPid, isAp);
+            req.handle = h; req.status = h ? 0u : 14u; return 0u;
+        }
+        case micant::abi::MICA_M96_OP_NTDS_UNBIND:
+            req.status = eng.ntdsUnbind(callerPid, isAp, req.handle) ? 0u : 6u; return 0u;
+        case micant::abi::MICA_M96_OP_NTDS_CRACK:
+            req.status = eng.ntdsCrack(callerPid, isAp, req.handle) ? 0u : 6u; return 0u;
+        case micant::abi::MICA_M96_OP_LZ32_OPEN: {
+            uint64_t h = eng.lz32Open(callerPid, isAp);
+            req.handle = h; req.status = h ? 0u : 14u; return 0u;
+        }
+        case micant::abi::MICA_M96_OP_LZ32_CLOSE:
+            req.status = eng.lz32Close(callerPid, isAp, req.handle) ? 0u : 6u; return 0u;
+        case micant::abi::MICA_M96_OP_LZ32_READ: {
+            uint32_t rd = 0u;
+            bool ok = eng.lz32Read(callerPid, isAp, req.handle, req.param1, req.payload, rd);
+            req.outVal1 = rd; req.status = ok ? 0u : 6u; return 0u;
+        }
+        case micant::abi::MICA_M96_OP_LZ32_SEEK: {
+            uint32_t np = 0u;
+            bool ok = eng.lz32Seek(callerPid, isAp, req.handle, static_cast<int32_t>(req.param1), req.param2, np);
+            req.outVal1 = np; req.status = ok ? 0u : 6u; return 0u;
         }
         default:
             req.status = 87u; return 0u;

@@ -255,6 +255,7 @@ private:
     volatile uint32_t             m_wdkHashTableCalls{0};
     volatile uint32_t             m_wdkSecSdIpv6Calls{0};
     volatile uint32_t             m_wdkAtomTableCalls{0};
+    volatile uint32_t             m_wdkNetAddrExCalls{0};
     uint32_t                      m_ntGlobalFlags{0x00000400u}; // FLG_POOL_ENABLE_TAGGING
     volatile uint32_t             m_wdkProcInfoCalls{0};
     volatile uint32_t             m_obRefCountActive{0};
@@ -6672,6 +6673,228 @@ private:
         return 0;
     }
 
+    // Milestone 96: LANDMARK 400-EXPORT UNIQUE WDK (+8 Ethernet MAC & Extended IPv4/IPv6 ExW):
+    // RtlEthernetAddressToStringA/W, RtlEthernetStringToAddressA/W,
+    // RtlIpv4AddressToStringExW, RtlIpv4StringToAddressExW,
+    // RtlIpv6AddressToStringExW, RtlIpv6StringToAddressExW
+    static int hexNibVal(uint16_t c) noexcept {
+        if (c >= '0' && c <= '9') return static_cast<int>(c - '0');
+        if (c >= 'a' && c <= 'f') return static_cast<int>(c - 'a' + 10);
+        if (c >= 'A' && c <= 'F') return static_cast<int>(c - 'A' + 10);
+        return -1;
+    }
+
+    static char* kRtlEthernetAddressToStringA(const uint8_t* addr6, char* outStr) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkNetAddrExCalls, 1u, __ATOMIC_RELAXED);
+        if (!addr6 || !outStr) return outStr;
+        static constexpr char kHex[] = "0123456789ABCDEF";
+        char* p = outStr;
+        for (int i = 0; i < 6; ++i) {
+            if (i > 0) *p++ = '-';
+            *p++ = kHex[(addr6[i] >> 4) & 0xFu];
+            *p++ = kHex[addr6[i] & 0xFu];
+        }
+        *p = '\0';
+        return p;
+    }
+
+    static uint16_t* kRtlEthernetAddressToStringW(const uint8_t* addr6, uint16_t* outStr) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkNetAddrExCalls, 1u, __ATOMIC_RELAXED);
+        if (!addr6 || !outStr) return outStr;
+        static constexpr char kHex[] = "0123456789ABCDEF";
+        uint16_t* p = outStr;
+        for (int i = 0; i < 6; ++i) {
+            if (i > 0) *p++ = '-';
+            *p++ = static_cast<uint16_t>(kHex[(addr6[i] >> 4) & 0xFu]);
+            *p++ = static_cast<uint16_t>(kHex[addr6[i] & 0xFu]);
+        }
+        *p = 0u;
+        return p;
+    }
+
+    static int32_t kRtlEthernetStringToAddressA(
+        const char* s, const char** terminator, uint8_t* outAddr6
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkNetAddrExCalls, 1u, __ATOMIC_RELAXED);
+        if (!s || !outAddr6) return static_cast<int32_t>(0xC000000Du);
+        const char* p = s;
+        for (int i = 0; i < 6; ++i) {
+            if (i > 0) {
+                if (*p != '-' && *p != ':') return static_cast<int32_t>(0xC000000Du);
+                ++p;
+            }
+            int hi = hexNibVal(static_cast<uint8_t>(p[0]));
+            int lo = hexNibVal(static_cast<uint8_t>(p[1]));
+            if (hi < 0 || lo < 0) return static_cast<int32_t>(0xC000000Du);
+            outAddr6[i] = static_cast<uint8_t>((hi << 4) | lo);
+            p += 2;
+        }
+        if (terminator) *terminator = p;
+        return 0;
+    }
+
+    static int32_t kRtlEthernetStringToAddressW(
+        const uint16_t* s, const uint16_t** terminator, uint8_t* outAddr6
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkNetAddrExCalls, 1u, __ATOMIC_RELAXED);
+        if (!s || !outAddr6) return static_cast<int32_t>(0xC000000Du);
+        const uint16_t* p = s;
+        for (int i = 0; i < 6; ++i) {
+            if (i > 0) {
+                if (*p != '-' && *p != ':') return static_cast<int32_t>(0xC000000Du);
+                ++p;
+            }
+            int hi = hexNibVal(p[0]);
+            int lo = hexNibVal(p[1]);
+            if (hi < 0 || lo < 0) return static_cast<int32_t>(0xC000000Du);
+            outAddr6[i] = static_cast<uint8_t>((hi << 4) | lo);
+            p += 2;
+        }
+        if (terminator) *terminator = p;
+        return 0;
+    }
+
+    static size_t appendDecW(uint16_t* dst, uint32_t val) noexcept {
+        uint16_t rev[12]{};
+        size_t n = 0;
+        do { rev[n++] = static_cast<uint16_t>('0' + (val % 10u)); val /= 10u; } while (val > 0u);
+        for (size_t i = 0; i < n; ++i) dst[i] = rev[n - 1u - i];
+        return n;
+    }
+
+    static uint16_t bswap16Net(uint16_t v) noexcept {
+        return static_cast<uint16_t>((v >> 8) | (v << 8));
+    }
+
+    static int32_t kRtlIpv4AddressToStringExW(
+        const uint32_t* addrNet, uint16_t portNet, uint16_t* outStr, uint32_t* inOutLenChars
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkNetAddrExCalls, 1u, __ATOMIC_RELAXED);
+        if (!addrNet || !inOutLenChars) return static_cast<int32_t>(0xC000000Du);
+        uint16_t tmp[40]{};
+        size_t pos = 0;
+        uint32_t ip = *addrNet;
+        for (int i = 0; i < 4; ++i) {
+            if (i > 0) tmp[pos++] = '.';
+            pos += appendDecW(tmp + pos, (ip >> (i * 8)) & 0xFFu);
+        }
+        if (portNet != 0u) {
+            tmp[pos++] = ':';
+            pos += appendDecW(tmp + pos, bswap16Net(portNet));
+        }
+        tmp[pos] = 0u;
+        uint32_t need = static_cast<uint32_t>(pos + 1u);
+        if (!outStr || *inOutLenChars < need) {
+            *inOutLenChars = need;
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        for (size_t i = 0; i <= pos; ++i) outStr[i] = tmp[i];
+        *inOutLenChars = need;
+        return 0;
+    }
+
+    static int32_t kRtlIpv4StringToAddressExW(
+        const uint16_t* s, uint8_t strict, uint32_t* outAddrNet, uint16_t* outPortNet
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkNetAddrExCalls, 1u, __ATOMIC_RELAXED);
+        if (!s || !outAddrNet || !outPortNet) return static_cast<int32_t>(0xC000000Du);
+        const uint16_t* term = nullptr;
+        int32_t st = kRtlIpv4StringToAddressW(s, strict, &term, outAddrNet);
+        if (st != 0) return st;
+        *outPortNet = 0u;
+        if (term && *term == ':') {
+            ++term;
+            if (*term < '0' || *term > '9') return static_cast<int32_t>(0xC000000Du);
+            uint32_t port = 0u;
+            while (*term >= '0' && *term <= '9') {
+                port = port * 10u + static_cast<uint32_t>(*term - '0');
+                if (port > 65535u) return static_cast<int32_t>(0xC000000Du);
+                ++term;
+            }
+            *outPortNet = bswap16Net(static_cast<uint16_t>(port));
+        }
+        if (term && *term != 0u) return static_cast<int32_t>(0xC000000Du);
+        return 0;
+    }
+
+    static int32_t kRtlIpv6AddressToStringExW(
+        const uint8_t* addr16, uint32_t scopeId, uint16_t portNet, uint16_t* outStr, uint32_t* inOutLenChars
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkNetAddrExCalls, 1u, __ATOMIC_RELAXED);
+        if (!addr16 || !inOutLenChars) return static_cast<int32_t>(0xC000000Du);
+        uint16_t core[48]{};
+        uint16_t* coreEnd = kRtlIpv6AddressToStringW(addr16, core);
+        size_t coreLen = static_cast<size_t>(coreEnd - core);
+        uint16_t tmp[80]{};
+        size_t pos = 0;
+        if (portNet != 0u) tmp[pos++] = '[';
+        for (size_t i = 0; i < coreLen; ++i) tmp[pos++] = core[i];
+        if (scopeId != 0u) {
+            tmp[pos++] = '%';
+            pos += appendDecW(tmp + pos, scopeId);
+        }
+        if (portNet != 0u) {
+            tmp[pos++] = ']';
+            tmp[pos++] = ':';
+            pos += appendDecW(tmp + pos, bswap16Net(portNet));
+        }
+        tmp[pos] = 0u;
+        uint32_t need = static_cast<uint32_t>(pos + 1u);
+        if (!outStr || *inOutLenChars < need) {
+            *inOutLenChars = need;
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        for (size_t i = 0; i <= pos; ++i) outStr[i] = tmp[i];
+        *inOutLenChars = need;
+        return 0;
+    }
+
+    static int32_t kRtlIpv6StringToAddressExW(
+        const uint16_t* s, uint8_t* outAddr16, uint32_t* outScopeId, uint16_t* outPortNet
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdkNetAddrExCalls, 1u, __ATOMIC_RELAXED);
+        if (!s || !outAddr16 || !outScopeId || !outPortNet) return static_cast<int32_t>(0xC000000Du);
+        *outScopeId = 0u;
+        *outPortNet = 0u;
+        bool bracketed = (*s == '[');
+        const uint16_t* p = bracketed ? (s + 1) : s;
+        const uint16_t* term = nullptr;
+        int32_t st = kRtlIpv6StringToAddressW(p, &term, outAddr16);
+        if (st != 0 || !term) return static_cast<int32_t>(0xC000000Du);
+        if (*term == '%') {
+            ++term;
+            if (*term < '0' || *term > '9') return static_cast<int32_t>(0xC000000Du);
+            uint32_t sc = 0u;
+            while (*term >= '0' && *term <= '9') { sc = sc * 10u + static_cast<uint32_t>(*term - '0'); ++term; }
+            *outScopeId = sc;
+        }
+        if (bracketed) {
+            if (*term != ']') return static_cast<int32_t>(0xC000000Du);
+            ++term;
+            if (*term == ':') {
+                ++term;
+                if (*term < '0' || *term > '9') return static_cast<int32_t>(0xC000000Du);
+                uint32_t port = 0u;
+                while (*term >= '0' && *term <= '9') {
+                    port = port * 10u + static_cast<uint32_t>(*term - '0');
+                    if (port > 65535u) return static_cast<int32_t>(0xC000000Du);
+                    ++term;
+                }
+                *outPortNet = bswap16Net(static_cast<uint16_t>(port));
+            }
+        }
+        if (*term != 0u) return static_cast<int32_t>(0xC000000Du);
+        return 0;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -7066,6 +7289,14 @@ private:
         if (equalExact(funcName, "RtlQueryAtomInAtomTable"))            return reinterpret_cast<uint64_t>(&kRtlQueryAtomInAtomTable);
         if (equalExact(funcName, "RtlEmptyAtomTable"))                  return reinterpret_cast<uint64_t>(&kRtlEmptyAtomTable);
         if (equalExact(funcName, "RtlPinAtomInAtomTable"))              return reinterpret_cast<uint64_t>(&kRtlPinAtomInAtomTable);
+        if (equalExact(funcName, "RtlEthernetAddressToStringA"))        return reinterpret_cast<uint64_t>(&kRtlEthernetAddressToStringA);
+        if (equalExact(funcName, "RtlEthernetAddressToStringW"))        return reinterpret_cast<uint64_t>(&kRtlEthernetAddressToStringW);
+        if (equalExact(funcName, "RtlEthernetStringToAddressA"))        return reinterpret_cast<uint64_t>(&kRtlEthernetStringToAddressA);
+        if (equalExact(funcName, "RtlEthernetStringToAddressW"))        return reinterpret_cast<uint64_t>(&kRtlEthernetStringToAddressW);
+        if (equalExact(funcName, "RtlIpv4AddressToStringExW"))          return reinterpret_cast<uint64_t>(&kRtlIpv4AddressToStringExW);
+        if (equalExact(funcName, "RtlIpv4StringToAddressExW"))          return reinterpret_cast<uint64_t>(&kRtlIpv4StringToAddressExW);
+        if (equalExact(funcName, "RtlIpv6AddressToStringExW"))          return reinterpret_cast<uint64_t>(&kRtlIpv6AddressToStringExW);
+        if (equalExact(funcName, "RtlIpv6StringToAddressExW"))          return reinterpret_cast<uint64_t>(&kRtlIpv6StringToAddressExW);
         return 0;
     }
 
@@ -7338,6 +7569,7 @@ public:
     [[nodiscard]] uint32_t getWdkHashTableCalls() const noexcept   { return __atomic_load_n(&m_wdkHashTableCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkSecSdIpv6Calls() const noexcept   { return __atomic_load_n(&m_wdkSecSdIpv6Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdkAtomTableCalls() const noexcept   { return __atomic_load_n(&m_wdkAtomTableCalls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdkNetAddrExCalls() const noexcept   { return __atomic_load_n(&m_wdkNetAddrExCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getNtGlobalFlags() const noexcept   { return m_ntGlobalFlags; }
 
     [[nodiscard]] uint32_t getBugCheckCallbacksRegistered() const noexcept { return __atomic_load_n(&m_bugCheckRegTotal, __ATOMIC_ACQUIRE); }
