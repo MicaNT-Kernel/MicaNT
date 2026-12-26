@@ -50,6 +50,7 @@
 #include "micant/km/hal/hiber_baremetal.hpp"
 #include "micant/km/hal/amdvi_iommu132_baremetal.hpp"
 #include "micant/km/hal/watchdog_i6300_baremetal.hpp"
+#include "micant/km/hal/cpusec133_baremetal.hpp"
 #include "micant/km/hal/cpu_sec_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 
@@ -327,6 +328,7 @@ private:
     volatile uint32_t             m_wdk672Calls{0};
     volatile uint32_t             m_wdk680Calls{0};
     volatile uint32_t             m_wdk688Calls{0};
+    volatile uint32_t             m_wdk696Calls{0};
     volatile uint32_t             m_m131AuthVerifyCalls{0};
     volatile uint32_t             m_m131EntropyBytes{0};
     volatile uint64_t             m_lastMmioExPte{0};
@@ -10937,6 +10939,74 @@ private:
         return wdt.isWdtActive() ? 0 : static_cast<int32_t>(0xC00000BBu);
     }
 
+    // Milestone 133: +8 Authentic CPU Security / PKS / VTL1 HVCI / Kernel CFG / PCID / CET / VMX WDK Exports (688 -> 696!)
+    static int32_t kKeSetSupervisorProtectionKey(uint32_t key, uint8_t accessDisable, uint8_t writeDisable, uint64_t* outPkrs) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk696Calls, 1u, __ATOMIC_RELAXED);
+        return micant::km::cpusec133::BareMetalCpuSec133Engine::get().setSupervisorProtectionKey(
+            key, accessDisable != 0u, writeDisable != 0u, outPkrs) ? 0 : static_cast<int32_t>(0xC00000BBu);
+    }
+
+    static uint64_t kKeQuerySupervisorProtectionKey() noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk696Calls, 1u, __ATOMIC_RELAXED);
+        return micant::km::cpusec133::BareMetalCpuSec133Engine::get().querySupervisorProtectionKeys();
+    }
+
+    static int32_t kHvlEnforceHvciCodeIntegrity(uint32_t* outTrapsPassed, uint32_t* outSvmCoresMask) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk696Calls, 1u, __ATOMIC_RELAXED);
+        auto& c133 = micant::km::cpusec133::BareMetalCpuSec133Engine::get();
+        uint32_t coreIdx = micant::km::smp_baremetal::BareMetalSmpEngine::get().getCurrentLogicalCoreIdx();
+        bool ok = c133.runAll3LiveNptHvciTraps(coreIdx, c133.getBootCr3Phys());
+        if (outTrapsPassed)  *outTrapsPassed  = ok ? 3u : 0u;
+        if (outSvmCoresMask) *outSvmCoresMask = c133.getSvmLiveCoresMask();
+        return ok ? 0 : static_cast<int32_t>(0xC0000001u);
+    }
+
+    static int32_t kHvlQueryVtl1EnclaveStatus(uint32_t* outPksCores, uint32_t* outSvmCores, uint32_t* outNpfOk) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk696Calls, 1u, __ATOMIC_RELAXED);
+        const auto& c133 = micant::km::cpusec133::BareMetalCpuSec133Engine::get();
+        const auto& smp  = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+        if (outPksCores) *outPksCores = smp.getPksCoresMask();
+        if (outSvmCores) *outSvmCores = c133.getSvmLiveCoresMask();
+        if (outNpfOk)    *outNpfOk    = c133.isNpfAll3TrapsPassed() ? 1u : 0u;
+        return 0;
+    }
+
+    static uint8_t kKeVerifyKernelCfgTarget(uint64_t targetVa) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk696Calls, 1u, __ATOMIC_RELAXED);
+        return micant::km::cpusec133::BareMetalCpuSec133Engine::get().verifyCfgTarget(targetVa) ? 1u : 0u;
+    }
+
+    static uint16_t kKeAllocateProcessPcid(uint32_t pid) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk696Calls, 1u, __ATOMIC_RELAXED);
+        return micant::km::cpusec133::BareMetalCpuSec133Engine::get().allocateProcessPcid(pid);
+    }
+
+    static int32_t kKeQueryCetShadowStackStatus(uint32_t* outReady, uint32_t* outHwActive, uint64_t* outPl0Ssp) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk696Calls, 1u, __ATOMIC_RELAXED);
+        const auto& c133 = micant::km::cpusec133::BareMetalCpuSec133Engine::get();
+        if (outReady)    *outReady    = c133.isCetEngineReady() ? 1u : 0u;
+        if (outHwActive) *outHwActive = c133.isCetHardwareActive() ? 1u : 0u;
+        if (outPl0Ssp)   *outPl0Ssp   = c133.getCetPl0SspBase();
+        return c133.isCetEngineReady() ? 0 : static_cast<int32_t>(0xC00000BBu);
+    }
+
+    static int32_t kHvlQueryVmxEptCapabilities(uint32_t* outVmxReady, uint64_t* outVmxOnPhys, uint64_t* outVmcsPhys) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk696Calls, 1u, __ATOMIC_RELAXED);
+        const auto& c133 = micant::km::cpusec133::BareMetalCpuSec133Engine::get();
+        if (outVmxReady)  *outVmxReady  = c133.isVmxEngineReady() ? 1u : 0u;
+        if (outVmxOnPhys) *outVmxOnPhys = c133.getVmxOnRegionPhys();
+        if (outVmcsPhys)  *outVmcsPhys  = c133.getVmxVmcsRegionPhys();
+        return c133.isVmxEngineReady() ? 0 : static_cast<int32_t>(0xC00000BBu);
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -11629,6 +11699,15 @@ private:
         if (equalExact(funcName, "IommuFlushDomain"))                         return reinterpret_cast<uint64_t>(&kIommuFlushDomain);
         if (equalExact(funcName, "HalQueryAcpiWakeVector"))                   return reinterpret_cast<uint64_t>(&kHalQueryAcpiWakeVector);
         if (equalExact(funcName, "KeQueryWatchdogTimerInformation"))          return reinterpret_cast<uint64_t>(&kKeQueryWatchdogTimerInformation);
+        // Milestone 133: +8 Authentic CPU Security / PKS / VTL1 HVCI / CFG / PCID / CET / VMX WDK Exports (688 -> 696!)
+        if (equalExact(funcName, "KeSetSupervisorProtectionKey"))             return reinterpret_cast<uint64_t>(&kKeSetSupervisorProtectionKey);
+        if (equalExact(funcName, "KeQuerySupervisorProtectionKey"))           return reinterpret_cast<uint64_t>(&kKeQuerySupervisorProtectionKey);
+        if (equalExact(funcName, "HvlEnforceHvciCodeIntegrity"))              return reinterpret_cast<uint64_t>(&kHvlEnforceHvciCodeIntegrity);
+        if (equalExact(funcName, "HvlQueryVtl1EnclaveStatus"))                return reinterpret_cast<uint64_t>(&kHvlQueryVtl1EnclaveStatus);
+        if (equalExact(funcName, "KeVerifyKernelCfgTarget"))                  return reinterpret_cast<uint64_t>(&kKeVerifyKernelCfgTarget);
+        if (equalExact(funcName, "KeAllocateProcessPcid"))                    return reinterpret_cast<uint64_t>(&kKeAllocateProcessPcid);
+        if (equalExact(funcName, "KeQueryCetShadowStackStatus"))              return reinterpret_cast<uint64_t>(&kKeQueryCetShadowStackStatus);
+        if (equalExact(funcName, "HvlQueryVmxEptCapabilities"))               return reinterpret_cast<uint64_t>(&kHvlQueryVmxEptCapabilities);
         return 0;
     }
 
@@ -11938,6 +12017,7 @@ public:
     [[nodiscard]] uint32_t getWdk672Calls() const noexcept { return __atomic_load_n(&m_wdk672Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk680Calls() const noexcept { return __atomic_load_n(&m_wdk680Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk688Calls() const noexcept { return __atomic_load_n(&m_wdk688Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk696Calls() const noexcept { return __atomic_load_n(&m_wdk696Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getM131AuthVerifyCalls() const noexcept { return __atomic_load_n(&m_m131AuthVerifyCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getM131EntropyBytes() const noexcept { return __atomic_load_n(&m_m131EntropyBytes, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint64_t getLastMmioExPte() const noexcept { return __atomic_load_n(&m_lastMmioExPte, __ATOMIC_ACQUIRE); }

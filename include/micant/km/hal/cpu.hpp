@@ -85,6 +85,12 @@ inline constexpr uint32_t MSR_IA32_MCG_CTL            = 0x0000017B; // Machine C
 inline constexpr uint32_t MSR_IA32_PAT                = 0x00000277; // Page Attribute Table (8 x 8-bit cache types)
 inline constexpr uint32_t MSR_IA32_MC0_CTL            = 0x00000400; // Machine Check Bank 0 Control (+4*i)
 inline constexpr uint32_t MSR_IA32_MC0_STATUS         = 0x00000401; // Machine Check Bank 0 Status (+4*i)
+// Milestone 133: Intel CET Shadow Stack & Supervisor Protection Keys (PKS) MSRs
+inline constexpr uint32_t MSR_IA32_U_CET              = 0x000006A0; // User-Mode CET Configuration
+inline constexpr uint32_t MSR_IA32_S_CET              = 0x000006A2; // Supervisor-Mode CET Configuration
+inline constexpr uint32_t MSR_IA32_PL0_SSP            = 0x000006A4; // Ring-0 Shadow Stack Pointer
+inline constexpr uint32_t MSR_IA32_INT_SSP_TABLE_ADDR = 0x000006A8; // Interrupt Shadow Stack Table
+inline constexpr uint32_t MSR_IA32_PKRS               = 0x000006E1; // Supervisor Protection Key Rights Register
 inline constexpr uint64_t MICA_IA32_PAT_WC_VALUE      = 0x0007050100070406ULL; // PAT0=WB PAT1=WT PAT2=UC- PAT3=UC PAT4=WC PAT5=WP PAT6=UC- PAT7=UC
 inline constexpr uint32_t MSR_X2APIC_ID               = 0x00000802;
 inline constexpr uint32_t MSR_X2APIC_VERSION          = 0x00000803;
@@ -618,6 +624,65 @@ inline bool enablePkeIfSupported() noexcept {
     __asm__ __volatile__("mov %0, %%cr4" : : "r"(cr4) : "memory");
     __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
     return (cr4 & (1ULL << 22)) != 0;
+#else
+    return false;
+#endif
+}
+
+/**
+ * @brief Milestone 133: Probe CPUID Leaf 7.0 ECX[31] (PKS) and enable CR4.PKS (bit 24)
+ *        + zero-initialize IA32_PKRS (MSR 0x6E1) for Supervisor Protection Keys!
+ */
+inline bool hasPksSupport() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint32_t maxLeaf = 0, b0 = 0, c0 = 0, d0 = 0;
+    __asm__ __volatile__("cpuid" : "=a"(maxLeaf), "=b"(b0), "=c"(c0), "=d"(d0) : "a"(0u));
+    if (maxLeaf < 7u) return false;
+    uint32_t a7 = 7u, b7 = 0u, c7 = 0u, d7 = 0u;
+    __asm__ __volatile__("cpuid" : "+a"(a7), "=b"(b7), "+c"(c7), "=d"(d7));
+    return (c7 & (1u << 31)) != 0u;
+#else
+    return false;
+#endif
+}
+
+inline bool enablePksIfSupported() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    if (!hasPksSupport()) return false;
+    uint64_t cr4 = 0ULL;
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    cr4 |= (1ULL << 24); // CR4.PKS
+    __asm__ __volatile__("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    if ((cr4 & (1ULL << 24)) == 0ULL) return false;
+    cpuWrmsr(MSR_IA32_PKRS, 0ULL);
+    return true;
+#else
+    return false;
+#endif
+}
+
+inline bool hasLa57Support() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint32_t maxLeaf = 0, b0 = 0, c0 = 0, d0 = 0;
+    __asm__ __volatile__("cpuid" : "=a"(maxLeaf), "=b"(b0), "=c"(c0), "=d"(d0) : "a"(0u));
+    if (maxLeaf < 7u) return false;
+    uint32_t a7 = 7u, b7 = 0u, c7 = 0u, d7 = 0u;
+    __asm__ __volatile__("cpuid" : "+a"(a7), "=b"(b7), "+c"(c7), "=d"(d7));
+    return (c7 & (1u << 16)) != 0u;
+#else
+    return false;
+#endif
+}
+
+inline bool hasVgifSupport() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+    uint32_t maxExt = 0u, b = 0u, c = 0u, d = 0u;
+    __asm__ __volatile__("cpuid" : "=a"(maxExt), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000000u));
+    if (maxExt < 0x8000000Au) return false;
+    uint32_t a = 0x8000000Au, b1 = 0u, c1 = 0u, d1 = 0u;
+    __asm__ __volatile__("cpuid" : "+a"(a), "=b"(b1), "=c"(c1), "=d"(d1));
+    return (d1 & (1u << 16)) != 0u;
 #else
     return false;
 #endif

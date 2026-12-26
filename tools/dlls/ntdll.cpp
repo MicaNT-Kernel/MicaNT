@@ -108,6 +108,7 @@
 #include "micant/shared/abi/cpusec_hardening130.hpp"
 #include "micant/shared/abi/uefi_closure131.hpp"
 #include "micant/shared/abi/hal_closure132.hpp"
+#include "micant/shared/abi/cpusec_closure133.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5811,6 +5812,29 @@ __declspec(dllexport) uint64_t NtHalClosureControl132(
 ) noexcept {
     if (!req || reqLen < sizeof(micant::abi::MicaHal132OpReq)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x178, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+// ============================================================================
+// Milestone 133: CPU Security 100% Parity Closure (4-Core CR4.PKS/IA32_PKRS
+//   #PF.PK + 4-Core SVM VMRUN + 3 Live NPT #NPF (0x400) HVCI Traps + Kernel
+//   CFG + PCID/INVPCID + Intel VMX + CET Shadow Stack + LA57/VGIF)
+//   SSNs 0x179 & 0x17A
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtQueryCpuSecClosure133(
+    micant::abi::MicaCpuSec133Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaCpuSec133Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x179, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtCpuSecClosureControl133(
+    micant::abi::MicaCpuSec133OpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaCpuSec133OpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x17A, reinterpret_cast<uint64_t>(req), reqLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

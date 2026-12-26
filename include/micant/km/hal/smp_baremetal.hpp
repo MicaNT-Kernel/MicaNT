@@ -326,6 +326,7 @@ private:
     volatile uint32_t m_specCtrlCoresMask{0};
     volatile uint32_t m_osxsaveCoresMask{0};
     volatile uint32_t m_pkeCoresMask{0};
+    volatile uint32_t m_pksCoresMask{0};
     volatile uint32_t m_pcideCoresMask{0};
     volatile uint32_t m_x2ApicCoresMask{0};
     volatile uint32_t m_cetCoresMask{0};
@@ -795,6 +796,9 @@ private:
         if (micant::cpu::enablePkeIfSupported()) {
             __atomic_fetch_or(&m_pkeCoresMask, bit, __ATOMIC_ACQ_REL);
         }
+        if (micant::cpu::enablePksIfSupported()) {
+            __atomic_fetch_or(&m_pksCoresMask, bit, __ATOMIC_ACQ_REL);
+        }
         if (micant::cpu::enablePcideIfSupported()) {
             __atomic_fetch_or(&m_pcideCoresMask, bit, __ATOMIC_ACQ_REL);
         }
@@ -928,6 +932,7 @@ public:
         __atomic_store_n(&m_specCtrlCoresMask, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&m_osxsaveCoresMask, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&m_pkeCoresMask, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&m_pksCoresMask, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&m_pcideCoresMask, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&m_x2ApicCoresMask, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&m_cetCoresMask, 0u, __ATOMIC_RELAXED);
@@ -2060,6 +2065,7 @@ public:
     [[nodiscard]] uint32_t getSpecCtrlCoresMask() const noexcept { return __atomic_load_n(&m_specCtrlCoresMask, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getOsXsaveCoresMask() const noexcept { return __atomic_load_n(&m_osxsaveCoresMask, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getPkeCoresMask() const noexcept { return __atomic_load_n(&m_pkeCoresMask, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getPksCoresMask() const noexcept { return __atomic_load_n(&m_pksCoresMask, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getPcideCoresMask() const noexcept { return __atomic_load_n(&m_pcideCoresMask, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getCpuSecurityCaps() const noexcept { return m_cpuSecurityCaps; }
     [[nodiscard]] uint32_t getExtCpuSecurityCaps() const noexcept { return m_extCpuSecurityCaps; }

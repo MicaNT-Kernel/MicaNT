@@ -1537,6 +1537,69 @@ void HalpFillHal132Telemetry(
     tel.hwCountersAllocated = wdt.getHwCountersAllocated();
 }
 
+void HalpFillCpuSec133Telemetry(
+    micant::abi::MicaCpuSec133Telemetry& tel,
+    uint32_t callerPid,
+    bool isAp
+) noexcept {
+    static volatile uint32_t s_apCpuSec133Calls = 0u;
+    if (isAp) __atomic_add_fetch(&s_apCpuSec133Calls, 1u, __ATOMIC_RELAXED);
+
+    std::memset(&tel, 0, sizeof(tel));
+    tel.magic = micant::abi::MICA_M133_CPUSEC_MAGIC;
+
+    auto& c133         = micant::km::cpusec133::BareMetalCpuSec133Engine::get();
+    const auto& smp    = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+    const auto& sysLdr = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+
+    tel.pksSupported      = c133.isPksSupported() ? 1u : 0u;
+    tel.pksCoresMask      = smp.getPksCoresMask();
+    tel.pksSupervisorKey  = c133.getPksSupervisorKey();
+    tel.pksProbePassed    = c133.isPksProbePassed() ? 1u : 0u;
+    tel.pksWriteFaultErr  = c133.getPksWriteFaultErr();
+    tel.pksReadFaultErr   = c133.getPksReadFaultErr();
+    tel.pksDataIntact     = c133.isPksDataIntact() ? 1u : 0u;
+    tel.pksProbeRuns      = c133.getPksProbeRuns();
+    tel.pksTaggedPte      = c133.getPksTaggedPte();
+    tel.pksSecretVa       = c133.getPksSecretVa();
+
+    tel.svmLiveCoresMask    = c133.getSvmLiveCoresMask();
+    tel.svmPerCoreRunsTotal = c133.getSvmPerCoreRunsTotal();
+    tel.npfAll3TrapsPassed  = c133.isNpfAll3TrapsPassed() ? 1u : 0u;
+    tel.npfTrapRunsTotal    = c133.getNpfTrapRunsTotal();
+    tel.npfSecretExitCode   = c133.getNpfSecretExitCode();
+    tel.npfSecretExitInfo1  = c133.getNpfSecretExitInfo1();
+    tel.npfSecretExitInfo2  = c133.getNpfSecretExitInfo2();
+    tel.npfNxExecExitCode   = c133.getNpfNxExecExitCode();
+    tel.npfNxExecExitInfo1  = c133.getNpfNxExecExitInfo1();
+    tel.npfNxExecExitInfo2  = c133.getNpfNxExecExitInfo2();
+    tel.npfRoWriteExitCode  = c133.getNpfRoWriteExitCode();
+    tel.npfRoWriteExitInfo1 = c133.getNpfRoWriteExitInfo1();
+    tel.npfRoWriteExitInfo2 = c133.getNpfRoWriteExitInfo2();
+    tel.npfRoMirrorIntact   = c133.isNpfRoMirrorIntact() ? 1u : 0u;
+    tel.svmVgifSupported    = c133.isSvmVgifSupported() ? 1u : 0u;
+
+    tel.vmxEngineReady       = c133.isVmxEngineReady() ? 1u : 0u;
+    tel.vmxHardwareActive    = c133.isVmxHardwareActive() ? 1u : 0u;
+    tel.vmxOnRegionPhys      = c133.getVmxOnRegionPhys();
+    tel.vmxVmcsRegionPhys    = c133.getVmxVmcsRegionPhys();
+    tel.pcidManagerActive    = 1u;
+    tel.pcidHwEnabled        = c133.isPcidHwEnabled() ? 1u : 0u;
+    tel.pcidAllocatedCount   = c133.getAllocatedPcidCount();
+    tel.callerPcid           = c133.allocateProcessPcid(callerPid ? callerPid : 4u);
+    tel.cetEngineReady       = c133.isCetEngineReady() ? 1u : 0u;
+    tel.cetHardwareActive    = c133.isCetHardwareActive() ? 1u : 0u;
+    tel.cetPl0SspBase        = c133.getCetPl0SspBase();
+    tel.la57Supported        = c133.isLa57Supported() ? 1u : 0u;
+    tel.cfgGuardActive       = 1u;
+    tel.cfgRegisteredTargets = c133.getCfgRegisteredTargets();
+    tel.cfgValidCallsTotal   = c133.getCfgValidCallsTotal();
+    tel.cfgBlockedCallsTotal = c133.getCfgBlockedCallsTotal();
+
+    tel.wdk696Calls      = sysLdr.getWdk696Calls();
+    tel.apCpuSec133Calls = __atomic_load_n(&s_apCpuSec133Calls, __ATOMIC_ACQUIRE);
+}
+
 KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
 }

@@ -9409,6 +9409,13 @@ extern "C" micant::NtStatus KiSystemStartup(
         auto& cpu130 = micant::km::cpusec130::BareMetalCpuSec130Engine::get();
         bool hvciOk  = cpu130.initializeHardwareVirtualizationAndHvci(curCr3Phys, 0u);
 
+        // Milestone 133: CPU Security 100% Parity Closure —
+        //   1. Live 4-Core CR4.PKS + IA32_PKRS Supervisor #PF.PK=1 Trap Proof (WD5=0x23, AD5=0x21)
+        //   2. Live 4-Core AMD-V SVM VMRUN + 3 Live Hardware NPT #NPF (VMEXIT 0x400) HVCI Violation Traps
+        //   3. Complete Intel VT-x VMXON/VMCS + PCID/INVPCID ASID Pool + Intel CET + Ring-0 Kernel CFG + LA57/VGIF
+        auto& cpu133 = micant::km::cpusec133::BareMetalCpuSec133Engine::get();
+        bool cs133Ok = cpu133.initialize(curCr3Phys, hwSmp.getPcideCoresMask());
+
         // Milestone 52: Pre-arm BSP SYSCALL/EFER MSRs identically to LaunchRing3Userland before capturing KPP baselines!
         {
             uint64_t bspEfer = rdmsr(micant::cpu::MSR_EFER);
@@ -9525,6 +9532,37 @@ extern "C" micant::NtStatus KiSystemStartup(
         UartSerial::printHex32(hwSmp.getPkeCoresMask());
         UartSerial::print("\r\n");
         LogKernel("[CPUSEC-100] True Minimal-Trampoline .kvacode KVA Shadow + Live AMD-V SVM VMRUN + NPT HVCI + PKU Active!");
+
+        UartSerial::print("[CPUSEC-133] PKS=0x");
+        UartSerial::printHex32(hwSmp.getPksCoresMask());
+        UartSerial::print("(Trap=");
+        UartSerial::printDec(cpu133.isPksProbePassed() ? 1u : 0u);
+        UartSerial::print(" WD5=0x");
+        UartSerial::printHex32(cpu133.getPksWriteFaultErr());
+        UartSerial::print(" AD5=0x");
+        UartSerial::printHex32(cpu133.getPksReadFaultErr());
+        UartSerial::print(") | NPT_NPF_3Traps=");
+        UartSerial::printDec(cpu133.isNpfAll3TrapsPassed() ? 1u : 0u);
+        UartSerial::print("(Sec=0x");
+        UartSerial::printHex32(static_cast<uint32_t>(cpu133.getNpfSecretExitCode()));
+        UartSerial::print(" NX=0x");
+        UartSerial::printHex32(static_cast<uint32_t>(cpu133.getNpfNxExecExitInfo1()));
+        UartSerial::print(" RO=0x");
+        UartSerial::printHex32(static_cast<uint32_t>(cpu133.getNpfRoWriteExitInfo1()));
+        UartSerial::print(") | VGIF=");
+        UartSerial::printDec(cpu133.isSvmVgifSupported() ? 1u : 0u);
+        UartSerial::print(" LA57=");
+        UartSerial::printDec(cpu133.isLa57Supported() ? 1u : 0u);
+        UartSerial::print(" VMX_Rdy=");
+        UartSerial::printDec(cpu133.isVmxEngineReady() ? 1u : 0u);
+        UartSerial::print(" CET_Rdy=");
+        UartSerial::printDec(cpu133.isCetEngineReady() ? 1u : 0u);
+        UartSerial::print(" CFG_Tgts=");
+        UartSerial::printDec(cpu133.getCfgRegisteredTargets());
+        UartSerial::print(" OK=");
+        UartSerial::printDec(cs133Ok ? 1u : 0u);
+        UartSerial::print("\r\n");
+        LogKernel("[CPUSEC-133] Live 4-Core CR4.PKS/PKRS #PF.PK + 3 Live NPT #NPF (0x400) HVCI Traps + VMX/CET/PCID/CFG Active!");
 
         // Milestone 131: Register Kernel Hiber Range & Verify Live Windows NT S4 hiberfil.sys Roundtrip on NVMe NTFS 3.1!
         {

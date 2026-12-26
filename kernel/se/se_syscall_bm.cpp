@@ -2896,6 +2896,31 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return static_cast<uint64_t>(st);
     }
 
+    if (ssn == 0x179) { // NtQueryCpuSecClosure133 (Milestone 133 CPU Security 100% Closure, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaCpuSec133Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        const auto* curP = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().getCurrentProcess();
+        uint32_t callerPid = curP ? curP->pid : 4u;
+        micant::abi::MicaCpuSec133Telemetry tel{};
+        HalpFillCpuSec133Telemetry(tel, callerPid, false);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
+    if (ssn == 0x17A) { // NtCpuSecClosureControl133 (Live PKS Trap / 4-Core SVM VMRUN / 3 NPT #NPF / CFG / PCID!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaCpuSec133OpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaCpuSec133OpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        const auto* curP = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().getCurrentProcess();
+        uint32_t callerPid = curP ? curP->pid : 4u;
+        uint32_t st = HalpExecuteCpuSec133Op(callerPid, false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -3130,6 +3155,73 @@ uint32_t HalpExecuteHal132Op(
                              (static_cast<uint64_t>(acpi.getS4SlpTypA()) << 8)  |
                              static_cast<uint64_t>(acpi.getS3SlpTypA());
             req.status     = acpi.hasFacs() ? 0u : 0xC00000BBu;
+            return req.status;
+        }
+        default:
+            req.status = 0xC000000Du;
+            return 0xC000000Du;
+    }
+}
+
+uint32_t HalpExecuteCpuSec133Op(
+    uint32_t callerPid,
+    bool /*isAp*/,
+    micant::abi::MicaCpuSec133OpReq& req
+) noexcept {
+    auto& c133 = micant::km::cpusec133::BareMetalCpuSec133Engine::get();
+    uint32_t coreIdx = micant::km::smp_baremetal::BareMetalSmpEngine::get().getCurrentLogicalCoreIdx();
+    uint64_t hostCr3 = c133.getBootCr3Phys();
+    req.status     = 0u;
+    req.outVal64   = 0ULL;
+    req.outAux64   = 0ULL;
+    req.outExtra64 = 0ULL;
+
+    switch (req.op) {
+        case micant::abi::MICA_CPUSEC133_OP_PROBE_PKS_TRAPS: {
+            bool ok = c133.runLivePksTrapProof(coreIdx);
+            req.outVal64   = c133.getPksWriteFaultErr();
+            req.outAux64   = c133.getPksReadFaultErr();
+            req.outExtra64 = c133.getPksProbeRuns();
+            req.status     = ok ? 0u : 0xC0000001u;
+            return req.status;
+        }
+        case micant::abi::MICA_CPUSEC133_OP_RUN_SVM_CURRENT_CPU: {
+            uint64_t rax = 0ULL, ec = 0ULL;
+            bool ok = c133.runLiveSvmOnCurrentCore(coreIdx, hostCr3, rax, ec);
+            req.outVal64   = rax;
+            req.outAux64   = ec;
+            req.outExtra64 = (static_cast<uint64_t>(c133.getSvmLiveCoresMask()) << 32) | coreIdx;
+            req.status     = ok ? 0u : 0xC0000001u;
+            return req.status;
+        }
+        case micant::abi::MICA_CPUSEC133_OP_RUN_NPT_HVCI_TRAPS: {
+            bool ok = c133.runAll3LiveNptHvciTraps(coreIdx, hostCr3);
+            req.outVal64   = c133.getNpfSecretExitCode();
+            req.outAux64   = c133.getNpfNxExecExitInfo1();
+            req.outExtra64 = c133.getNpfRoWriteExitInfo1();
+            req.status     = ok ? 0u : 0xC0000001u;
+            return req.status;
+        }
+        case micant::abi::MICA_CPUSEC133_OP_TEST_KERNEL_CFG: {
+            uint64_t validRes = 0ULL;
+            bool vOk = c133.guardDispatchIcall(
+                reinterpret_cast<uint64_t>(&micant::km::cpusec133::KiCfgValidTargetAlpha), 0x1337ULL, validRes);
+            uint64_t rogueRes = 0ULL;
+            bool rogueBlocked = !c133.guardDispatchIcall(
+                reinterpret_cast<uint64_t>(micant::km::cpusec133::s_hvciRoCodeMirror133), 0x1337ULL, rogueRes);
+            req.outVal64   = validRes;
+            req.outAux64   = rogueBlocked ? 1ULL : 0ULL;
+            req.outExtra64 = (static_cast<uint64_t>(c133.getCfgValidCallsTotal()) << 32) | c133.getCfgBlockedCallsTotal();
+            req.status     = (vOk && rogueBlocked && validRes == ((0x1337ULL ^ 0x43464731ULL) + 0x133ULL)) ? 0u : 0xC0000005u;
+            return req.status;
+        }
+        case micant::abi::MICA_CPUSEC133_OP_ALLOC_PCID: {
+            uint32_t pid = req.param1 ? req.param1 : (callerPid ? callerPid : 4u);
+            uint16_t pcid = c133.allocateProcessPcid(pid);
+            req.outVal64   = pcid;
+            req.outAux64   = c133.getAllocatedPcidCount();
+            req.outExtra64 = c133.isPcidHwEnabled() ? 1ULL : 0ULL;
+            req.status     = (pcid >= 1u && pcid <= 4095u) ? 0u : 0xC000009Au;
             return req.status;
         }
         default:

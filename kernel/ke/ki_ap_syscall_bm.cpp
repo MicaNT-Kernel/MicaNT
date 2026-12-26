@@ -2752,6 +2752,34 @@ static uint64_t KiApSyscallDispatchImpl(
         frame->rax = static_cast<uint64_t>(st);
         return 0;
     }
+    if (ssn == 0x179) { // Milestone 133: NtQueryCpuSecClosure133 from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaCpuSec133Telemetry)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaCpuSec133Telemetry tel{};
+        HalpFillCpuSec133Telemetry(tel, apPid, true);
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0x17A) { // Milestone 133: NtCpuSecClosureControl133 (Live AP SVM VMRUN / PKS / NPT #NPF!) from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaCpuSec133OpReq)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaCpuSec133OpReq req{};
+        if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) {
+            frame->rax = 0xC0000005ULL;
+            return 0;
+        }
+        uint32_t st = HalpExecuteCpuSec133Op(apPid, true, req);
+        if (!ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req))) {
+            frame->rax = 0xC0000005ULL;
+            return 0;
+        }
+        frame->rax = static_cast<uint64_t>(st);
+        return 0;
+    }
     if (ssn == 0x67 && !isCr3Proc) { // Milestone 72: Multi-Core AP NtAlpcCreatePort
         micant::abi::MicaAlpcCreatePortReq req{};
         if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }

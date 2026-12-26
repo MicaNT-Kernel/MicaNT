@@ -584,6 +584,19 @@ static uint64_t KiDispatchHardwareExceptionImpl(
     // Milestone 43: Full 4-Core SMP-Aware Hardware Exception Delivery directly on Physical AP Cores 1..3!
     auto& hwSmp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
     uint32_t coreIdx = hwSmp.getCurrentLogicalCoreIdx();
+
+    // Milestone 133: Ring-0 Safe-Probe Exception Fixup Table (used for live CR4.PKS / IA32_PKRS #PF.PK=1 traps!)
+    if (!fromRing3 && raw->vector == 0x0E && coreIdx < 32u) {
+        auto& probe = micant::km::cpusec133::g_r0SafeProbe[coreIdx];
+        if (probe.active != 0u && raw->rip >= probe.probeStart && raw->rip < probe.probeEnd) {
+            probe.faulted   = 1u;
+            probe.errorCode = static_cast<uint32_t>(raw->errorCode);
+            probe.faultCr2  = faultCr2;
+            probe.active    = 0u;
+            raw->rip        = probe.fixupRip;
+            return 0ULL;
+        }
+    }
     if (coreIdx > 0u) {
         auto* kpcr = hwSmp.getKpcrMut(coreIdx);
         auto& mp   = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
