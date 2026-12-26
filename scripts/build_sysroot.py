@@ -5035,6 +5035,20 @@ def main():
         run_command(cmd_m131_uefi, "win32_uefi131_test.exe")
         print(f"      {GREEN}Compiled win32_uefi131_test.exe ({m131_uefi_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT — UEFI Boot 100% Closure){RESET}")
 
+    # Milestone 132: Hardware HAL 100% Parity Closure (Intel VT-d QI/IR/EIM/IRTE + AMD-Vi IVRS + ACPI _PRT/FACS + 6300ESB WDT + 688 WDK!)
+    m132_hal_src = repo_root / "tools" / "win32_hal132_test.cpp"
+    if kernel32_implib.exists() and m132_hal_src.exists():
+        m132_hal_out = system32 / "win32_hal132_test.exe"
+        cmd_m132_hal = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m132_hal_src), str(kernel32_implib), "-o", str(m132_hal_out)
+        ]
+        run_command(cmd_m132_hal, "win32_hal132_test.exe")
+        print(f"      {GREEN}Compiled win32_hal132_test.exe ({m132_hal_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT — Hardware HAL 100% Closure){RESET}")
+
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
         shutil.copy2(cmd_exe, micant_efi_dir / "app.exe")

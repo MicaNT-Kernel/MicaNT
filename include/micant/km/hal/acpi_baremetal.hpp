@@ -37,6 +37,8 @@ inline constexpr uint32_t SIG_APIC = 0x43495041u; // "APIC" (MADT)
 inline constexpr uint32_t SIG_HPET = 0x54455048u; // "HPET"
 inline constexpr uint32_t SIG_MCFG = 0x4746434Du; // "MCFG"
 inline constexpr uint32_t SIG_DMAR = 0x52414D44u; // "DMAR" (Intel VT-d IOMMU)
+inline constexpr uint32_t SIG_IVRS = 0x53525649u; // "IVRS" (AMD-Vi IOMMUv2)
+inline constexpr uint32_t SIG_FACS = 0x53434146u; // "FACS" (Firmware ACPI Control Structure)
 inline constexpr uint32_t SIG_SRAT = 0x54415253u; // "SRAT" (NUMA Static Resource Affinity)
 inline constexpr uint32_t SIG_BGRT = 0x54524742u; // "BGRT" (UEFI Boot Graphics Resource Table)
 inline constexpr uint32_t SIG_WAET = 0x54454157u; // "WAET" (Windows ACPI Emulated Devices Table)
@@ -143,6 +145,22 @@ private:
     bool     m_hasS4{false};
     uint16_t m_s5SlpTypA{0};
     uint16_t m_s5SlpTypB{0};
+    uint16_t m_s3SlpTypA{0};
+    uint16_t m_s4SlpTypA{0};
+    bool     m_facsFound{false};
+    uint32_t m_facsVersion{0};
+    uint64_t m_facsPhys{0};
+    uint64_t m_facsWakeVector{0};
+    // Milestone 132: AMD-Vi IVRS & Deep ACPI AML (_PRT / _OSC / _STA / _ADR)
+    bool     m_hasIvrs{false};
+    uint32_t m_ivrsIommuCount{0};
+    uint32_t m_ivrsFirstDevId{0};
+    uint64_t m_ivrsFirstMmioPhys{0};
+    bool     m_amlPrtFound{false};
+    uint32_t m_amlPrtEntryCount{0};
+    uint32_t m_amlStaCount{0};
+    uint32_t m_amlAdrCount{0};
+    bool     m_amlOscFound{false};
     uint64_t m_resetRegAddr{0};
     uint8_t  m_resetRegSpace{0};
     uint8_t  m_resetValue{0};
@@ -639,19 +657,22 @@ private:
         m_amlParsedOk = false;
         m_amlNamespaceObjects = m_amlScopeCount = m_amlDeviceCount = m_amlMethodCount = m_amlNameOpCount = 0;
         m_amlPciRootFound = false;
+        m_amlPrtFound = m_amlOscFound = false;
+        m_amlPrtEntryCount = m_amlStaCount = m_amlAdrCount = 0;
         std::memset(m_amlPciRootHid, 0, sizeof(m_amlPciRootHid));
         walkAmlBlock(aml, sizeof(AcpiSdtHeaderRaw), len, 0u, false);
         scanAmlCrsResources(aml, sizeof(AcpiSdtHeaderRaw), len);
+        scanAmlDeepObjects132(aml, sizeof(AcpiSdtHeaderRaw), len);
         m_amlParsedOk = (m_amlNamespaceObjects > 0u);
 
-        uint16_t dummyA = 0, dummyB = 0;
+        uint16_t dummyB = 0;
         if (findDsdtSleepPackage(aml, len, "_S5_", m_s5SlpTypA, m_s5SlpTypB)) {
             m_hasS5 = true;
         }
-        if (findDsdtSleepPackage(aml, len, "_S3_", dummyA, dummyB)) {
+        if (findDsdtSleepPackage(aml, len, "_S3_", m_s3SlpTypA, dummyB)) {
             m_hasS3 = true;
         }
-        if (findDsdtSleepPackage(aml, len, "_S4_", dummyA, dummyB)) {
+        if (findDsdtSleepPackage(aml, len, "_S4_", m_s4SlpTypA, dummyB)) {
             m_hasS4 = true;
         }
     }
@@ -697,6 +718,29 @@ private:
             m_resetValue    = b[128];
         }
         uint64_t dsdtPhys = static_cast<uint64_t>(dsdt32);
+        uint32_t facs32 = 0;
+        std::memcpy(&facs32, b + 36, sizeof(uint32_t)); // FIRMWARE_CTRL
+        uint64_t facsPhys = static_cast<uint64_t>(facs32);
+        if (hdr->length >= 140) {
+            uint64_t xFacs = 0;
+            std::memcpy(&xFacs, b + 132, sizeof(uint64_t)); // X_FIRMWARE_CTRL
+            if (xFacs != 0ULL) facsPhys = xFacs;
+        }
+        if (facsPhys != 0ULL) {
+            const auto* fb = reinterpret_cast<const uint8_t*>(facsPhys);
+            uint32_t fSig = 0, fLen = 0, wake32 = 0;
+            std::memcpy(&fSig, fb + 0, 4);
+            std::memcpy(&fLen, fb + 4, 4);
+            if (fSig == SIG_FACS && fLen >= 64u) {
+                std::memcpy(&wake32, fb + 12, 4);
+                uint64_t wake64 = 0ULL;
+                std::memcpy(&wake64, fb + 24, 8);
+                m_facsFound      = true;
+                m_facsPhys       = facsPhys;
+                m_facsVersion    = fb[32];
+                m_facsWakeVector = (wake64 != 0ULL) ? wake64 : static_cast<uint64_t>(wake32);
+            }
+        }
         if (hdr->length >= 148) {
             uint64_t xDsdt = 0;
             std::memcpy(&xDsdt, b + 140, sizeof(uint64_t)); // X_DSDT
@@ -974,12 +1018,142 @@ private:
         }
     }
 
+    void parseIvrs(const AcpiSdtHeaderRaw* hdr) noexcept {
+        if (!hdr || hdr->length < 48u) return;
+        const auto* b = reinterpret_cast<const uint8_t*>(hdr);
+        size_t pos = 48u;
+        while (pos + 4u <= hdr->length) {
+            uint8_t  ivType = b[pos];
+            uint16_t ivLen  = 0u;
+            std::memcpy(&ivLen, b + pos + 2u, sizeof(uint16_t));
+            if (ivLen < 4u || pos + ivLen > hdr->length) break;
+            if ((ivType == 0x10u || ivType == 0x11u || ivType == 0x40u) && ivLen >= 24u) {
+                uint16_t devId = 0u;
+                uint64_t mmioBase = 0ULL;
+                std::memcpy(&devId,    b + pos + 4u, sizeof(uint16_t));
+                std::memcpy(&mmioBase, b + pos + 8u, sizeof(uint64_t));
+                if (mmioBase != 0ULL) {
+                    if (!m_hasIvrs) {
+                        m_ivrsFirstDevId    = devId;
+                        m_ivrsFirstMmioPhys = mmioBase;
+                    }
+                    m_hasIvrs = true;
+                    m_ivrsIommuCount++;
+                }
+            }
+            pos += ivLen;
+        }
+    }
+
+    void scanAmlDeepObjects132(const uint8_t* aml, size_t start, size_t end) noexcept {
+        if (!aml || start >= end) return;
+        char prtTargets[4][4]{};
+        size_t prtTargetCount = 0u;
+
+        auto countPrtPackages = [&](size_t scanStart, size_t scanEnd) noexcept -> uint32_t {
+            uint32_t cnt = 0u;
+            for (size_t q = scanStart; q + 4u < scanEnd; ++q) {
+                if (aml[q] == 0x12u) { // PackageOp
+                    size_t r = q + 1u;
+                    size_t subEnd = 0u;
+                    if (readAmlPkgLength(aml, scanEnd, r, subEnd) && r < subEnd) {
+                        uint8_t elems = aml[r];
+                        if (elems == 4u && (subEnd - q) <= 64u) {
+                            cnt++;
+                            q = subEnd - 1u;
+                        }
+                    }
+                }
+            }
+            return cnt;
+        };
+
+        for (size_t i = start; i + 6u < end; ++i) {
+            uint8_t lead = aml[i];
+            if (lead == 0x08u || lead == 0x14u) { // NameOp or MethodOp
+                size_t p = i + 1u;
+                size_t pkgEnd = end;
+                if (lead == 0x14u) {
+                    if (!readAmlPkgLength(aml, end, p, pkgEnd)) continue;
+                }
+                while (p < pkgEnd && (aml[p] == 0x5Cu || aml[p] == 0x5Eu)) ++p;
+                if (p + 4u > pkgEnd) continue;
+                const char* nm = reinterpret_cast<const char*>(aml + p);
+                if (nm[0] == '_' && nm[1] == 'S' && nm[2] == 'T' && nm[3] == 'A') {
+                    m_amlStaCount++;
+                } else if (nm[0] == '_' && nm[1] == 'A' && nm[2] == 'D' && nm[3] == 'R') {
+                    m_amlAdrCount++;
+                } else if (nm[0] == '_' && nm[1] == 'O' && nm[2] == 'S' && nm[3] == 'C') {
+                    m_amlOscFound = true;
+                } else if (nm[0] == '_' && nm[1] == 'P' && nm[2] == 'R' && nm[3] == 'T') {
+                    m_amlPrtFound = true;
+                    size_t bodyStart = p + 4u;
+                    size_t bodyEnd   = pkgEnd;
+                    if (lead == 0x08u && bodyStart < end && aml[bodyStart] == 0x12u) {
+                        size_t vp = bodyStart + 1u;
+                        if (readAmlPkgLength(aml, end, vp, bodyEnd)) {
+                            bodyStart = vp;
+                        }
+                    }
+                    m_amlPrtEntryCount += countPrtPackages(bodyStart, bodyEnd);
+                    // Record Return (XXXX) PCI routing table targets inside Method (_PRT) (e.g. AR00/PR00/PRTP/PRTA)
+                    for (size_t q = bodyStart; q + 5u <= bodyEnd && prtTargetCount < 4u; ++q) {
+                        if (aml[q] == 0xA4u) { // ReturnOp
+                            size_t t = q + 1u;
+                            while (t < bodyEnd && (aml[t] == 0x5Cu || aml[t] == 0x5Eu)) ++t;
+                            if (t + 4u <= bodyEnd && isAmlLeadNameChar(aml[t]) && isAmlNameChar(aml[t + 1]) &&
+                                isAmlNameChar(aml[t + 2]) && isAmlNameChar(aml[t + 3])) {
+                                for (size_t k = 0; k < 4u; ++k) prtTargets[prtTargetCount][k] = static_cast<char>(aml[t + k]);
+                                prtTargetCount++;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Resolve indirect _PRT routing table Name (AR00/PRTP/...) -> Package (...) { Package (4) { ... } }
+        if (m_amlPrtFound && m_amlPrtEntryCount == 0u) {
+            for (size_t i = start; i + 8u < end; ++i) {
+                if (aml[i] != 0x08u) continue; // NameOp
+                size_t p = i + 1u;
+                while (p < end && (aml[p] == 0x5Cu || aml[p] == 0x5Eu)) ++p;
+                if (p + 5u >= end) continue;
+                const char* nm = reinterpret_cast<const char*>(aml + p);
+                bool match = false;
+                for (size_t t = 0; t < prtTargetCount; ++t) {
+                    if (nm[0] == prtTargets[t][0] && nm[1] == prtTargets[t][1] &&
+                        nm[2] == prtTargets[t][2] && nm[3] == prtTargets[t][3]) {
+                        match = true;
+                        break;
+                    }
+                }
+                if (!match && ((nm[0] == 'A' && nm[1] == 'R' && nm[2] == '0' && nm[3] == '0') ||
+                               (nm[0] == 'P' && nm[1] == 'R' && nm[2] == 'T' && (nm[3] == 'P' || nm[3] == 'A')))) {
+                    match = true;
+                }
+                if (match && aml[p + 4u] == 0x12u) {
+                    size_t vp = p + 5u;
+                    size_t pkgEnd = 0u;
+                    if (readAmlPkgLength(aml, end, vp, pkgEnd)) {
+                        uint32_t found = countPrtPackages(vp, pkgEnd);
+                        if (found > 0u) {
+                            m_amlPrtEntryCount = found;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     void parseSsdt(const AcpiSdtHeaderRaw* hdr) noexcept {
         if (!hdr || hdr->length <= sizeof(AcpiSdtHeaderRaw) || hdr->length > 1024 * 1024) return;
         const auto* aml = reinterpret_cast<const uint8_t*>(hdr);
         m_ssdtCount++;
         walkAmlBlock(aml, sizeof(AcpiSdtHeaderRaw), hdr->length, 0u, false);
         scanAmlCrsResources(aml, sizeof(AcpiSdtHeaderRaw), hdr->length);
+        scanAmlDeepObjects132(aml, sizeof(AcpiSdtHeaderRaw), hdr->length);
         if (m_amlNamespaceObjects > 0u) m_amlParsedOk = true;
     }
 
@@ -995,6 +1169,7 @@ private:
             case SIG_HPET: parseHpet(hdr); break;
             case SIG_MCFG: parseMcfg(hdr); break;
             case SIG_DMAR: parseDmar(hdr); break;
+            case SIG_IVRS: parseIvrs(hdr); break;
             case SIG_SRAT: parseSrat(hdr); break;
             case SIG_BGRT: m_hasBgrt = true; break;
             case SIG_WAET: m_hasWaet = true; break;
@@ -1012,11 +1187,18 @@ public:
         m_initialized = false;
         m_rsdpPhys    = rsdpPhys;
         m_hasFadt = m_acpiModeEnabled = m_hasMadt = m_hasHpet = m_hpetRunning = m_hasMcfg = false;
-        m_hasS5 = m_hasS3 = m_hasS4 = m_hasDmar = m_hasSrat = m_hasBgrt = m_hasWaet = false;
+        m_hasS5 = m_hasS3 = m_hasS4 = m_hasDmar = m_hasIvrs = m_hasSrat = m_hasBgrt = m_hasWaet = false;
         m_tableCount = m_smiCmdPort = m_pm1aEvtPort = m_pm1bEvtPort = m_pm1bCntPort = 0;
         m_acpiEnableVal = m_acpiDisableVal = 0;
         m_dsdtPhys = 0;
-        m_s5SlpTypA = m_s5SlpTypB = 0;
+        m_s5SlpTypA = m_s5SlpTypB = m_s3SlpTypA = m_s4SlpTypA = 0;
+        m_facsFound = false;
+        m_facsVersion = 0;
+        m_facsPhys = m_facsWakeVector = 0;
+        m_ivrsIommuCount = m_ivrsFirstDevId = 0;
+        m_ivrsFirstMmioPhys = 0;
+        m_amlPrtFound = m_amlOscFound = false;
+        m_amlPrtEntryCount = m_amlStaCount = m_amlAdrCount = 0;
         m_madtCpuCount = m_ioApicCount = m_isoCount = m_lapicNmiCount = 0;
         m_dmarDrhdCount = m_dmarHostAddrWidth = m_sratNumaNodes = 0;
         m_vtdMmioMapped = false;
@@ -1236,6 +1418,21 @@ public:
     [[nodiscard]] bool     hasDsdt() const noexcept { return m_dsdtPhys != 0; }
     [[nodiscard]] bool     hasS3() const noexcept { return m_hasS3; }
     [[nodiscard]] bool     hasS4() const noexcept { return m_hasS4; }
+    [[nodiscard]] uint16_t getS3SlpTypA() const noexcept { return m_s3SlpTypA; }
+    [[nodiscard]] uint16_t getS4SlpTypA() const noexcept { return m_s4SlpTypA; }
+    [[nodiscard]] bool     hasFacs() const noexcept { return m_facsFound; }
+    [[nodiscard]] uint32_t getFacsVersion() const noexcept { return m_facsVersion; }
+    [[nodiscard]] uint64_t getFacsPhys() const noexcept { return m_facsPhys; }
+    [[nodiscard]] uint64_t getFacsWakeVector() const noexcept { return m_facsWakeVector; }
+    [[nodiscard]] bool     hasIvrs() const noexcept { return m_hasIvrs; }
+    [[nodiscard]] uint32_t getIvrsIommuCount() const noexcept { return m_ivrsIommuCount; }
+    [[nodiscard]] uint32_t getIvrsFirstDevId() const noexcept { return m_ivrsFirstDevId; }
+    [[nodiscard]] uint64_t getIvrsFirstMmioPhys() const noexcept { return m_ivrsFirstMmioPhys; }
+    [[nodiscard]] bool     isAmlPrtFound() const noexcept { return m_amlPrtFound; }
+    [[nodiscard]] uint32_t getAmlPrtEntryCount() const noexcept { return m_amlPrtEntryCount; }
+    [[nodiscard]] uint32_t getAmlStaCount() const noexcept { return m_amlStaCount; }
+    [[nodiscard]] uint32_t getAmlAdrCount() const noexcept { return m_amlAdrCount; }
+    [[nodiscard]] bool     isAmlOscFound() const noexcept { return m_amlOscFound; }
     [[nodiscard]] bool     hasBgrt() const noexcept { return m_hasBgrt; }
     [[nodiscard]] bool     hasWaet() const noexcept { return m_hasWaet; }
     [[nodiscard]] bool     hasDmar() const noexcept { return m_hasDmar; }

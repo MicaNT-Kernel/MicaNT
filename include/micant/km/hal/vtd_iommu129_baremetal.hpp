@@ -26,6 +26,10 @@ alignas(4096) inline uint64_t s_vtdSlPdpt[512]{};          // 4-Level SL PDPT (0
 alignas(4096) inline uint64_t s_vtdSlPds[8][512]{};        // 8 x 1 GiB -> 4096 x 2 MiB SL-PDEs (0..8 GiB)
 alignas(4096) inline uint64_t s_vtdSlGuardPt[512]{};       // Split 4 KiB SL-PT isolating s_vtdDmaGuardPage!
 alignas(4096) inline uint8_t  s_vtdDmaGuardPage[4096]{};   // Dedicated 4 KiB DMA Guard / Fault-Proof Page
+// Milestone 132: Static 4 KiB-aligned Intel VT-d Queued Invalidation (QI) & Interrupt Remapping Table (IRTA, 256 IRTEs)
+alignas(4096) inline uint64_t s_vtdQiQueue[512]{};         // 256 x 16B QI Descriptors (4 KiB)
+alignas(4096) inline uint64_t s_vtdIrtaTable[512]{};       // 256 x 16B IRTEs (4 KiB, Size=7 -> 2^(7+1)=256)
+alignas(64)   inline volatile uint32_t s_vtdQiWaitStatus{0};
 
 // Intel VT-d Register Offsets (Intel VT-d Spec Section 11.4)
 inline constexpr uint32_t VTD_REG_VER    = 0x00u;
@@ -37,11 +41,23 @@ inline constexpr uint32_t VTD_REG_RTADDR = 0x20u;
 inline constexpr uint32_t VTD_REG_CCMD   = 0x28u;
 inline constexpr uint32_t VTD_REG_FSTS   = 0x34u;
 inline constexpr uint32_t VTD_REG_FECTL  = 0x38u;
+inline constexpr uint32_t VTD_REG_IQH    = 0x80u; // Invalidation Queue Head
+inline constexpr uint32_t VTD_REG_IQT    = 0x88u; // Invalidation Queue Tail
+inline constexpr uint32_t VTD_REG_IQA    = 0x90u; // Invalidation Queue Address
+inline constexpr uint32_t VTD_REG_IRTA   = 0xB8u; // Interrupt Remapping Table Address
 
 inline constexpr uint32_t VTD_GCMD_TE    = 1u << 31; // Translation Enable
 inline constexpr uint32_t VTD_GCMD_SRTP  = 1u << 30; // Set Root Table Pointer
+inline constexpr uint32_t VTD_GCMD_QIE   = 1u << 26; // Queued Invalidation Enable
+inline constexpr uint32_t VTD_GCMD_IRE   = 1u << 25; // Interrupt Remapping Enable
+inline constexpr uint32_t VTD_GCMD_SIRTP = 1u << 24; // Set Interrupt Remap Table Pointer
+inline constexpr uint32_t VTD_GCMD_CFI   = 1u << 23; // Compatibility Format Interrupt
 inline constexpr uint32_t VTD_GSTS_TES   = 1u << 31; // Translation Enable Status
 inline constexpr uint32_t VTD_GSTS_RTPS  = 1u << 30; // Root Table Pointer Status
+inline constexpr uint32_t VTD_GSTS_QIES  = 1u << 26; // Queued Invalidation Enable Status
+inline constexpr uint32_t VTD_GSTS_IRES  = 1u << 25; // Interrupt Remapping Enable Status
+inline constexpr uint32_t VTD_GSTS_IRTPS = 1u << 24; // Interrupt Remap Table Pointer Status
+inline constexpr uint32_t VTD_GSTS_CFIS  = 1u << 23; // Compatibility Format Interrupt Status
 inline constexpr uint32_t VTD_GSTS_ONES_MASK = 0x96FFFFFFu; // Preserved command bits (exclude one-shot SRTP/WBF/SFL/SIRTP)
 
 inline constexpr uint64_t VTD_SL_R       = 1ULL << 0; // Read permission
@@ -84,6 +100,30 @@ private:
     uint32_t m_fstsBeforeClear{0};
     uint32_t m_fstsAfterClear{0};
 
+    // Milestone 132: Live Intel VT-d Queued Invalidation (QIES=1) & Interrupt Remapping (IRES=1, EIM=1, IRTEs)
+    bool     m_qiSupported{false};
+    bool     m_qiActive{false};
+    bool     m_irSupported{false};
+    bool     m_eimSupported{false};
+    bool     m_eimActive{false};
+    bool     m_irtps{false};
+    bool     m_ires{false};
+    bool     m_cfiStrict{false};
+    uint32_t m_gstsFinal{0};
+    uint64_t m_iqaPhys{0};
+    uint64_t m_irtaPhys{0};
+    uint32_t m_qiTailBytes{0};
+    uint32_t m_qiWaitSeq{0};
+    uint32_t m_iecInvCount{0};
+    uint32_t m_irteCount{0};
+    bool     m_nvmeRemappable{false};
+    uint32_t m_nvmeMsgAddr{0};
+    uint32_t m_nvmeIrqDelta{0};
+    bool     m_nicRemappable{false};
+    uint32_t m_nicMsgAddr{0};
+    bool     m_ioApicRemappable{false};
+    bool     m_nvmeSvtVerified{false};
+
     static inline uint64_t toPhys(const void* p) noexcept {
         uint64_t a = reinterpret_cast<uint64_t>(p);
         if (a >= 0xFFFFF80000000000ULL) return a - 0xFFFFF80000000000ULL;
@@ -109,8 +149,43 @@ private:
 #endif
     }
 
+    bool submitQiDescAndWaitLocked(uint64_t descLo, uint64_t descHi) noexcept {
+        if (!m_qiActive || m_mmioVa == 0ULL) return false;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        uint32_t slot0 = (m_qiTailBytes / 16u) & 0xFFu;
+        uint32_t slot1 = (slot0 + 1u) & 0xFFu;
+        s_vtdQiQueue[slot0 * 2u + 0u] = descLo;
+        s_vtdQiQueue[slot0 * 2u + 1u] = descHi;
+
+        uint32_t seq = ++m_qiWaitSeq;
+        s_vtdQiWaitStatus = 0u;
+        uint64_t waitPhys = toPhys(const_cast<uint32_t*>(&s_vtdQiWaitStatus));
+        // Type 0x05 = Invalidation Wait Descriptor | SW (bit 5) = 1 | StatusData = seq in [63:32]
+        s_vtdQiQueue[slot1 * 2u + 0u] = 0x05ULL | (1ULL << 5) | (static_cast<uint64_t>(seq) << 32);
+        s_vtdQiQueue[slot1 * 2u + 1u] = waitPhys;
+        flushMemoryBarrier();
+
+        m_qiTailBytes = ((slot1 + 1u) & 0xFFu) * 16u;
+        wr64(VTD_REG_IQT, static_cast<uint64_t>(m_qiTailBytes));
+
+        for (uint32_t spin = 0; spin < 2000000u; ++spin) {
+            if (s_vtdQiWaitStatus == seq) return true;
+            __asm__ __volatile__("pause");
+        }
+#else
+        (void)descLo; (void)descHi;
+#endif
+        return false;
+    }
+
     void invalidateContextGlobalLocked() noexcept {
         if (m_mmioVa == 0ULL) return;
+        if (m_qiActive) {
+            // QI Type 0x01 = Context-Cache Invalidate Descriptor | G = 01b (Global, bit 4)
+            (void)submitQiDescAndWaitLocked(0x01ULL | (1ULL << 4), 0ULL);
+            m_contextInvCount++;
+            return;
+        }
         // CCMD: ICC (bit 63) | CIRG = 01b Global Invalidation (bit 61)
         wr64(VTD_REG_CCMD, (1ULL << 63) | (1ULL << 61));
         for (uint32_t i = 0; i < 1000000u; ++i) {
@@ -124,6 +199,12 @@ private:
 
     void invalidateIotlbGlobalLocked() noexcept {
         if (m_mmioVa == 0ULL) return;
+        if (m_qiActive) {
+            // QI Type 0x02 = IOTLB Invalidate Descriptor | G = 01b (Global, bit 4) | DW (bit 6) | DR (bit 7)
+            (void)submitQiDescAndWaitLocked(0x02ULL | (1ULL << 4) | (1ULL << 6) | (1ULL << 7), 0ULL);
+            m_iotlbInvCount++;
+            return;
+        }
         // IOTLB Register is at (IRO * 16) + 0x08
         // IVT (bit 63) | IIRG = 01b Global (bit 60) | DR (bit 49) | DW (bit 48)
         uint32_t iotlbReg = m_iroOffset + 0x08u;
@@ -135,6 +216,14 @@ private:
 #endif
         }
         m_iotlbInvCount++;
+    }
+
+    void invalidateIecGlobalLocked() noexcept {
+        if (!m_qiActive || m_mmioVa == 0ULL) return;
+        // QI Type 0x04 = Interrupt Entry Cache (IEC) Invalidate Descriptor | G = 0 (Global)
+        if (submitQiDescAndWaitLocked(0x04ULL, 0ULL)) {
+            m_iecInvCount++;
+        }
     }
 
 public:
@@ -396,6 +485,171 @@ public:
     [[nodiscard]] bool     isRemapReadBackOk() const noexcept { return m_remapReadBackOk; }
     [[nodiscard]] uint32_t getFstsBeforeClear() const noexcept { return m_fstsBeforeClear; }
     [[nodiscard]] uint32_t getFstsAfterClear() const noexcept { return m_fstsAfterClear; }
+
+    // ========================================================================
+    // Milestone 132: Live Hardware Intel VT-d Queued Invalidation (QIES=1) +
+    //                Interrupt Remapping (IRES=1, EIM=1, 128-Bit IRTEs w/ SVT=1)!
+    // ========================================================================
+    static constexpr uint32_t buildRemappableMsiAddress(uint16_t irteHandle) noexcept {
+        // Intel VT-d Spec §5.1.2.2: Bit 4 = Interrupt Format (1=Remappable), SHV=0 (bit 3=0)
+        return 0xFEE00000u | (1u << 4) |
+               ((static_cast<uint32_t>(irteHandle) & 0x7FFFu) << 5) |
+               (((static_cast<uint32_t>(irteHandle) >> 15) & 1u) << 2);
+    }
+
+    bool programIrteEntry(
+        uint16_t handle,
+        uint8_t vector,
+        uint32_t destApicId,
+        bool levelTriggered,
+        uint16_t pciSourceId,
+        bool verifySourceId
+    ) noexcept {
+        if (handle >= 256u) return false;
+        uint64_t dstField = m_eimActive
+                            ? (static_cast<uint64_t>(destApicId) << 32)
+                            : (static_cast<uint64_t>(destApicId & 0xFFu) << 40);
+        uint64_t lo = 1ULL |                                        // P = 1 (Present)
+                      (levelTriggered ? (1ULL << 4) : 0ULL) |       // TM (0=Edge, 1=Level)
+                      (static_cast<uint64_t>(vector) << 16) |       // V = IDT Vector
+                      dstField;                                     // DST = x2APIC/xAPIC ID
+        uint64_t hi = static_cast<uint64_t>(pciSourceId) |          // SID = PCIe BDF
+                      ((verifySourceId && pciSourceId != 0u) ? (1ULL << 18) : 0ULL); // SVT = 01 (Verify SID/SQ=0)
+        s_vtdIrtaTable[static_cast<size_t>(handle) * 2u + 0u] = lo;
+        s_vtdIrtaTable[static_cast<size_t>(handle) * 2u + 1u] = hi;
+        flushMemoryBarrier();
+        if (static_cast<uint32_t>(handle) + 1u > m_irteCount) {
+            m_irteCount = static_cast<uint32_t>(handle) + 1u;
+        }
+        if (m_qiActive && m_ires) {
+            invalidateIecGlobalLocked();
+        }
+        return true;
+    }
+
+    /**
+     * @brief Arm Intel VT-d Queued Invalidation (IQA/IQT -> GSTS.QIES=1) and
+     *        Interrupt Remapping (IRTA/EIME -> GSTS.IRTPS=1, GSTS.IRES=1, strict CFI=0)!
+     */
+    bool initializeQueuedInvalidationAndInterruptRemapping(
+        bool x2ApicActive,
+        uint16_t nvmeSid,
+        uint16_t nicSid
+    ) noexcept {
+        if (!m_active || m_mmioVa == 0ULL) return false;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        m_qiSupported  = ((m_ecapReg & (1ULL << 1)) != 0ULL);
+        m_irSupported  = ((m_ecapReg & (1ULL << 3)) != 0ULL);
+        m_eimSupported = ((m_ecapReg & (1ULL << 4)) != 0ULL);
+        if (!m_qiSupported || !m_irSupported) return false;
+
+        std::memset(s_vtdQiQueue,   0, sizeof(s_vtdQiQueue));
+        std::memset(s_vtdIrtaTable, 0, sizeof(s_vtdIrtaTable));
+        m_iqaPhys  = toPhys(s_vtdQiQueue);
+        m_irtaPhys = toPhys(s_vtdIrtaTable);
+        m_qiTailBytes = 0u;
+        m_eimActive   = (m_eimSupported && x2ApicActive);
+
+        // 1. Enable Queued Invalidation (IQT=0, IQA=qiPhys | QS=0 (256 entries), GCMD.QIE -> GSTS.QIES=1)
+        wr64(VTD_REG_IQT, 0ULL);
+        wr64(VTD_REG_IQA, m_iqaPhys & ~0xFFFULL);
+        flushMemoryBarrier();
+        uint32_t gcmdBase = rd32(VTD_REG_GSTS) & VTD_GSTS_ONES_MASK;
+        wr32(VTD_REG_GCMD, gcmdBase | VTD_GCMD_QIE);
+        for (uint32_t i = 0; i < 1000000u; ++i) {
+            if ((rd32(VTD_REG_GSTS) & VTD_GSTS_QIES) != 0u) { m_qiActive = true; break; }
+            __asm__ __volatile__("pause");
+        }
+        if (!m_qiActive) return false;
+
+        // 2. Populate canonical 128-bit IRTEs BEFORE enabling IRE:
+        //    IRTE[0]: ACPI SCI (Vector 0x39, Dest APIC 0, Level)
+        //    IRTE[1]: PCIe NVMe MSI-X (Vector 0x42, Dest APIC 0, Edge, SVT=1 verified against NVMe BDF!)
+        //    IRTE[2]: Intel e1000e MSI (Vector 0x43, Dest APIC 0, Edge, SVT=1 verified against e1000e BDF!)
+        //    IRTE[3]: Cross-Core AP2 MSI-X (Vector 0x56, Dest APIC 2, Edge)
+        (void)programIrteEntry(0u, 0x39u, 0u, true,  0u,      false);
+        (void)programIrteEntry(1u, 0x42u, 0u, false, nvmeSid, nvmeSid != 0u);
+        (void)programIrteEntry(2u, 0x43u, 0u, false, nicSid,  nicSid != 0u);
+        (void)programIrteEntry(3u, 0x56u, 2u, false, 0u,      false);
+        m_nvmeSvtVerified = (nvmeSid != 0u);
+
+        // 3. Program IRTA_REG (Base | EIME (bit 11) | Size=7 (256 entries)) & pulse GCMD.SIRTP -> GSTS.IRTPS=1
+        uint64_t irtaVal = (m_irtaPhys & ~0xFFFULL) | (m_eimActive ? (1ULL << 11) : 0ULL) | 7ULL;
+        wr64(VTD_REG_IRTA, irtaVal);
+        flushMemoryBarrier();
+        gcmdBase = rd32(VTD_REG_GSTS) & VTD_GSTS_ONES_MASK;
+        wr32(VTD_REG_GCMD, gcmdBase | VTD_GCMD_SIRTP);
+        for (uint32_t i = 0; i < 1000000u; ++i) {
+            if ((rd32(VTD_REG_GSTS) & VTD_GSTS_IRTPS) != 0u) { m_irtps = true; break; }
+            __asm__ __volatile__("pause");
+        }
+        if (!m_irtps) return false;
+
+        // 4. Mandatory Global IEC Invalidation via Queued Invalidation BEFORE GCMD.IRE (Intel VT-d Spec §11.4.4.1)
+        invalidateIecGlobalLocked();
+
+        // 5. Enable Interrupt Remapping (GCMD.IRE = 1) with STRICT CFI = 0 (no legacy format bypass!)
+        gcmdBase = (rd32(VTD_REG_GSTS) & VTD_GSTS_ONES_MASK) & ~VTD_GCMD_CFI;
+        wr32(VTD_REG_GCMD, gcmdBase | VTD_GCMD_IRE);
+        for (uint32_t i = 0; i < 1000000u; ++i) {
+            uint32_t s = rd32(VTD_REG_GSTS);
+            if ((s & VTD_GSTS_IRES) != 0u) {
+                m_ires      = true;
+                m_gstsFinal = s;
+                m_gstsAfter = s;
+                m_cfiStrict = ((s & VTD_GSTS_CFIS) == 0u);
+                break;
+            }
+            __asm__ __volatile__("pause");
+        }
+        return m_ires;
+#else
+        (void)x2ApicActive; (void)nvmeSid; (void)nicSid;
+        return false;
+#endif
+    }
+
+    bool flushQiIotlbAndIec() noexcept {
+        if (!m_qiActive) return false;
+        invalidateIotlbGlobalLocked();
+        invalidateIecGlobalLocked();
+        return true;
+    }
+
+    void noteNvmeRemappable(uint32_t msgAddr, uint32_t irqDelta) noexcept {
+        m_nvmeRemappable = true;
+        m_nvmeMsgAddr    = msgAddr;
+        m_nvmeIrqDelta   = irqDelta;
+    }
+
+    void noteNicRemappable(uint32_t msgAddr) noexcept {
+        m_nicRemappable = true;
+        m_nicMsgAddr    = msgAddr;
+    }
+
+    void noteIoApicRemappable() noexcept { m_ioApicRemappable = true; }
+
+    [[nodiscard]] bool     isQiSupported() const noexcept { return m_qiSupported; }
+    [[nodiscard]] bool     isQiActive() const noexcept { return m_qiActive; }
+    [[nodiscard]] bool     isIrSupported() const noexcept { return m_irSupported; }
+    [[nodiscard]] bool     isEimSupported() const noexcept { return m_eimSupported; }
+    [[nodiscard]] bool     isEimActive() const noexcept { return m_eimActive; }
+    [[nodiscard]] bool     isIrtps() const noexcept { return m_irtps; }
+    [[nodiscard]] bool     isIres() const noexcept { return m_ires; }
+    [[nodiscard]] bool     isCfiStrict() const noexcept { return m_cfiStrict; }
+    [[nodiscard]] uint32_t getGstsFinal() const noexcept { return m_gstsFinal ? m_gstsFinal : m_gstsAfter; }
+    [[nodiscard]] uint64_t getIqaPhys() const noexcept { return m_iqaPhys; }
+    [[nodiscard]] uint64_t getIrtaPhys() const noexcept { return m_irtaPhys; }
+    [[nodiscard]] uint32_t getQiWaitSeq() const noexcept { return m_qiWaitSeq; }
+    [[nodiscard]] uint32_t getIecInvCount() const noexcept { return m_iecInvCount; }
+    [[nodiscard]] uint32_t getIrteCount() const noexcept { return m_irteCount; }
+    [[nodiscard]] bool     isNvmeRemappable() const noexcept { return m_nvmeRemappable; }
+    [[nodiscard]] uint32_t getNvmeMsgAddr() const noexcept { return m_nvmeMsgAddr; }
+    [[nodiscard]] uint32_t getNvmeIrqDelta() const noexcept { return m_nvmeIrqDelta; }
+    [[nodiscard]] bool     isNicRemappable() const noexcept { return m_nicRemappable; }
+    [[nodiscard]] uint32_t getNicMsgAddr() const noexcept { return m_nicMsgAddr; }
+    [[nodiscard]] bool     isIoApicRemappable() const noexcept { return m_ioApicRemappable; }
+    [[nodiscard]] bool     isNvmeSvtVerified() const noexcept { return m_nvmeSvtVerified; }
 };
 
 // ============================================================================

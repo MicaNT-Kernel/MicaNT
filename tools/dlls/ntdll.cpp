@@ -107,6 +107,7 @@
 #include "micant/shared/abi/hal_hardening129.hpp"
 #include "micant/shared/abi/cpusec_hardening130.hpp"
 #include "micant/shared/abi/uefi_closure131.hpp"
+#include "micant/shared/abi/hal_closure132.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5788,6 +5789,28 @@ __declspec(dllexport) uint64_t NtUefiClosureControl131(
 ) noexcept {
     if (!req || reqLen < sizeof(micant::abi::MicaUefi131OpReq)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x176, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+// ============================================================================
+// Milestone 132: Hardware HAL 100% Parity Closure (Intel VT-d QI/IR/EIM/IRTE
+//   + AMD-Vi IOMMUv2 IVRS + Deep ACPI _PRT/FACS + Intel 6300ESB Watchdog)
+//   SSNs 0x177 & 0x178
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtQueryHalClosure132(
+    micant::abi::MicaHal132Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaHal132Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x177, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtHalClosureControl132(
+    micant::abi::MicaHal132OpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaHal132OpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x178, reinterpret_cast<uint64_t>(req), reqLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

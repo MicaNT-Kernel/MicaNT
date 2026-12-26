@@ -97,6 +97,7 @@
 #include "micant/shared/abi/hal_hardening129.hpp"
 #include "micant/shared/abi/cpusec_hardening130.hpp"
 #include "micant/shared/abi/uefi_closure131.hpp"
+#include "micant/shared/abi/hal_closure132.hpp"
 
 extern "C" {
 
@@ -456,6 +457,8 @@ __declspec(dllimport) uint64_t NtQueryCpuSecHardening130(micant::abi::MicaCpuSec
 __declspec(dllimport) uint64_t NtCpuSecControl130(micant::abi::MicaCpuSec130OpReq* req, uint32_t reqLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryUefiClosure131(micant::abi::MicaUefi131Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtUefiClosureControl131(micant::abi::MicaUefi131OpReq* req, uint32_t reqLen) noexcept;
+__declspec(dllimport) uint64_t NtQueryHalClosure132(micant::abi::MicaHal132Telemetry* outTel, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtHalClosureControl132(micant::abi::MicaHal132OpReq* req, uint32_t reqLen) noexcept;
 
 static void K32EnsureCwdInit() noexcept;
 static void K32WideToAsciiPath(const wchar_t* src, char* dst, size_t dstCap) noexcept;
@@ -9983,6 +9986,40 @@ __declspec(dllexport) int32_t UefiClosureControl131Mica(
         return 0;
     }
     uint64_t nt = NtUefiClosureControl131(req, reqLen);
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryHalClosure132Mica(
+    micant::abi::MicaHal132Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaHal132Telemetry)) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    uint64_t nt = NtQueryHalClosure132(outTel, outLen);
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t HalClosureControl132Mica(
+    micant::abi::MicaHal132OpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaHal132OpReq)) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    uint64_t nt = NtHalClosureControl132(req, reqLen);
     if (!NtSucceeded(nt)) {
         K32SetLastErrorRaw(K32NtStatusToWin32(nt));
         return 0;

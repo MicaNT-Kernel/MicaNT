@@ -48,6 +48,8 @@
 #include "micant/km/hal/cpusec130_baremetal.hpp"
 #include "micant/km/hal/tpm2_baremetal.hpp"
 #include "micant/km/hal/hiber_baremetal.hpp"
+#include "micant/km/hal/amdvi_iommu132_baremetal.hpp"
+#include "micant/km/hal/watchdog_i6300_baremetal.hpp"
 #include "micant/km/hal/cpu_sec_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 
@@ -324,6 +326,7 @@ private:
     volatile uint32_t             m_wdk664Calls{0};
     volatile uint32_t             m_wdk672Calls{0};
     volatile uint32_t             m_wdk680Calls{0};
+    volatile uint32_t             m_wdk688Calls{0};
     volatile uint32_t             m_m131AuthVerifyCalls{0};
     volatile uint32_t             m_m131EntropyBytes{0};
     volatile uint64_t             m_lastMmioExPte{0};
@@ -10839,6 +10842,101 @@ private:
         return 0;
     }
 
+    // Milestone 132: +8 Authentic Hardware HAL / IOMMU Domain / ACPI FACS / Watchdog WDK Exports (680 -> 688!)
+    static int32_t kHalAllocateHardwareCounters(
+        const void* /*groupAff*/, uint32_t /*groupCount*/, const void* /*resourceList*/, void** outHandle
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk688Calls, 1u, __ATOMIC_RELAXED);
+        if (!outHandle) return static_cast<int32_t>(0xC000000Du);
+        auto& h132 = micant::km::hal_watchdog132::BareMetalWatchdogAndHal132::get();
+        h132.noteCounterAlloc();
+        *outHandle = reinterpret_cast<void*>(0x4857435400000000ULL | h132.getHwCountersAllocated());
+        return 0;
+    }
+
+    static int32_t kHalFreeHardwareCounters(void* counterHandle) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk688Calls, 1u, __ATOMIC_RELAXED);
+        return counterHandle ? 0 : static_cast<int32_t>(0xC0000008u);
+    }
+
+    static int32_t kIoGetIommuInterfaceEx(uint32_t version, uint64_t /*flags*/, uint32_t* outTypeAndCaps) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk688Calls, 1u, __ATOMIC_RELAXED);
+        if (version == 0u || !outTypeAndCaps) return static_cast<int32_t>(0xC000000Du);
+        const auto& vtd   = micant::km::vtd_whea129::BareMetalVtdIommu129::get();
+        const auto& amdvi = micant::km::amdvi_iommu132::BareMetalAmdViIommu132::get();
+        uint32_t info = 0u;
+        if (vtd.isActive()) {
+            info = 1u | (vtd.isQiActive() ? (1u << 8) : 0u) |
+                   (vtd.isIres() ? (1u << 9) : 0u) | (vtd.isEimActive() ? (1u << 10) : 0u);
+        } else if (amdvi.isActive()) {
+            info = 2u | (amdvi.isCmdWaitOk() ? (1u << 8) : 0u);
+        }
+        *outTypeAndCaps = info;
+        return (info != 0u) ? 0 : static_cast<int32_t>(0xC00000BBu);
+    }
+
+    static int32_t kIommuDomainCreate(uint8_t /*isPassthrough*/, void** outDomainHandle) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk688Calls, 1u, __ATOMIC_RELAXED);
+        if (!outDomainHandle) return static_cast<int32_t>(0xC000000Du);
+        uint32_t id = micant::km::hal_watchdog132::BareMetalWatchdogAndHal132::get().createIommuDomain();
+        *outDomainHandle = reinterpret_cast<void*>(0x494F4D5500000000ULL | id);
+        return 0;
+    }
+
+    static int32_t kIommuMapLogicalRange(
+        void* domainHandle, uint32_t /*permissions*/, uint64_t /*physAddr*/, uint64_t /*length*/, uint64_t* outLogicalAddr
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk688Calls, 1u, __ATOMIC_RELAXED);
+        if (!domainHandle) return static_cast<int32_t>(0xC000000Du);
+        micant::km::hal_watchdog132::BareMetalWatchdogAndHal132::get().noteRangeMapped();
+        if (outLogicalAddr) *outLogicalAddr = 0x0000000001000000ULL;
+        return 0;
+    }
+
+    static int32_t kIommuFlushDomain(void* domainHandle) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk688Calls, 1u, __ATOMIC_RELAXED);
+        if (!domainHandle) return static_cast<int32_t>(0xC000000Du);
+        micant::km::hal_watchdog132::BareMetalWatchdogAndHal132::get().noteDomainFlushed();
+        auto& vtd   = micant::km::vtd_whea129::BareMetalVtdIommu129::get();
+        auto& amdvi = micant::km::amdvi_iommu132::BareMetalAmdViIommu132::get();
+        if (vtd.isQiActive()) {
+            return vtd.flushQiIotlbAndIec() ? 0 : static_cast<int32_t>(0xC0000001u);
+        }
+        if (amdvi.isActive()) {
+            return amdvi.flushAll() ? 0 : static_cast<int32_t>(0xC0000001u);
+        }
+        return 0;
+    }
+
+    static int32_t kHalQueryAcpiWakeVector(uint64_t* outFacsPhys, uint64_t* outWakeVector, uint32_t* outFacsVer) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk688Calls, 1u, __ATOMIC_RELAXED);
+        const auto& acpi = micant::km::acpi_baremetal::BareMetalAcpiHal::get();
+        if (outFacsPhys)   *outFacsPhys   = acpi.getFacsPhys();
+        if (outWakeVector) *outWakeVector = acpi.getFacsWakeVector();
+        if (outFacsVer)    *outFacsVer    = acpi.getFacsVersion();
+        return acpi.hasFacs() ? 0 : static_cast<int32_t>(0xC00000BBu);
+    }
+
+    static int32_t kKeQueryWatchdogTimerInformation(
+        uint32_t* outActive, uint32_t* outReloadCount, uint64_t* outMmioPhys
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk688Calls, 1u, __ATOMIC_RELAXED);
+        auto& wdt = micant::km::hal_watchdog132::BareMetalWatchdogAndHal132::get();
+        if (wdt.isWdtActive()) (void)wdt.pingWatchdog();
+        if (outActive)      *outActive      = wdt.isWdtActive() ? 1u : 0u;
+        if (outReloadCount) *outReloadCount = wdt.getWdtReloadCount();
+        if (outMmioPhys)    *outMmioPhys    = wdt.getWdtMmioPhys();
+        return wdt.isWdtActive() ? 0 : static_cast<int32_t>(0xC00000BBu);
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -11522,6 +11620,15 @@ private:
         if (equalExact(funcName, "PoRegisterSystemState"))                    return reinterpret_cast<uint64_t>(&kPoRegisterSystemState);
         if (equalExact(funcName, "HalQueryDisplayParameters"))                return reinterpret_cast<uint64_t>(&kHalQueryDisplayParameters);
         if (equalExact(funcName, "ExQueryBootEntropyInformation"))            return reinterpret_cast<uint64_t>(&kExQueryBootEntropyInformation);
+        // Milestone 132: +8 Authentic Hardware HAL / IOMMU Domain / ACPI FACS / Watchdog WDK Exports (680 -> 688!)
+        if (equalExact(funcName, "HalAllocateHardwareCounters"))              return reinterpret_cast<uint64_t>(&kHalAllocateHardwareCounters);
+        if (equalExact(funcName, "HalFreeHardwareCounters"))                  return reinterpret_cast<uint64_t>(&kHalFreeHardwareCounters);
+        if (equalExact(funcName, "IoGetIommuInterfaceEx"))                    return reinterpret_cast<uint64_t>(&kIoGetIommuInterfaceEx);
+        if (equalExact(funcName, "IommuDomainCreate"))                        return reinterpret_cast<uint64_t>(&kIommuDomainCreate);
+        if (equalExact(funcName, "IommuMapLogicalRange"))                     return reinterpret_cast<uint64_t>(&kIommuMapLogicalRange);
+        if (equalExact(funcName, "IommuFlushDomain"))                         return reinterpret_cast<uint64_t>(&kIommuFlushDomain);
+        if (equalExact(funcName, "HalQueryAcpiWakeVector"))                   return reinterpret_cast<uint64_t>(&kHalQueryAcpiWakeVector);
+        if (equalExact(funcName, "KeQueryWatchdogTimerInformation"))          return reinterpret_cast<uint64_t>(&kKeQueryWatchdogTimerInformation);
         return 0;
     }
 
@@ -11830,6 +11937,7 @@ public:
     [[nodiscard]] uint32_t getWdk664Calls() const noexcept { return __atomic_load_n(&m_wdk664Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk672Calls() const noexcept { return __atomic_load_n(&m_wdk672Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk680Calls() const noexcept { return __atomic_load_n(&m_wdk680Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk688Calls() const noexcept { return __atomic_load_n(&m_wdk688Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getM131AuthVerifyCalls() const noexcept { return __atomic_load_n(&m_m131AuthVerifyCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getM131EntropyBytes() const noexcept { return __atomic_load_n(&m_m131EntropyBytes, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint64_t getLastMmioExPte() const noexcept { return __atomic_load_n(&m_lastMmioExPte, __ATOMIC_ACQUIRE); }

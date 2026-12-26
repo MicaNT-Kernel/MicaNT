@@ -174,6 +174,24 @@ public:
         return true;
     }
 
+    /**
+     * @brief Milestone 132: Program I/O APIC Redirection Entry in Intel VT-d Remappable Format
+     *        (Intel VT-d Spec §5.1.5.1: bit 48 = Interrupt Format 1, [63:49] = Handle[14:0],
+     *         bit 11 = Handle[15], [7:0] = Vector for directed EOI matching).
+     */
+    bool routeGsiRemappable(uint32_t gsi, uint16_t irteHandle, uint8_t vector,
+                            bool activeLow, bool levelTriggered) noexcept {
+        if (!m_online || gsi >= m_maxRedir) return false;
+        uint32_t low = static_cast<uint32_t>(vector) |
+                       ((static_cast<uint32_t>(irteHandle >> 15) & 1u) << 11);
+        if (activeLow)      low |= (1u << 13);
+        if (levelTriggered) low |= (1u << 15);
+        uint32_t high = (1u << 16) | ((static_cast<uint32_t>(irteHandle) & 0x7FFFu) << 17);
+        writeReg(IOAPIC_REG_REDTBL + gsi * 2u + 1u, high);
+        writeReg(IOAPIC_REG_REDTBL + gsi * 2u, low);
+        return true;
+    }
+
     void maskGsi(uint32_t gsi) noexcept {
         if (!m_online || gsi >= m_maxRedir) return;
         uint32_t low = readReg(IOAPIC_REG_REDTBL + gsi * 2u);

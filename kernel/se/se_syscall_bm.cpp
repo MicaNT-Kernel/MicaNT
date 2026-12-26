@@ -2875,6 +2875,27 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return static_cast<uint64_t>(st);
     }
 
+    if (ssn == 0x177) { // NtQueryHalClosure132 (Milestone 132 HAL 100% Parity Closure, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaHal132Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaHal132Telemetry tel{};
+        HalpFillHal132Telemetry(tel, false);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
+    if (ssn == 0x178) { // NtHalClosureControl132 (Live VT-d QI Flush / 6300ESB Ping / NVMe IRTE Verify / FACS Wake)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaHal132OpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaHal132OpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        uint32_t st = HalpExecuteHal132Op(false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -3025,6 +3046,90 @@ uint32_t HalpExecuteUefi131Op(
             req.outAux64   = rspLen;
             req.outExtra64 = tpm2.getInterfaceType();
             req.status     = (st1 == 0u && st2 == 0u && rspLen >= 27u) ? 0u : 0xC0000001u;
+            return req.status;
+        }
+        default:
+            req.status = 0xC000000Du;
+            return 0xC000000Du;
+    }
+}
+
+uint32_t HalpExecuteHal132Op(
+    bool /*isAp*/,
+    micant::abi::MicaHal132OpReq& req
+) noexcept {
+    auto& vtd   = micant::km::vtd_whea129::BareMetalVtdIommu129::get();
+    auto& amdvi = micant::km::amdvi_iommu132::BareMetalAmdViIommu132::get();
+    auto& wdt   = micant::km::hal_watchdog132::BareMetalWatchdogAndHal132::get();
+    auto& acpi  = micant::km::acpi_baremetal::BareMetalAcpiHal::get();
+    auto& nvme  = micant::km::nvme_baremetal::BareMetalNvmeController::get();
+
+    req.status     = 0u;
+    req.outVal64   = 0ULL;
+    req.outAux64   = 0ULL;
+    req.outExtra64 = 0ULL;
+
+    switch (req.op) {
+        case micant::abi::MICA_HAL132_OP_FLUSH_VTD_QI: {
+            if (vtd.isQiActive()) {
+                bool ok = vtd.flushQiIotlbAndIec();
+                req.outVal64   = vtd.getQiWaitSeq();
+                req.outAux64   = vtd.getIecInvCount();
+                req.outExtra64 = vtd.getGstsFinal();
+                req.status     = ok ? 0u : 0xC0000001u;
+                return req.status;
+            }
+            if (amdvi.isActive()) {
+                bool ok = amdvi.flushAll();
+                req.outVal64   = ok ? 1ULL : 0ULL;
+                req.outAux64   = amdvi.getStatusReg();
+                req.outExtra64 = amdvi.getMmioPhys();
+                req.status     = ok ? 0u : 0xC0000001u;
+                return req.status;
+            }
+            req.status = 0xC00000BBu;
+            return req.status;
+        }
+        case micant::abi::MICA_HAL132_OP_PING_WATCHDOG: {
+            bool ok = wdt.pingWatchdog();
+            req.outVal64   = wdt.getWdtReloadCount();
+            req.outAux64   = wdt.getWdtMmioPhys();
+            req.outExtra64 = (static_cast<uint64_t>(wdt.getWdtCfgReadback()) << 16) | wdt.getWdtLockReadback();
+            req.status     = ok ? 0u : 0xC00000BBu;
+            return req.status;
+        }
+        case micant::abi::MICA_HAL132_OP_VERIFY_NVME_IR: {
+            if (!nvme.isOnline()) { req.status = 0xC000000Eu; return req.status; }
+            uint64_t before = nvme.getMsiIrqCount();
+            uint8_t sec[512]{};
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+            uint64_t f = 0;
+            __asm__ __volatile__("pushfq; popq %0; sti" : "=r"(f) :: "memory");
+            bool rOk = nvme.readSectors(0ULL, 1u, sec);
+            for (uint32_t sp = 0; sp < 500000u && nvme.getMsiIrqCount() == before; ++sp) {
+                __asm__ __volatile__("pause" ::: "memory");
+            }
+            if ((f & 0x200ULL) == 0ULL) {
+                __asm__ __volatile__("cli" ::: "memory");
+            }
+#else
+            bool rOk = false;
+#endif
+            uint64_t after = nvme.getMsiIrqCount();
+            uint64_t delta = (after >= before) ? (after - before) : 0ULL;
+            req.outVal64   = delta;
+            req.outAux64   = vtd.getNvmeMsgAddr();
+            req.outExtra64 = vtd.getGstsFinal();
+            req.status     = (rOk && delta >= 1ULL && sec[510] == 0x55u && sec[511] == 0xAAu) ? 0u : 0xC0000001u;
+            return req.status;
+        }
+        case micant::abi::MICA_HAL132_OP_QUERY_FACS_WAKE: {
+            req.outVal64   = acpi.getFacsPhys();
+            req.outAux64   = acpi.getFacsWakeVector();
+            req.outExtra64 = (static_cast<uint64_t>(acpi.getS5SlpTypA()) << 16) |
+                             (static_cast<uint64_t>(acpi.getS4SlpTypA()) << 8)  |
+                             static_cast<uint64_t>(acpi.getS3SlpTypA());
+            req.status     = acpi.hasFacs() ? 0u : 0xC00000BBu;
             return req.status;
         }
         default:

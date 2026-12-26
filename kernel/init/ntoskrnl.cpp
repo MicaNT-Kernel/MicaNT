@@ -9131,17 +9131,20 @@ extern "C" micant::NtStatus KiSystemStartup(
 
             auto& vtd = micant::km::vtd_whea129::BareMetalVtdIommu129::get();
             bool vtdOn = false;
+            uint16_t nvmeSid = 0u;
+            if (nvme.isOnline()) {
+                nvmeSid = static_cast<uint16_t>(
+                    (static_cast<uint16_t>(nvme.getPciBus()) << 8) |
+                    (static_cast<uint16_t>(nvme.getPciDev()) << 3) |
+                    static_cast<uint16_t>(nvme.getPciFunc())
+                );
+            }
             if (acpiHal.isVtdMmioMapped() && acpiHal.getVtdMmioVa() != 0ULL) {
                 vtdOn = vtd.initializeAndEnable(
                     acpiHal.getVtdMmioVa(), acpiHal.getVtdCapReg(), acpiHal.getVtdEcapReg()
                 );
                 acpiHal.refreshVtdGstsReg();
                 if (vtdOn && nvme.isOnline()) {
-                    uint16_t nvmeSid = static_cast<uint16_t>(
-                        (static_cast<uint16_t>(nvme.getPciBus()) << 8) |
-                        (static_cast<uint16_t>(nvme.getPciDev()) << 3) |
-                        static_cast<uint16_t>(nvme.getPciFunc())
-                    );
                     (void)vtd.runHardwareDmaFaultProof(
                         [](uint64_t lba, uint64_t dstPhys) noexcept -> bool {
                             return micant::km::nvme_baremetal::BareMetalNvmeController::get().probeDmaReadToPhys(lba, dstPhys);
@@ -9149,7 +9152,86 @@ extern "C" micant::NtStatus KiSystemStartup(
                         nvmeSid
                     );
                 }
+
+                // Milestone 132: Arm Intel VT-d Queued Invalidation (QIES=1) + Interrupt Remapping (IRES=1, EIM=1, CFI=0)
+                //                and transition PCIe NVMe MSI-X + IOAPIC ACPI SCI into VT-d Remappable Format!
+                if (vtdOn && vtd.initializeQueuedInvalidationAndInterruptRemapping(hwSmp.isX2Apic(), nvmeSid, 0u)) {
+                    acpiHal.refreshVtdGstsReg();
+                    if (nvme.isOnline()) {
+                        uint32_t nvmeRemapAddr = micant::km::vtd_whea129::BareMetalVtdIommu129::buildRemappableMsiAddress(1u);
+                        if (nvme.enableMsiInterruptsRemappable(nvmeRemapAddr, micant::hal::idt::VECTOR_NVME_MSI)) {
+                            uint64_t irqBefore = nvme.getMsiIrqCount();
+                            uint8_t  irProbeSec[512]{};
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+                            uint64_t irFlags = 0;
+                            __asm__ __volatile__("pushfq; popq %0; sti" : "=r"(irFlags) :: "memory");
+                            (void)nvme.readSectors(0ULL, 1u, irProbeSec);
+                            for (uint32_t sp = 0; sp < 500000u && nvme.getMsiIrqCount() == irqBefore; ++sp) {
+                                __asm__ __volatile__("pause" ::: "memory");
+                            }
+                            if ((irFlags & 0x200ULL) == 0ULL) {
+                                __asm__ __volatile__("cli" ::: "memory");
+                            }
+#endif
+                            uint64_t irqAfter = nvme.getMsiIrqCount();
+                            vtd.noteNvmeRemappable(nvmeRemapAddr, static_cast<uint32_t>(irqAfter - irqBefore));
+                        }
+                    }
+                    if (ioapic.routeGsiRemappable(sciGsi, 0u, micant::hal::idt::VECTOR_ACPI_SCI, sciActiveLow, sciLevelTrig)) {
+                        vtd.noteIoApicRemappable();
+                    }
+                }
             }
+
+            // Milestone 132: If AMD-Vi ACPI IVRS is present (e.g. AMD EPYC/Ryzen or QEMU -device amd-iommu), arm IOMMUv2!
+            auto& amdvi = micant::km::amdvi_iommu132::BareMetalAmdViIommu132::get();
+            if (!vtdOn && acpiHal.hasIvrs()) {
+                (void)amdvi.initializeAndEnable(
+                    acpiHal.getIvrsFirstMmioPhys(), acpiHal.getIvrsFirstDevId(), acpiHal.getIvrsIommuCount()
+                );
+            }
+
+            // Milestone 132: Probe & Arm Live Intel 6300ESB PCI Hardware Watchdog (8086:25AB)!
+            auto& wdt132 = micant::km::hal_watchdog132::BareMetalWatchdogAndHal132::get();
+            (void)wdt132.probeAndArmWatchdog();
+
+            UartSerial::print("[HAL-132] VT-d QI=");
+            UartSerial::printDec(vtd.isQiActive() ? 1u : 0u);
+            UartSerial::print(" IR=");
+            UartSerial::printDec(vtd.isIres() ? 1u : 0u);
+            UartSerial::print("(EIM=");
+            UartSerial::printDec(vtd.isEimActive() ? 1u : 0u);
+            UartSerial::print(" CFI0=");
+            UartSerial::printDec(vtd.isCfiStrict() ? 1u : 0u);
+            UartSerial::print(" GSTS=0x");
+            UartSerial::printHex32(vtd.getGstsFinal());
+            UartSerial::print(" QI_Seq=");
+            UartSerial::printDec(vtd.getQiWaitSeq());
+            UartSerial::print(" NVMe_IR=");
+            UartSerial::printDec(vtd.isNvmeRemappable() ? 1u : 0u);
+            UartSerial::print("(Addr=0x");
+            UartSerial::printHex32(vtd.getNvmeMsgAddr());
+            UartSerial::print(" dIRQ=");
+            UartSerial::printDec(vtd.getNvmeIrqDelta());
+            UartSerial::print(")) | AMD-Vi(IVRS=");
+            UartSerial::printDec(acpiHal.hasIvrs() ? 1u : 0u);
+            UartSerial::print(" Active=");
+            UartSerial::printDec(amdvi.isActive() ? 1u : 0u);
+            UartSerial::print(" Wait=");
+            UartSerial::printDec(amdvi.isCmdWaitOk() ? 1u : 0u);
+            UartSerial::print(") | ACPI(FACS=");
+            UartSerial::printDec(acpiHal.hasFacs() ? 1u : 0u);
+            UartSerial::print(" _PRT=");
+            UartSerial::printDec(acpiHal.getAmlPrtEntryCount());
+            UartSerial::print(" _STA=");
+            UartSerial::printDec(acpiHal.getAmlStaCount());
+            UartSerial::print(" _ADR=");
+            UartSerial::printDec(acpiHal.getAmlAdrCount());
+            UartSerial::print(") | WDT_6300ESB=");
+            UartSerial::printDec(wdt132.isWdtActive() ? 1u : 0u);
+            UartSerial::print("(Reloads=");
+            UartSerial::printDec(wdt132.getWdtReloadCount());
+            UartSerial::print(")\r\n");
 
             UartSerial::print("[HAL-100] VT-d IOMMU Active=");
             UartSerial::printDec(vtdOn ? 1u : 0u);
@@ -9784,7 +9866,20 @@ extern "C" micant::NtStatus KiSystemStartup(
     auto& e1k = micant::km::e1000_baremetal::BareMetalE1000Engine::get();
     bool e1kOk = e1k.initialize(&micant::km::mm_baremetal::BareMetalPaging::mapKernelMmio);
     if (e1kOk) {
-        if (e1k.enableMsiInterrupts(micant::hal::idt::VECTOR_NIC_MSI, 0)) {
+        auto& vtdNic = micant::km::vtd_whea129::BareMetalVtdIommu129::get();
+        if (vtdNic.isIres()) {
+            uint16_t nicSid = static_cast<uint16_t>(
+                (static_cast<uint16_t>(e1k.getPciBus()) << 8) |
+                (static_cast<uint16_t>(e1k.getPciDev()) << 3) |
+                static_cast<uint16_t>(e1k.getPciFunc())
+            );
+            (void)vtdNic.programIrteEntry(2u, micant::hal::idt::VECTOR_NIC_MSI, 0u, false, nicSid, nicSid != 0u);
+            uint32_t nicRemapAddr = micant::km::vtd_whea129::BareMetalVtdIommu129::buildRemappableMsiAddress(2u);
+            if (e1k.enableMsiInterruptsRemappable(nicRemapAddr, micant::hal::idt::VECTOR_NIC_MSI)) {
+                vtdNic.noteNicRemappable(nicRemapAddr);
+                LogKernel("[NET] Intel PRO/1000 PCIe MSI Armed in Intel VT-d Remappable Format (IRTE[2], SVT=1, EIM=1)!");
+            }
+        } else if (e1k.enableMsiInterrupts(micant::hal::idt::VECTOR_NIC_MSI, 0)) {
             LogKernel("[NET] Intel PRO/1000 PCIe MSI Hardware Interrupt Armed: Vector 0x43 -> BSP LAPIC 0xFEE00000!");
         }
         char netLog[160];

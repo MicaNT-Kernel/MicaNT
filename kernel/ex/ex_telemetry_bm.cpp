@@ -1457,6 +1457,86 @@ void HalpFillUefi131Telemetry(
     tel.entropyBytesProvided = sysLdr.getM131EntropyBytes();
 }
 
+void HalpFillHal132Telemetry(
+    micant::abi::MicaHal132Telemetry& tel,
+    bool isAp
+) noexcept {
+    static volatile uint32_t s_apHal132Calls = 0u;
+    if (isAp) __atomic_add_fetch(&s_apHal132Calls, 1u, __ATOMIC_RELAXED);
+
+    std::memset(&tel, 0, sizeof(tel));
+    tel.magic = micant::abi::MICA_M132_HAL_MAGIC;
+
+    const auto& vtd    = micant::km::vtd_whea129::BareMetalVtdIommu129::get();
+    const auto& amdvi  = micant::km::amdvi_iommu132::BareMetalAmdViIommu132::get();
+    const auto& acpi   = micant::km::acpi_baremetal::BareMetalAcpiHal::get();
+    const auto& wdt    = micant::km::hal_watchdog132::BareMetalWatchdogAndHal132::get();
+    const auto& sysLdr = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+
+    tel.vtdQiSupported      = vtd.isQiSupported() ? 1u : 0u;
+    tel.vtdQiActive         = vtd.isQiActive() ? 1u : 0u;
+    tel.vtdIrSupported      = vtd.isIrSupported() ? 1u : 0u;
+    tel.vtdEimSupported     = vtd.isEimSupported() ? 1u : 0u;
+    tel.vtdEimActive        = vtd.isEimActive() ? 1u : 0u;
+    tel.vtdIrtps            = vtd.isIrtps() ? 1u : 0u;
+    tel.vtdIres             = vtd.isIres() ? 1u : 0u;
+    tel.vtdCfiStrict        = vtd.isCfiStrict() ? 1u : 0u;
+    tel.vtdGstsFinal        = vtd.getGstsFinal();
+    tel.vtdIqaPhys          = vtd.getIqaPhys();
+    tel.vtdIrtaPhys         = vtd.getIrtaPhys();
+    tel.vtdQiWaitSeq        = vtd.getQiWaitSeq();
+    tel.vtdIecInvCount      = vtd.getIecInvCount();
+    tel.vtdIrteCount        = vtd.getIrteCount();
+    tel.vtdNvmeRemappable   = vtd.isNvmeRemappable() ? 1u : 0u;
+    tel.vtdNvmeMsgAddr      = vtd.getNvmeMsgAddr();
+    tel.vtdNvmeIrqDelta     = vtd.getNvmeIrqDelta();
+    tel.vtdNicRemappable    = vtd.isNicRemappable() ? 1u : 0u;
+    tel.vtdNicMsgAddr       = vtd.getNicMsgAddr();
+    tel.vtdIoApicRemappable = vtd.isIoApicRemappable() ? 1u : 0u;
+    tel.vtdNvmeSvtVerified  = vtd.isNvmeSvtVerified() ? 1u : 0u;
+
+    tel.amdviIvrsFound  = acpi.hasIvrs() ? 1u : 0u;
+    tel.amdviActive     = amdvi.isActive() ? 1u : 0u;
+    tel.amdviCmdWaitOk  = amdvi.isCmdWaitOk() ? 1u : 0u;
+    tel.amdviDeviceId   = amdvi.getDeviceId() ? amdvi.getDeviceId() : acpi.getIvrsFirstDevId();
+    tel.amdviMmioPhys   = amdvi.getMmioPhys() ? amdvi.getMmioPhys() : acpi.getIvrsFirstMmioPhys();
+    tel.amdviDevTabPhys = amdvi.getDevTabPhys();
+    tel.amdviStatusReg  = amdvi.getStatusReg();
+    tel.amdviIommuCount = acpi.getIvrsIommuCount();
+
+    tel.acpiFacsFound       = acpi.hasFacs() ? 1u : 0u;
+    tel.acpiFacsVersion     = acpi.getFacsVersion();
+    tel.acpiFacsPhys        = acpi.getFacsPhys();
+    tel.acpiFacsWakeVector  = acpi.getFacsWakeVector();
+    tel.acpiPrtMethodFound  = acpi.isAmlPrtFound() ? 1u : 0u;
+    tel.acpiPrtEntryCount   = acpi.getAmlPrtEntryCount();
+    tel.acpiStaMethodCount  = acpi.getAmlStaCount();
+    tel.acpiAdrNameCount    = acpi.getAmlAdrCount();
+    tel.acpiOscMethodFound  = acpi.isAmlOscFound() ? 1u : 0u;
+    uint32_t slpMask = 0u;
+    if (acpi.hasS3()) slpMask |= (1u << 3);
+    if (acpi.hasS4()) slpMask |= (1u << 4);
+    if (acpi.hasS5()) slpMask |= (1u << 5);
+    tel.acpiSleepStatesMask = slpMask;
+    tel.acpiS3SlpTypA       = acpi.getS3SlpTypA();
+    tel.acpiS4SlpTypA       = acpi.getS4SlpTypA();
+
+    tel.wdtPresent        = wdt.isWdtPresent() ? 1u : 0u;
+    tel.wdtActive         = wdt.isWdtActive() ? 1u : 0u;
+    tel.wdtPciBdf         = wdt.getWdtPciBdf();
+    tel.wdtReloadCount    = wdt.getWdtReloadCount();
+    tel.wdtMmioPhys       = wdt.getWdtMmioPhys();
+    tel.wdtConfigReadback = wdt.getWdtCfgReadback();
+    tel.wdtLockReadback   = wdt.getWdtLockReadback();
+
+    tel.wdk688Calls         = sysLdr.getWdk688Calls();
+    tel.apHal132Calls       = __atomic_load_n(&s_apHal132Calls, __ATOMIC_ACQUIRE);
+    tel.iommuDomainsCreated = wdt.getIommuDomainsCreated();
+    tel.iommuRangesMapped   = wdt.getIommuRangesMapped();
+    tel.iommuDomainFlushes  = wdt.getIommuDomainFlushes();
+    tel.hwCountersAllocated = wdt.getHwCountersAllocated();
+}
+
 KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
 }
