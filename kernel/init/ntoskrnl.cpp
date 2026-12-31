@@ -9658,6 +9658,40 @@ extern "C" micant::NtStatus KiSystemStartup(
             LogKernel("[OBSRM-136] Private Namespaces + 4-Core PushLock/Rundown + AppContainer/SACL + ALPC Zero-Copy Active!");
         }
 
+        // Milestone 137: Pillar 7 — I/O Manager, Storage Stack, Cache Manager & Filesystems 100% Parity Closure!
+        //   (Windows 11 BypassIO + FltMgr Veto, Cancel-Safe IRP Queues [IoCsq*] + 3-Layer Unwinding,
+        //    NTFS 3.1 ADS + Reparse Symlinks + Sparse Files + Live USN Journal + Byte-Range Locking!)
+        {
+            auto& io137 = micant::km::iofs137::BareMetalIoFs137Engine::get();
+            bool i137Ok = io137.initialize();
+            UartSerial::print("[IOFS-137] BypassIO=");
+            UartSerial::printDec(io137.isBypassProofPassed() ? 1u : 0u);
+            UartSerial::print("(Layers=0x");
+            UartSerial::printHex32(io137.getBypassLayersReady());
+            UartSerial::print(" Veto=");
+            UartSerial::printDec(io137.getBypassVetoCount());
+            UartSerial::print(") | CSQ_Unwind=");
+            UartSerial::printDec(io137.isCsqUnwindProofPassed() ? 1u : 0u);
+            UartSerial::print("(Trace=0x");
+            UartSerial::printHex32(io137.getIrp3LayerUnwindTrace());
+            UartSerial::print(") | ADS_Reparse=");
+            UartSerial::printDec(io137.isAdsReparseProofPassed() ? 1u : 0u);
+            UartSerial::print(" | Sparse_USN=");
+            UartSerial::printDec(io137.isSparseUsnProofPassed() ? 1u : 0u);
+            UartSerial::print("(Alloc=");
+            UartSerial::printDec(io137.getSparseAllocatedBytes());
+            UartSerial::print("/");
+            UartSerial::printDec(io137.getSparseLogicalBytes());
+            UartSerial::print("B USN=");
+            UartSerial::printDec(io137.getUsnRecordsEmitted());
+            UartSerial::print(") | ByteLock=");
+            UartSerial::printDec(io137.isByteLockProofPassed() ? 1u : 0u);
+            UartSerial::print(" OK=");
+            UartSerial::printDec(i137Ok ? 1u : 0u);
+            UartSerial::print("\r\n");
+            LogKernel("[IOFS-137] BypassIO+Veto + IoCsq/3-Layer Unwind + NTFS ADS/Reparse/Sparse/USN + Byte-Range Locking Active!");
+        }
+
         // Milestone 131: Register Kernel Hiber Range & Verify Live Windows NT S4 hiberfil.sys Roundtrip on NVMe NTFS 3.1!
         {
             auto& hiber = micant::km::hiber_baremetal::BareMetalHiberEngine::get();

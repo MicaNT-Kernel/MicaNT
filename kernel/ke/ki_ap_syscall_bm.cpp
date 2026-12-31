@@ -2865,6 +2865,34 @@ static uint64_t KiApSyscallDispatchImpl(
         frame->rax = static_cast<uint64_t>(st);
         return 0;
     }
+    if (ssn == 0x181) { // Milestone 137: NtQueryIoFsClosure137 from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaIoFs137Telemetry)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaIoFs137Telemetry tel{};
+        HalpFillIoFs137Telemetry(tel, true);
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0x182) { // Milestone 137: NtIoFsClosureControl137 from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaIoFs137OpReq)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaIoFs137OpReq req{};
+        if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) {
+            frame->rax = 0xC0000005ULL;
+            return 0;
+        }
+        uint32_t st = HalpExecuteIoFs137Op(apPid, true, req);
+        if (!ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req))) {
+            frame->rax = 0xC0000005ULL;
+            return 0;
+        }
+        frame->rax = static_cast<uint64_t>(st);
+        return 0;
+    }
     if (ssn == 0x67 && !isCr3Proc) { // Milestone 72: Multi-Core AP NtAlpcCreatePort
         micant::abi::MicaAlpcCreatePortReq req{};
         if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }

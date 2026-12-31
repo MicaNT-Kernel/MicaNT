@@ -54,6 +54,7 @@
 #include "micant/km/hal/sched_smp134_baremetal.hpp"
 #include "micant/km/executive/mm_hmb135_baremetal.hpp"
 #include "micant/km/executive/ob_srm136_baremetal.hpp"
+#include "micant/km/executive/io_fs137_baremetal.hpp"
 #include "micant/km/hal/cpu_sec_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 
@@ -335,6 +336,7 @@ private:
     volatile uint32_t             m_wdk704Calls{0};
     volatile uint32_t             m_wdk712Calls{0};
     volatile uint32_t             m_wdk720Calls{0};
+    volatile uint32_t             m_wdk728Calls{0};
     volatile uint32_t             m_m131AuthVerifyCalls{0};
     volatile uint32_t             m_m131EntropyBytes{0};
     volatile uint64_t             m_lastMmioExPte{0};
@@ -11309,6 +11311,70 @@ private:
         return 0;
     }
 
+    // Milestone 137: +8 Authentic I/O Manager, Cancel-Safe IRP Queue (IoCsq*) & FsRtl Locking/Notify WDK Exports (720 -> 728!)
+    static void* kIoSetCancelRoutine(micant::abi::MicaIrp* irp, void* cancelRoutine) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk728Calls, 1u, __ATOMIC_RELAXED);
+        if (!irp) return nullptr;
+        uint64_t prev = __atomic_exchange_n(&irp->stack[0].arg2, reinterpret_cast<uint64_t>(cancelRoutine), __ATOMIC_ACQ_REL);
+        return reinterpret_cast<void*>(prev);
+    }
+
+    static void kFsRtlAcquireFileExclusive(void* /*fileObject*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk728Calls, 1u, __ATOMIC_RELAXED);
+        micant::km::iofs137::BareMetalIoFs137Engine::get().acquireFileExclusive();
+    }
+
+    static void kFsRtlReleaseFile(void* /*fileObject*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk728Calls, 1u, __ATOMIC_RELAXED);
+        micant::km::iofs137::BareMetalIoFs137Engine::get().releaseFileExclusive();
+    }
+
+    static uint8_t kFsRtlCheckLockForReadAccess(uint32_t fileId, uint32_t readerKey, uint64_t offset, uint64_t length) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk728Calls, 1u, __ATOMIC_RELAXED);
+        return micant::km::iofs137::BareMetalIoFs137Engine::get().checkLockForReadAccess(fileId, readerKey, offset, length) ? 1u : 0u;
+    }
+
+    static void kFsRtlNotifyFullReportChange(
+        void* /*notifySync*/, void* /*notifyList*/, const char* /*fullTargetName*/,
+        uint32_t /*filterMatch*/, uint32_t /*action*/
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk728Calls, 1u, __ATOMIC_RELAXED);
+        micant::km::iofs137::BareMetalIoFs137Engine::get().noteNotifyReport();
+    }
+
+    static int32_t kIoCsqInitializeEx(
+        void* csq, void* /*insertIrpEx*/, void* /*removeIrp*/, void* /*peekNextIrp*/,
+        void* /*acquireLock*/, void* /*releaseLock*/, void* /*completeCanceledIrp*/
+    ) noexcept {
+        static_assert(sizeof(micant::km::iofs137::MicaIoCsq) <= 512u, "MicaIoCsq must fit inside 512-byte WDK buffer");
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk728Calls, 1u, __ATOMIC_RELAXED);
+        return micant::km::iofs137::BareMetalIoFs137Engine::get().csqInitialize(
+            reinterpret_cast<micant::km::iofs137::MicaIoCsq*>(csq), nullptr
+        );
+    }
+
+    static int32_t kIoCsqInsertIrpEx(void* csq, void* irp, void* /*context*/, void* insertContext) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk728Calls, 1u, __ATOMIC_RELAXED);
+        return micant::km::iofs137::BareMetalIoFs137Engine::get().csqInsertIrp(
+            reinterpret_cast<micant::km::iofs137::MicaIoCsq*>(csq), irp, reinterpret_cast<uint64_t>(insertContext)
+        );
+    }
+
+    static void* kIoCsqRemoveNextIrp(void* csq, void* peekContext) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk728Calls, 1u, __ATOMIC_RELAXED);
+        return micant::km::iofs137::BareMetalIoFs137Engine::get().csqRemoveNextIrp(
+            reinterpret_cast<micant::km::iofs137::MicaIoCsq*>(csq), reinterpret_cast<uint64_t>(peekContext)
+        );
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -12037,6 +12103,15 @@ private:
         if (equalExact(funcName, "ExReleaseRundownProtectionEx"))             return reinterpret_cast<uint64_t>(&kExReleaseRundownProtectionEx);
         if (equalExact(funcName, "ObReferenceObjectByName"))                  return reinterpret_cast<uint64_t>(&kObReferenceObjectByName);
         if (equalExact(funcName, "ObOpenObjectByName"))                       return reinterpret_cast<uint64_t>(&kObOpenObjectByName);
+        // Milestone 137: +8 Authentic I/O Manager, Cancel-Safe IRP Queue (IoCsq*) & FsRtl Locking/Notify WDK Exports (720 -> 728!)
+        if (equalExact(funcName, "IoSetCancelRoutine"))                       return reinterpret_cast<uint64_t>(&kIoSetCancelRoutine);
+        if (equalExact(funcName, "FsRtlAcquireFileExclusive"))                return reinterpret_cast<uint64_t>(&kFsRtlAcquireFileExclusive);
+        if (equalExact(funcName, "FsRtlReleaseFile"))                         return reinterpret_cast<uint64_t>(&kFsRtlReleaseFile);
+        if (equalExact(funcName, "FsRtlCheckLockForReadAccess"))              return reinterpret_cast<uint64_t>(&kFsRtlCheckLockForReadAccess);
+        if (equalExact(funcName, "FsRtlNotifyFullReportChange"))              return reinterpret_cast<uint64_t>(&kFsRtlNotifyFullReportChange);
+        if (equalExact(funcName, "IoCsqInitializeEx"))                        return reinterpret_cast<uint64_t>(&kIoCsqInitializeEx);
+        if (equalExact(funcName, "IoCsqInsertIrpEx"))                         return reinterpret_cast<uint64_t>(&kIoCsqInsertIrpEx);
+        if (equalExact(funcName, "IoCsqRemoveNextIrp"))                       return reinterpret_cast<uint64_t>(&kIoCsqRemoveNextIrp);
         return 0;
     }
 
@@ -12350,6 +12425,7 @@ public:
     [[nodiscard]] uint32_t getWdk704Calls() const noexcept { return __atomic_load_n(&m_wdk704Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk712Calls() const noexcept { return __atomic_load_n(&m_wdk712Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk720Calls() const noexcept { return __atomic_load_n(&m_wdk720Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk728Calls() const noexcept { return __atomic_load_n(&m_wdk728Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getM131AuthVerifyCalls() const noexcept { return __atomic_load_n(&m_m131AuthVerifyCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getM131EntropyBytes() const noexcept { return __atomic_load_n(&m_m131EntropyBytes, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint64_t getLastMmioExPte() const noexcept { return __atomic_load_n(&m_lastMmioExPte, __ATOMIC_ACQUIRE); }

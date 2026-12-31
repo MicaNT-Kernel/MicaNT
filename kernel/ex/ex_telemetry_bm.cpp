@@ -1772,6 +1772,61 @@ void HalpFillObSrm136Telemetry(
     tel.apObSrm136Calls = __atomic_load_n(&s_apObSrm136Calls, __ATOMIC_ACQUIRE);
 }
 
+void HalpFillIoFs137Telemetry(
+    micant::abi::MicaIoFs137Telemetry& tel,
+    bool isAp
+) noexcept {
+    static volatile uint32_t s_apIoFs137Calls = 0u;
+    if (isAp) __atomic_add_fetch(&s_apIoFs137Calls, 1u, __ATOMIC_RELAXED);
+
+    std::memset(&tel, 0, sizeof(tel));
+    tel.magic = micant::abi::MICA_M137_IOFS_MAGIC;
+
+    const auto& io137  = micant::km::iofs137::BareMetalIoFs137Engine::get();
+    const auto& sysLdr = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+
+    tel.bypassIoLayersReady    = io137.getBypassLayersReady();
+    tel.bypassIoEnableCount    = io137.getBypassEnableCount();
+    tel.bypassIoFastReadsTotal = io137.getBypassFastReadsTotal();
+    tel.bypassIoVetoCount      = io137.getBypassVetoCount();
+    tel.bypassIoActiveStreams  = io137.getBypassActiveStreams();
+    tel.bypassIoProofPassed    = io137.isBypassProofPassed() ? 1u : 0u;
+    tel.fsNotifyReportsTotal   = io137.getFsNotifyReportsTotal();
+
+    tel.csqQueuesInitialized  = io137.getCsqQueuesInit();
+    tel.csqIrpsInsertedTotal  = io137.getCsqIrpsInserted();
+    tel.csqIrpsDequeuedTotal  = io137.getCsqIrpsDequeued();
+    tel.csqIrpsCancelledTotal = io137.getCsqIrpsCancelled();
+    tel.csqIrpsPendingNow     = io137.getCsqIrpsPendingNow();
+    tel.irp3LayerUnwindTrace  = io137.getIrp3LayerUnwindTrace();
+    tel.csqUnwindProofPassed  = io137.isCsqUnwindProofPassed() ? 1u : 0u;
+
+    tel.ntfsAdsActiveStreams      = io137.getAdsActiveStreams();
+    tel.ntfsAdsRoundtripsTotal    = io137.getAdsRoundtripsTotal();
+    tel.ntfsReparseActiveCount    = io137.getReparseActiveCount();
+    tel.ntfsReparseResolvesTotal  = io137.getReparseResolvesTotal();
+    tel.ntfsLastReparseTag        = io137.getLastReparseTag();
+    tel.ntfsAdsReparseProofPassed = io137.isAdsReparseProofPassed() ? 1u : 0u;
+
+    tel.sparseLogicalBytes     = io137.getSparseLogicalBytes();
+    tel.sparseAllocatedBytes   = io137.getSparseAllocatedBytes();
+    tel.sparseRangeCount       = io137.getSparseRangeCount();
+    tel.usnRecordsEmittedTotal = io137.getUsnRecordsEmitted();
+    tel.usnJournalId           = io137.getUsnJournalId();
+    tel.usnNextOffset          = io137.getUsnNextOffset();
+    tel.sparseUsnProofPassed   = io137.isSparseUsnProofPassed() ? 1u : 0u;
+    tel.fileExclLocksActive    = io137.getFileExclLocksActive();
+
+    tel.byteLocksActive         = io137.getByteLocksActive();
+    tel.byteLocksGrantedTotal   = io137.getByteLocksGranted();
+    tel.byteLocksDeniedTotal    = io137.getByteLocksDenied();
+    tel.byteLockReadChecksTotal = io137.getByteLockReadChecks();
+    tel.byteLockProofPassed     = io137.isByteLockProofPassed() ? 1u : 0u;
+
+    tel.wdk728Calls    = sysLdr.getWdk728Calls();
+    tel.apIoFs137Calls = __atomic_load_n(&s_apIoFs137Calls, __ATOMIC_ACQUIRE);
+}
+
 KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
 }

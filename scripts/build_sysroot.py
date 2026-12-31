@@ -5105,6 +5105,20 @@ def main():
         run_command(cmd_m136_ob, "win32_obsrm136_test.exe")
         print(f"      {GREEN}Compiled win32_obsrm136_test.exe ({m136_ob_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT — Ob/Sync/IPC/SRM 100% Closure){RESET}")
 
+    # Milestone 137: Pillar 7 I/O Manager, Storage Stack, Cache Manager & Filesystems 100% Parity Closure (BypassIO+Veto + IoCsq/3-Layer Unwind + NTFS ADS/Reparse + Sparse/USN + ByteLock + 728 WDK!)
+    m137_io_src = repo_root / "tools" / "win32_iofs137_test.cpp"
+    if kernel32_implib.exists() and m137_io_src.exists():
+        m137_io_out = system32 / "win32_iofs137_test.exe"
+        cmd_m137_io = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m137_io_src), str(kernel32_implib), "-o", str(m137_io_out)
+        ]
+        run_command(cmd_m137_io, "win32_iofs137_test.exe")
+        print(f"      {GREEN}Compiled win32_iofs137_test.exe ({m137_io_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT — I/O, Storage, Cache & FS 100% Closure){RESET}")
+
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
         shutil.copy2(cmd_exe, micant_efi_dir / "app.exe")

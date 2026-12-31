@@ -112,6 +112,7 @@
 #include "micant/shared/abi/sched_closure134.hpp"
 #include "micant/shared/abi/mm_closure135.hpp"
 #include "micant/shared/abi/ob_srm_closure136.hpp"
+#include "micant/shared/abi/io_fs_closure137.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5908,6 +5909,30 @@ __declspec(dllexport) uint64_t NtObSrmClosureControl136(
 ) noexcept {
     if (!req || reqLen < sizeof(micant::abi::MicaObSrm136OpReq)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x180, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+// ============================================================================
+// Milestone 137: Pillar 7: I/O Manager, Storage Stack, Cache Manager &
+//   Filesystems 100% Parity Closure (Windows 11 BypassIO + FltMgr Veto,
+//   Cancel-Safe IRP Queues [IoCsq*] + 3-Layer Stack Unwinding, NTFS 3.1 ADS
+//   + Reparse Points, Sparse Files + USN Change Journal & Byte-Range Locks!)
+//   SSNs 0x181 & 0x182
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtQueryIoFsClosure137(
+    micant::abi::MicaIoFs137Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaIoFs137Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x181, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtIoFsClosureControl137(
+    micant::abi::MicaIoFs137OpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaIoFs137OpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x182, reinterpret_cast<uint64_t>(req), reqLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

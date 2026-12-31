@@ -2993,6 +2993,29 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return static_cast<uint64_t>(st);
     }
 
+    if (ssn == 0x181) { // NtQueryIoFsClosure137 (Milestone 137 Pillar 7 I/O, Storage, Cache & FS 100% Closure, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaIoFs137Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaIoFs137Telemetry tel{};
+        HalpFillIoFs137Telemetry(tel, false);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
+    if (ssn == 0x182) { // NtIoFsClosureControl137 (BypassIO+Veto / IoCsq+3-Layer Unwind / NTFS ADS+Reparse / Sparse+USN / ByteLock!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaIoFs137OpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaIoFs137OpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        const auto* curP = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().getCurrentProcess();
+        uint32_t callerPid = curP ? curP->pid : 4u;
+        uint32_t st = HalpExecuteIoFs137Op(callerPid, false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -3498,6 +3521,64 @@ uint32_t HalpExecuteObSrm136Op(
             req.outVal64   = ob.getAlpcZeroCopyBytesTotal();
             req.outAux64   = ob.getAlpcLastZeroCopyFnv64();
             req.outExtra64 = ob.getAlpcSectionViewsActive();
+            req.status     = ok ? 0u : 0xC0000001u;
+            return req.status;
+        }
+        default:
+            req.status = 0xC000000Du;
+            return 0xC000000Du;
+    }
+}
+
+uint32_t HalpExecuteIoFs137Op(
+    uint32_t callerPid,
+    bool /*isAp*/,
+    micant::abi::MicaIoFs137OpReq& req
+) noexcept {
+    auto& io = micant::km::iofs137::BareMetalIoFs137Engine::get();
+    req.status     = 0u;
+    req.outVal64   = 0ULL;
+    req.outAux64   = 0ULL;
+    req.outExtra64 = 0ULL;
+
+    switch (req.op) {
+        case micant::abi::MICA_IO137_OP_TEST_BYPASSIO: {
+            bool ok = io.runBypassIoAndVetoProof(callerPid);
+            req.outVal64   = io.getBypassLayersReady();
+            req.outAux64   = io.getBypassFastReadsTotal();
+            req.outExtra64 = io.getBypassVetoCount();
+            req.status     = ok ? 0u : 0xC0000001u;
+            return req.status;
+        }
+        case micant::abi::MICA_IO137_OP_TEST_CSQ_UNWIND: {
+            bool ok = io.runCsqAnd3LayerUnwindProof();
+            req.outVal64   = io.getIrp3LayerUnwindTrace();
+            req.outAux64   = io.getCsqIrpsCancelled();
+            req.outExtra64 = io.getCsqIrpsPendingNow();
+            req.status     = ok ? 0u : 0xC0000001u;
+            return req.status;
+        }
+        case micant::abi::MICA_IO137_OP_TEST_NTFS_ADS_REP: {
+            bool ok = io.runNtfsAdsAndReparseProof(callerPid);
+            req.outVal64   = io.getAdsRoundtripsTotal();
+            req.outAux64   = io.getLastReparseTag();
+            req.outExtra64 = io.getReparseResolvesTotal();
+            req.status     = ok ? 0u : 0xC0000001u;
+            return req.status;
+        }
+        case micant::abi::MICA_IO137_OP_TEST_SPARSE_USN: {
+            bool ok = io.runSparseAndUsnJournalProof(callerPid);
+            req.outVal64   = io.getSparseAllocatedBytes();
+            req.outAux64   = io.getSparseLogicalBytes();
+            req.outExtra64 = io.getUsnRecordsEmitted();
+            req.status     = ok ? 0u : 0xC0000001u;
+            return req.status;
+        }
+        case micant::abi::MICA_IO137_OP_TEST_BYTERANGE_LOCK: {
+            bool ok = io.runByteRangeLockProof();
+            req.outVal64   = io.getByteLocksGranted();
+            req.outAux64   = io.getByteLocksDenied();
+            req.outExtra64 = io.getByteLocksActive();
             req.status     = ok ? 0u : 0xC0000001u;
             return req.status;
         }

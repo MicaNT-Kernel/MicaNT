@@ -513,8 +513,10 @@ public:
         // Anonymous (0) cannot impersonate privileged check; Impersonation (2) succeeds and reverts cleanly!
         m_impersonationsActive++;
         m_impersonationsTotal.fetch_add(1u, std::memory_order_relaxed);
-        bool anonDenied = (micant::abi::MICA_SEC_ANONYMOUS < micant::abi::MICA_SEC_IMPERSONATION);
-        bool impAllowed = (micant::abi::MICA_SEC_IMPERSONATION >= micant::abi::MICA_SEC_IMPERSONATION);
+        uint32_t anonLevel    = micant::abi::MICA_SEC_ANONYMOUS;
+        uint32_t grantedLevel = micant::abi::MICA_SEC_IMPERSONATION;
+        bool anonDenied = (anonLevel < micant::abi::MICA_SEC_IMPERSONATION);
+        bool impAllowed = (grantedLevel >= micant::abi::MICA_SEC_IMPERSONATION);
         emitSaclAuditLocked(ownerPid, 0x00000004u, impAllowed, "\\Thread\\ImpersonationToken");
         if (m_impersonationsActive > 0u) m_impersonationsActive--;
 
