@@ -101,6 +101,7 @@
 #include "micant/shared/abi/cpusec_closure133.hpp"
 #include "micant/shared/abi/sched_closure134.hpp"
 #include "micant/shared/abi/mm_closure135.hpp"
+#include "micant/shared/abi/ob_srm_closure136.hpp"
 
 extern "C" {
 
@@ -468,6 +469,8 @@ __declspec(dllimport) uint64_t NtQuerySchedClosure134(micant::abi::MicaSched134T
 __declspec(dllimport) uint64_t NtSchedClosureControl134(micant::abi::MicaSched134OpReq* req, uint32_t reqLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryMmClosure135(micant::abi::MicaMm135Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtMmClosureControl135(micant::abi::MicaMm135OpReq* req, uint32_t reqLen) noexcept;
+__declspec(dllimport) uint64_t NtQueryObSrmClosure136(micant::abi::MicaObSrm136Telemetry* outTel, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtObSrmClosureControl136(micant::abi::MicaObSrm136OpReq* req, uint32_t reqLen) noexcept;
 
 static void K32EnsureCwdInit() noexcept;
 static void K32WideToAsciiPath(const wchar_t* src, char* dst, size_t dstCap) noexcept;
@@ -10131,6 +10134,40 @@ __declspec(dllexport) int32_t MmClosureControl135Mica(
         return 0;
     }
     uint64_t nt = NtMmClosureControl135(req, reqLen);
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryObSrmClosure136Mica(
+    micant::abi::MicaObSrm136Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaObSrm136Telemetry)) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    uint64_t nt = NtQueryObSrmClosure136(outTel, outLen);
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t ObSrmClosureControl136Mica(
+    micant::abi::MicaObSrm136OpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaObSrm136OpReq)) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    uint64_t nt = NtObSrmClosureControl136(req, reqLen);
     if (!NtSucceeded(nt)) {
         K32SetLastErrorRaw(K32NtStatusToWin32(nt));
         return 0;

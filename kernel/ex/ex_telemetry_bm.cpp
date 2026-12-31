@@ -1720,6 +1720,58 @@ void HalpFillMm135Telemetry(
     tel.apMm135Calls = __atomic_load_n(&s_apMm135Calls, __ATOMIC_ACQUIRE);
 }
 
+void HalpFillObSrm136Telemetry(
+    micant::abi::MicaObSrm136Telemetry& tel,
+    bool isAp
+) noexcept {
+    static volatile uint32_t s_apObSrm136Calls = 0u;
+    if (isAp) __atomic_add_fetch(&s_apObSrm136Calls, 1u, __ATOMIC_RELAXED);
+
+    std::memset(&tel, 0, sizeof(tel));
+    tel.magic = micant::abi::MICA_M136_OBSRM_MAGIC;
+
+    const auto& ob136  = micant::km::obsrm136::BareMetalObSrm136Engine::get();
+    const auto& sysLdr = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+
+    tel.privateNsActive          = ob136.getPrivateNsActive();
+    tel.privateNsCreatedTotal    = ob136.getPrivateNsCreatedTotal();
+    tel.boundaryDescCreatedTotal = ob136.getBoundaryDescCreatedTotal();
+    tel.privateNsAllowChecks     = ob136.getPrivateNsAllowChecks();
+    tel.privateNsDenyChecks      = ob136.getPrivateNsDenyChecks();
+    tel.privateNsProofPassed     = ob136.isPrivateNsProofPassed() ? 1u : 0u;
+
+    tel.pushLockCoresMask      = ob136.getPushLockCoresMask();
+    tel.pushLockExclAcqTotal   = ob136.getPushLockExclAcqTotal();
+    tel.pushLockSharedAcqTotal = ob136.getPushLockSharedAcqTotal();
+    tel.pushLockExpectedCount  = ob136.getPushLockExpectedCount();
+    tel.pushLockObservedCount  = ob136.getPushLockObservedCount();
+    tel.rundownExOpsTotal      = ob136.getRundownExOpsTotal();
+    tel.rundownBlocksAfterStop = ob136.getRundownBlocksAfterStop();
+    tel.guardedMutexAcqTotal   = ob136.getGuardedMutexAcqTotal();
+    tel.sync4CoreProofPassed   = ob136.isSync4CoreProofPassed() ? 1u : 0u;
+    tel.obByNameLookupsTotal   = ob136.getObByNameLookupsTotal();
+
+    tel.lowBoxTokensActive       = ob136.getLowBoxTokensActive();
+    tel.lowBoxTokensCreated      = ob136.getLowBoxTokensCreated();
+    tel.capSidAllowCount         = ob136.getCapSidAllowCount();
+    tel.capSidDenyCount          = ob136.getCapSidDenyCount();
+    tel.appContainerProofPassed  = ob136.isAppContainerProofPassed() ? 1u : 0u;
+    tel.impersonationsActive     = ob136.getImpersonationsActive();
+    tel.impersonationsTotal      = ob136.getImpersonationsTotal();
+    tel.saclAuditEventsTotal     = ob136.getSaclAuditEventsTotal();
+    tel.impersonationProofPassed = ob136.isImpersonationProofPassed() ? 1u : 0u;
+
+    tel.alpcSectionViewsActive  = ob136.getAlpcSectionViewsActive();
+    tel.alpcSectionViewsTotal   = ob136.getAlpcSectionViewsTotal();
+    tel.alpcZeroCopyBytesTotal  = ob136.getAlpcZeroCopyBytesTotal();
+    tel.alpcImpersonationsTotal = ob136.getAlpcImpersonationsTotal();
+    tel.alpcSectionProofPassed  = ob136.isAlpcSectionProofPassed() ? 1u : 0u;
+    tel.alpcLastZeroCopyFnv64   = ob136.getAlpcLastZeroCopyFnv64();
+
+    tel.wdk720Calls     = sysLdr.getWdk720Calls();
+    tel.apObSrm136Calls = __atomic_load_n(&s_apObSrm136Calls, __ATOMIC_ACQUIRE);
+}
+
 KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
 }

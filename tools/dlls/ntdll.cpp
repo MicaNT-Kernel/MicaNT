@@ -111,6 +111,7 @@
 #include "micant/shared/abi/cpusec_closure133.hpp"
 #include "micant/shared/abi/sched_closure134.hpp"
 #include "micant/shared/abi/mm_closure135.hpp"
+#include "micant/shared/abi/ob_srm_closure136.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5884,6 +5885,29 @@ __declspec(dllexport) uint64_t NtMmClosureControl135(
 ) noexcept {
     if (!req || reqLen < sizeof(micant::abi::MicaMm135OpReq)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x17E, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+// ============================================================================
+// Milestone 136: Pillar 6: Object Manager, Synchronization, IPC & SRM Closure
+//   (Private Namespaces, 4-Core EX_PUSH_LOCK/EX_RUNDOWN_REF/KGUARDED_MUTEX,
+//    AppContainer LowBox Tokens + SACL Audits, Impersonation & ALPC Zero-Copy!)
+//   SSNs 0x17F & 0x180
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtQueryObSrmClosure136(
+    micant::abi::MicaObSrm136Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaObSrm136Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x17F, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtObSrmClosureControl136(
+    micant::abi::MicaObSrm136OpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaObSrm136OpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x180, reinterpret_cast<uint64_t>(req), reqLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

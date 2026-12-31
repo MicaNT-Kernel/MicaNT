@@ -9630,6 +9630,34 @@ extern "C" micant::NtStatus KiSystemStartup(
             LogKernel("[MM-135] HMB 2.0 SMKM Compression Store + NUMA Partitions + Hardware MEM_WRITE_WATCH + AWE Ready!");
         }
 
+        // Milestone 136: Pillar 6 — Object Manager, Synchronization, IPC & SRM 100% Parity Closure!
+        //   (Private Namespaces + Boundary Descriptors, 4-Core EX_PUSH_LOCK/EX_RUNDOWN_REF/KGUARDED_MUTEX,
+        //    AppContainer LowBox Tokens + SACL Audits & ALPC Zero-Copy Physical Section Views!)
+        {
+            auto& ob136 = micant::km::obsrm136::BareMetalObSrm136Engine::get();
+            bool o136Ok = ob136.initialize();
+            UartSerial::print("[OBSRM-136] PrivateNS=");
+            UartSerial::printDec(ob136.isPrivateNsProofPassed() ? 1u : 0u);
+            UartSerial::print(" | Sync4C=");
+            UartSerial::printDec(ob136.isSync4CoreProofPassed() ? 1u : 0u);
+            UartSerial::print("(Mask=0x");
+            UartSerial::printHex32(ob136.getPushLockCoresMask());
+            UartSerial::print(" Cnt=");
+            UartSerial::printDec(ob136.getPushLockObservedCount());
+            UartSerial::print("/");
+            UartSerial::printDec(ob136.getPushLockExpectedCount());
+            UartSerial::print(") | LowBox=");
+            UartSerial::printDec(ob136.isAppContainerProofPassed() ? 1u : 0u);
+            UartSerial::print(" SACL=");
+            UartSerial::printDec(ob136.getSaclAuditEventsTotal());
+            UartSerial::print(" | ALPC_ZeroCopy=");
+            UartSerial::printDec(ob136.isAlpcSectionProofPassed() ? 1u : 0u);
+            UartSerial::print(" OK=");
+            UartSerial::printDec(o136Ok ? 1u : 0u);
+            UartSerial::print("\r\n");
+            LogKernel("[OBSRM-136] Private Namespaces + 4-Core PushLock/Rundown + AppContainer/SACL + ALPC Zero-Copy Active!");
+        }
+
         // Milestone 131: Register Kernel Hiber Range & Verify Live Windows NT S4 hiberfil.sys Roundtrip on NVMe NTFS 3.1!
         {
             auto& hiber = micant::km::hiber_baremetal::BareMetalHiberEngine::get();

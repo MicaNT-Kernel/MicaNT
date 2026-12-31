@@ -2970,6 +2970,29 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return static_cast<uint64_t>(st);
     }
 
+    if (ssn == 0x17F) { // NtQueryObSrmClosure136 (Milestone 136 Pillar 6 Ob/Sync/IPC/SRM 100% Closure, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaObSrm136Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaObSrm136Telemetry tel{};
+        HalpFillObSrm136Telemetry(tel, false);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
+    if (ssn == 0x180) { // NtObSrmClosureControl136 (PrivateNS / 4-Core Syncs / AppContainer+SACL / Impersonation / ALPC Zero-Copy!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaObSrm136OpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaObSrm136OpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        const auto* curP = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().getCurrentProcess();
+        uint32_t callerPid = curP ? curP->pid : 4u;
+        uint32_t st = HalpExecuteObSrm136Op(callerPid, false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -3417,6 +3440,65 @@ uint32_t HalpExecuteMm135Op(
             req.outAux64   = frees;
             req.outExtra64 = activeB;
             req.status     = ok ? 0u : 0xC0000034u;
+            return req.status;
+        }
+        default:
+            req.status = 0xC000000Du;
+            return 0xC000000Du;
+    }
+}
+
+uint32_t HalpExecuteObSrm136Op(
+    uint32_t callerPid,
+    bool /*isAp*/,
+    micant::abi::MicaObSrm136OpReq& req
+) noexcept {
+    auto& ob = micant::km::obsrm136::BareMetalObSrm136Engine::get();
+    req.status     = 0u;
+    req.outVal64   = 0ULL;
+    req.outAux64   = 0ULL;
+    req.outExtra64 = 0ULL;
+
+    switch (req.op) {
+        case micant::abi::MICA_OB136_OP_TEST_PRIVATE_NS: {
+            bool ok = ob.runPrivateNamespaceProof(callerPid);
+            req.outVal64   = ob.getPrivateNsAllowChecks();
+            req.outAux64   = ob.getPrivateNsDenyChecks();
+            req.outExtra64 = ob.getPrivateNsActive();
+            req.status     = ok ? 0u : 0xC0000001u;
+            return req.status;
+        }
+        case micant::abi::MICA_OB136_OP_TEST_4CORE_SYNCS: {
+            uint32_t iters = req.param1 ? req.param1 : 200u;
+            bool ok = ob.run4CoreSyncContentionProof(iters);
+            req.outVal64   = ob.getPushLockObservedCount();
+            req.outAux64   = ob.getPushLockCoresMask();
+            req.outExtra64 = (static_cast<uint64_t>(ob.getGuardedMutexAcqTotal()) << 32) | ob.getRundownBlocksAfterStop();
+            req.status     = ok ? 0u : 0xC0000001u;
+            return req.status;
+        }
+        case micant::abi::MICA_OB136_OP_TEST_APPCONTAINER: {
+            bool ok = ob.runAppContainerAndSaclProof(callerPid);
+            req.outVal64   = ob.getCapSidAllowCount();
+            req.outAux64   = ob.getCapSidDenyCount();
+            req.outExtra64 = ob.getSaclAuditEventsTotal();
+            req.status     = ok ? 0u : 0xC0000001u;
+            return req.status;
+        }
+        case micant::abi::MICA_OB136_OP_TEST_IMPERSONATION: {
+            bool ok = ob.runImpersonationLevelsProof(callerPid);
+            req.outVal64   = ob.getImpersonationsTotal();
+            req.outAux64   = ob.getImpersonationsActive();
+            req.outExtra64 = ob.getSaclAuditEventsTotal();
+            req.status     = ok ? 0u : 0xC0000001u;
+            return req.status;
+        }
+        case micant::abi::MICA_OB136_OP_TEST_ALPC_SECTION: {
+            bool ok = ob.runAlpcZeroCopySectionProof(callerPid);
+            req.outVal64   = ob.getAlpcZeroCopyBytesTotal();
+            req.outAux64   = ob.getAlpcLastZeroCopyFnv64();
+            req.outExtra64 = ob.getAlpcSectionViewsActive();
+            req.status     = ok ? 0u : 0xC0000001u;
             return req.status;
         }
         default:

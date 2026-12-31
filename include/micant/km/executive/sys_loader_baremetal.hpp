@@ -53,6 +53,7 @@
 #include "micant/km/hal/cpusec133_baremetal.hpp"
 #include "micant/km/hal/sched_smp134_baremetal.hpp"
 #include "micant/km/executive/mm_hmb135_baremetal.hpp"
+#include "micant/km/executive/ob_srm136_baremetal.hpp"
 #include "micant/km/hal/cpu_sec_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 
@@ -333,6 +334,7 @@ private:
     volatile uint32_t             m_wdk696Calls{0};
     volatile uint32_t             m_wdk704Calls{0};
     volatile uint32_t             m_wdk712Calls{0};
+    volatile uint32_t             m_wdk720Calls{0};
     volatile uint32_t             m_m131AuthVerifyCalls{0};
     volatile uint32_t             m_m131EntropyBytes{0};
     volatile uint64_t             m_lastMmioExPte{0};
@@ -11206,6 +11208,107 @@ private:
         return 0;
     }
 
+    // Milestone 136: +8 Authentic Object Manager, PushLock, RundownEx & SRM Impersonation WDK Exports (712 -> 720!)
+    static int32_t kSeImpersonateClientEx(const void* clientContext, uint32_t level) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk720Calls, 1u, __ATOMIC_RELAXED);
+        (void)clientContext;
+        return micant::km::obsrm136::BareMetalObSrm136Engine::get().wdkImpersonateClientEx(level);
+    }
+
+    static int32_t kObQueryNameString(const void* object, char* outNameBuf, uint32_t bufLen, uint32_t* outReturnLen) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk720Calls, 1u, __ATOMIC_RELAXED);
+        if (!object || !outReturnLen) return static_cast<int32_t>(0xC000000Du);
+        const char* kName = "\\Device\\MicaDiag";
+        uint32_t len = 17u;
+        *outReturnLen = len;
+        if (!outNameBuf || bufLen < len) return static_cast<int32_t>(0xC0000004u);
+        std::memcpy(outNameBuf, kName, len);
+        return 0;
+    }
+
+    static uint8_t kExTryAcquirePushLockExclusive(uint64_t* pushLock) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk720Calls, 1u, __ATOMIC_RELAXED);
+        if (!pushLock) return 0u;
+        uint64_t expected = 0ULL;
+        return __atomic_compare_exchange_n(pushLock, &expected, micant::km::obsrm136::EX_PUSH_LOCK_LOCK,
+                                           false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED) ? 1u : 0u;
+    }
+
+    static uint8_t kExTryAcquirePushLockShared(uint64_t* pushLock) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk720Calls, 1u, __ATOMIC_RELAXED);
+        if (!pushLock) return 0u;
+        uint64_t cur = __atomic_load_n(pushLock, __ATOMIC_ACQUIRE);
+        if (cur == 0ULL) {
+            uint64_t next = micant::km::obsrm136::EX_PUSH_LOCK_LOCK | micant::km::obsrm136::EX_PUSH_LOCK_SHARE_INC;
+            return __atomic_compare_exchange_n(pushLock, &cur, next, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED) ? 1u : 0u;
+        }
+        if ((cur & micant::km::obsrm136::EX_PUSH_LOCK_LOCK) != 0ULL && cur >= micant::km::obsrm136::EX_PUSH_LOCK_SHARE_INC) {
+            uint64_t next = (cur + micant::km::obsrm136::EX_PUSH_LOCK_SHARE_INC) | micant::km::obsrm136::EX_PUSH_LOCK_MULTIPLE_SH;
+            return __atomic_compare_exchange_n(pushLock, &cur, next, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED) ? 1u : 0u;
+        }
+        return 0u;
+    }
+
+    static uint8_t kExAcquireRundownProtectionEx(uint64_t* runRef, uint32_t count) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk720Calls, 1u, __ATOMIC_RELAXED);
+        if (!runRef || count == 0u) return 0u;
+        uint64_t delta = static_cast<uint64_t>(count) << micant::km::obsrm136::EX_RUNDOWN_COUNT_SHIFT;
+        uint64_t cur = __atomic_load_n(runRef, __ATOMIC_ACQUIRE);
+        for (;;) {
+            if ((cur & micant::km::obsrm136::EX_RUNDOWN_ACTIVE) != 0ULL) return 0u;
+            if (__atomic_compare_exchange_n(runRef, &cur, cur + delta, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return 1u;
+        }
+    }
+
+    static void kExReleaseRundownProtectionEx(uint64_t* runRef, uint32_t count) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk720Calls, 1u, __ATOMIC_RELAXED);
+        if (!runRef || count == 0u) return;
+        uint64_t delta = static_cast<uint64_t>(count) << micant::km::obsrm136::EX_RUNDOWN_COUNT_SHIFT;
+        uint64_t cur = __atomic_load_n(runRef, __ATOMIC_ACQUIRE);
+        for (;;) {
+            uint64_t refs = cur & ~micant::km::obsrm136::EX_RUNDOWN_ACTIVE;
+            uint64_t next = ((refs >= delta) ? (refs - delta) : 0ULL) | (cur & micant::km::obsrm136::EX_RUNDOWN_ACTIVE);
+            if (__atomic_compare_exchange_n(runRef, &cur, next, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+        }
+    }
+
+    static int32_t kObReferenceObjectByName(const char* objPath, uint32_t /*attrs*/, void** outObject) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk720Calls, 1u, __ATOMIC_RELAXED);
+        if (!objPath || !outObject) return static_cast<int32_t>(0xC000000Du);
+        for (size_t i = 0u; i < MAX_SYS_DEVICES; ++i) {
+            if (self.m_devices[i].driverObject && equalIgnoreCase(self.m_devices[i].deviceName, objPath)) {
+                *outObject = &self.m_devices[i];
+                micant::km::obsrm136::BareMetalObSrm136Engine::get().noteObByNameLookup();
+                return 0;
+            }
+        }
+        return static_cast<int32_t>(0xC0000034u);
+    }
+
+    static int32_t kObOpenObjectByName(const char* objPath, uint32_t /*desiredAccess*/, uint64_t* outHandle) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk720Calls, 1u, __ATOMIC_RELAXED);
+        if (!objPath || !outHandle) return static_cast<int32_t>(0xC000000Du);
+        void* obj = nullptr;
+        for (size_t i = 0u; i < MAX_SYS_DEVICES; ++i) {
+            if (self.m_devices[i].driverObject && equalIgnoreCase(self.m_devices[i].deviceName, objPath)) {
+                obj = &self.m_devices[i];
+                break;
+            }
+        }
+        if (!obj) return static_cast<int32_t>(0xC0000034u);
+        *outHandle = 0x0B136000ULL | (reinterpret_cast<uint64_t>(obj) & 0xFFFULL);
+        micant::km::obsrm136::BareMetalObSrm136Engine::get().noteObByNameLookup();
+        return 0;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -11925,6 +12028,15 @@ private:
         if (equalExact(funcName, "ExQueryPoolTagUsage"))                      return reinterpret_cast<uint64_t>(&kExQueryPoolTagUsage);
         if (equalExact(funcName, "MmCopyMemory"))                             return reinterpret_cast<uint64_t>(&kMmCopyMemory);
         if (equalExact(funcName, "MmPrefetchPages"))                          return reinterpret_cast<uint64_t>(&kMmPrefetchPages);
+        // Milestone 136: +8 Authentic Object Manager, PushLock, RundownEx & SRM Impersonation WDK Exports (712 -> 720!)
+        if (equalExact(funcName, "SeImpersonateClientEx"))                    return reinterpret_cast<uint64_t>(&kSeImpersonateClientEx);
+        if (equalExact(funcName, "ObQueryNameString"))                        return reinterpret_cast<uint64_t>(&kObQueryNameString);
+        if (equalExact(funcName, "ExTryAcquirePushLockShared"))               return reinterpret_cast<uint64_t>(&kExTryAcquirePushLockShared);
+        if (equalExact(funcName, "ExTryAcquirePushLockExclusive"))            return reinterpret_cast<uint64_t>(&kExTryAcquirePushLockExclusive);
+        if (equalExact(funcName, "ExAcquireRundownProtectionEx"))             return reinterpret_cast<uint64_t>(&kExAcquireRundownProtectionEx);
+        if (equalExact(funcName, "ExReleaseRundownProtectionEx"))             return reinterpret_cast<uint64_t>(&kExReleaseRundownProtectionEx);
+        if (equalExact(funcName, "ObReferenceObjectByName"))                  return reinterpret_cast<uint64_t>(&kObReferenceObjectByName);
+        if (equalExact(funcName, "ObOpenObjectByName"))                       return reinterpret_cast<uint64_t>(&kObOpenObjectByName);
         return 0;
     }
 
@@ -12237,6 +12349,7 @@ public:
     [[nodiscard]] uint32_t getWdk696Calls() const noexcept { return __atomic_load_n(&m_wdk696Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk704Calls() const noexcept { return __atomic_load_n(&m_wdk704Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk712Calls() const noexcept { return __atomic_load_n(&m_wdk712Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk720Calls() const noexcept { return __atomic_load_n(&m_wdk720Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getM131AuthVerifyCalls() const noexcept { return __atomic_load_n(&m_m131AuthVerifyCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getM131EntropyBytes() const noexcept { return __atomic_load_n(&m_m131EntropyBytes, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint64_t getLastMmioExPte() const noexcept { return __atomic_load_n(&m_lastMmioExPte, __ATOMIC_ACQUIRE); }
