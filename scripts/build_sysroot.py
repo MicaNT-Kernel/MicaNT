@@ -5063,6 +5063,20 @@ def main():
         run_command(cmd_m133_sec, "win32_cpusec133_test.exe")
         print(f"      {GREEN}Compiled win32_cpusec133_test.exe ({m133_sec_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT — CPU Security 100% Closure){RESET}")
 
+    # Milestone 134: Pillar 4 Kernel Scheduler & SMP 100% Parity Closure (CPU Sets/NUMA + BalanceSet + WorkSteal + 4-Core MCS + Coalescable Timers + 4-Core RDTSC + 704 WDK!)
+    m134_sched_src = repo_root / "tools" / "win32_sched134_test.cpp"
+    if kernel32_implib.exists() and m134_sched_src.exists():
+        m134_sched_out = system32 / "win32_sched134_test.exe"
+        cmd_m134_sched = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m134_sched_src), str(kernel32_implib), "-o", str(m134_sched_out)
+        ]
+        run_command(cmd_m134_sched, "win32_sched134_test.exe")
+        print(f"      {GREEN}Compiled win32_sched134_test.exe ({m134_sched_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT — Scheduler & SMP 100% Closure){RESET}")
+
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
         shutil.copy2(cmd_exe, micant_efi_dir / "app.exe")

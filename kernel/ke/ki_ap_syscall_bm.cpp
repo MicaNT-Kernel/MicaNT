@@ -2780,6 +2780,34 @@ static uint64_t KiApSyscallDispatchImpl(
         frame->rax = static_cast<uint64_t>(st);
         return 0;
     }
+    if (ssn == 0x17B) { // Milestone 134: NtQuerySchedClosure134 from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaSched134Telemetry)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaSched134Telemetry tel{};
+        HalpFillSched134Telemetry(tel, apPid, true);
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0x17C) { // Milestone 134: NtSchedClosureControl134 from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaSched134OpReq)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaSched134OpReq req{};
+        if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) {
+            frame->rax = 0xC0000005ULL;
+            return 0;
+        }
+        uint32_t st = HalpExecuteSched134Op(apPid, true, req);
+        if (!ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req))) {
+            frame->rax = 0xC0000005ULL;
+            return 0;
+        }
+        frame->rax = static_cast<uint64_t>(st);
+        return 0;
+    }
     if (ssn == 0x67 && !isCr3Proc) { // Milestone 72: Multi-Core AP NtAlpcCreatePort
         micant::abi::MicaAlpcCreatePortReq req{};
         if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }

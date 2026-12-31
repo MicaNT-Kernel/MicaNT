@@ -1600,6 +1600,67 @@ void HalpFillCpuSec133Telemetry(
     tel.apCpuSec133Calls = __atomic_load_n(&s_apCpuSec133Calls, __ATOMIC_ACQUIRE);
 }
 
+void HalpFillSched134Telemetry(
+    micant::abi::MicaSched134Telemetry& tel,
+    uint32_t callerPid,
+    bool isAp
+) noexcept {
+    static volatile uint32_t s_apSched134Calls = 0u;
+    if (isAp) __atomic_add_fetch(&s_apSched134Calls, 1u, __ATOMIC_RELAXED);
+
+    std::memset(&tel, 0, sizeof(tel));
+    tel.magic = micant::abi::MICA_M134_SCHED_MAGIC;
+
+    auto& sc           = micant::km::sched134::BareMetalSchedSmp134Engine::get();
+    const auto& sysLdr = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+
+    tel.cpuSetCount    = sc.getCpuSetCount();
+    tel.numaNodeCount  = sc.getNumaNodeCount();
+    tel.numaNode0Mask  = sc.getNumaNodeMask(0u);
+    tel.numaNode1Mask  = sc.getNumaNodeMask(1u);
+    sc.queryPidCpuSets(callerPid, tel.callerProcCpuSetMask, tel.callerThreadCpuSetMask,
+                       tel.effectiveAffinityMask, tel.idealProcessor);
+    tel.idealProcessorUpdates = sc.getIdealProcessorUpdates();
+    tel.cpuSetUpdates         = sc.getCpuSetUpdates();
+
+    tel.balanceSetBoostsTotal  = sc.getBalanceSetBoostsTotal();
+    tel.lastStarvedBasePrio    = sc.getLastStarvedBasePrio();
+    tel.lastStarvedBoostedPrio = sc.getLastStarvedBoostedPrio();
+    tel.lastStarvedDecayedPrio = sc.getLastStarvedDecayedPrio();
+    tel.balanceSetProofPassed  = sc.isBalanceSetProofPassed() ? 1u : 0u;
+    tel.deferredReadyProcessed = sc.getDeferredReadyProcessed();
+    tel.workStealsTotal        = sc.getWorkStealsTotal();
+    tel.crossNumaStealsTotal   = sc.getCrossNumaStealsTotal();
+
+    tel.mcsContentionPassed  = sc.isMcsContentionPassed() ? 1u : 0u;
+    tel.mcsCoresMask         = sc.getMcsCoresMask();
+    tel.mcsTotalAcquisitions = sc.getMcsTotalAcquisitions();
+    tel.mcsContendedHandoffs = sc.getMcsContendedHandoffs();
+    tel.mcsExpectedCount     = sc.getMcsExpectedCount();
+    tel.mcsObservedCount     = sc.getMcsObservedCount();
+    tel.mcsSharedCounter64   = sc.getMcsSharedCounter64();
+
+    tel.coalesceTimersRegistered = sc.getCoalesceTimersRegistered();
+    tel.coalescedGroupsCount     = sc.getCoalescedGroupsCount();
+    tel.coalesceWakeupsSaved     = sc.getCoalesceWakeupsSaved();
+    tel.coalesceLastTolerableMs  = sc.getCoalesceLastTolerableMs();
+    tel.coalesceProofPassed      = sc.isCoalesceProofPassed() ? 1u : 0u;
+    tel.priorityChangesTotal     = sc.getPriorityChangesTotal();
+
+    tel.cycleCoresMask    = sc.getCycleCoresMask();
+    tel.cycleSamplesTotal = sc.getCycleSamplesTotal();
+    uint64_t sumCyc = 0ULL;
+    for (uint32_t c = 0u; c < 4u; ++c) {
+        tel.coreCycleTsc[c] = sc.getCoreCycleTsc(c);
+        sumCyc += tel.coreCycleTsc[c];
+    }
+    tel.callerProcCycles = sc.queryProcessCycleTime(callerPid);
+    tel.idleTotalCycles  = sumCyc;
+
+    tel.wdk704Calls     = sysLdr.getWdk704Calls();
+    tel.apSched134Calls = __atomic_load_n(&s_apSched134Calls, __ATOMIC_ACQUIRE);
+}
+
 KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
 }

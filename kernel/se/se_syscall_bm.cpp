@@ -2921,6 +2921,31 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return static_cast<uint64_t>(st);
     }
 
+    if (ssn == 0x17B) { // NtQuerySchedClosure134 (Milestone 134 Scheduler & SMP 100% Closure, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaSched134Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        const auto* curP = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().getCurrentProcess();
+        uint32_t callerPid = curP ? curP->pid : 4u;
+        micant::abi::MicaSched134Telemetry tel{};
+        HalpFillSched134Telemetry(tel, callerPid, false);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
+    if (ssn == 0x17C) { // NtSchedClosureControl134 (CPU Sets / BalanceSet / 4-Core MCS / Timer Coalesce / 4-Core RDTSC!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaSched134OpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaSched134OpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        const auto* curP = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().getCurrentProcess();
+        uint32_t callerPid = curP ? curP->pid : 4u;
+        uint32_t st = HalpExecuteSched134Op(callerPid, false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -3222,6 +3247,71 @@ uint32_t HalpExecuteCpuSec133Op(
             req.outAux64   = c133.getAllocatedPcidCount();
             req.outExtra64 = c133.isPcidHwEnabled() ? 1ULL : 0ULL;
             req.status     = (pcid >= 1u && pcid <= 4095u) ? 0u : 0xC000009Au;
+            return req.status;
+        }
+        default:
+            req.status = 0xC000000Du;
+            return 0xC000000Du;
+    }
+}
+
+uint32_t HalpExecuteSched134Op(
+    uint32_t callerPid,
+    bool /*isAp*/,
+    micant::abi::MicaSched134OpReq& req
+) noexcept {
+    auto& sc = micant::km::sched134::BareMetalSchedSmp134Engine::get();
+    req.status     = 0u;
+    req.outVal64   = 0ULL;
+    req.outAux64   = 0ULL;
+    req.outExtra64 = 0ULL;
+
+    switch (req.op) {
+        case micant::abi::MICA_SCHED134_OP_SET_CPU_SETS: {
+            uint32_t eff = 0u;
+            bool ok = sc.setProcessAndThreadCpuSets(callerPid, req.param1, req.param2, eff);
+            uint32_t prevIdeal = 0u;
+            (void)sc.setIdealProcessor(callerPid, (eff & 4u) ? 2u : 0u, &prevIdeal);
+            req.outVal64   = eff;
+            req.outAux64   = sc.getCpuSetUpdates();
+            req.outExtra64 = (static_cast<uint64_t>(sc.getNumaNodeMask(1u)) << 32) | sc.getNumaNodeMask(0u);
+            req.status     = ok ? 0u : 0xC000000Du;
+            return req.status;
+        }
+        case micant::abi::MICA_SCHED134_OP_BALANCE_STARVATION: {
+            bool ok = sc.runBalanceSetAndWorkStealProof();
+            req.outVal64   = (static_cast<uint64_t>(sc.getLastStarvedBasePrio()) << 32) |
+                             (static_cast<uint64_t>(sc.getLastStarvedBoostedPrio()) << 16) |
+                             static_cast<uint64_t>(sc.getLastStarvedDecayedPrio());
+            req.outAux64   = sc.getBalanceSetBoostsTotal();
+            req.outExtra64 = (static_cast<uint64_t>(sc.getWorkStealsTotal()) << 32) | sc.getCrossNumaStealsTotal();
+            req.status     = ok ? 0u : 0xC0000001u;
+            return req.status;
+        }
+        case micant::abi::MICA_SCHED134_OP_RUN_4CORE_MCS: {
+            uint32_t iters = req.param1 ? req.param1 : 250u;
+            bool ok = sc.run4CoreMcsQueuedSpinLockProof(iters);
+            req.outVal64   = sc.getMcsSharedCounter64();
+            req.outAux64   = sc.getMcsCoresMask();
+            req.outExtra64 = (static_cast<uint64_t>(sc.getMcsTotalAcquisitions()) << 32) | sc.getMcsContendedHandoffs();
+            req.status     = ok ? 0u : 0xC0000001u;
+            return req.status;
+        }
+        case micant::abi::MICA_SCHED134_OP_TEST_COALESCE_TMR: {
+            uint32_t tol = req.param1 ? req.param1 : 20u;
+            bool ok = sc.runTimerCoalescingProof(tol);
+            req.outVal64   = sc.getCoalescedGroupsCount();
+            req.outAux64   = sc.getCoalesceWakeupsSaved();
+            req.outExtra64 = sc.getCoalesceTimersRegistered();
+            req.status     = ok ? 0u : 0xC0000001u;
+            return req.status;
+        }
+        case micant::abi::MICA_SCHED134_OP_SAMPLE_4CORE_TSC: {
+            bool ok = sc.sampleAllCoresHardwareCycles();
+            req.outVal64   = sc.getCycleCoresMask();
+            req.outAux64   = sc.getCoreCycleTsc(0u);
+            req.outExtra64 = sc.getCoreCycleTsc(3u);
+            req.status     = ok ? 0u : 0xC0000001u;
             return req.status;
         }
         default:

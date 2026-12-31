@@ -109,6 +109,7 @@
 #include "micant/shared/abi/uefi_closure131.hpp"
 #include "micant/shared/abi/hal_closure132.hpp"
 #include "micant/shared/abi/cpusec_closure133.hpp"
+#include "micant/shared/abi/sched_closure134.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5835,6 +5836,30 @@ __declspec(dllexport) uint64_t NtCpuSecClosureControl133(
 ) noexcept {
     if (!req || reqLen < sizeof(micant::abi::MicaCpuSec133OpReq)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x17A, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+// ============================================================================
+// Milestone 134: Pillar 4: Kernel Scheduler & SMP 100% Parity Closure
+//   (Windows 10/11 CPU Sets & SRAT NUMA Placement, KiBalanceSetManager Boost,
+//    Deferred Ready Queue + Cross-NUMA Stealing, 4-Core MCS Queued Spinlock,
+//    KeSetCoalescableTimer Timer Coalescing & 4-Core RDTSC Cycle Accounting)
+//   SSNs 0x17B & 0x17C
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtQuerySchedClosure134(
+    micant::abi::MicaSched134Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaSched134Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x17B, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtSchedClosureControl134(
+    micant::abi::MicaSched134OpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaSched134OpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x17C, reinterpret_cast<uint64_t>(req), reqLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

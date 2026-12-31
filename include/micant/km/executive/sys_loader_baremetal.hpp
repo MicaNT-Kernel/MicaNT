@@ -51,6 +51,7 @@
 #include "micant/km/hal/amdvi_iommu132_baremetal.hpp"
 #include "micant/km/hal/watchdog_i6300_baremetal.hpp"
 #include "micant/km/hal/cpusec133_baremetal.hpp"
+#include "micant/km/hal/sched_smp134_baremetal.hpp"
 #include "micant/km/hal/cpu_sec_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 
@@ -329,6 +330,7 @@ private:
     volatile uint32_t             m_wdk680Calls{0};
     volatile uint32_t             m_wdk688Calls{0};
     volatile uint32_t             m_wdk696Calls{0};
+    volatile uint32_t             m_wdk704Calls{0};
     volatile uint32_t             m_m131AuthVerifyCalls{0};
     volatile uint32_t             m_m131EntropyBytes{0};
     volatile uint64_t             m_lastMmioExPte{0};
@@ -11007,6 +11009,136 @@ private:
         return c133.isVmxEngineReady() ? 0 : static_cast<int32_t>(0xC00000BBu);
     }
 
+    // Milestone 134: +8 Authentic Kernel Scheduler & SMP / CPU Sets / Coalescable Timers / MCS Queued Spinlock WDK Exports (696 -> 704!)
+    static uint8_t kKeSetCoalescableTimer(void* /*timer*/, int64_t dueTimeMs, uint32_t periodMs, uint32_t tolerableDelayMs, void* /*dpc*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk704Calls, 1u, __ATOMIC_RELAXED);
+        uint64_t due = (dueTimeMs > 0) ? static_cast<uint64_t>(dueTimeMs) : 100ULL;
+        uint64_t bucket = 0ULL;
+        return micant::km::sched134::BareMetalSchedSmp134Engine::get().registerCoalescableTimer(
+            due, periodMs, tolerableDelayMs, bucket) ? 1u : 0u;
+    }
+
+    static int32_t kKeQueryLogicalProcessorRelationship(const void* /*procNum*/, uint32_t /*relType*/, void* infoBuf, uint32_t* length) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk704Calls, 1u, __ATOMIC_RELAXED);
+        if (!length) return static_cast<int32_t>(0xC000000Du);
+        constexpr uint32_t kNeed = 16u;
+        if (!infoBuf || *length < kNeed) {
+            *length = kNeed;
+            return static_cast<int32_t>(0xC0000004u); // STATUS_INFO_LENGTH_MISMATCH
+        }
+        const auto& s134 = micant::km::sched134::BareMetalSchedSmp134Engine::get();
+        uint32_t outVals[4] = {
+            s134.getCpuSetCount(),
+            s134.getNumaNodeCount(),
+            s134.getNumaNodeMask(0u),
+            s134.getNumaNodeMask(1u)
+        };
+        std::memcpy(infoBuf, outVals, sizeof(outVals));
+        *length = kNeed;
+        return 0;
+    }
+
+    static uint64_t kKeQueryTotalCycleTimeProcess(void* /*process*/, uint64_t* outCycleTime) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk704Calls, 1u, __ATOMIC_RELAXED);
+        uint64_t cyc = micant::km::sched134::BareMetalSchedSmp134Engine::get().queryProcessCycleTime(4u);
+        if (outCycleTime) *outCycleTime = cyc;
+        return cyc;
+    }
+
+    static int32_t kKeSetIdealProcessorThreadEx(
+        void* /*thread*/,
+        const micant::abi::MicaDdkProcessorNumber* idealProc,
+        micant::abi::MicaDdkProcessorNumber* prevIdealProc
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk704Calls, 1u, __ATOMIC_RELAXED);
+        if (!idealProc) return static_cast<int32_t>(0xC000000Du);
+        uint32_t prev = 0u;
+        bool ok = micant::km::sched134::BareMetalSchedSmp134Engine::get().setIdealProcessor(4u, idealProc->number, &prev);
+        if (ok && prevIdealProc) {
+            prevIdealProc->group    = 0u;
+            prevIdealProc->number   = static_cast<uint8_t>(prev);
+            prevIdealProc->reserved = 0u;
+        }
+        return ok ? 0 : static_cast<int32_t>(0xC000000Du);
+    }
+
+    static int32_t kKeQueryNodeActiveAffinity2(
+        uint16_t nodeNumber,
+        micant::abi::MicaDdkGroupAffinity* groupAffinities,
+        uint16_t groupAffinityCount,
+        uint16_t* groupCount
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk704Calls, 1u, __ATOMIC_RELAXED);
+        const auto& s134 = micant::km::sched134::BareMetalSchedSmp134Engine::get();
+        if (!groupCount || nodeNumber >= s134.getNumaNodeCount()) return static_cast<int32_t>(0xC000000Du);
+        *groupCount = 1u;
+        if (!groupAffinities || groupAffinityCount < 1u) return static_cast<int32_t>(0xC0000023u);
+        std::memset(&groupAffinities[0], 0, sizeof(groupAffinities[0]));
+        groupAffinities[0].mask  = s134.getNumaNodeMask(nodeNumber);
+        groupAffinities[0].group = 0u;
+        return 0;
+    }
+
+    static int32_t kKeSetActualBasePriorityThread(void* /*thread*/, int32_t newBasePriority) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk704Calls, 1u, __ATOMIC_RELAXED);
+        return micant::km::sched134::BareMetalSchedSmp134Engine::get().setActualBasePriority(4u, newBasePriority);
+    }
+
+    static void kKeAcquireInStackQueuedSpinLockAtDpcLevel(uint64_t* spinLock, micant::abi::MicaKLockQueueHandle* lockHandle) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk704Calls, 1u, __ATOMIC_RELAXED);
+        if (!spinLock || !lockHandle) return;
+        auto* nextSlot = reinterpret_cast<uint64_t*>(reinterpret_cast<uintptr_t>(lockHandle));
+        auto* lockSlot = reinterpret_cast<uint64_t*>(reinterpret_cast<uintptr_t>(lockHandle) + 8u);
+        *nextSlot = 0ULL;
+        *lockSlot = reinterpret_cast<uint64_t>(spinLock);
+        lockHandle->oldIrql = kKeGetCurrentIrql();
+        uint64_t prevVa = __atomic_exchange_n(spinLock, reinterpret_cast<uint64_t>(lockHandle), __ATOMIC_ACQ_REL);
+        if (prevVa != 0ULL) {
+            // Contended MCS queue path: set LOCK_QUEUE_WAIT (bit 0) and spin strictly cache-locally!
+            __atomic_store_n(lockSlot, reinterpret_cast<uint64_t>(spinLock) | 1ULL, __ATOMIC_RELEASE);
+            auto* prevNext = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(prevVa));
+            __atomic_store_n(prevNext, reinterpret_cast<uint64_t>(lockHandle), __ATOMIC_RELEASE);
+            while ((__atomic_load_n(lockSlot, __ATOMIC_ACQUIRE) & 1ULL) != 0ULL) {
+#if defined(__x86_64__)
+                __asm__ __volatile__("pause" ::: "memory");
+#endif
+            }
+        }
+    }
+
+    static void kKeReleaseInStackQueuedSpinLockFromDpcLevel(micant::abi::MicaKLockQueueHandle* lockHandle) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk704Calls, 1u, __ATOMIC_RELAXED);
+        if (!lockHandle) return;
+        auto* nextSlot = reinterpret_cast<uint64_t*>(reinterpret_cast<uintptr_t>(lockHandle));
+        auto* lockSlot = reinterpret_cast<uint64_t*>(reinterpret_cast<uintptr_t>(lockHandle) + 8u);
+        auto* spinLock = reinterpret_cast<uint64_t*>((*lockSlot) & ~3ULL);
+        if (!spinLock) return;
+        uint64_t succVa = __atomic_load_n(nextSlot, __ATOMIC_ACQUIRE);
+        if (succVa == 0ULL) {
+            uint64_t expected = reinterpret_cast<uint64_t>(lockHandle);
+            if (__atomic_compare_exchange_n(spinLock, &expected, 0ULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                *lockSlot = 0ULL;
+                return;
+            }
+            while ((succVa = __atomic_load_n(nextSlot, __ATOMIC_ACQUIRE)) == 0ULL) {
+#if defined(__x86_64__)
+                __asm__ __volatile__("pause" ::: "memory");
+#endif
+            }
+        }
+        auto* succLockSlot = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(succVa) + 8u);
+        __atomic_fetch_and(succLockSlot, ~1ULL, __ATOMIC_RELEASE);
+        *lockSlot = 0ULL;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -11708,6 +11840,15 @@ private:
         if (equalExact(funcName, "KeAllocateProcessPcid"))                    return reinterpret_cast<uint64_t>(&kKeAllocateProcessPcid);
         if (equalExact(funcName, "KeQueryCetShadowStackStatus"))              return reinterpret_cast<uint64_t>(&kKeQueryCetShadowStackStatus);
         if (equalExact(funcName, "HvlQueryVmxEptCapabilities"))               return reinterpret_cast<uint64_t>(&kHvlQueryVmxEptCapabilities);
+        // Milestone 134: +8 Authentic Kernel Scheduler & SMP / CPU Sets / Coalescable Timers / MCS Queued Spinlock WDK Exports (696 -> 704!)
+        if (equalExact(funcName, "KeSetCoalescableTimer"))                    return reinterpret_cast<uint64_t>(&kKeSetCoalescableTimer);
+        if (equalExact(funcName, "KeQueryLogicalProcessorRelationship"))      return reinterpret_cast<uint64_t>(&kKeQueryLogicalProcessorRelationship);
+        if (equalExact(funcName, "KeQueryTotalCycleTimeProcess"))             return reinterpret_cast<uint64_t>(&kKeQueryTotalCycleTimeProcess);
+        if (equalExact(funcName, "KeSetIdealProcessorThreadEx"))              return reinterpret_cast<uint64_t>(&kKeSetIdealProcessorThreadEx);
+        if (equalExact(funcName, "KeQueryNodeActiveAffinity2"))               return reinterpret_cast<uint64_t>(&kKeQueryNodeActiveAffinity2);
+        if (equalExact(funcName, "KeSetActualBasePriorityThread"))            return reinterpret_cast<uint64_t>(&kKeSetActualBasePriorityThread);
+        if (equalExact(funcName, "KeAcquireInStackQueuedSpinLockAtDpcLevel")) return reinterpret_cast<uint64_t>(&kKeAcquireInStackQueuedSpinLockAtDpcLevel);
+        if (equalExact(funcName, "KeReleaseInStackQueuedSpinLockFromDpcLevel")) return reinterpret_cast<uint64_t>(&kKeReleaseInStackQueuedSpinLockFromDpcLevel);
         return 0;
     }
 
@@ -12018,6 +12159,7 @@ public:
     [[nodiscard]] uint32_t getWdk680Calls() const noexcept { return __atomic_load_n(&m_wdk680Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk688Calls() const noexcept { return __atomic_load_n(&m_wdk688Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk696Calls() const noexcept { return __atomic_load_n(&m_wdk696Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk704Calls() const noexcept { return __atomic_load_n(&m_wdk704Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getM131AuthVerifyCalls() const noexcept { return __atomic_load_n(&m_m131AuthVerifyCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getM131EntropyBytes() const noexcept { return __atomic_load_n(&m_m131EntropyBytes, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint64_t getLastMmioExPte() const noexcept { return __atomic_load_n(&m_lastMmioExPte, __ATOMIC_ACQUIRE); }
