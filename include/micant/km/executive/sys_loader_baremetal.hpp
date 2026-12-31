@@ -52,6 +52,7 @@
 #include "micant/km/hal/watchdog_i6300_baremetal.hpp"
 #include "micant/km/hal/cpusec133_baremetal.hpp"
 #include "micant/km/hal/sched_smp134_baremetal.hpp"
+#include "micant/km/executive/mm_hmb135_baremetal.hpp"
 #include "micant/km/hal/cpu_sec_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 
@@ -331,6 +332,7 @@ private:
     volatile uint32_t             m_wdk688Calls{0};
     volatile uint32_t             m_wdk696Calls{0};
     volatile uint32_t             m_wdk704Calls{0};
+    volatile uint32_t             m_wdk712Calls{0};
     volatile uint32_t             m_m131AuthVerifyCalls{0};
     volatile uint32_t             m_m131EntropyBytes{0};
     volatile uint64_t             m_lastMmioExPte{0};
@@ -11139,6 +11141,71 @@ private:
         *lockSlot = 0ULL;
     }
 
+    // Milestone 135: +8 Authentic Memory Manager & HMB / PoolTag / SecureVM / Pagable / CopyMem / Prefetch WDK Exports (704 -> 712!)
+    static void* kMmSecureVirtualMemory(void* address, size_t size, uint32_t probeMode) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk712Calls, 1u, __ATOMIC_RELAXED);
+        return micant::km::mm135::BareMetalMmHmb135Engine::get().secureVirtualMemory(address, size, probeMode);
+    }
+
+    static void kMmUnsecureVirtualMemory(void* secureHandle) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk712Calls, 1u, __ATOMIC_RELAXED);
+        (void)micant::km::mm135::BareMetalMmHmb135Engine::get().unsecureVirtualMemory(secureHandle);
+    }
+
+    static void* kMmLockPagableDataSection(void* addressWithinSection) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk712Calls, 1u, __ATOMIC_RELAXED);
+        return micant::km::mm135::BareMetalMmHmb135Engine::get().lockPagableDataSection(addressWithinSection);
+    }
+
+    static void kMmUnlockPagableImageSection(void* imageSectionHandle) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk712Calls, 1u, __ATOMIC_RELAXED);
+        (void)micant::km::mm135::BareMetalMmHmb135Engine::get().unlockPagableImageSection(imageSectionHandle);
+    }
+
+    static int32_t kMmQueryWorkingSetInformation(uint32_t* outWsPages, uint64_t* outFreePfns, uint32_t* outSmkmRatioX100) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk712Calls, 1u, __ATOMIC_RELAXED);
+        const auto& pfn = micant::km::mm_baremetal::BareMetalPfnAllocator::get();
+        const auto& m35 = micant::km::mm135::BareMetalMmHmb135Engine::get();
+        if (outWsPages)       *outWsPages       = static_cast<uint32_t>(pfn.getAllocatedPages());
+        if (outFreePfns)      *outFreePfns      = pfn.getFreePages();
+        if (outSmkmRatioX100) *outSmkmRatioX100 = m35.getSmkmRatioX100();
+        return 0;
+    }
+
+    static int32_t kExQueryPoolTagUsage(uint32_t tag, uint32_t* outAllocs, uint32_t* outFrees, uint64_t* outActiveBytes) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk712Calls, 1u, __ATOMIC_RELAXED);
+        return micant::km::mm135::BareMetalMmHmb135Engine::get().queryPoolTagUsage(
+            tag, outAllocs, outFrees, outActiveBytes) ? 0 : static_cast<int32_t>(0xC0000034u);
+    }
+
+    static int32_t kMmCopyMemory(void* targetAddress, uint64_t sourceAddress, size_t numberOfBytes, uint32_t flags, size_t* numberOfBytesTransferred) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk712Calls, 1u, __ATOMIC_RELAXED);
+        if (!targetAddress || sourceAddress == 0ULL || numberOfBytes == 0u || numberOfBytes > 65536u) {
+            if (numberOfBytesTransferred) *numberOfBytesTransferred = 0u;
+            return static_cast<int32_t>(0xC000000Du);
+        }
+        (void)flags;
+        std::memcpy(targetAddress, reinterpret_cast<const void*>(static_cast<uintptr_t>(sourceAddress)), numberOfBytes);
+        if (numberOfBytesTransferred) *numberOfBytesTransferred = numberOfBytes;
+        micant::km::mm135::BareMetalMmHmb135Engine::get().noteCopyMemoryOp();
+        return 0;
+    }
+
+    static int32_t kMmPrefetchPages(uint32_t numberOfLists, const void* readLists) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk712Calls, 1u, __ATOMIC_RELAXED);
+        if (numberOfLists == 0u || numberOfLists > 64u || !readLists) return static_cast<int32_t>(0xC000000Du);
+        micant::km::mm135::BareMetalMmHmb135Engine::get().notePrefetchPages(numberOfLists);
+        return 0;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -11849,6 +11916,15 @@ private:
         if (equalExact(funcName, "KeSetActualBasePriorityThread"))            return reinterpret_cast<uint64_t>(&kKeSetActualBasePriorityThread);
         if (equalExact(funcName, "KeAcquireInStackQueuedSpinLockAtDpcLevel")) return reinterpret_cast<uint64_t>(&kKeAcquireInStackQueuedSpinLockAtDpcLevel);
         if (equalExact(funcName, "KeReleaseInStackQueuedSpinLockFromDpcLevel")) return reinterpret_cast<uint64_t>(&kKeReleaseInStackQueuedSpinLockFromDpcLevel);
+        // Milestone 135: +8 Authentic Memory Manager & HMB / PoolTag / SecureVM / Pagable / CopyMem / Prefetch WDK Exports (704 -> 712!)
+        if (equalExact(funcName, "MmSecureVirtualMemory"))                    return reinterpret_cast<uint64_t>(&kMmSecureVirtualMemory);
+        if (equalExact(funcName, "MmUnsecureVirtualMemory"))                  return reinterpret_cast<uint64_t>(&kMmUnsecureVirtualMemory);
+        if (equalExact(funcName, "MmLockPagableDataSection"))                 return reinterpret_cast<uint64_t>(&kMmLockPagableDataSection);
+        if (equalExact(funcName, "MmUnlockPagableImageSection"))              return reinterpret_cast<uint64_t>(&kMmUnlockPagableImageSection);
+        if (equalExact(funcName, "MmQueryWorkingSetInformation"))             return reinterpret_cast<uint64_t>(&kMmQueryWorkingSetInformation);
+        if (equalExact(funcName, "ExQueryPoolTagUsage"))                      return reinterpret_cast<uint64_t>(&kExQueryPoolTagUsage);
+        if (equalExact(funcName, "MmCopyMemory"))                             return reinterpret_cast<uint64_t>(&kMmCopyMemory);
+        if (equalExact(funcName, "MmPrefetchPages"))                          return reinterpret_cast<uint64_t>(&kMmPrefetchPages);
         return 0;
     }
 
@@ -12160,6 +12236,7 @@ public:
     [[nodiscard]] uint32_t getWdk688Calls() const noexcept { return __atomic_load_n(&m_wdk688Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk696Calls() const noexcept { return __atomic_load_n(&m_wdk696Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk704Calls() const noexcept { return __atomic_load_n(&m_wdk704Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk712Calls() const noexcept { return __atomic_load_n(&m_wdk712Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getM131AuthVerifyCalls() const noexcept { return __atomic_load_n(&m_m131AuthVerifyCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getM131EntropyBytes() const noexcept { return __atomic_load_n(&m_m131EntropyBytes, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint64_t getLastMmioExPte() const noexcept { return __atomic_load_n(&m_lastMmioExPte, __ATOMIC_ACQUIRE); }

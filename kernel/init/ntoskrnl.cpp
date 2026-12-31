@@ -9604,6 +9604,32 @@ extern "C" micant::NtStatus KiSystemStartup(
             LogKernel("[SCHED-134] CPU Sets + SRAT NUMA + 4-Core MCS Queued Spinlock + BalanceSet Boost + Timer Coalescing Active!");
         }
 
+        // Milestone 135: Pillar 5 — Memory Manager & HMB 100% Parity Closure!
+        //   (HMB 2.0 SMKM Virtual Memory Compression Store, NUMA Memory Partitions + STATUS_COMMITMENT_LIMIT,
+        //    Hardware x86-64 MEM_WRITE_WATCH [PTE_DIRTY Bit 6], AWE Physical Windowing & Pool Tag Accounting!)
+        {
+            auto& mm135 = micant::km::mm135::BareMetalMmHmb135Engine::get();
+            bool m135Ok = mm135.initialize();
+            UartSerial::print("[MM-135] SMKM_HMB20=");
+            UartSerial::printDec(mm135.isSmkmProofPassed() ? 1u : 0u);
+            UartSerial::print("(");
+            UartSerial::printDec(mm135.getSmkmLastRawBytes());
+            UartSerial::print("B->");
+            UartSerial::printDec(mm135.getSmkmLastCompBytes());
+            UartSerial::print("B RatioX100=");
+            UartSerial::printDec(mm135.getSmkmRatioX100());
+            UartSerial::print(") | Partitions=");
+            UartSerial::printDec(mm135.isPartitionProofPassed() ? 1u : 0u);
+            UartSerial::print("(QuotaReject=");
+            UartSerial::printDec(mm135.getQuotaRejectionsTotal());
+            UartSerial::print(") | PoolTags=");
+            UartSerial::printDec(mm135.getPoolTagsTracked());
+            UartSerial::print(" OK=");
+            UartSerial::printDec(m135Ok ? 1u : 0u);
+            UartSerial::print("\r\n");
+            LogKernel("[MM-135] HMB 2.0 SMKM Compression Store + NUMA Partitions + Hardware MEM_WRITE_WATCH + AWE Ready!");
+        }
+
         // Milestone 131: Register Kernel Hiber Range & Verify Live Windows NT S4 hiberfil.sys Roundtrip on NVMe NTFS 3.1!
         {
             auto& hiber = micant::km::hiber_baremetal::BareMetalHiberEngine::get();

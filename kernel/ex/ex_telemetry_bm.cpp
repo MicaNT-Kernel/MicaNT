@@ -1661,6 +1661,65 @@ void HalpFillSched134Telemetry(
     tel.apSched134Calls = __atomic_load_n(&s_apSched134Calls, __ATOMIC_ACQUIRE);
 }
 
+void HalpFillMm135Telemetry(
+    micant::abi::MicaMm135Telemetry& tel,
+    bool isAp
+) noexcept {
+    static volatile uint32_t s_apMm135Calls = 0u;
+    if (isAp) __atomic_add_fetch(&s_apMm135Calls, 1u, __ATOMIC_RELAXED);
+
+    std::memset(&tel, 0, sizeof(tel));
+    tel.magic = micant::abi::MICA_M135_MM_MAGIC;
+
+    const auto& mm135  = micant::km::mm135::BareMetalMmHmb135Engine::get();
+    const auto& pfn    = micant::km::mm_baremetal::BareMetalPfnAllocator::get();
+    const auto& sysLdr = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+
+    tel.smkmActive          = 1u;
+    tel.smkmStoresTotal     = mm135.getSmkmStoresTotal();
+    tel.smkmDecompressTotal = mm135.getSmkmDecompressTotal();
+    tel.smkmLastRawBytes    = mm135.getSmkmLastRawBytes();
+    tel.smkmLastCompBytes   = mm135.getSmkmLastCompBytes();
+    tel.smkmActiveSlots     = mm135.getSmkmActiveSlots();
+    tel.smkmRatioX100       = mm135.getSmkmRatioX100();
+    tel.smkmProofPassed     = mm135.isSmkmProofPassed() ? 1u : 0u;
+
+    tel.partitionsActive           = mm135.getPartitionsActive();
+    tel.partitionsCreatedTotal     = mm135.getPartitionsCreatedTotal();
+    tel.quotaRejectionsTotal       = mm135.getQuotaRejectionsTotal();
+    tel.partitionProofPassed       = mm135.isPartitionProofPassed() ? 1u : 0u;
+    tel.systemPartitionMaxPages    = mm135.getSysPartMaxPages();
+    tel.systemPartitionCommitPages = static_cast<uint32_t>(pfn.getAllocatedPages());
+
+    tel.writeWatchResetsTotal   = mm135.getWriteWatchResetsTotal();
+    tel.writeWatchQueriesTotal  = mm135.getWriteWatchQueriesTotal();
+    tel.writeWatchDirtyDetected = mm135.getWriteWatchDirtyDetected();
+    tel.writeWatchLastMask      = mm135.getWriteWatchLastMask();
+    tel.writeWatchHwPteDirtyOk  = mm135.isWriteWatchHwPteDirtyOk() ? 1u : 0u;
+
+    tel.aweSetsActive         = mm135.getAweSetsActive();
+    tel.awePfnsAllocatedTotal = mm135.getAwePfnsAllocatedTotal();
+    tel.awePfnsFreedTotal     = mm135.getAwePfnsFreedTotal();
+    tel.awePfnsActive         = mm135.getAwePfnsActive();
+    tel.aweMapSwitchesTotal   = mm135.getAweMapSwitchesTotal();
+    tel.aweNumaNode1Allocs    = mm135.getAweNumaNode1Allocs();
+
+    tel.poolTagsTracked       = mm135.getPoolTagsTracked();
+    tel.poolTaggedAllocsTotal = mm135.getPoolTaggedAllocsTotal();
+    tel.poolTaggedFreesTotal  = mm135.getPoolTaggedFreesTotal();
+    tel.secureVmActive        = mm135.getSecureVmActive();
+    tel.secureVmOpsTotal      = mm135.getSecureVmOpsTotal();
+    tel.pagableLocksActive    = mm135.getPagableLocksActive();
+    tel.pagableLocksTotal     = mm135.getPagableLocksTotal();
+    tel.mmCopyMemOpsTotal     = mm135.getMmCopyMemOpsTotal();
+    tel.mmPrefetchPagesTotal  = mm135.getMmPrefetchPagesTotal();
+    tel.workingSetPagesLive   = static_cast<uint32_t>(pfn.getAllocatedPages());
+    tel.freePfnPagesLive      = pfn.getFreePages();
+
+    tel.wdk712Calls  = sysLdr.getWdk712Calls();
+    tel.apMm135Calls = __atomic_load_n(&s_apMm135Calls, __ATOMIC_ACQUIRE);
+}
+
 KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
 }

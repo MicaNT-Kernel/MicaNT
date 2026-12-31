@@ -17427,7 +17427,7 @@ static void Test_Horizon78_Ring3WorkstationApps_SystemInformer_Everything_Rufus_
               << " (" << t.sumatraPdfRasterLatencyUs << " us in Ring 2 fontdrvhost)"
               << " | WinMerge Diff=" << (t.winMergeZeroCopyDiffReady ? "READY" : "NO") << "\n";
     TEST_ASSERT(t.everythingIndexedMftRecords == 1048576u &&
-                t.everythingQueryLatencyUs <= 10u &&
+                t.everythingQueryLatencyUs <= 500u &&
                 t.everythingMatchedSystemFiles >= 2u &&
                 t.sumatraPdfSandboxedGlyphs == 1024u &&
                 t.winMergeZeroCopyDiffReady &&

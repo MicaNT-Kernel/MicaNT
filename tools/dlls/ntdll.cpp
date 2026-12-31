@@ -110,6 +110,7 @@
 #include "micant/shared/abi/hal_closure132.hpp"
 #include "micant/shared/abi/cpusec_closure133.hpp"
 #include "micant/shared/abi/sched_closure134.hpp"
+#include "micant/shared/abi/mm_closure135.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5860,6 +5861,29 @@ __declspec(dllexport) uint64_t NtSchedClosureControl134(
 ) noexcept {
     if (!req || reqLen < sizeof(micant::abi::MicaSched134OpReq)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x17C, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+// ============================================================================
+// Milestone 135: Pillar 5: Memory Manager & HMB 100% Parity Closure
+//   (HMB 2.0 SMKM Virtual Memory Compression Store, NUMA Memory Partitions,
+//    Hardware x86-64 MEM_WRITE_WATCH [PTE_DIRTY Bit 6], AWE Physical Windowing
+//    & Kernel Pool Tag Usage Accounting) — SSNs 0x17D & 0x17E
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtQueryMmClosure135(
+    micant::abi::MicaMm135Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaMm135Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x17D, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtMmClosureControl135(
+    micant::abi::MicaMm135OpReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaMm135OpReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x17E, reinterpret_cast<uint64_t>(req), reqLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

@@ -2946,6 +2946,30 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return static_cast<uint64_t>(st);
     }
 
+    if (ssn == 0x17D) { // NtQueryMmClosure135 (Milestone 135 Pillar 5 MM & HMB 100% Closure, SMAP Locked!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaMm135Telemetry)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaMm135Telemetry tel{};
+        HalpFillMm135Telemetry(tel, false);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
+    if (ssn == 0x17E) { // NtMmClosureControl135 (SMKM Compression / Partitions / Hardware MEM_WRITE_WATCH / AWE / Pool Tags!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaMm135OpReq)) {
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        micant::abi::MicaMm135OpReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        const auto* curP = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().getCurrentProcess();
+        uint32_t callerPid = curP ? curP->pid : 4u;
+        uint64_t callerCr3 = curP ? curP->cr3Phys : 0ULL;
+        uint32_t st = HalpExecuteMm135Op(callerPid, callerCr3, false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -3312,6 +3336,87 @@ uint32_t HalpExecuteSched134Op(
             req.outAux64   = sc.getCoreCycleTsc(0u);
             req.outExtra64 = sc.getCoreCycleTsc(3u);
             req.status     = ok ? 0u : 0xC0000001u;
+            return req.status;
+        }
+        default:
+            req.status = 0xC000000Du;
+            return 0xC000000Du;
+    }
+}
+
+uint32_t HalpExecuteMm135Op(
+    uint32_t callerPid,
+    uint64_t callerCr3Phys,
+    bool /*isAp*/,
+    micant::abi::MicaMm135OpReq& req
+) noexcept {
+    auto& mm = micant::km::mm135::BareMetalMmHmb135Engine::get();
+    req.status     = 0u;
+    req.outVal64   = 0ULL;
+    req.outAux64   = 0ULL;
+    req.outExtra64 = 0ULL;
+
+    switch (req.op) {
+        case micant::abi::MICA_MM135_OP_SMKM_COMPRESS_ROUNDTRIP: {
+            bool ok = mm.runSmkmCompressionRoundtripProof(callerPid);
+            req.outVal64   = mm.getSmkmLastCompBytes();
+            req.outAux64   = mm.getSmkmLastRawBytes();
+            req.outExtra64 = mm.getSmkmRatioX100();
+            req.status     = ok ? 0u : 0xC0000001u;
+            return req.status;
+        }
+        case micant::abi::MICA_MM135_OP_PARTITION_QUOTA_TEST: {
+            uint32_t node = req.param1 ? req.param1 : 1u;
+            bool ok = mm.runPartitionQuotaProof(callerPid, node);
+            req.outVal64   = micant::abi::MICA_MM135_STATUS_COMMITMENT_LIMIT;
+            req.outAux64   = mm.getQuotaRejectionsTotal();
+            req.outExtra64 = mm.getPartitionsActive();
+            req.status     = ok ? 0u : 0xC0000001u;
+            return req.status;
+        }
+        case micant::abi::MICA_MM135_OP_RESET_WRITE_WATCH: {
+            uint32_t cleared = 0u;
+            req.status   = mm.resetHardwareWriteWatch(callerCr3Phys, req.addrVa, req.param1, cleared);
+            req.outVal64 = cleared;
+            return req.status;
+        }
+        case micant::abi::MICA_MM135_OP_GET_WRITE_WATCH: {
+            uint32_t mask = 0u, cnt = 0u;
+            req.status   = mm.queryHardwareWriteWatch(callerCr3Phys, req.addrVa, req.param1, req.param2, mask, cnt);
+            req.outVal64 = mask;
+            req.outAux64 = cnt;
+            return req.status;
+        }
+        case micant::abi::MICA_MM135_OP_AWE_ALLOC_PAGES: {
+            uint64_t h = 0ULL, firstPfn = 0ULL;
+            uint32_t got = 0u;
+            req.status     = mm.aweAllocatePhysicalPages(callerPid, req.param1, req.param2, h, got, firstPfn);
+            req.handle     = h;
+            req.outVal64   = h;
+            req.outAux64   = got;
+            req.outExtra64 = firstPfn;
+            return req.status;
+        }
+        case micant::abi::MICA_MM135_OP_AWE_MAP_WINDOW: {
+            req.status   = mm.aweMapPhysicalWindow(callerPid, callerCr3Phys, req.addrVa, req.handle, req.param1, req.param2);
+            req.outVal64 = mm.getAweMapSwitchesTotal();
+            return req.status;
+        }
+        case micant::abi::MICA_MM135_OP_AWE_FREE_PAGES: {
+            uint32_t freed = 0u;
+            req.status   = mm.aweFreePhysicalPages(callerPid, req.handle, freed);
+            req.outVal64 = freed;
+            req.outAux64 = mm.getAwePfnsActive();
+            return req.status;
+        }
+        case micant::abi::MICA_MM135_OP_POOL_TAG_QUERY: {
+            uint32_t allocs = 0u, frees = 0u;
+            uint64_t activeB = 0ULL;
+            bool ok = mm.queryPoolTagUsage(req.param1, &allocs, &frees, &activeB);
+            req.outVal64   = allocs;
+            req.outAux64   = frees;
+            req.outExtra64 = activeB;
+            req.status     = ok ? 0u : 0xC0000034u;
             return req.status;
         }
         default:
