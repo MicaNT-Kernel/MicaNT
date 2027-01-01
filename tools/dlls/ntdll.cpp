@@ -1307,6 +1307,13 @@ static RtlHeapDescriptor* RtlHeapEnsureProcessHeap() noexcept {
             h->bytesCommitted = 0u;
             h->bytesActive    = 0u;
             __atomic_store_n(&h->inUse, 1u, __ATOMIC_RELEASE);
+#if defined(__x86_64__)
+            uint64_t peb = 0ULL;
+            __asm__ __volatile__("movq %%gs:0x60, %0" : "=r"(peb));
+            if (peb >= 0x10000ULL) {
+                *reinterpret_cast<void**>(peb + 0x30) = h;
+            }
+#endif
         }
         RtlHeapSpinRelease(&s_rtlHeapTableLock);
     }
@@ -3003,6 +3010,174 @@ __declspec(dllexport) uint32_t MicaNtAddFunctionTable(const micant::abi::MicaRun
 __declspec(dllexport) uint32_t MicaNtDeleteFunctionTable(const micant::abi::MicaRuntimeFunction* t) noexcept { return RtlDeleteFunctionTable(t); }
 __declspec(dllexport) const micant::abi::MicaRuntimeFunction* MicaNtLookupFunctionEntry(uint64_t pc, uint64_t* base, void* h) noexcept { return RtlLookupFunctionEntry(pc, base, h); }
 __declspec(dllexport) void* MicaNtVirtualUnwind(uint32_t ht, uint64_t b, uint64_t pc, const micant::abi::MicaRuntimeFunction* f, micant::abi::MicaContext64* c, void** hd, uint64_t* ef, void* cp) noexcept { return RtlVirtualUnwind(ht, b, pc, f, c, hd, ef, cp); }
+__declspec(dllexport) void* RtlPcToFileHeader(void* pcValue, void** baseOfImage) noexcept {
+    if (baseOfImage) *baseOfImage = nullptr;
+    if (!pcValue) return nullptr;
+    const uint64_t pc = reinterpret_cast<uint64_t>(pcValue);
+    const auto* tbl = NtGetPebLdrTable();
+    if (!tbl) return nullptr;
+    uint32_t cnt = tbl->count;
+    if (cnt > micant::abi::MICA_PEB_LDR_MAX_MODULES) cnt = micant::abi::MICA_PEB_LDR_MAX_MODULES;
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        const auto& e = tbl->entries[i];
+        if (e.imageBase != 0ULL && e.sizeOfImage != 0u &&
+            pc >= e.imageBase && pc < e.imageBase + e.sizeOfImage) {
+            void* base = reinterpret_cast<void*>(e.imageBase);
+            if (baseOfImage) *baseOfImage = base;
+            return base;
+        }
+    }
+    return nullptr;
+}
+
+__declspec(dllexport) void RtlUnwind(
+    void* targetFrame,
+    void* targetIp,
+    micant::abi::MicaExceptionRecord* excRec,
+    void* returnValue
+) noexcept {
+    micant::abi::MicaContext64 ctx{};
+    RtlUnwindEx(targetFrame, targetIp, excRec, returnValue, &ctx, nullptr);
+}
+
+// Milestone 145: Authentic Win64 Interlocked Singly-Linked List (SLIST_HEADER / SLIST_ENTRY)
+struct NtUserSListEntry {
+    NtUserSListEntry* next;
+};
+struct alignas(16) NtUserSListHeader {
+    uint64_t alignment; // low 16 bits: depth, upper 48 bits: sequence
+    uint64_t region;    // pointer to head NtUserSListEntry
+};
+static_assert(sizeof(NtUserSListHeader) == 16);
+
+static volatile uint32_t s_ntSListFallbackLock = 0u;
+static inline void NtSListLockAcquire() noexcept {
+    while (__atomic_exchange_n(&s_ntSListFallbackLock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+#if defined(__x86_64__)
+        __asm__ __volatile__("pause" ::: "memory");
+#endif
+    }
+}
+static inline void NtSListLockRelease() noexcept {
+    __atomic_store_n(&s_ntSListFallbackLock, 0u, __ATOMIC_RELEASE);
+}
+
+static inline bool NtSListCas16(NtUserSListHeader* head, uint64_t& expLo, uint64_t& expHi, uint64_t newLo, uint64_t newHi) noexcept {
+#if defined(__x86_64__)
+    unsigned char ok = 0;
+    __asm__ __volatile__(
+        "lock cmpxchg16b %1\n\t"
+        "sete %0\n\t"
+        : "=q"(ok), "+m"(*head), "+a"(expLo), "+d"(expHi)
+        : "b"(newLo), "c"(newHi)
+        : "cc", "memory"
+    );
+    return ok != 0;
+#else
+    if (head->alignment == expLo && head->region == expHi) {
+        head->alignment = newLo;
+        head->region    = newHi;
+        return true;
+    }
+    expLo = head->alignment;
+    expHi = head->region;
+    return false;
+#endif
+}
+
+__declspec(dllexport) void RtlInitializeSListHead(NtUserSListHeader* listHead) noexcept {
+    if (!listHead) return;
+    listHead->alignment = 0ULL;
+    listHead->region    = 0ULL;
+}
+
+__declspec(dllexport) NtUserSListEntry* RtlInterlockedPushEntrySList(
+    NtUserSListHeader* listHead,
+    NtUserSListEntry* listEntry
+) noexcept {
+    if (!listHead || !listEntry) return nullptr;
+    if ((reinterpret_cast<uintptr_t>(listHead) & 0xFULL) != 0ULL) {
+        NtSListLockAcquire();
+        auto* prev = reinterpret_cast<NtUserSListEntry*>(listHead->region);
+        listEntry->next = prev;
+        uint64_t depth = (listHead->alignment & 0xFFFFULL) + 1ULL;
+        uint64_t seq   = (listHead->alignment >> 16) + 1ULL;
+        listHead->alignment = (depth & 0xFFFFULL) | (seq << 16);
+        listHead->region    = reinterpret_cast<uint64_t>(listEntry);
+        NtSListLockRelease();
+        return prev;
+    }
+    uint64_t expLo = __atomic_load_n(&listHead->alignment, __ATOMIC_RELAXED);
+    uint64_t expHi = __atomic_load_n(&listHead->region, __ATOMIC_RELAXED);
+    for (;;) {
+        auto* prev = reinterpret_cast<NtUserSListEntry*>(expHi);
+        listEntry->next = prev;
+        uint64_t depth = (expLo & 0xFFFFULL) + 1ULL;
+        uint64_t seq   = (expLo >> 16) + 1ULL;
+        uint64_t newLo = (depth & 0xFFFFULL) | (seq << 16);
+        uint64_t newHi = reinterpret_cast<uint64_t>(listEntry);
+        if (NtSListCas16(listHead, expLo, expHi, newLo, newHi)) return prev;
+    }
+}
+
+__declspec(dllexport) NtUserSListEntry* RtlInterlockedPopEntrySList(NtUserSListHeader* listHead) noexcept {
+    if (!listHead) return nullptr;
+    if ((reinterpret_cast<uintptr_t>(listHead) & 0xFULL) != 0ULL) {
+        NtSListLockAcquire();
+        auto* first = reinterpret_cast<NtUserSListEntry*>(listHead->region);
+        if (first) {
+            uint64_t depth = listHead->alignment & 0xFFFFULL;
+            if (depth > 0ULL) depth--;
+            uint64_t seq   = (listHead->alignment >> 16) + 1ULL;
+            listHead->alignment = (depth & 0xFFFFULL) | (seq << 16);
+            listHead->region    = reinterpret_cast<uint64_t>(first->next);
+        }
+        NtSListLockRelease();
+        return first;
+    }
+    uint64_t expLo = __atomic_load_n(&listHead->alignment, __ATOMIC_RELAXED);
+    uint64_t expHi = __atomic_load_n(&listHead->region, __ATOMIC_RELAXED);
+    for (;;) {
+        auto* first = reinterpret_cast<NtUserSListEntry*>(expHi);
+        if (!first) return nullptr;
+        uint64_t depth = expLo & 0xFFFFULL;
+        if (depth > 0ULL) depth--;
+        uint64_t seq   = (expLo >> 16) + 1ULL;
+        uint64_t newLo = (depth & 0xFFFFULL) | (seq << 16);
+        uint64_t newHi = reinterpret_cast<uint64_t>(first->next);
+        if (NtSListCas16(listHead, expLo, expHi, newLo, newHi)) return first;
+    }
+}
+
+__declspec(dllexport) NtUserSListEntry* RtlInterlockedFlushSList(NtUserSListHeader* listHead) noexcept {
+    if (!listHead) return nullptr;
+    if ((reinterpret_cast<uintptr_t>(listHead) & 0xFULL) != 0ULL) {
+        NtSListLockAcquire();
+        auto* first = reinterpret_cast<NtUserSListEntry*>(listHead->region);
+        uint64_t seq = (listHead->alignment >> 16) + 1ULL;
+        listHead->alignment = (seq << 16);
+        listHead->region    = 0ULL;
+        NtSListLockRelease();
+        return first;
+    }
+    uint64_t expLo = __atomic_load_n(&listHead->alignment, __ATOMIC_RELAXED);
+    uint64_t expHi = __atomic_load_n(&listHead->region, __ATOMIC_RELAXED);
+    for (;;) {
+        auto* first = reinterpret_cast<NtUserSListEntry*>(expHi);
+        if (!first) return nullptr;
+        uint64_t seq   = (expLo >> 16) + 1ULL;
+        uint64_t newLo = (seq << 16);
+        if (NtSListCas16(listHead, expLo, expHi, newLo, 0ULL)) return first;
+    }
+}
+
+__declspec(dllexport) uint16_t RtlQueryDepthSList(NtUserSListHeader* listHead) noexcept {
+    if (!listHead) return 0u;
+    return static_cast<uint16_t>(__atomic_load_n(&listHead->alignment, __ATOMIC_ACQUIRE) & 0xFFFFULL);
+}
+
+__declspec(dllexport) void* MicaNtPcToFileHeader(void* pc, void** base) noexcept { return RtlPcToFileHeader(pc, base); }
+__declspec(dllexport) void MicaNtUnwind(void* tf, void* tip, micant::abi::MicaExceptionRecord* e, void* rv) noexcept { RtlUnwind(tf, tip, e, rv); }
 __declspec(dllexport) void MicaNtUnwindEx(void* tf, void* tip, micant::abi::MicaExceptionRecord* e, void* rv, micant::abi::MicaContext64* c, void* h) noexcept { RtlUnwindEx(tf, tip, e, rv, c, h); }
 __declspec(dllexport) uint32_t MicaNtCSpecificHandler(micant::abi::MicaExceptionRecord* e, void* ef, micant::abi::MicaContext64* c, micant::abi::MicaDispatcherContext* d) noexcept { return __C_specific_handler(e, ef, c, d); }
 

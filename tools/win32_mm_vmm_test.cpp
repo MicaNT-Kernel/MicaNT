@@ -263,8 +263,14 @@ extern "C" void WinMainEntry() noexcept {
         ExitProcess(static_cast<uint32_t>(RunCowChild(hOut)));
     }
     if (ContainsSubstr(cmdLine, "/stack-overflow")) {
-        // Touch the hard bottom tripwire page of the stack reservation (0x80'001F0000)
-        volatile uint64_t* tripwire = reinterpret_cast<volatile uint64_t*>(0x00000080001F0000ULL);
+        // Touch the hard bottom tripwire page of this process's live stack reservation (via VirtualQuery!)
+        uint64_t stackProbe = 0ULL;
+        micant::abi::MicaMemoryBasicInfo mbi{};
+        uint64_t tripwireVa = 0x00000080001F0000ULL;
+        if (VirtualQuery(&stackProbe, &mbi, sizeof(mbi)) >= sizeof(mbi) && mbi.allocationBase >= 0x10000ULL) {
+            tripwireVa = mbi.allocationBase;
+        }
+        volatile uint64_t* tripwire = reinterpret_cast<volatile uint64_t*>(tripwireVa);
         *tripwire = 0x57AC0FEFULL;
         ExitProcess(99);
     }
@@ -465,8 +471,11 @@ extern "C" void WinMainEntry() noexcept {
     PrintLine(hOut, "[Test 3] Two-Phase MEM_RESERVE -> Demand-Zero MEM_COMMIT -> DECOMMIT -> RELEASE PASS!");
 
     // --- Test 4: Automatic Hardware Stack Guard Expansion + Isolated STATUS_STACK_OVERFLOW (0xC00000FD) ---
-    // Probe 4 pages below initial 64 KiB stack base (0x80'00200000 -> 0x80'001FF000..0x80'001FC000)
-    constexpr uint64_t kStackBase = 0x0000008000200000ULL;
+    // Probe 4 pages directly below this thread's live committed NT_TIB.StackLimit (gs:[0x10])!
+    uint64_t kStackBase = 0x0000008000200000ULL;
+#if defined(__x86_64__)
+    __asm__ __volatile__("movq %%gs:0x10, %0" : "=r"(kStackBase));
+#endif
     for (uint64_t pg = 1; pg <= 4; ++pg) {
         auto* spProbe = reinterpret_cast<volatile uint64_t*>(kStackBase - pg * 4096ULL + 128ULL);
         *spProbe = 0x57AC000000000000ULL | pg;

@@ -1211,36 +1211,125 @@ uint64_t KiDispatchMmObSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint6
             }
         }
 
-        // Path B: Async Offset-Addressed OVERLAPPED Read on Live NVMe NTFS 3.1 or AHCI Linux Ext4!
+        // Path B: Offset-Addressed OVERLAPPED Read & Write on Live NVMe NTFS 3.1 or AHCI Linux Ext4!
+        //         (Critical for SQLite winRead/winWrite & retail Win32 random-access file I/O!)
         auto* he = lookupKernelFileHandle(req.fileHandle);
         if (!he || he->isDirectory) return micant::abi::MICA_STATUS_INVALID_HANDLE;
         uint64_t byteOff = static_cast<uint64_t>(ov.offset) | (static_cast<uint64_t>(ov.offsetHigh) << 32);
-        if (req.isWrite) {
-            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        auto& cc = micant::km::cc_baremetal::BareMetalCacheManager::get();
+        if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX) {
+            he->fileSize = cc.getCoherentFileSize(he->ccMapIdx, he->fileSize);
         }
         uint32_t actual = 0u;
         uint32_t st = 0u;
-        if (byteOff < he->fileSize && len > 0u) {
-            size_t rem = static_cast<size_t>(he->fileSize - byteOff);
-            size_t toRead = (len < rem) ? len : rem;
-            if (he->isExt4) {
-                micant::abi::MicaExt4ReadRangeReq rr{};
-                rr.inodeNum     = he->ext4Inode;
-                rr.byteOffset   = static_cast<uint32_t>(byteOff);
-                rr.length       = static_cast<uint32_t>(toRead);
-                rr.dstKernelPtr = reinterpret_cast<uint64_t>(kBuf);
-                uint64_t rrInfo = 0;
-                int32_t rrSt = dispatchExt4VfsIoctlLocked(micant::abi::MICA_IOCTL_EXT4_READ_RANGE, &rr, sizeof(rr), rrInfo);
-                if (rrSt != 0) st = 0xC0000001u;
-                else actual = rr.outBytesRead;
-            } else {
-                auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
-                size_t ar = 0;
-                if (!ntfs.readFileRange(he->mftRecordNumber, byteOff, kBuf, toRead, ar)) st = 0xC0000001u;
-                else actual = static_cast<uint32_t>(ar);
+
+        if (req.isWrite) {
+            // Offset-addressed OVERLAPPED Write (supports arbitrary length up to 64 KiB + gap zero-extension!)
+            uint32_t reqTotal = req.length;
+            if (reqTotal > 0u) {
+                if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX &&
+                    byteOff + static_cast<uint64_t>(reqTotal) <= 65536ULL) {
+                    // Coherent Unified Cache Manager (Cc) offset write in 4 KiB chunks!
+                    while (actual < reqTotal) {
+                        uint32_t chunk = reqTotal - actual;
+                        if (chunk > 4096u) chunk = 4096u;
+                        if (!micant::km::smap::copyFromUser(kBuf, req.bufferVa + actual, chunk)) {
+                            return 0xC0000005ULL;
+                        }
+                        size_t ccWr = 0u;
+                        uint64_t newSz = he->fileSize;
+                        if (!cc.copyWrite(he->ccMapIdx, byteOff + actual, kBuf, chunk,
+                                          he->writeThrough, he->noBuffering, ccWr, newSz)) {
+                            st = 0xC0000001u;
+                            break;
+                        }
+                        he->fileSize = newSz;
+                        actual += static_cast<uint32_t>(ccWr);
+                        if (ccWr < chunk) break;
+                    }
+                    if (st == 0u && actual > 0u) {
+                        he->cursor = byteOff + actual;
+                        micant::km::fs_notify::BareMetalFsNotifyEngine::get().publishEvent(
+                            micant::abi::MICA_FILE_ACTION_MODIFIED, he->origPath[0] ? he->origPath : he->path
+                        );
+                    }
+                } else if (!he->isExt4 && byteOff + static_cast<uint64_t>(reqTotal) <= sizeof(s_ntfsSyscallWriteBuf)) {
+                    // Direct uncached NTFS 3.1 read-modify-write + sparse gap zero-fill!
+                    if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX) {
+                        (void)cc.flushMap(he->ccMapIdx, true, false, false, nullptr);
+                        cc.detachFileHandle(he->ccMapIdx);
+                        he->ccMapIdx = micant::km::cc_baremetal::INVALID_MAP_IDX;
+                    }
+                    auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
+                    size_t existingLen = 0u;
+                    if (he->fileSize > 0ULL) {
+                        (void)ntfs.readFile(he->path, s_ntfsSyscallWriteBuf, sizeof(s_ntfsSyscallWriteBuf), existingLen);
+                    }
+                    if (byteOff > existingLen) {
+                        std::memset(s_ntfsSyscallWriteBuf + existingLen, 0, static_cast<size_t>(byteOff - existingLen));
+                    }
+                    if (!micant::km::smap::copyFromUser(s_ntfsSyscallWriteBuf + byteOff, req.bufferVa, reqTotal)) {
+                        return 0xC0000005ULL;
+                    }
+                    size_t newTotal = static_cast<size_t>(byteOff) + reqTotal;
+                    if (existingLen > newTotal) newTotal = existingLen;
+                    if (!ntfs.writeFile(he->path, s_ntfsSyscallWriteBuf, newTotal)) {
+                        st = 0xC0000001u;
+                    } else {
+                        actual = reqTotal;
+                        he->fileSize = newTotal;
+                        he->cursor = byteOff + actual;
+                        micant::km::fs_notify::BareMetalFsNotifyEngine::get().publishEvent(
+                            micant::abi::MICA_FILE_ACTION_MODIFIED, he->origPath[0] ? he->origPath : he->path
+                        );
+                    }
+                } else {
+                    st = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+                }
             }
-            if (st == 0u && actual > 0u) {
-                if (!micant::km::smap::copyToUser(req.bufferVa, kBuf, actual)) return 0xC0000005ULL;
+        } else {
+            // Offset-addressed OVERLAPPED Read (Cc-coherent when cached, arbitrary chunked size when uncached!)
+            if (byteOff < he->fileSize && req.length > 0u) {
+                uint64_t rem64 = he->fileSize - byteOff;
+                uint32_t toReadTotal = (static_cast<uint64_t>(req.length) < rem64)
+                                     ? req.length : static_cast<uint32_t>(rem64);
+                while (actual < toReadTotal) {
+                    uint32_t chunk = toReadTotal - actual;
+                    if (chunk > 4096u) chunk = 4096u;
+                    size_t ar = 0u;
+                    if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX &&
+                        byteOff + actual + chunk <= 65536ULL) {
+                        if (!cc.copyRead(he->ccMapIdx, byteOff + actual, kBuf, chunk, he->noBuffering, ar)) {
+                            st = 0xC0000001u;
+                            break;
+                        }
+                    } else if (he->isExt4) {
+                        micant::abi::MicaExt4ReadRangeReq rr{};
+                        rr.inodeNum     = he->ext4Inode;
+                        rr.byteOffset   = static_cast<uint32_t>(byteOff + actual);
+                        rr.length       = chunk;
+                        rr.dstKernelPtr = reinterpret_cast<uint64_t>(kBuf);
+                        uint64_t rrInfo = 0;
+                        if (dispatchExt4VfsIoctlLocked(micant::abi::MICA_IOCTL_EXT4_READ_RANGE, &rr, sizeof(rr), rrInfo) != 0) {
+                            st = 0xC0000001u;
+                            break;
+                        }
+                        ar = rr.outBytesRead;
+                    } else {
+                        auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
+                        if (!ntfs.readFileRange(he->mftRecordNumber, byteOff + actual, kBuf, chunk, ar)) {
+                            st = 0xC0000001u;
+                            break;
+                        }
+                    }
+                    if (ar == 0u) break;
+                    if (!micant::km::smap::copyToUser(req.bufferVa + actual, kBuf, ar)) {
+                        return 0xC0000005ULL;
+                    }
+                    actual += static_cast<uint32_t>(ar);
+                    if (ar < chunk) break;
+                }
+                if (st == 0u) he->cursor = byteOff + actual;
             }
         }
         ov.internal     = st;

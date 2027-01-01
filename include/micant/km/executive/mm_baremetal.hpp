@@ -4450,6 +4450,13 @@ public:
                                           | PTE_DEMAND_ZERO;
                     BareMetalPaging::setRawLeafPte(cr3Phys, nextGuardVa, nextGuardPte);
                 }
+                // Update canonical NT_TIB.StackLimit (TEB+0x10) via physical identity map so MSVC __chkstk() tracks live growth!
+                constexpr uint64_t kPrimaryTebVa = 0x00000080'00300200ULL;
+                uint64_t tebPa = BareMetalPaging::getPhysicalAddress(cr3Phys, kPrimaryTebVa);
+                if (tebPa != 0ULL && *reinterpret_cast<const uint64_t*>(tebPa + 0x30) == kPrimaryTebVa) {
+                    auto* tebStackLim = reinterpret_cast<uint64_t*>(tebPa + 0x10);
+                    if (*tebStackLim > faultPage) *tebStackLim = faultPage;
+                }
                 return PageFaultResult::ResolvedSilent;
             }
             return PageFaultResult::GuardPageViolation;
@@ -4498,6 +4505,12 @@ public:
             }
             m_telemetry.stackExpansions++;
             m_telemetry.demandPagesResolved++;
+            constexpr uint64_t kPrimaryTebVa = 0x00000080'00300200ULL;
+            uint64_t tebPa = BareMetalPaging::getPhysicalAddress(cr3Phys, kPrimaryTebVa);
+            if (tebPa != 0ULL && *reinterpret_cast<const uint64_t*>(tebPa + 0x30) == kPrimaryTebVa) {
+                auto* tebStackLim = reinterpret_cast<uint64_t*>(tebPa + 0x10);
+                if (*tebStackLim > faultPage) *tebStackLim = faultPage;
+            }
             return PageFaultResult::ResolvedSilent;
         }
 

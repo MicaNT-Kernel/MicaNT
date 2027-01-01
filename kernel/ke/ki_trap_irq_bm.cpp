@@ -525,6 +525,13 @@ static micant::km::mm_baremetal::PageFaultResult HalpResolveApPageFault(
                                       | PTE_DEMAND_ZERO;
                 BareMetalPaging::setRawLeafPte(cr3Phys, nextGuardVa, nextGuardPte);
             }
+            if (apProc->tebVa != 0ULL) {
+                uint64_t tebPa = BareMetalPaging::getPhysicalAddress(cr3Phys, apProc->tebVa);
+                if (tebPa != 0ULL && *reinterpret_cast<const uint64_t*>(tebPa + 0x30) == apProc->tebVa) {
+                    auto* tebStackLim = reinterpret_cast<uint64_t*>(tebPa + 0x10);
+                    if (*tebStackLim > faultPage) *tebStackLim = faultPage;
+                }
+            }
             return PageFaultResult::ResolvedSilent;
         }
         return PageFaultResult::GuardPageViolation;
@@ -560,6 +567,13 @@ static micant::km::mm_baremetal::PageFaultResult HalpResolveApPageFault(
         if (!BareMetalPaging::mapVirtualPage(cr3Phys, faultPage, phys, stackFlags)) {
             BareMetalPfnAllocator::get().freePage(phys);
             return PageFaultResult::AccessViolation;
+        }
+        if (apProc->tebVa != 0ULL) {
+            uint64_t tebPa = BareMetalPaging::getPhysicalAddress(cr3Phys, apProc->tebVa);
+            if (tebPa != 0ULL && *reinterpret_cast<const uint64_t*>(tebPa + 0x30) == apProc->tebVa) {
+                auto* tebStackLim = reinterpret_cast<uint64_t*>(tebPa + 0x10);
+                if (*tebStackLim > faultPage) *tebStackLim = faultPage;
+            }
         }
         return PageFaultResult::ResolvedSilent;
     }

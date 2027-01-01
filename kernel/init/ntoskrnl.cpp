@@ -548,6 +548,7 @@ uint64_t openNtfsKernelHandle(const char* asciiPath, uint32_t desiredAccess, uin
         exists = ntfs.findPath(asciiPath, entry);
         createdNew = exists;
     } else if (disp == 2 || disp == 5) {
+        if (disp == 5 && !exists) return 0; // TRUNCATE_EXISTING requires file to exist!
         if (exists && entry.isDirectory) return 0;
         if (!ntfs.writeFile(asciiPath, "", 0)) return 0;
         exists = ntfs.findPath(asciiPath, entry);
@@ -581,7 +582,7 @@ uint64_t openNtfsKernelHandle(const char* asciiPath, uint32_t desiredAccess, uin
             s_kernelFileHandles[i].isExt4 = false;
             s_kernelFileHandles[i].writeThrough = (fileFlags & micant::abi::MICA_FILE_FLAG_WRITE_THROUGH) != 0u;
             s_kernelFileHandles[i].noBuffering  = (fileFlags & micant::abi::MICA_FILE_FLAG_NO_BUFFERING) != 0u;
-            s_kernelFileHandles[i].deleteOnClose   = false;
+            s_kernelFileHandles[i].deleteOnClose   = (fileFlags & 0x04000000u /*FILE_FLAG_DELETE_ON_CLOSE*/) != 0u;
             s_kernelFileHandles[i].isSymlinkHandle = false;
             s_kernelFileHandles[i].ext4Inode = 0;
             s_kernelFileHandles[i].ccMapIdx = micant::km::cc_baremetal::INVALID_MAP_IDX;
@@ -669,7 +670,7 @@ uint64_t openExt4KernelHandle(const char* relName, uint32_t desiredAccess, uint3
             s_kernelFileHandles[i].isExt4 = true;
             s_kernelFileHandles[i].writeThrough = (fileFlags & micant::abi::MICA_FILE_FLAG_WRITE_THROUGH) != 0u;
             s_kernelFileHandles[i].noBuffering  = (fileFlags & micant::abi::MICA_FILE_FLAG_NO_BUFFERING) != 0u;
-            s_kernelFileHandles[i].deleteOnClose   = false;
+            s_kernelFileHandles[i].deleteOnClose   = (fileFlags & 0x04000000u /*FILE_FLAG_DELETE_ON_CLOSE*/) != 0u;
             s_kernelFileHandles[i].isSymlinkHandle = false;
             s_kernelFileHandles[i].ext4Inode = infoReq.inodeNum;
             s_kernelFileHandles[i].ccMapIdx = micant::km::cc_baremetal::INVALID_MAP_IDX;
@@ -1741,7 +1742,16 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             if (childSlot < 0) {
                 UartSerial::print("  -> NtCreateUserProcess: Failed to spawn '");
                 UartSerial::print(asciiPath);
-                UartSerial::print("' -> STATUS_OBJECT_NAME_NOT_FOUND\r\n");
+                const char* unSym = micant::km::pe_baremetal::BareMetalPeLoader::getLastUnresolvedSym();
+                if (unSym && unSym[0] != '\0') {
+                    UartSerial::print("' (Unresolved IAT: ");
+                    UartSerial::print(micant::km::pe_baremetal::BareMetalPeLoader::getLastUnresolvedDll());
+                    UartSerial::print("!");
+                    UartSerial::print(unSym);
+                    UartSerial::print(")\r\n");
+                } else {
+                    UartSerial::print("' -> STATUS_OBJECT_NAME_NOT_FOUND\r\n");
+                }
                 return 0;
             }
             const auto* child = mp.getSlot(static_cast<size_t>(childSlot));
@@ -2170,6 +2180,23 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 ++len;
             }
             dllName[len] = '\0';
+            // Canonical Windows LdrLoadDll normalization: strip path prefix if System32/root & append ".dll" when extensionless!
+            const char* leaf = dllName;
+            for (size_t i = 0; dllName[i]; ++i) {
+                if (dllName[i] == '\\' || dllName[i] == '/') leaf = dllName + i + 1;
+            }
+            if (leaf != dllName) {
+                size_t k = 0;
+                while (leaf[k] && k + 1 < sizeof(dllName)) { dllName[k] = leaf[k]; ++k; }
+                dllName[k] = '\0';
+                len = k;
+            }
+            bool hasDot = false;
+            for (size_t i = 0; i < len; ++i) { if (dllName[i] == '.') { hasDot = true; break; } }
+            if (!hasDot && len > 0 && len + 4 < sizeof(dllName)) {
+                dllName[len++] = '.'; dllName[len++] = 'd'; dllName[len++] = 'l'; dllName[len++] = 'l';
+                dllName[len] = '\0';
+            }
 
             auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
             auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();

@@ -68,13 +68,20 @@ inline constexpr uint64_t PROC_VA_LARGE_IMAGE_BASE = 0x00000080'08000000ULL;
 inline constexpr size_t   PROC_LARGE_IMAGE_SIZE    = 16 * 1024 * 1024;      // 16 MiB large PE32+ EXE window
 
 inline constexpr uint64_t PROC_VA_DLL_BASE         = 0x00000080'10000000ULL;
-inline constexpr size_t   PROC_DLL_SIZE            = 8 * 1024 * 1024;       // 8 MiB on-demand PFN-mapped DLL arena (32 modules)
+inline constexpr size_t   PROC_DLL_SIZE            = 16 * 1024 * 1024;      // 16 MiB on-demand PFN-mapped DLL arena (32 modules, multi-MB retail DLLs)
 
 inline constexpr uint64_t PROC_VA_STACK_GUARD_LIMIT = 0x00000080'001F0000ULL; // 64 KiB auto-grow reserve (0x1F0000 = overflow tripwire)
 inline constexpr size_t   PROC_STACK_RESERVE_TOTAL  = 128 * 1024;             // 64 KiB reserved/guard + 64 KiB committed
 inline constexpr uint64_t PROC_VA_STACK_BASE        = 0x00000080'00200000ULL;
 inline constexpr size_t   PROC_STACK_SIZE           = 64 * 1024;  // 64 KB (16 x 4KB pages)
-inline constexpr uint64_t PROC_VA_STACK_TOP         = PROC_VA_STACK_BASE + PROC_STACK_SIZE - 8; // RSP % 16 == 8
+// Windows x64 ABI requires >= 32 B caller shadow/home space above entry RSP + (RSP % 16 == 8)!
+inline constexpr uint64_t PROC_VA_STACK_TOP         = PROC_VA_STACK_BASE + PROC_STACK_SIZE - 0x48ULL;
+
+// Milestone 145: 1 MiB Retail Application Stack (auto-selected when OptionalHeader.SizeOfStackReserve >= 512 KiB!)
+inline constexpr uint64_t PROC_VA_LARGE_STACK_GUARD_LIMIT = 0x00000080'07E00000ULL; // 960 KiB auto-grow reserve + 64 KiB committed
+inline constexpr size_t   PROC_LARGE_STACK_RESERVE_TOTAL  = 1024 * 1024;            // 1 MiB total stack reservation
+inline constexpr uint64_t PROC_VA_LARGE_STACK_BASE        = 0x00000080'07EF0000ULL; // Initial 64 KiB committed top
+inline constexpr uint64_t PROC_VA_LARGE_STACK_TOP         = PROC_VA_LARGE_STACK_BASE + PROC_STACK_SIZE - 0x48ULL;
 
 inline constexpr uint64_t PROC_VA_TEB_BASE   = 0x00000080'00300000ULL;
 inline constexpr size_t   PROC_TEB_SIZE      = 64 * 1024;  // 64 KB (16 x 4KB pages: PEB/TEB + Cmd/Env + 32-mod Ldr + TLS + 48 KiB API-Set v6)
@@ -180,6 +187,8 @@ struct Cr3ProcessSlot {
     uint64_t     entryPointVa{0};
     uint64_t     pebVa{PROC_VA_PEB};
     uint64_t     tebVa{PROC_VA_TEB};
+    uint64_t     stackGuardLimitVa{PROC_VA_STACK_GUARD_LIMIT};
+    uint64_t     stackTopVa{PROC_VA_STACK_BASE + PROC_STACK_SIZE};
 
     uint32_t     exeRelocs{0};
     uint32_t     exeImportsBound{0};
@@ -1758,6 +1767,11 @@ public:
         if (rawImgSize == 0 || rawImgSize > PROC_LARGE_IMAGE_SIZE) return -1;
         size_t mappedImgBytes = (rawImgSize + 4095u) & ~size_t{4095u};
         uint64_t chosenExeBase = (mappedImgBytes <= PROC_IMAGE_SIZE) ? PROC_VA_IMAGE_BASE : PROC_VA_LARGE_IMAGE_BASE;
+        const bool useLargeStack = (ntPeek->optionalHeader.sizeOfStackReserve >= 512u * 1024u);
+        const uint64_t chosenStackGuardLimit = useLargeStack ? PROC_VA_LARGE_STACK_GUARD_LIMIT : PROC_VA_STACK_GUARD_LIMIT;
+        const size_t   chosenStackReserve    = useLargeStack ? PROC_LARGE_STACK_RESERVE_TOTAL  : PROC_STACK_RESERVE_TOTAL;
+        const uint64_t chosenStackBase       = useLargeStack ? PROC_VA_LARGE_STACK_BASE        : PROC_VA_STACK_BASE;
+        const uint64_t chosenStackTop        = useLargeStack ? PROC_VA_LARGE_STACK_TOP         : PROC_VA_STACK_TOP;
 
         int freeSlot = -1;
         for (size_t i = 0; i < MAX_PROCS; ++i) {
@@ -1804,12 +1818,12 @@ public:
         uint64_t procCr3 = mm_baremetal::BareMetalPaging::cloneKernelPml4(m_kernelCr3Phys);
         if (procCr3 == 0) return -1;
 
-        // 3. Map exact demand-sized EXE pages + Stack + 32 KiB TEB/PEB/ApiSetMap
-        //    (DLL pages inside the 8 MiB DLL arena are mapped lazily on demand per DLL!)
+        // 3. Map exact demand-sized EXE pages + Stack (64 KiB committed of 128 KiB or 1 MiB reserve) + 64 KiB TEB/PEB/ApiSetMap
+        //    (DLL pages inside the 16 MiB DLL arena are mapped lazily on demand per DLL!)
         const uint64_t rwxUser = mm_baremetal::PTE_PRESENT | mm_baremetal::PTE_WRITABLE | mm_baremetal::PTE_USER;
-        if (!mm_baremetal::BareMetalPaging::mapPrivateUserRange(procCr3, chosenExeBase,      mappedImgBytes,  rwxUser) ||
-            !mm_baremetal::BareMetalPaging::mapPrivateUserRange(procCr3, PROC_VA_STACK_BASE, PROC_STACK_SIZE, rwxUser) ||
-            !mm_baremetal::BareMetalPaging::mapPrivateUserRange(procCr3, PROC_VA_TEB_BASE,   PROC_TEB_SIZE,   rwxUser)) {
+        if (!mm_baremetal::BareMetalPaging::mapPrivateUserRange(procCr3, chosenExeBase,   mappedImgBytes,  rwxUser) ||
+            !mm_baremetal::BareMetalPaging::mapPrivateUserRange(procCr3, chosenStackBase, PROC_STACK_SIZE, rwxUser) ||
+            !mm_baremetal::BareMetalPaging::mapPrivateUserRange(procCr3, PROC_VA_TEB_BASE, PROC_TEB_SIZE,  rwxUser)) {
             mm_baremetal::BareMetalPaging::destroyProcessPml4(procCr3);
             return -1;
         }
@@ -1834,10 +1848,12 @@ public:
         {
             micant::km::smap::SmapUserAccessGuard uac;
 
+            pe_baremetal::BareMetalPeLoader::clearLastUnresolved();
             slot.peLoader.initialize(
                 reinterpret_cast<uint8_t*>(PROC_VA_DLL_BASE), PROC_DLL_SIZE,
                 &mapDllRangeForCr3, procCr3
             );
+            slot.peLoader.setExeDirFromPath(ntfsExePath);
 
             mapped = slot.peLoader.mapAndRelocateImage(
                 rawExeBuf, exeBytes,
@@ -1856,18 +1872,50 @@ public:
             }
 
             if (mapped && importsOk && allDllsOk && exeMod.entryPointVa != 0) {
-                // 5. Populate canonical Windows x64 TEB (+0x30 Self, +0x40 PID, +0x48 TID, +0x58 StaticTLS, +0x60 PEB)
+                // 5. Populate canonical Windows x64 TEB (+0x00 ExceptionList, +0x08 StackBase, +0x10 StackLimit,
+                //    +0x30 Self, +0x40 PID, +0x48 TID, +0x58 StaticTLS, +0x60 PEB)
                 //    and PEB (+0x10 ImageBaseAddress, +0x68 ApiSetMap -> PEB+0x4000, +0x1000/+0x1400 CmdLine, +0x1600 Env)
                 pid = m_nextPid++;
                 tid = pid + 100;
                 std::memset(reinterpret_cast<void*>(PROC_VA_TEB_BASE), 0, PROC_TEB_SIZE);
+                *reinterpret_cast<uint64_t*>(PROC_VA_TEB + 0x00) = ~0ULL;
+                *reinterpret_cast<uint64_t*>(PROC_VA_TEB + 0x08) = chosenStackBase + PROC_STACK_SIZE;
+                *reinterpret_cast<uint64_t*>(PROC_VA_TEB + 0x10) = chosenStackBase;
                 *reinterpret_cast<uint64_t*>(PROC_VA_TEB + 0x30) = PROC_VA_TEB;
                 *reinterpret_cast<uint32_t*>(PROC_VA_TEB + 0x40) = pid;
                 *reinterpret_cast<uint32_t*>(PROC_VA_TEB + 0x48) = tid;
                 *reinterpret_cast<uint64_t*>(PROC_VA_TEB + 0x60) = PROC_VA_PEB;
 
-                // Canonical Windows x64 PEB.ImageBaseAddress (+0x10) & PEB.ApiSetMap (+0x68 -> PEB+0x4000)
+                // Canonical Windows x64 PEB.ImageBaseAddress (+0x10), PEB.Ldr (+0x18),
+                // PEB.ProcessParameters (+0x20), PEB.FastPebLock (+0x38), PEB.ApiSetMap (+0x68),
+                // & OS version/processor fields (+0xB8/+0x118..+0x124)!
                 *reinterpret_cast<uint64_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_IMAGE_BASE_OFFSET) = exeMod.baseVa;
+                const uint64_t pebLdrVa    = PROC_VA_PEB + 0x0E00ULL;
+                const uint64_t pebParamsVa = PROC_VA_PEB + 0x0E80ULL;
+                const uint64_t pebLockVa   = PROC_VA_PEB + 0x0F80ULL;
+                *reinterpret_cast<uint32_t*>(pebLdrVa + 0x00) = 0x58u; // PEB_LDR_DATA.Length
+                *reinterpret_cast<uint8_t*>(pebLdrVa  + 0x04) = 1u;    // PEB_LDR_DATA.Initialized
+                *reinterpret_cast<uint64_t*>(pebLdrVa + 0x10) = pebLdrVa + 0x10; // InLoadOrder.Flink
+                *reinterpret_cast<uint64_t*>(pebLdrVa + 0x18) = pebLdrVa + 0x10; // InLoadOrder.Blink
+                *reinterpret_cast<uint64_t*>(pebLdrVa + 0x20) = pebLdrVa + 0x20; // InMemoryOrder.Flink
+                *reinterpret_cast<uint64_t*>(pebLdrVa + 0x28) = pebLdrVa + 0x20; // InMemoryOrder.Blink
+                *reinterpret_cast<uint64_t*>(pebLdrVa + 0x30) = pebLdrVa + 0x30; // InInitOrder.Flink
+                *reinterpret_cast<uint64_t*>(pebLdrVa + 0x38) = pebLdrVa + 0x30; // InInitOrder.Blink
+                *reinterpret_cast<uint64_t*>(PROC_VA_PEB + 0x18) = pebLdrVa;
+                *reinterpret_cast<uint32_t*>(pebParamsVa + 0x00) = 0x100u; // MaximumLength
+                *reinterpret_cast<uint32_t*>(pebParamsVa + 0x04) = 0x100u; // Length
+                *reinterpret_cast<uint32_t*>(pebParamsVa + 0x08) = 1u;     // RTL_USER_PROC_PARAMS_NORMALIZED
+                *reinterpret_cast<uint64_t*>(pebParamsVa + 0x20) = 0x10ULL; // StandardInput
+                *reinterpret_cast<uint64_t*>(pebParamsVa + 0x28) = 0x14ULL; // StandardOutput
+                *reinterpret_cast<uint64_t*>(pebParamsVa + 0x30) = 0x18ULL; // StandardError
+                *reinterpret_cast<uint64_t*>(pebParamsVa + 0x80) = PROC_VA_PEB + micant::abi::MICA_PEB_ENV_OFFSET;
+                *reinterpret_cast<uint64_t*>(PROC_VA_PEB + 0x20) = pebParamsVa;
+                *reinterpret_cast<uint64_t*>(PROC_VA_PEB + 0x38) = pebLockVa;
+                *reinterpret_cast<uint32_t*>(PROC_VA_PEB + 0xB8)  = 4u;     // NumberOfProcessors
+                *reinterpret_cast<uint32_t*>(PROC_VA_PEB + 0x118) = 10u;    // OSMajorVersion
+                *reinterpret_cast<uint32_t*>(PROC_VA_PEB + 0x11C) = 0u;     // OSMinorVersion
+                *reinterpret_cast<uint16_t*>(PROC_VA_PEB + 0x120) = 22631u; // OSBuildNumber
+                *reinterpret_cast<uint32_t*>(PROC_VA_PEB + 0x124) = 2u;     // OSPlatformId (VER_PLATFORM_WIN32_NT)
                 const uint64_t apiSetVa = PROC_VA_PEB + micant::abi::MICA_PEB_APISET_TABLE_OFFSET;
                 (void)micant::abi::buildApiSetNamespaceV6(
                     reinterpret_cast<uint8_t*>(apiSetVa), micant::abi::MICA_PEB_APISET_TABLE_SIZE
@@ -1935,7 +1983,7 @@ public:
                     auto* cmdA = reinterpret_cast<char*>(PROC_VA_PEB + 0x1000ULL);
                     auto* cmdW = reinterpret_cast<uint16_t*>(PROC_VA_PEB + 0x1400ULL);
                     size_t ci = 0;
-                    while (effectiveCmd[ci] && ci < 250) {
+                    while (effectiveCmd[ci] && ci < 254) {
                         cmdA[ci] = effectiveCmd[ci];
                         cmdW[ci] = static_cast<uint16_t>(static_cast<unsigned char>(effectiveCmd[ci]));
                         ++ci;
@@ -1954,15 +2002,15 @@ public:
                 }
                 const uint64_t rwNxUser = mm_baremetal::PTE_PRESENT | mm_baremetal::PTE_WRITABLE |
                                           mm_baremetal::PTE_USER | mm_baremetal::PTE_NO_EXECUTE;
-                mm_baremetal::BareMetalPaging::protectPageRange(procCr3, PROC_VA_STACK_BASE, PROC_STACK_SIZE, rwNxUser);
-                mm_baremetal::BareMetalPaging::protectPageRange(procCr3, PROC_VA_TEB_BASE,   PROC_TEB_SIZE,   rwNxUser);
-                // Arm initial hardware Stack Guard Page immediately below initial 64 KiB stack (0x80'001FF000)
+                mm_baremetal::BareMetalPaging::protectPageRange(procCr3, chosenStackBase,  PROC_STACK_SIZE, rwNxUser);
+                mm_baremetal::BareMetalPaging::protectPageRange(procCr3, PROC_VA_TEB_BASE, PROC_TEB_SIZE,   rwNxUser);
+                // Arm initial hardware Stack Guard Page immediately below initial 64 KiB committed stack!
                 const uint64_t stackGuardPte =
                     (mm_baremetal::BareMetalPaging::win32ProtectToUserPteFlags(
                         mm_baremetal::PAGE_READWRITE | mm_baremetal::PAGE_GUARD) & ~mm_baremetal::PTE_PRESENT)
                     | mm_baremetal::PTE_DEMAND_ZERO;
                 mm_baremetal::BareMetalPaging::setRawLeafPte(
-                    procCr3, PROC_VA_STACK_BASE - mm_baremetal::PAGE_SIZE_4KB, stackGuardPte
+                    procCr3, chosenStackBase - mm_baremetal::PAGE_SIZE_4KB, stackGuardPte
                 );
             }
         }
@@ -1993,6 +2041,8 @@ public:
         slot.entryPointVa = exeMod.entryPointVa;
         slot.pebVa = PROC_VA_PEB;
         slot.tebVa = PROC_VA_TEB;
+        slot.stackGuardLimitVa = chosenStackGuardLimit;
+        slot.stackTopVa = chosenStackBase + PROC_STACK_SIZE;
         slot.exeRelocs = exeMod.relocsApplied;
         slot.exeImportsBound = exeMod.importsBound;
         slot.exeSizeOfImage = exeMod.sizeOfImage;
@@ -2007,7 +2057,7 @@ public:
         slot.vadTable.initialize();
         slot.vadTable.registerRegion(exeMod.baseVa,    mappedImgBytes, mm_baremetal::MEM_COMMIT, mm_baremetal::PAGE_EXECUTE_READWRITE);
         slot.vadTable.registerRegion(PROC_VA_DLL_BASE, PROC_DLL_SIZE,  mm_baremetal::MEM_COMMIT, mm_baremetal::PAGE_EXECUTE_READWRITE);
-        slot.vadTable.registerRegion(PROC_VA_STACK_GUARD_LIMIT, PROC_STACK_RESERVE_TOTAL, mm_baremetal::MEM_COMMIT | mm_baremetal::MEM_RESERVE, mm_baremetal::PAGE_READWRITE, true);
+        slot.vadTable.registerRegion(chosenStackGuardLimit, chosenStackReserve, mm_baremetal::MEM_COMMIT | mm_baremetal::MEM_RESERVE, mm_baremetal::PAGE_READWRITE, true);
         slot.vadTable.registerRegion(PROC_VA_TEB_BASE, PROC_TEB_SIZE,  mm_baremetal::MEM_COMMIT, mm_baremetal::PAGE_READWRITE);
         slot.vadTable.setNextDynamicVa(PROC_VA_HEAP_BASE);
         if (exeMod.sizeOfImage > 262144u) {
@@ -2021,7 +2071,7 @@ public:
                                 : exeMod.entryPointVa;
         slot.trapFrame.cs     = micant::cpu::SELECTOR_UCODE64;
         slot.trapFrame.rflags = 0x00000202ULL; // IF=1!
-        slot.trapFrame.rsp    = PROC_VA_STACK_TOP;
+        slot.trapFrame.rsp    = chosenStackTop;
         slot.trapFrame.ss     = micant::cpu::SELECTOR_UDATA64;
 
         // Clean deterministic x87/SSE2 state (FCW = 0x037F, MXCSR = 0x1F80) so new processes never inherit stale XMMs
@@ -4520,8 +4570,10 @@ public:
         outPrioClass    = s.priorityClass;
         outPrio         = static_cast<uint32_t>(s.dynamicPriority);
         outTebVa        = s.tebVa;
-        outStackVa      = (s.trapFrame.rsp >= PROC_VA_STACK_GUARD_LIMIT && s.trapFrame.rsp < PROC_VA_STACK_BASE + PROC_STACK_SIZE)
-                          ? s.trapFrame.rsp : PROC_VA_STACK_BASE;
+        const uint64_t procStackLow  = s.stackGuardLimitVa ? s.stackGuardLimitVa : PROC_VA_STACK_GUARD_LIMIT;
+        const uint64_t procStackHigh = s.stackTopVa        ? s.stackTopVa        : (PROC_VA_STACK_BASE + PROC_STACK_SIZE);
+        outStackVa      = (s.trapFrame.rsp >= procStackLow && s.trapFrame.rsp < procStackHigh)
+                          ? s.trapFrame.rsp : (procStackHigh - PROC_STACK_SIZE);
         std::memset(&outCtx, 0, sizeof(outCtx));
         outCtx.contextFlags = micant::abi::MICA_CTX64_ALL;
         outCtx.dr0 = s.dr0; outCtx.dr1 = s.dr1; outCtx.dr2 = s.dr2;
@@ -4565,7 +4617,7 @@ public:
 
         // Safely read up to stackCap bytes from target process's live stack
         if (outStackBuf && stackCap > 0u) {
-            uint64_t stackEnd = PROC_VA_STACK_BASE + PROC_STACK_SIZE;
+            uint64_t stackEnd = procStackHigh;
             if (outStackVa < stackEnd) {
                 uint64_t avail = stackEnd - outStackVa;
                 size_t want = (avail < stackCap) ? static_cast<size_t>(avail) : static_cast<size_t>(stackCap);

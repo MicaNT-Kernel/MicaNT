@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstring>
 #include "micant/shared/abi/apiset.hpp"
+#include "micant/km/executive/mm_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 
 namespace micant::km::pe_baremetal {
@@ -215,14 +216,17 @@ private:
     size_t             m_dllArenaOffset{0};
     MapRangeCallbackFn m_mapRangeCb{nullptr};
     uint64_t           m_mapRangeCtx{0};
+    char               m_exeDirPath[96]{};
 
-    // Global Milestone 54/64 PE32+ Loader telemetry counters (across all processes)
+    // Global Milestone 54/64/145 PE32+ Loader telemetry & diagnostic counters (across all processes)
     static inline volatile uint32_t s_forwardedExportsResolved{0};
     static inline volatile uint32_t s_ordinalImportsResolved{0};
     static inline volatile uint32_t s_tlsModulesDetected{0};
     static inline volatile uint32_t s_dynamicLoadsTotal{0};
     static inline volatile uint32_t s_dynamicUnloadsTotal{0};
     static inline volatile uint32_t s_apiSetResolvesTotal{0};
+    static inline char              s_lastUnresolvedDll[64]{};
+    static inline char              s_lastUnresolvedSym[96]{};
 
     static inline char toLowerAscii(char c) noexcept {
         return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
@@ -663,8 +667,41 @@ public:
         return 0;
     }
 
+    static void clearLastUnresolved() noexcept {
+        s_lastUnresolvedDll[0] = '\0';
+        s_lastUnresolvedSym[0] = '\0';
+    }
+    static const char* getLastUnresolvedDll() noexcept { return s_lastUnresolvedDll; }
+    static const char* getLastUnresolvedSym() noexcept { return s_lastUnresolvedSym; }
+
+    void setExeDirFromPath(const char* exePath) noexcept {
+        m_exeDirPath[0] = '\0';
+        if (!exePath || !exePath[0]) return;
+        const char* p = exePath;
+        if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':') p += 2;
+        const char* lastSlash = nullptr;
+        for (const char* q = p; *q; ++q) {
+            if (*q == '\\' || *q == '/') lastSlash = q;
+        }
+        if (!lastSlash) {
+            m_exeDirPath[0] = '\\';
+            m_exeDirPath[1] = '\0';
+            return;
+        }
+        size_t len = static_cast<size_t>(lastSlash - p) + 1u;
+        size_t out = 0u;
+        if (p[0] != '\\' && p[0] != '/' && out + 1u < sizeof(m_exeDirPath)) {
+            m_exeDirPath[out++] = '\\';
+        }
+        for (size_t i = 0u; i < len && out + 1u < sizeof(m_exeDirPath); ++i) {
+            m_exeDirPath[out++] = (p[i] == '/') ? '\\' : p[i];
+        }
+        m_exeDirPath[out] = '\0';
+    }
+
     /**
-     * @brief Dynamically load a System32 DLL directly off the live mounted NTFS 3.1 partition via AHCI/NVMe DMA.
+     * @brief Dynamically load a System32 (or side-by-side EXE directory) DLL directly off the live
+     *        mounted NTFS 3.1 partition via AHCI/NVMe DMA (supports multi-MB retail DLLs up to 8 MiB!).
      */
     const LoadedPeModule* loadSystemDllFromNtfs(
         ntfs_baremetal::BareMetalNtfsVolume& ntfs,
@@ -693,31 +730,92 @@ public:
         }
         if (slot >= MAX_MODULES) return nullptr;
 
-        char fullPath[128]{};
-        const char* prefix = "\\Windows\\System32\\";
-        size_t pos = 0;
-        while (prefix[pos] && pos + 1 < sizeof(fullPath)) { fullPath[pos] = prefix[pos]; ++pos; }
-        for (size_t i = 0; dllName[i] && pos + 1 < sizeof(fullPath); ++i) fullPath[pos++] = dllName[i];
-        fullPath[pos] = '\0';
+        // Authentic Win32 DLL search order: 1) EXE directory (side-by-side e.g. 7z.dll), 2) \Windows\System32\, 3) root
+        auto buildPath = [](char* dst, size_t cap, const char* prefix, const char* leaf) noexcept {
+            size_t pos = 0u;
+            while (prefix[pos] && pos + 1u < cap) { dst[pos] = prefix[pos]; ++pos; }
+            for (size_t i = 0u; leaf[i] && pos + 1u < cap; ++i) dst[pos++] = leaf[i];
+            dst[pos] = '\0';
+        };
 
-        size_t bytesRead = 0;
-        if (!ntfs.readFile(fullPath, s_dllRawReadBuf, sizeof(s_dllRawReadBuf), bytesRead) || bytesRead < sizeof(DosHeader)) {
+        ntfs_baremetal::NtfsDirEntry dirEnt{};
+        bool found = false;
+        char fullPath[128]{};
+        if (m_exeDirPath[0] != '\0' && !equalIgnoreCase(m_exeDirPath, "\\Windows\\System32\\")) {
+            buildPath(fullPath, sizeof(fullPath), m_exeDirPath, dllName);
+            found = ntfs.findPath(fullPath, dirEnt) && !dirEnt.isDirectory;
+        }
+        if (!found) {
+            buildPath(fullPath, sizeof(fullPath), "\\Windows\\System32\\", dllName);
+            found = ntfs.findPath(fullPath, dirEnt) && !dirEnt.isDirectory;
+        }
+        if (!found) {
+            buildPath(fullPath, sizeof(fullPath), "\\", dllName);
+            found = ntfs.findPath(fullPath, dirEnt) && !dirEnt.isDirectory;
+        }
+        if (!found || dirEnt.fileSize < sizeof(DosHeader) || dirEnt.fileSize > 8u * 1024u * 1024u) {
             return nullptr;
         }
 
+        const uint8_t* rawBuf = s_dllRawReadBuf;
+        size_t bytesRead = 0u;
+        uint64_t stagePhys = 0ULL;
+        size_t stagePages = 0u;
+        size_t fileBytes = static_cast<size_t>(dirEnt.fileSize);
+
+        if (fileBytes <= sizeof(s_dllRawReadBuf)) {
+            if (!ntfs.readFileRange(dirEnt.mftRecordNumber, 0ULL, s_dllRawReadBuf, sizeof(s_dllRawReadBuf), bytesRead) ||
+                bytesRead < sizeof(DosHeader)) {
+                return nullptr;
+            }
+        } else {
+            // Multi-MB retail DLL (e.g. 7z.dll 1.90 MiB): temporary contiguous PFNs reclaimed immediately!
+            stagePages = (fileBytes + 4095u) / 4096u;
+            stagePhys = mm_baremetal::BareMetalPfnAllocator::get().allocateContiguousPages(stagePages);
+            if (stagePhys == 0ULL) return nullptr;
+            auto* stagePtr = reinterpret_cast<uint8_t*>(stagePhys);
+            while (bytesRead < fileBytes) {
+                size_t chunk = fileBytes - bytesRead;
+                if (chunk > 262144u) chunk = 262144u;
+                size_t got = 0u;
+                if (!ntfs.readFileRange(dirEnt.mftRecordNumber, bytesRead, stagePtr + bytesRead, chunk, got) || got == 0u) {
+                    mm_baremetal::BareMetalPfnAllocator::get().freeContiguousPages(stagePhys, stagePages);
+                    return nullptr;
+                }
+                bytesRead += got;
+            }
+            rawBuf = stagePtr;
+        }
+
         // Peek SizeOfImage to allocate exact page-aligned space in Ring 3 DLL arena
-        const auto* dos = reinterpret_cast<const DosHeader*>(s_dllRawReadBuf);
-        if (dos->e_magic != 0x5A4D || dos->e_lfanew < 0) return nullptr;
+        const auto* dos = reinterpret_cast<const DosHeader*>(rawBuf);
+        if (dos->e_magic != 0x5A4D || dos->e_lfanew < 0) {
+            if (stagePhys) mm_baremetal::BareMetalPfnAllocator::get().freeContiguousPages(stagePhys, stagePages);
+            return nullptr;
+        }
         size_t ntOff = static_cast<size_t>(dos->e_lfanew);
-        if (ntOff + sizeof(NtHeaders64) > bytesRead) return nullptr;
-        const auto* nt = reinterpret_cast<const NtHeaders64*>(s_dllRawReadBuf + ntOff);
-        if (nt->signature != 0x00004550u || nt->optionalHeader.magic != 0x020Bu) return nullptr;
+        if (ntOff + sizeof(NtHeaders64) > bytesRead) {
+            if (stagePhys) mm_baremetal::BareMetalPfnAllocator::get().freeContiguousPages(stagePhys, stagePages);
+            return nullptr;
+        }
+        const auto* nt = reinterpret_cast<const NtHeaders64*>(rawBuf + ntOff);
+        if (nt->signature != 0x00004550u || nt->optionalHeader.magic != 0x020Bu) {
+            if (stagePhys) mm_baremetal::BareMetalPfnAllocator::get().freeContiguousPages(stagePhys, stagePages);
+            return nullptr;
+        }
 
         uint32_t imgSize = nt->optionalHeader.sizeOfImage;
         uint8_t* destMem = allocDllRegion(imgSize);
-        if (!destMem) return nullptr;
+        if (!destMem) {
+            if (stagePhys) mm_baremetal::BareMetalPfnAllocator::get().freeContiguousPages(stagePhys, stagePages);
+            return nullptr;
+        }
 
-        if (!mapAndRelocateImage(s_dllRawReadBuf, bytesRead, destMem, imgSize, dllName, m_modules[slot])) {
+        bool mappedOk = mapAndRelocateImage(rawBuf, bytesRead, destMem, imgSize, dllName, m_modules[slot]);
+        if (stagePhys) {
+            mm_baremetal::BareMetalPfnAllocator::get().freeContiguousPages(stagePhys, stagePages);
+        }
+        if (!mappedOk) {
             return nullptr;
         }
         m_modules[slot].loadCount = isDynamicLoad ? 1u : 0xFFFFu;
@@ -726,7 +824,7 @@ public:
             __atomic_fetch_add(&s_dynamicLoadsTotal, 1u, __ATOMIC_RELAXED);
         }
 
-        // Recursively bind any imports this DLL requires from other System32 DLLs
+        // Recursively bind any imports this DLL requires from other System32 / side-by-side DLLs
         bindImportsFromNtfs(ntfs, m_modules[slot]);
         return &m_modules[slot];
     }
@@ -788,6 +886,27 @@ public:
                     mod.importsBound++;
                 } else {
                     mod.importsUnresolved++;
+                    if (s_lastUnresolvedSym[0] == '\0') {
+                        copyName(s_lastUnresolvedDll, dllName, sizeof(s_lastUnresolvedDll));
+                        if ((entry & (1ULL << 63)) != 0) {
+                            uint16_t ord = static_cast<uint16_t>(entry & 0xFFFFu);
+                            s_lastUnresolvedSym[0] = '#';
+                            char digs[8]{};
+                            int d = 0;
+                            uint32_t v = ord;
+                            do { digs[d++] = static_cast<char>('0' + (v % 10u)); v /= 10u; } while (v > 0u && d < 7);
+                            for (int k = 0; k < d; ++k) s_lastUnresolvedSym[1 + k] = digs[d - 1 - k];
+                            s_lastUnresolvedSym[1 + d] = '\0';
+                        } else {
+                            uint32_t ibnRva = static_cast<uint32_t>(entry & 0xFFFFFFFFu);
+                            if (ibnRva + 2 < mod.sizeOfImage) {
+                                const auto* ibn = reinterpret_cast<const ImportByName*>(mod.mappedBase + ibnRva);
+                                copyName(s_lastUnresolvedSym, ibn->name, sizeof(s_lastUnresolvedSym));
+                            } else {
+                                copyName(s_lastUnresolvedSym, "<bad-rva>", sizeof(s_lastUnresolvedSym));
+                            }
+                        }
+                    }
                 }
             }
             ++desc;

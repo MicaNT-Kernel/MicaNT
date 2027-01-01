@@ -5217,6 +5217,21 @@ def main():
         run_command(cmd_m144_uefi, "win32_uefi_hotpath144_test.exe")
         print(f"      {GREEN}Compiled win32_uefi_hotpath144_test.exe ({m144_uefi_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT — UEFI Boot & Firmware Live Hot-Path 100%){RESET}")
 
+    # Milestone 145: Track 1 Real Retail Win64 App Compatibility (1 MiB Stack, Canonical NT_TIB, OVERLAPPED NTFS R/W, 42 Win32 APIs for Unmodified sqlite3.exe!)
+    m145_compat_src = repo_root / "tools" / "win32_compat145_test.cpp"
+    if kernel32_implib.exists() and m145_compat_src.exists():
+        m145_compat_out = system32 / "win32_compat145_test.exe"
+        cmd_m145_compat = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-Wl,--stack,1048576",
+            "-nostdlib", str(m145_compat_src), str(kernel32_implib), "-o", str(m145_compat_out)
+        ]
+        run_command(cmd_m145_compat, "win32_compat145_test.exe")
+        print(f"      {GREEN}Compiled win32_compat145_test.exe ({m145_compat_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT, 1 MiB stack — Track 1 Retail Win64 Compat){RESET}")
+
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
         shutil.copy2(cmd_exe, micant_efi_dir / "app.exe")
