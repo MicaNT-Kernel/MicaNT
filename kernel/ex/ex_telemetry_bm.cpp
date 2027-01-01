@@ -1827,6 +1827,55 @@ void HalpFillIoFs137Telemetry(
     tel.apIoFs137Calls = __atomic_load_n(&s_apIoFs137Calls, __ATOMIC_ACQUIRE);
 }
 
+void HalpFillMmHotPath138Telemetry(
+    micant::abi::MicaMmHotPath138Telemetry& tel,
+    bool isAp
+) noexcept {
+    static volatile uint32_t s_apMm138Calls = 0u;
+    if (isAp) __atomic_add_fetch(&s_apMm138Calls, 1u, __ATOMIC_RELAXED);
+
+    std::memset(&tel, 0, sizeof(tel));
+    tel.magic = micant::abi::MICA_M138_MMHP_MAGIC;
+
+    const auto& hmbTel = micant::km::hmb_pagefile::HmbPagefileManager::get().getTelemetry();
+    const auto& mm138  = micant::km::mm138::BareMetalMmHotPath138Engine::get();
+    const auto& kpool  = micant::km::mm_baremetal::BareMetalHmbKernelPool::get();
+    const auto& sysLdr = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+
+    tel.hmbLz77SwapOuts     = hmbTel.lz77SwapOuts;
+    tel.hmbLz77FaultIns     = hmbTel.lz77Hits;
+    tel.hmbZSwapActiveSlots = static_cast<uint32_t>(micant::km::hmb_pagefile::HmbZSwapEngine::get().getActiveZSlots());
+    tel.hmbLastLz77Bytes    = hmbTel.lastLz77CompBytes;
+
+    tel.wwQueriesTotal       = mm138.getWwQueriesTotal();
+    tel.wwResetsTotal        = mm138.getWwResetsTotal();
+    tel.wwDirtyPagesReported = mm138.getWwDirtyPagesReported();
+    tel.wwLastDirtyCount     = mm138.getWwLastDirtyCount();
+
+    tel.awePagesActive         = mm138.getAwePagesActive();
+    tel.awePagesAllocatedTotal = mm138.getAwePagesAllocated();
+    tel.awePagesFreedTotal     = mm138.getAwePagesFreed();
+    tel.aweMapsTotal           = mm138.getAweMapsTotal();
+    tel.aweUnmapsTotal         = mm138.getAweUnmapsTotal();
+
+    tel.livePartitionsActive  = mm138.getPartitionsActive();
+    tel.livePartitionsCreated = mm138.getPartitionsCreated();
+    tel.liveQuotaRejections   = mm138.getQuotaRejections();
+    tel.liveNumaNode1Allocs   = mm138.getNumaNode1Allocs();
+    tel.liveCommittedPagesNow = mm138.getTotalCommittedPagesNow();
+
+    tel.livePoolTagTrackedCount = kpool.getLivePoolTagCount();
+    uint32_t m138A = 0u, m138F = 0u;
+    uint64_t m138B = 0ULL;
+    (void)kpool.queryLivePoolTag(0x3833314Du /*'M138'*/, m138A, m138F, m138B);
+    tel.livePoolTagM138Allocs      = m138A;
+    tel.livePoolTagM138Frees       = m138F;
+    tel.livePoolTagM138ActiveBytes = m138B;
+
+    tel.wdk736Calls  = sysLdr.getWdk736Calls();
+    tel.apMm138Calls = __atomic_load_n(&s_apMm138Calls, __ATOMIC_ACQUIRE);
+}
+
 KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
 }

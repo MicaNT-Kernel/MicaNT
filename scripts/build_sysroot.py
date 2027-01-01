@@ -5119,6 +5119,20 @@ def main():
         run_command(cmd_m137_io, "win32_iofs137_test.exe")
         print(f"      {GREEN}Compiled win32_iofs137_test.exe ({m137_io_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT — I/O, Storage, Cache & FS 100% Closure){RESET}")
 
+    # Milestone 138: Pillar 5 Memory Manager & HMB 2.0 True 100% Live Hot-Path Closure (LZ77 #PF + Win32 WriteWatch + Win32 AWE + Live Partition Quota + Live Pool Tags + 736 WDK!)
+    m138_mm_src = repo_root / "tools" / "win32_mm_hotpath138_test.cpp"
+    if kernel32_implib.exists() and m138_mm_src.exists():
+        m138_mm_out = system32 / "win32_mm_hotpath138_test.exe"
+        cmd_m138_mm = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m138_mm_src), str(kernel32_implib), "-o", str(m138_mm_out)
+        ]
+        run_command(cmd_m138_mm, "win32_mm_hotpath138_test.exe")
+        print(f"      {GREEN}Compiled win32_mm_hotpath138_test.exe ({m138_mm_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT — MM & HMB 2.0 Live Hot-Path 100%){RESET}")
+
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
         shutil.copy2(cmd_exe, micant_efi_dir / "app.exe")

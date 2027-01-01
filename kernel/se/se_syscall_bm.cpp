@@ -3016,6 +3016,144 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return static_cast<uint64_t>(st);
     }
 
+    if (ssn == 0x183) { // NtGetWriteWatch (Milestone 138: Live Hardware PTE_DIRTY Bit 6!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaWriteWatchReq)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaWriteWatchReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        uint64_t cr3 = 0ULL;
+#if defined(__x86_64__)
+        __asm__ __volatile__("mov %%cr3, %0" : "=r"(cr3));
+#endif
+        uint64_t addrs[64]{};
+        uint64_t cnt = (req.inOutCount > 64ULL) ? 64ULL : req.inOutCount;
+        uint32_t gran = 4096u;
+        uint32_t st = micant::km::mm138::BareMetalMmHotPath138Engine::get().getWriteWatch(
+            cr3 & micant::km::mm_baremetal::PTE_PHYS_MASK,
+            micant::km::mm_baremetal::BareMetalVadTable::get(),
+            req.flags, req.baseAddress, req.regionSize, addrs, cnt, gran
+        );
+        req.status         = st;
+        req.inOutCount     = cnt;
+        req.outGranularity = gran;
+        if (st == 0u && cnt > 0ULL && req.outAddressesPtr != 0ULL) {
+            if (!micant::km::smap::copyToUser(req.outAddressesPtr, addrs, static_cast<size_t>(cnt * sizeof(uint64_t)))) {
+                return 0xC0000005ULL;
+            }
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x184) { // NtResetWriteWatch (Milestone 138: Live Hardware PTE_DIRTY Clear + INVLPG!)
+        uint64_t cr3 = 0ULL;
+#if defined(__x86_64__)
+        __asm__ __volatile__("mov %%cr3, %0" : "=r"(cr3));
+#endif
+        uint32_t st = micant::km::mm138::BareMetalMmHotPath138Engine::get().resetWriteWatch(
+            cr3 & micant::km::mm_baremetal::PTE_PHYS_MASK,
+            micant::km::mm_baremetal::BareMetalVadTable::get(),
+            arg1, arg2
+        );
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x185) { // NtAllocateUserPhysicalPages (Milestone 138: Live Win32 AWE NUMA PFN Alloc!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaAweAllocReq)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaAweAllocReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        const auto* curP = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().getCurrentProcess();
+        uint32_t callerPid = curP ? curP->pid : 4u;
+        uint64_t pfns[32]{};
+        uint64_t cnt = (req.inOutPageCount > 32ULL) ? 32ULL : req.inOutPageCount;
+        uint32_t st = micant::km::mm138::BareMetalMmHotPath138Engine::get().allocateUserPhysicalPages(
+            callerPid, req.preferredNode, cnt, pfns
+        );
+        req.status         = st;
+        req.inOutPageCount = cnt;
+        if (st == 0u && cnt > 0ULL && req.pfnArrayPtr != 0ULL) {
+            if (!micant::km::smap::copyToUser(req.pfnArrayPtr, pfns, static_cast<size_t>(cnt * sizeof(uint64_t)))) {
+                return 0xC0000005ULL;
+            }
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x186) { // NtMapUserPhysicalPages (Milestone 138: Live Win32 AWE CR3 Bank-Switching!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaAweMapReq)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaAweMapReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        const auto* curP = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().getCurrentProcess();
+        uint32_t callerPid = curP ? curP->pid : 4u;
+        uint64_t cr3 = 0ULL;
+#if defined(__x86_64__)
+        __asm__ __volatile__("mov %%cr3, %0" : "=r"(cr3));
+#endif
+        uint64_t pfns[32]{};
+        const uint64_t* pfnPtr = nullptr;
+        if (req.pfnArrayPtr != 0ULL && req.numberOfPages > 0ULL && req.numberOfPages <= 32ULL) {
+            if (!micant::km::smap::copyFromUser(pfns, req.pfnArrayPtr, static_cast<size_t>(req.numberOfPages * sizeof(uint64_t)))) {
+                return 0xC0000005ULL;
+            }
+            pfnPtr = pfns;
+        }
+        uint32_t mapped = 0u;
+        uint32_t st = micant::km::mm138::BareMetalMmHotPath138Engine::get().mapUserPhysicalPages(
+            callerPid, cr3 & micant::km::mm_baremetal::PTE_PHYS_MASK,
+            micant::km::mm_baremetal::BareMetalVadTable::get(),
+            req.virtualAddress, req.numberOfPages, pfnPtr, mapped
+        );
+        req.status      = st;
+        req.mappedCount = mapped;
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x187) { // NtFreeUserPhysicalPages (Milestone 138: Live Win32 AWE Zero-Leak Free!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaAweAllocReq)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaAweAllocReq req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        const auto* curP = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().getCurrentProcess();
+        uint32_t callerPid = curP ? curP->pid : 4u;
+        uint64_t pfns[32]{};
+        uint64_t cnt = (req.inOutPageCount > 32ULL) ? 32ULL : req.inOutPageCount;
+        if (cnt > 0ULL && req.pfnArrayPtr != 0ULL) {
+            if (!micant::km::smap::copyFromUser(pfns, req.pfnArrayPtr, static_cast<size_t>(cnt * sizeof(uint64_t)))) {
+                return 0xC0000005ULL;
+            }
+        }
+        uint32_t st = micant::km::mm138::BareMetalMmHotPath138Engine::get().freeUserPhysicalPages(
+            callerPid, cnt, pfns
+        );
+        req.status         = st;
+        req.inOutPageCount = cnt;
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x188) { // NtMmPartitionControl138 (Milestone 138: Live Process Memory Partition Control!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaMmPartition138Req)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaMmPartition138Req req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        const auto* curP = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().getCurrentProcess();
+        uint32_t callerPid = curP ? curP->pid : 4u;
+        uint64_t cr3 = 0ULL;
+#if defined(__x86_64__)
+        __asm__ __volatile__("mov %%cr3, %0" : "=r"(cr3));
+#endif
+        uint32_t st = HalpExecuteMmPartition138Op(callerPid, cr3 & micant::km::mm_baremetal::PTE_PHYS_MASK, false, req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x189) { // NtQueryMmHotPath138 (Milestone 138: Pillar 5 Live Hot-Path Telemetry!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaMmHotPath138Telemetry)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaMmHotPath138Telemetry tel{};
+        HalpFillMmHotPath138Telemetry(tel, false);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 
@@ -3580,6 +3718,49 @@ uint32_t HalpExecuteIoFs137Op(
             req.outAux64   = io.getByteLocksDenied();
             req.outExtra64 = io.getByteLocksActive();
             req.status     = ok ? 0u : 0xC0000001u;
+            return req.status;
+        }
+        default:
+            req.status = 0xC000000Du;
+            return 0xC000000Du;
+    }
+}
+
+uint32_t HalpExecuteMmPartition138Op(
+    uint32_t callerPid,
+    uint64_t callerCr3Phys,
+    bool /*isAp*/,
+    micant::abi::MicaMmPartition138Req& req
+) noexcept {
+    auto& eng = micant::km::mm138::BareMetalMmHotPath138Engine::get();
+    req.status   = 0u;
+    req.outVal64 = 0ULL;
+    req.outAux64 = 0ULL;
+
+    switch (req.op) {
+        case micant::abi::MICA_MM138_PART_CREATE: {
+            uint32_t id = 0u;
+            req.status   = eng.createPartition(callerPid, req.param1, req.param2, id);
+            req.outVal64 = id;
+            return req.status;
+        }
+        case micant::abi::MICA_MM138_PART_ATTACH_SELF: {
+            req.status = eng.attachProcessToPartition(callerPid, req.param1);
+            return req.status;
+        }
+        case micant::abi::MICA_MM138_PART_DETACH_SELF: {
+            eng.detachProcessFromPartition(callerPid);
+            req.status = 0u;
+            return 0u;
+        }
+        case micant::abi::MICA_MM138_PART_DESTROY: {
+            req.status = eng.destroyPartition(req.param1);
+            return req.status;
+        }
+        case micant::abi::MICA_MM138_PART_QUERY_VA_PHYS: {
+            req.outVal64 = micant::km::mm_baremetal::BareMetalPaging::getPhysicalAddress(callerCr3Phys, req.inVal64);
+            req.outAux64 = micant::km::mm_baremetal::BareMetalPaging::getRawPte(callerCr3Phys, req.inVal64);
+            req.status   = (req.outVal64 != 0ULL) ? 0u : 0xC0000034u;
             return req.status;
         }
         default:

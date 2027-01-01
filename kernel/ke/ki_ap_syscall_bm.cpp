@@ -2893,6 +2893,110 @@ static uint64_t KiApSyscallDispatchImpl(
         frame->rax = static_cast<uint64_t>(st);
         return 0;
     }
+    if (ssn == 0x183) { // Milestone 138: Live NtGetWriteWatch from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaWriteWatchReq) || !ownerProc || ownerProc->cr3Phys == 0) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaWriteWatchReq req{};
+        if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }
+        uint64_t addrs[64]{};
+        uint64_t cnt = (req.inOutCount > 64ULL) ? 64ULL : req.inOutCount;
+        uint32_t gran = 4096u;
+        uint32_t st = micant::km::mm138::BareMetalMmHotPath138Engine::get().getWriteWatch(
+            ownerProc->cr3Phys & micant::km::mm_baremetal::PTE_PHYS_MASK,
+            ownerProc->vadTable, req.flags, req.baseAddress, req.regionSize, addrs, cnt, gran
+        );
+        req.status = st; req.inOutCount = cnt; req.outGranularity = gran;
+        if (st == 0u && cnt > 0ULL && req.outAddressesPtr != 0ULL) {
+            if (!ApCopyToUser(th, ownerProc, req.outAddressesPtr, addrs, static_cast<size_t>(cnt * sizeof(uint64_t)))) {
+                frame->rax = 0xC0000005ULL; return 0;
+            }
+        }
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? static_cast<uint64_t>(st) : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0x184) { // Milestone 138: Live NtResetWriteWatch from any AP core!
+        if (!ownerProc || ownerProc->cr3Phys == 0) { frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER; return 0; }
+        frame->rax = static_cast<uint64_t>(micant::km::mm138::BareMetalMmHotPath138Engine::get().resetWriteWatch(
+            ownerProc->cr3Phys & micant::km::mm_baremetal::PTE_PHYS_MASK, ownerProc->vadTable, arg1, arg2
+        ));
+        return 0;
+    }
+    if (ssn == 0x185) { // Milestone 138: Live NtAllocateUserPhysicalPages from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaAweAllocReq)) { frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER; return 0; }
+        micant::abi::MicaAweAllocReq req{};
+        if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }
+        uint64_t pfns[32]{};
+        uint64_t cnt = (req.inOutPageCount > 32ULL) ? 32ULL : req.inOutPageCount;
+        uint32_t st = micant::km::mm138::BareMetalMmHotPath138Engine::get().allocateUserPhysicalPages(apPid, req.preferredNode, cnt, pfns);
+        req.status = st; req.inOutPageCount = cnt;
+        if (st == 0u && cnt > 0ULL && req.pfnArrayPtr != 0ULL) {
+            if (!ApCopyToUser(th, ownerProc, req.pfnArrayPtr, pfns, static_cast<size_t>(cnt * sizeof(uint64_t)))) {
+                frame->rax = 0xC0000005ULL; return 0;
+            }
+        }
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? static_cast<uint64_t>(st) : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0x186) { // Milestone 138: Live NtMapUserPhysicalPages from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaAweMapReq) || !ownerProc || ownerProc->cr3Phys == 0) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER; return 0;
+        }
+        micant::abi::MicaAweMapReq req{};
+        if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }
+        uint64_t pfns[32]{};
+        const uint64_t* pfnPtr = nullptr;
+        if (req.pfnArrayPtr != 0ULL && req.numberOfPages > 0ULL && req.numberOfPages <= 32ULL) {
+            if (!ApCopyFromUser(th, ownerProc, pfns, req.pfnArrayPtr, static_cast<size_t>(req.numberOfPages * sizeof(uint64_t)))) {
+                frame->rax = 0xC0000005ULL; return 0;
+            }
+            pfnPtr = pfns;
+        }
+        uint32_t mapped = 0u;
+        uint32_t st = micant::km::mm138::BareMetalMmHotPath138Engine::get().mapUserPhysicalPages(
+            apPid, ownerProc->cr3Phys & micant::km::mm_baremetal::PTE_PHYS_MASK,
+            ownerProc->vadTable, req.virtualAddress, req.numberOfPages, pfnPtr, mapped
+        );
+        req.status = st; req.mappedCount = mapped;
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? static_cast<uint64_t>(st) : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0x187) { // Milestone 138: Live NtFreeUserPhysicalPages from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaAweAllocReq)) { frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER; return 0; }
+        micant::abi::MicaAweAllocReq req{};
+        if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }
+        uint64_t pfns[32]{};
+        uint64_t cnt = (req.inOutPageCount > 32ULL) ? 32ULL : req.inOutPageCount;
+        if (cnt > 0ULL && req.pfnArrayPtr != 0ULL) {
+            if (!ApCopyFromUser(th, ownerProc, pfns, req.pfnArrayPtr, static_cast<size_t>(cnt * sizeof(uint64_t)))) {
+                frame->rax = 0xC0000005ULL; return 0;
+            }
+        }
+        uint32_t st = micant::km::mm138::BareMetalMmHotPath138Engine::get().freeUserPhysicalPages(apPid, cnt, pfns);
+        req.status = st; req.inOutPageCount = cnt;
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? static_cast<uint64_t>(st) : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0x188) { // Milestone 138: NtMmPartitionControl138 from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaMmPartition138Req) || !ownerProc) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER; return 0;
+        }
+        micant::abi::MicaMmPartition138Req req{};
+        if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }
+        uint32_t st = HalpExecuteMmPartition138Op(apPid, ownerProc->cr3Phys & micant::km::mm_baremetal::PTE_PHYS_MASK, true, req);
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? static_cast<uint64_t>(st) : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0x189) { // Milestone 138: NtQueryMmHotPath138 from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaMmHotPath138Telemetry)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER; return 0;
+        }
+        micant::abi::MicaMmHotPath138Telemetry tel{};
+        HalpFillMmHotPath138Telemetry(tel, true);
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
     if (ssn == 0x67 && !isCr3Proc) { // Milestone 72: Multi-Core AP NtAlpcCreatePort
         micant::abi::MicaAlpcCreatePortReq req{};
         if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }
@@ -3103,13 +3207,30 @@ static uint64_t KiApSyscallDispatchImpl(
             frame->rax = static_cast<uint64_t>(micant::abi::MICA_STATUS_DYNAMIC_CODE_BLOCKED);
             return 0;
         }
+        uint32_t partPrefNode = 0xFFFFFFFFu;
+        bool     partCharged  = false;
+        uint32_t partPages    = 0u;
+        if ((allocType & micant::km::mm_baremetal::MEM_COMMIT) != 0u &&
+            (allocType & micant::km::mm_baremetal::MEM_PHYSICAL) == 0u &&
+            (allocType & micant::km::mm_baremetal::MEM_RESET) == 0u &&
+            apPid > 4u) {
+            partPages = static_cast<uint32_t>(((static_cast<uint64_t>(regionSize) + 4095ULL) & ~4095ULL) >> 12);
+            if (micant::km::mm138::BareMetalMmHotPath138Engine::get().chargeProcessCommit(
+                    apPid, partPages, partPrefNode, partCharged) != 0u) {
+                frame->rax = 0ULL;
+                return 0;
+            }
+        }
         s_procVmLock.lock();
-        micant::NtStatus st = ownerMut->vadTable.allocateVirtualMemory(ownerMut->cr3Phys, baseVa, regionSize, allocType, prot);
+        micant::NtStatus st = ownerMut->vadTable.allocateVirtualMemory(ownerMut->cr3Phys, baseVa, regionSize, allocType, prot, partPrefNode);
         s_procVmLock.unlock();
         if (NT_SUCCESS(st)) {
             __atomic_fetch_add(&s_apVmAllocs, 1u, __ATOMIC_RELAXED);
             frame->rax = baseVa;
         } else {
+            if (partCharged && partPages > 0u) {
+                micant::km::mm138::BareMetalMmHotPath138Engine::get().releaseProcessCommit(apPid, partPages);
+            }
             frame->rax = 0ULL;
         }
         return 0;
@@ -3120,11 +3241,22 @@ static uint64_t KiApSyscallDispatchImpl(
         uint64_t baseVa   = arg1;
         size_t regionSize = static_cast<size_t>(arg2);
         uint32_t freeType = arg3 ? static_cast<uint32_t>(arg3) : micant::km::mm_baremetal::MEM_RELEASE;
+        uint64_t relBytes = (static_cast<uint64_t>(regionSize) + 4095ULL) & ~4095ULL;
+        if (relBytes == 0u) {
+            if (const auto* vad = ownerMut->vadTable.findVad(baseVa)) {
+                if (vad->endVa > vad->startVa) relBytes = vad->endVa - vad->startVa;
+            }
+        }
         s_procVmLock.lock();
         micant::NtStatus st = ownerMut->vadTable.freeVirtualMemory(ownerMut->cr3Phys, baseVa, regionSize, freeType);
         s_procVmLock.unlock();
         if (NT_SUCCESS(st)) {
             __atomic_fetch_add(&s_apVmFrees, 1u, __ATOMIC_RELAXED);
+            if (apPid > 4u && relBytes > 0u) {
+                micant::km::mm138::BareMetalMmHotPath138Engine::get().releaseProcessCommit(
+                    apPid, static_cast<uint32_t>(relBytes >> 12)
+                );
+            }
         }
         frame->rax = static_cast<uint64_t>(st);
         return 0;

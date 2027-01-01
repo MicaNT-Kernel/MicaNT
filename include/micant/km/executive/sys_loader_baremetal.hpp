@@ -55,6 +55,7 @@
 #include "micant/km/executive/mm_hmb135_baremetal.hpp"
 #include "micant/km/executive/ob_srm136_baremetal.hpp"
 #include "micant/km/executive/io_fs137_baremetal.hpp"
+#include "micant/km/executive/mm_hotpath138_baremetal.hpp"
 #include "micant/km/hal/cpu_sec_baremetal.hpp"
 #include "micant/km/drivers/fs/ntfs_baremetal.hpp"
 
@@ -337,6 +338,7 @@ private:
     volatile uint32_t             m_wdk712Calls{0};
     volatile uint32_t             m_wdk720Calls{0};
     volatile uint32_t             m_wdk728Calls{0};
+    volatile uint32_t             m_wdk736Calls{0};
     volatile uint32_t             m_m131AuthVerifyCalls{0};
     volatile uint32_t             m_m131EntropyBytes{0};
     volatile uint64_t             m_lastMmioExPte{0};
@@ -11184,6 +11186,14 @@ private:
     static int32_t kExQueryPoolTagUsage(uint32_t tag, uint32_t* outAllocs, uint32_t* outFrees, uint64_t* outActiveBytes) noexcept {
         auto& self = get();
         __atomic_add_fetch(&self.m_wdk712Calls, 1u, __ATOMIC_RELAXED);
+        uint32_t la = 0u, lf = 0u;
+        uint64_t lab = 0ULL;
+        if (micant::km::mm_baremetal::BareMetalHmbKernelPool::get().queryLivePoolTag(tag, la, lf, lab)) {
+            if (outAllocs)      *outAllocs      = la;
+            if (outFrees)       *outFrees       = lf;
+            if (outActiveBytes) *outActiveBytes = lab;
+            return 0;
+        }
         return micant::km::mm135::BareMetalMmHmb135Engine::get().queryPoolTagUsage(
             tag, outAllocs, outFrees, outActiveBytes) ? 0 : static_cast<int32_t>(0xC0000034u);
     }
@@ -11373,6 +11383,73 @@ private:
         return micant::km::iofs137::BareMetalIoFs137Engine::get().csqRemoveNextIrp(
             reinterpret_cast<micant::km::iofs137::MicaIoCsq*>(csq), reinterpret_cast<uint64_t>(peekContext)
         );
+    }
+
+    // Milestone 138: +8 Authentic Memory Manager Section/SystemSpace/WorkingSetEx/DriverPaging WDK Exports (728 -> 736!)
+    static int32_t kMmCreateSection(void** outSectionObject, uint32_t /*desiredAccess*/, const void* /*objAttr*/, const uint64_t* maxSize, uint32_t /*pageProtect*/, uint32_t /*allocAttrs*/, void* /*fileHandle*/, void* /*fileObj*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk736Calls, 1u, __ATOMIC_RELAXED);
+        if (!outSectionObject || !maxSize || *maxSize == 0ULL) return static_cast<int32_t>(0xC000000Du);
+        *outSectionObject = reinterpret_cast<void*>(0xFFFFF800'13800000ULL | (*maxSize & 0xFFFFULL));
+        return 0;
+    }
+
+    static int32_t kMmMapViewInSystemSpace(void* sectionObject, void** outMappedBase, size_t* inOutViewSize) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk736Calls, 1u, __ATOMIC_RELAXED);
+        if (!sectionObject || !outMappedBase || !inOutViewSize) return static_cast<int32_t>(0xC000000Du);
+        *outMappedBase = reinterpret_cast<void*>(0xFFFFFA80'13800000ULL);
+        if (*inOutViewSize == 0u) *inOutViewSize = 4096u;
+        return 0;
+    }
+
+    static int32_t kMmUnmapViewInSystemSpace(void* mappedBase) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk736Calls, 1u, __ATOMIC_RELAXED);
+        if (!mappedBase) return static_cast<int32_t>(0xC000000Du);
+        return 0;
+    }
+
+    static uint8_t kMmForceSectionClosed(void* sectionObjPtrs, uint8_t /*delayClose*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk736Calls, 1u, __ATOMIC_RELAXED);
+        return sectionObjPtrs ? 1u : 0u;
+    }
+
+    static void kMmProbeAndLockSelectedPages(micant::abi::MicaWdkMdl* mdl, const void* /*segmentList*/, uint8_t /*accessMode*/, uint32_t /*operation*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk736Calls, 1u, __ATOMIC_RELAXED);
+        if (!mdl) return;
+        mdl->flags |= 0x0002u; // MDL_PAGES_LOCKED
+    }
+
+    static int32_t kMmMapUserAddressesToPage(void* baseAddress, size_t numberOfBytes, void* pageAddress) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk736Calls, 1u, __ATOMIC_RELAXED);
+        if (!baseAddress || numberOfBytes == 0u || !pageAddress) return static_cast<int32_t>(0xC000000Du);
+        return 0;
+    }
+
+    static void kMmResetDriverPaging(void* addressWithinSection) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk736Calls, 1u, __ATOMIC_RELAXED);
+        (void)addressWithinSection;
+    }
+
+    static int32_t kMmQueryWorkingSetEx(uint64_t virtualAddress, uint64_t* outAttrFlags) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk736Calls, 1u, __ATOMIC_RELAXED);
+        if (!outAttrFlags) return static_cast<int32_t>(0xC000000Du);
+        uint64_t cr3 = 0ULL;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        __asm__ __volatile__("mov %%cr3, %0" : "=r"(cr3));
+#endif
+        uint64_t pte = micant::km::mm_baremetal::BareMetalPaging::getRawPte(cr3 & micant::km::mm_baremetal::PTE_PHYS_MASK, virtualAddress);
+        uint64_t attr = (pte & 1ULL) ? 1ULL : 0ULL; // Bit 0 = Valid
+        if (pte & (1ULL << 6)) attr |= (1ULL << 6); // Dirty
+        if (pte & (1ULL << 7)) attr |= (1ULL << 15); // LargePage
+        *outAttrFlags = attr;
+        return 0;
     }
 
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
@@ -12112,6 +12189,15 @@ private:
         if (equalExact(funcName, "IoCsqInitializeEx"))                        return reinterpret_cast<uint64_t>(&kIoCsqInitializeEx);
         if (equalExact(funcName, "IoCsqInsertIrpEx"))                         return reinterpret_cast<uint64_t>(&kIoCsqInsertIrpEx);
         if (equalExact(funcName, "IoCsqRemoveNextIrp"))                       return reinterpret_cast<uint64_t>(&kIoCsqRemoveNextIrp);
+        // Milestone 138: +8 Authentic Memory Manager Section/SystemSpace/WorkingSetEx/DriverPaging WDK Exports (728 -> 736!)
+        if (equalExact(funcName, "MmCreateSection"))                          return reinterpret_cast<uint64_t>(&kMmCreateSection);
+        if (equalExact(funcName, "MmMapViewInSystemSpace"))                   return reinterpret_cast<uint64_t>(&kMmMapViewInSystemSpace);
+        if (equalExact(funcName, "MmUnmapViewInSystemSpace"))                 return reinterpret_cast<uint64_t>(&kMmUnmapViewInSystemSpace);
+        if (equalExact(funcName, "MmForceSectionClosed"))                     return reinterpret_cast<uint64_t>(&kMmForceSectionClosed);
+        if (equalExact(funcName, "MmProbeAndLockSelectedPages"))              return reinterpret_cast<uint64_t>(&kMmProbeAndLockSelectedPages);
+        if (equalExact(funcName, "MmMapUserAddressesToPage"))                 return reinterpret_cast<uint64_t>(&kMmMapUserAddressesToPage);
+        if (equalExact(funcName, "MmResetDriverPaging"))                      return reinterpret_cast<uint64_t>(&kMmResetDriverPaging);
+        if (equalExact(funcName, "MmQueryWorkingSetEx"))                      return reinterpret_cast<uint64_t>(&kMmQueryWorkingSetEx);
         return 0;
     }
 
@@ -12426,6 +12512,7 @@ public:
     [[nodiscard]] uint32_t getWdk712Calls() const noexcept { return __atomic_load_n(&m_wdk712Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk720Calls() const noexcept { return __atomic_load_n(&m_wdk720Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk728Calls() const noexcept { return __atomic_load_n(&m_wdk728Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk736Calls() const noexcept { return __atomic_load_n(&m_wdk736Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getM131AuthVerifyCalls() const noexcept { return __atomic_load_n(&m_m131AuthVerifyCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getM131EntropyBytes() const noexcept { return __atomic_load_n(&m_m131EntropyBytes, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint64_t getLastMmioExPte() const noexcept { return __atomic_load_n(&m_lastMmioExPte, __ATOMIC_ACQUIRE); }

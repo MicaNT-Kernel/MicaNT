@@ -113,6 +113,7 @@
 #include "micant/shared/abi/mm_closure135.hpp"
 #include "micant/shared/abi/ob_srm_closure136.hpp"
 #include "micant/shared/abi/io_fs_closure137.hpp"
+#include "micant/shared/abi/mm_hotpath138.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5933,6 +5934,67 @@ __declspec(dllexport) uint64_t NtIoFsClosureControl137(
 ) noexcept {
     if (!req || reqLen < sizeof(micant::abi::MicaIoFs137OpReq)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x182, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+// ============================================================================
+// Milestone 138: Pillar 5 Memory Manager & HMB 2.0 True 100% Live Hot-Path
+//   (Live WriteWatch [0x183/0x184], Live Win32 AWE [0x185/0x186/0x187],
+//    Live Process Memory Partitions [0x188] & Hot-Path Telemetry [0x189])
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtGetWriteWatch(
+    micant::abi::MicaWriteWatchReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaWriteWatchReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x183, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtResetWriteWatch(
+    void* baseAddress,
+    size_t regionSize
+) noexcept {
+    return NtSyscall3(0x184, reinterpret_cast<uint64_t>(baseAddress), static_cast<uint64_t>(regionSize), 0);
+}
+
+__declspec(dllexport) uint64_t NtAllocateUserPhysicalPages(
+    micant::abi::MicaAweAllocReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaAweAllocReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x185, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtMapUserPhysicalPages(
+    micant::abi::MicaAweMapReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaAweMapReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x186, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtFreeUserPhysicalPages(
+    micant::abi::MicaAweAllocReq* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaAweAllocReq)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x187, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtMmPartitionControl138(
+    micant::abi::MicaMmPartition138Req* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaMmPartition138Req)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x188, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryMmHotPath138(
+    micant::abi::MicaMmHotPath138Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaMmHotPath138Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x189, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

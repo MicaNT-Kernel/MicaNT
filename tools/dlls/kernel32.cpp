@@ -103,6 +103,7 @@
 #include "micant/shared/abi/mm_closure135.hpp"
 #include "micant/shared/abi/ob_srm_closure136.hpp"
 #include "micant/shared/abi/io_fs_closure137.hpp"
+#include "micant/shared/abi/mm_hotpath138.hpp"
 
 extern "C" {
 
@@ -474,6 +475,13 @@ __declspec(dllimport) uint64_t NtQueryObSrmClosure136(micant::abi::MicaObSrm136T
 __declspec(dllimport) uint64_t NtObSrmClosureControl136(micant::abi::MicaObSrm136OpReq* req, uint32_t reqLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryIoFsClosure137(micant::abi::MicaIoFs137Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtIoFsClosureControl137(micant::abi::MicaIoFs137OpReq* req, uint32_t reqLen) noexcept;
+__declspec(dllimport) uint64_t NtGetWriteWatch(micant::abi::MicaWriteWatchReq* req, uint32_t reqLen) noexcept;
+__declspec(dllimport) uint64_t NtResetWriteWatch(void* baseAddress, size_t regionSize) noexcept;
+__declspec(dllimport) uint64_t NtAllocateUserPhysicalPages(micant::abi::MicaAweAllocReq* req, uint32_t reqLen) noexcept;
+__declspec(dllimport) uint64_t NtMapUserPhysicalPages(micant::abi::MicaAweMapReq* req, uint32_t reqLen) noexcept;
+__declspec(dllimport) uint64_t NtFreeUserPhysicalPages(micant::abi::MicaAweAllocReq* req, uint32_t reqLen) noexcept;
+__declspec(dllimport) uint64_t NtMmPartitionControl138(micant::abi::MicaMmPartition138Req* req, uint32_t reqLen) noexcept;
+__declspec(dllimport) uint64_t NtQueryMmHotPath138(micant::abi::MicaMmHotPath138Telemetry* outTel, uint32_t outLen) noexcept;
 
 static void K32EnsureCwdInit() noexcept;
 static void K32WideToAsciiPath(const wchar_t* src, char* dst, size_t dstCap) noexcept;
@@ -10205,6 +10213,167 @@ __declspec(dllexport) int32_t IoFsClosureControl137Mica(
         return 0;
     }
     uint64_t nt = NtIoFsClosureControl137(req, reqLen);
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// ============================================================================
+// Milestone 138: Standard Win32 Write-Watch (GetWriteWatch / ResetWriteWatch),
+//   Standard Win32 AWE (Allocate/Map/FreeUserPhysicalPages) & Live Partition!
+// ============================================================================
+
+__declspec(dllexport) uint32_t GetWriteWatch(
+    uint32_t dwFlags,
+    void* lpBaseAddress,
+    size_t dwRegionSize,
+    void** lpAddresses,
+    uint64_t* lpdwCount,
+    uint32_t* lpdwGranularity
+) noexcept {
+    if (!lpBaseAddress || dwRegionSize == 0u || !lpAddresses || !lpdwCount || !lpdwGranularity) {
+        K32SetLastErrorRaw(87u);
+        return static_cast<uint32_t>(-1);
+    }
+    micant::abi::MicaWriteWatchReq req{};
+    req.flags           = dwFlags;
+    req.baseAddress     = reinterpret_cast<uint64_t>(lpBaseAddress);
+    req.regionSize      = static_cast<uint64_t>(dwRegionSize);
+    req.outAddressesPtr = reinterpret_cast<uint64_t>(lpAddresses);
+    req.inOutCount      = *lpdwCount;
+    uint64_t nt = NtGetWriteWatch(&req, sizeof(req));
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return static_cast<uint32_t>(-1);
+    }
+    *lpdwCount       = req.inOutCount;
+    *lpdwGranularity = req.outGranularity;
+    K32SetLastErrorRaw(0u);
+    return 0u; // Win32 GetWriteWatch returns 0 on success!
+}
+
+__declspec(dllexport) uint32_t ResetWriteWatch(
+    void* lpBaseAddress,
+    size_t dwRegionSize
+) noexcept {
+    if (!lpBaseAddress || dwRegionSize == 0u) {
+        K32SetLastErrorRaw(87u);
+        return static_cast<uint32_t>(-1);
+    }
+    uint64_t nt = NtResetWriteWatch(lpBaseAddress, dwRegionSize);
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return static_cast<uint32_t>(-1);
+    }
+    K32SetLastErrorRaw(0u);
+    return 0u; // Win32 ResetWriteWatch returns 0 on success!
+}
+
+__declspec(dllexport) int32_t AllocateUserPhysicalPagesNuma(
+    void* /*hProcess*/,
+    uint64_t* numberOfPages,
+    uint64_t* pageArray,
+    uint32_t nndPreferred
+) noexcept {
+    if (!numberOfPages || !pageArray || *numberOfPages == 0ULL) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    micant::abi::MicaAweAllocReq req{};
+    req.preferredNode  = nndPreferred;
+    req.inOutPageCount = *numberOfPages;
+    req.pfnArrayPtr    = reinterpret_cast<uint64_t>(pageArray);
+    uint64_t nt = NtAllocateUserPhysicalPages(&req, sizeof(req));
+    *numberOfPages = req.inOutPageCount;
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t AllocateUserPhysicalPages(
+    void* hProcess,
+    uint64_t* numberOfPages,
+    uint64_t* pageArray
+) noexcept {
+    return AllocateUserPhysicalPagesNuma(hProcess, numberOfPages, pageArray, 0xFFFFFFFFu);
+}
+
+__declspec(dllexport) int32_t MapUserPhysicalPages(
+    void* virtualAddress,
+    uint64_t numberOfPages,
+    uint64_t* pageArray
+) noexcept {
+    if (!virtualAddress || numberOfPages == 0ULL) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    micant::abi::MicaAweMapReq req{};
+    req.virtualAddress = reinterpret_cast<uint64_t>(virtualAddress);
+    req.numberOfPages  = numberOfPages;
+    req.pfnArrayPtr    = reinterpret_cast<uint64_t>(pageArray);
+    uint64_t nt = NtMapUserPhysicalPages(&req, sizeof(req));
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t FreeUserPhysicalPages(
+    void* /*hProcess*/,
+    uint64_t* numberOfPages,
+    uint64_t* pageArray
+) noexcept {
+    if (!numberOfPages || !pageArray || *numberOfPages == 0ULL) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    micant::abi::MicaAweAllocReq req{};
+    req.inOutPageCount = *numberOfPages;
+    req.pfnArrayPtr    = reinterpret_cast<uint64_t>(pageArray);
+    uint64_t nt = NtFreeUserPhysicalPages(&req, sizeof(req));
+    *numberOfPages = req.inOutPageCount;
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t MmPartitionControl138Mica(
+    micant::abi::MicaMmPartition138Req* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaMmPartition138Req)) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    uint64_t nt = NtMmPartitionControl138(req, reqLen);
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryMmHotPath138Mica(
+    micant::abi::MicaMmHotPath138Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaMmHotPath138Telemetry)) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    uint64_t nt = NtQueryMmHotPath138(outTel, outLen);
     if (!NtSucceeded(nt)) {
         K32SetLastErrorRaw(K32NtStatusToWin32(nt));
         return 0;

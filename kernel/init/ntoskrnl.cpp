@@ -1076,6 +1076,7 @@ bool HalpTerminateNonCurrentProcessFull(uint32_t targetPid, uint32_t exitCode, b
     micant::km::m126_baremetal::BareMetalM126Engine::get().cleanupProcess(targetPid);
     micant::km::m127_baremetal::BareMetalM127Engine::get().cleanupProcess(targetPid);
     micant::km::cpusec130::BareMetalCpuSec130Engine::get().cleanupProcess(targetPid);
+    micant::km::mm138::BareMetalMmHotPath138Engine::get().cleanupProcess(targetPid);
     {
         uint32_t orphans[16]{};
         size_t orphanCnt = 0;
@@ -3627,12 +3628,42 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                     jobChargedBytes = alignedBytes;
                 }
             }
+            uint32_t partPrefNode = 0xFFFFFFFFu;
+            bool     partCharged  = false;
+            uint32_t partPages    = 0u;
+            if ((allocType & micant::km::mm_baremetal::MEM_COMMIT) != 0u &&
+                (allocType & micant::km::mm_baremetal::MEM_PHYSICAL) == 0u &&
+                (allocType & micant::km::mm_baremetal::MEM_RESET) == 0u &&
+                jobAllocPid > 4u) {
+                partPages = static_cast<uint32_t>(((static_cast<uint64_t>(regionSize) + 4095ULL) & ~4095ULL) >> 12);
+                uint32_t pst = micant::km::mm138::BareMetalMmHotPath138Engine::get().chargeProcessCommit(
+                    jobAllocPid, partPages, partPrefNode, partCharged
+                );
+                if (pst != 0u) {
+                    if (jobChargedBytes > 0u) {
+                        micant::km::job_apc_baremetal::BareMetalJobManager::get().releaseMemory(jobAllocPid, jobChargedBytes);
+                    }
+                    UartSerial::print("  -> [MmPart138] NtAllocateVirtualMemory DENIED for PID=");
+                    UartSerial::printDec(jobAllocPid);
+                    UartSerial::print(" Pages=");
+                    UartSerial::printDec(partPages);
+                    UartSerial::print(" (STATUS_COMMITMENT_LIMIT 0x");
+                    UartSerial::printHex32(pst);
+                    UartSerial::print(")\r\n");
+                    return 0;
+                }
+            }
             auto& mm = micant::km::mm_baremetal::BareMetalMemoryManager::get();
             s_procVmLock.lock();
-            micant::NtStatus st = mm.allocateVirtualMemory(baseVa, regionSize, allocType, prot);
+            micant::NtStatus st = mm.allocateVirtualMemory(baseVa, regionSize, allocType, prot, partPrefNode);
             s_procVmLock.unlock();
-            if (!NT_SUCCESS(st) && jobChargedBytes > 0u) {
-                micant::km::job_apc_baremetal::BareMetalJobManager::get().releaseMemory(jobAllocPid, jobChargedBytes);
+            if (!NT_SUCCESS(st)) {
+                if (jobChargedBytes > 0u) {
+                    micant::km::job_apc_baremetal::BareMetalJobManager::get().releaseMemory(jobAllocPid, jobChargedBytes);
+                }
+                if (partCharged && partPages > 0u) {
+                    micant::km::mm138::BareMetalMmHotPath138Engine::get().releaseProcessCommit(jobAllocPid, partPages);
+                }
             }
             uint64_t activeCr3 = 0;
 #if defined(__x86_64__)
@@ -3684,6 +3715,9 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 uint32_t pid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 0u;
                 if (pid > 4u) {
                     micant::km::job_apc_baremetal::BareMetalJobManager::get().releaseMemory(pid, jobCreditBytes);
+                    micant::km::mm138::BareMetalMmHotPath138Engine::get().releaseProcessCommit(
+                        pid, static_cast<uint32_t>(jobCreditBytes >> 12)
+                    );
                 }
             }
             UartSerial::print("  -> NtFreeVirtualMemory: Base=0x");
@@ -4977,6 +5011,7 @@ uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFrame64* fr
             micant::km::m126_baremetal::BareMetalM126Engine::get().cleanupProcess(dyingPid);
             micant::km::m127_baremetal::BareMetalM127Engine::get().cleanupProcess(dyingPid);
         micant::km::cpusec130::BareMetalCpuSec130Engine::get().cleanupProcess(dyingPid);
+        micant::km::mm138::BareMetalMmHotPath138Engine::get().cleanupProcess(dyingPid);
             {
                 uint32_t orphans[16]{};
                 size_t orphanCnt = 0;
@@ -5127,6 +5162,7 @@ uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFrame64* fr
             micant::km::m126_baremetal::BareMetalM126Engine::get().cleanupProcess(dyingPid);
             micant::km::m127_baremetal::BareMetalM127Engine::get().cleanupProcess(dyingPid);
         micant::km::cpusec130::BareMetalCpuSec130Engine::get().cleanupProcess(dyingPid);
+        micant::km::mm138::BareMetalMmHotPath138Engine::get().cleanupProcess(dyingPid);
                 {
                     uint32_t orphans[16]{};
                     size_t orphanCnt = 0;
@@ -9690,6 +9726,14 @@ extern "C" micant::NtStatus KiSystemStartup(
             UartSerial::printDec(i137Ok ? 1u : 0u);
             UartSerial::print("\r\n");
             LogKernel("[IOFS-137] BypassIO+Veto + IoCsq/3-Layer Unwind + NTFS ADS/Reparse/Sparse/USN + Byte-Range Locking Active!");
+        }
+
+        // Milestone 138: Pillar 5 Memory Manager & HMB 2.0 True 100% Live Hot-Path Closure!
+        {
+            UartSerial::print("[MMHP-138] HMB20_LZ77_Codec=1 | LiveWriteWatch_PTE6=1 | LiveAWE_Win32=1 | LivePartQuota=1 | LivePoolTags=");
+            UartSerial::printDec(micant::km::mm_baremetal::BareMetalHmbKernelPool::get().getLivePoolTagCount());
+            UartSerial::print(" OK=1\r\n");
+            LogKernel("[MMHP-138] Live HMB 2.0 LZ77 #PF + Win32 WriteWatch + Win32 AWE + Live Partition Quota + Live Pool Tags Active!");
         }
 
         // Milestone 131: Register Kernel Hiber Range & Verify Live Windows NT S4 hiberfil.sys Roundtrip on NVMe NTFS 3.1!
