@@ -1876,6 +1876,48 @@ void HalpFillMmHotPath138Telemetry(
     tel.apMm138Calls = __atomic_load_n(&s_apMm138Calls, __ATOMIC_ACQUIRE);
 }
 
+void HalpFillIoHotPath139Telemetry(
+    micant::abi::MicaIoHotPath139Telemetry& tel,
+    bool isAp
+) noexcept {
+    static volatile uint32_t s_apIo139Calls = 0u;
+    if (isAp) __atomic_add_fetch(&s_apIo139Calls, 1u, __ATOMIC_RELAXED);
+
+    std::memset(&tel, 0, sizeof(tel));
+    tel.magic = micant::abi::MICA_M139_IOHP_MAGIC;
+
+    const auto& ntfs   = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
+    const auto& io139  = micant::km::io139::BareMetalIoHotPath139Engine::get();
+    auto&       cc     = micant::km::cc_baremetal::BareMetalCacheManager::get();
+    auto&       iocp   = micant::km::io_baremetal::BareMetalIoCompletionManager::get();
+    const auto& sysLdr = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+
+    tel.ntfsDiskAdsWrites          = ntfs.getAdsWrites();
+    tel.ntfsDiskAdsReads           = ntfs.getAdsReads();
+    tel.ntfsDiskReparseCreated     = io139.getReparseCreated();
+    tel.ntfsDiskReparseResolved    = io139.getReparseResolved();
+    tel.ntfsDiskSparseCreated      = io139.getSparseCreated();
+    tel.ntfsDiskSparseLogicalBytes = io139.getLastSparseLogicalBytes();
+    tel.ntfsDiskSparseAllocBytes   = io139.getLastSparseAllocBytes();
+    tel.ntfsDiskUsnRecords         = io139.getUsnRecordCount();
+    tel.ntfsDiskUsnBytes           = io139.getUsnJournalBytes();
+
+    micant::abi::MicaCcTelemetry ccTel{};
+    cc.fillTelemetry(ccTel);
+    tel.ccCoherentSectionAttaches = ccTel.coherentSectionAttaches;
+    tel.ccCoherentSectionDetaches = ccTel.coherentSectionDetaches;
+    tel.ccReadHits                = ccTel.ccReadHits;
+    tel.ccWriteHits               = ccTel.ccWriteHits;
+
+    iocp.getCsqLiveStats(
+        tel.iocpCsqEnqueued, tel.iocpCsqDequeued,
+        tel.iocpCsqCancelled, tel.iocpCsqPendingNow
+    );
+
+    tel.wdk744Calls  = sysLdr.getWdk744Calls();
+    tel.apIo139Calls = __atomic_load_n(&s_apIo139Calls, __ATOMIC_ACQUIRE);
+}
+
 KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
 }

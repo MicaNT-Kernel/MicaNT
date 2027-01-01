@@ -145,6 +145,11 @@ private:
     uint64_t m_totalAsyncIosCompleted{0};
     uint64_t m_totalAsyncIosCancelled{0};
     uint64_t m_totalOverlappedEventsSignaled{0};
+    // Milestone 139: Live Cancel-Safe IRP Queue (IoCsq) backing pending async IRPs
+    uint32_t m_csqEnqueued{0};
+    uint32_t m_csqDequeued{0};
+    uint32_t m_csqCancelled{0};
+    uint32_t m_csqPendingNow{0};
 
     static inline uint64_t makeIocpHandle(uint32_t slotIdx, uint32_t gen) noexcept {
         return MICA_IOCP_HANDLE_TAG | (static_cast<uint64_t>(gen & 0xFFFFu) << 8) | static_cast<uint64_t>(slotIdx & 0xFFu);
@@ -399,6 +404,8 @@ public:
                 m_pendingIrps[i].overlappedVa = overlappedVa;
                 m_pendingIrps[i].hEvent       = hEvent;
                 ++m_totalAsyncIosSubmitted;
+                ++m_csqEnqueued;
+                ++m_csqPendingNow;
                 return MICA_STATUS_PENDING;
             }
         }
@@ -443,6 +450,8 @@ public:
                 outHEvent = m_pendingIrps[i].hEvent;
                 m_pendingIrps[i].inUse = false;
                 ++m_totalAsyncIosCompleted;
+                ++m_csqDequeued;
+                if (m_csqPendingNow > 0u) --m_csqPendingNow;
                 postAssocPacketLocked(ownerPid, fileHandle, overlappedVa, outHEvent, status, bytesTransferred);
                 return true;
             }
@@ -476,6 +485,8 @@ public:
             postAssocPacketLocked(callerPid, fileHandle, irp.overlappedVa, irp.hEvent, MICA_STATUS_CANCELLED, 0u);
             irp.inUse = false;
             ++m_totalAsyncIosCancelled;
+            ++m_csqCancelled;
+            if (m_csqPendingNow > 0u) --m_csqPendingNow;
             ++n;
         }
         return n;
@@ -498,6 +509,7 @@ public:
                 m_pendingIrps[i].ownerPid == ownerPid &&
                 m_pendingIrps[i].fileHandle == fileOrPipeHandle) {
                 m_pendingIrps[i].inUse = false;
+                if (m_csqPendingNow > 0u) --m_csqPendingNow;
             }
         }
     }
@@ -519,6 +531,7 @@ public:
         for (size_t i = 0; i < MAX_PENDING_IRPS; ++i) {
             if (m_pendingIrps[i].inUse && m_pendingIrps[i].ownerPid == dyingPid) {
                 m_pendingIrps[i].inUse = false;
+                if (m_csqPendingNow > 0u) --m_csqPendingNow;
             }
         }
         for (size_t i = 0; i < MAX_HANDLE_ASSOCS; ++i) {
@@ -554,6 +567,14 @@ public:
         t.totalAsyncIosCancelled        = m_totalAsyncIosCancelled;
         t.totalOverlappedEventsSignaled = m_totalOverlappedEventsSignaled;
         return t;
+    }
+
+    void getCsqLiveStats(uint32_t& outEnq, uint32_t& outDeq, uint32_t& outCancel, uint32_t& outPending) noexcept {
+        ScopedLock g(m_lock);
+        outEnq     = m_csqEnqueued;
+        outDeq     = m_csqDequeued;
+        outCancel  = m_csqCancelled;
+        outPending = m_csqPendingNow;
     }
 };
 

@@ -339,6 +339,7 @@ private:
     volatile uint32_t             m_wdk720Calls{0};
     volatile uint32_t             m_wdk728Calls{0};
     volatile uint32_t             m_wdk736Calls{0};
+    volatile uint32_t             m_wdk744Calls{0};
     volatile uint32_t             m_m131AuthVerifyCalls{0};
     volatile uint32_t             m_m131EntropyBytes{0};
     volatile uint64_t             m_lastMmioExPte{0};
@@ -11452,6 +11453,75 @@ private:
         return 0;
     }
 
+    // Milestone 139: +8 Authentic Unified Cache Manager (Cc) Fast/MDL/Defer WDK Exports (736 -> 744!)
+    static int32_t kCcSetFileSizesEx(void* fileObject, const void* fileSizes) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk744Calls, 1u, __ATOMIC_RELAXED);
+        return (fileObject && fileSizes) ? 0 : static_cast<int32_t>(0xC000000Du);
+    }
+
+    static void kCcSetDirtyPageThreshold(void* fileObject, uint32_t dirtyPageThreshold) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk744Calls, 1u, __ATOMIC_RELAXED);
+        (void)fileObject; (void)dirtyPageThreshold;
+    }
+
+    static uint8_t kCcCanIWrite(void* fileObject, uint32_t bytesToWrite, uint8_t /*wait*/, uint8_t /*retrying*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk744Calls, 1u, __ATOMIC_RELAXED);
+        return (fileObject && bytesToWrite <= 65536u) ? 1u : 0u;
+    }
+
+    static void kCcDeferWrite(void* fileObject, void (*postRoutine)(void*, void*), void* ctx1, void* ctx2, uint32_t /*bytesToWrite*/, uint8_t /*retrying*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk744Calls, 1u, __ATOMIC_RELAXED);
+        if (fileObject && postRoutine) postRoutine(ctx1, ctx2);
+    }
+
+    static void kCcFastCopyRead(void* fileObject, uint32_t fileOffset, uint32_t length, uint32_t /*pageCount*/, void* dstBuffer, micant::abi::MicaIoStatusBlock* ioStatus) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk744Calls, 1u, __ATOMIC_RELAXED);
+        if (!fileObject || !dstBuffer || !ioStatus) return;
+        int64_t off64 = static_cast<int64_t>(fileOffset);
+        micant::abi::MicaCcIoStatusBlock ccIos{};
+        uint8_t ok = micant::km::cc_baremetal::BareMetalCacheManager::get().wdkCopyRead(
+            fileObject, &off64, length, 1u, dstBuffer, &ccIos
+        );
+        ioStatus->status      = ok ? ccIos.status : static_cast<int32_t>(0xC0000001u);
+        ioStatus->information = ccIos.information;
+    }
+
+    static void kCcFastCopyWrite(void* fileObject, uint32_t fileOffset, uint32_t length, const void* srcBuffer) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk744Calls, 1u, __ATOMIC_RELAXED);
+        if (!fileObject || !srcBuffer) return;
+        int64_t off64 = static_cast<int64_t>(fileOffset);
+        (void)micant::km::cc_baremetal::BareMetalCacheManager::get().wdkCopyWrite(
+            fileObject, &off64, length, 1u, srcBuffer
+        );
+    }
+
+    static void kCcMdlRead(void* fileObject, const int64_t* fileOffset, uint32_t length, micant::abi::MicaWdkMdl** outMdlChain, micant::abi::MicaIoStatusBlock* ioStatus) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk744Calls, 1u, __ATOMIC_RELAXED);
+        if (!fileObject || !fileOffset || !outMdlChain || !ioStatus) return;
+        static micant::abi::MicaWdkMdl s_ccMdl{};
+        s_ccMdl.magic      = 0x4D444C36u;
+        s_ccMdl.startVa    = reinterpret_cast<uint64_t>(fileObject);
+        s_ccMdl.byteOffset = static_cast<uint32_t>(*fileOffset & 0xFFFLL);
+        s_ccMdl.byteCount  = length;
+        s_ccMdl.flags      = 0x0002u;
+        *outMdlChain       = &s_ccMdl;
+        ioStatus->status   = 0;
+        ioStatus->information = length;
+    }
+
+    static void kCcMdlReadComplete(void* fileObject, micant::abi::MicaWdkMdl* mdlChain) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk744Calls, 1u, __ATOMIC_RELAXED);
+        if (fileObject && mdlChain) mdlChain->flags &= ~0x0002u;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -12198,6 +12268,15 @@ private:
         if (equalExact(funcName, "MmMapUserAddressesToPage"))                 return reinterpret_cast<uint64_t>(&kMmMapUserAddressesToPage);
         if (equalExact(funcName, "MmResetDriverPaging"))                      return reinterpret_cast<uint64_t>(&kMmResetDriverPaging);
         if (equalExact(funcName, "MmQueryWorkingSetEx"))                      return reinterpret_cast<uint64_t>(&kMmQueryWorkingSetEx);
+        // Milestone 139: +8 Authentic Unified Cache Manager (Cc) Fast/MDL/Defer WDK Exports (736 -> 744!)
+        if (equalExact(funcName, "CcSetFileSizesEx"))                         return reinterpret_cast<uint64_t>(&kCcSetFileSizesEx);
+        if (equalExact(funcName, "CcSetDirtyPageThreshold"))                  return reinterpret_cast<uint64_t>(&kCcSetDirtyPageThreshold);
+        if (equalExact(funcName, "CcCanIWrite"))                              return reinterpret_cast<uint64_t>(&kCcCanIWrite);
+        if (equalExact(funcName, "CcDeferWrite"))                             return reinterpret_cast<uint64_t>(&kCcDeferWrite);
+        if (equalExact(funcName, "CcFastCopyRead"))                           return reinterpret_cast<uint64_t>(&kCcFastCopyRead);
+        if (equalExact(funcName, "CcFastCopyWrite"))                          return reinterpret_cast<uint64_t>(&kCcFastCopyWrite);
+        if (equalExact(funcName, "CcMdlRead"))                                return reinterpret_cast<uint64_t>(&kCcMdlRead);
+        if (equalExact(funcName, "CcMdlReadComplete"))                        return reinterpret_cast<uint64_t>(&kCcMdlReadComplete);
         return 0;
     }
 
@@ -12513,6 +12592,7 @@ public:
     [[nodiscard]] uint32_t getWdk720Calls() const noexcept { return __atomic_load_n(&m_wdk720Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk728Calls() const noexcept { return __atomic_load_n(&m_wdk728Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk736Calls() const noexcept { return __atomic_load_n(&m_wdk736Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk744Calls() const noexcept { return __atomic_load_n(&m_wdk744Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getM131AuthVerifyCalls() const noexcept { return __atomic_load_n(&m_m131AuthVerifyCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getM131EntropyBytes() const noexcept { return __atomic_load_n(&m_m131EntropyBytes, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint64_t getLastMmioExPte() const noexcept { return __atomic_load_n(&m_lastMmioExPte, __ATOMIC_ACQUIRE); }

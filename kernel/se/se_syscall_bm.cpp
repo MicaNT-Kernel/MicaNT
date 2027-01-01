@@ -3154,6 +3154,47 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x18A) { // NtCreateNtfsReparseSymlink139Mica (Milestone 139: Real On-Disk $REPARSE_POINT 0xC0!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaNtfsReparse139Req)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaNtfsReparse139Req req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        uint32_t st = micant::km::io139::BareMetalIoHotPath139Engine::get().createReparseSymlinkOnDisk(
+            micant::km::ntfs_baremetal::BareMetalNtfsVolume::get(), req
+        );
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x18B) { // NtWriteNtfsSparseFile139Mica (Milestone 139: Real On-Disk Sparse Runlist LCN=-1!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaNtfsSparse139Req)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaNtfsSparse139Req req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        uint32_t st = micant::km::io139::BareMetalIoHotPath139Engine::get().createSparseFileOnDisk(
+            micant::km::ntfs_baremetal::BareMetalNtfsVolume::get(), req
+        );
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x18C) { // NtQueryNtfsUsnDisk139Mica (Milestone 139: Real On-Disk C:\$Extend\$UsnJrnl!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaNtfsUsnDisk139Req)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaNtfsUsnDisk139Req req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        uint32_t st = micant::km::io139::BareMetalIoHotPath139Engine::get().executeUsnDiskOp(
+            micant::km::ntfs_baremetal::BareMetalNtfsVolume::get(), req
+        );
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x18D) { // NtQueryIoHotPath139Mica (Milestone 139: Pillar 7 Live Hot-Path Telemetry!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaIoHotPath139Telemetry)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaIoHotPath139Telemetry tel{};
+        HalpFillIoHotPath139Telemetry(tel, false);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 

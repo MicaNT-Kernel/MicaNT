@@ -104,6 +104,7 @@
 #include "micant/shared/abi/ob_srm_closure136.hpp"
 #include "micant/shared/abi/io_fs_closure137.hpp"
 #include "micant/shared/abi/mm_hotpath138.hpp"
+#include "micant/shared/abi/io_hotpath139.hpp"
 
 extern "C" {
 
@@ -482,6 +483,10 @@ __declspec(dllimport) uint64_t NtMapUserPhysicalPages(micant::abi::MicaAweMapReq
 __declspec(dllimport) uint64_t NtFreeUserPhysicalPages(micant::abi::MicaAweAllocReq* req, uint32_t reqLen) noexcept;
 __declspec(dllimport) uint64_t NtMmPartitionControl138(micant::abi::MicaMmPartition138Req* req, uint32_t reqLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryMmHotPath138(micant::abi::MicaMmHotPath138Telemetry* outTel, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtCreateNtfsReparseSymlink139Mica(micant::abi::MicaNtfsReparse139Req* req, uint32_t reqLen) noexcept;
+__declspec(dllimport) uint64_t NtWriteNtfsSparseFile139Mica(micant::abi::MicaNtfsSparse139Req* req, uint32_t reqLen) noexcept;
+__declspec(dllimport) uint64_t NtQueryNtfsUsnDisk139Mica(micant::abi::MicaNtfsUsnDisk139Req* req, uint32_t reqLen) noexcept;
+__declspec(dllimport) uint64_t NtQueryIoHotPath139Mica(micant::abi::MicaIoHotPath139Telemetry* outTel, uint32_t outLen) noexcept;
 
 static void K32EnsureCwdInit() noexcept;
 static void K32WideToAsciiPath(const wchar_t* src, char* dst, size_t dstCap) noexcept;
@@ -10374,6 +10379,79 @@ __declspec(dllexport) int32_t QueryMmHotPath138Mica(
         return 0;
     }
     uint64_t nt = NtQueryMmHotPath138(outTel, outLen);
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// ============================================================================
+// Milestone 139: Pillar 7 I/O, Storage, Cache & Filesystems True 100% Live
+//   Hot-Path Win32 Wrappers (0 direct syscalls -> dynamic ntdll.dll IAT!)
+// ============================================================================
+
+__declspec(dllexport) int32_t CreateNtfsReparseSymlink139Mica(
+    micant::abi::MicaNtfsReparse139Req* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaNtfsReparse139Req)) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    uint64_t nt = NtCreateNtfsReparseSymlink139Mica(req, reqLen);
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t WriteNtfsSparseFile139Mica(
+    micant::abi::MicaNtfsSparse139Req* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaNtfsSparse139Req)) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    uint64_t nt = NtWriteNtfsSparseFile139Mica(req, reqLen);
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryNtfsUsnDisk139Mica(
+    micant::abi::MicaNtfsUsnDisk139Req* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaNtfsUsnDisk139Req)) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    uint64_t nt = NtQueryNtfsUsnDisk139Mica(req, reqLen);
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryIoHotPath139Mica(
+    micant::abi::MicaIoHotPath139Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaIoHotPath139Telemetry)) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    uint64_t nt = NtQueryIoHotPath139Mica(outTel, outLen);
     if (!NtSucceeded(nt)) {
         K32SetLastErrorRaw(K32NtStatusToWin32(nt));
         return 0;

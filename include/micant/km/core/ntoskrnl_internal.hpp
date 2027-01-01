@@ -208,6 +208,8 @@
 #include "micant/km/executive/io_fs137_baremetal.hpp"
 #include "micant/shared/abi/mm_hotpath138.hpp"
 #include "micant/km/executive/mm_hotpath138_baremetal.hpp"
+#include "micant/shared/abi/io_hotpath139.hpp"
+#include "micant/km/executive/io_hotpath139_baremetal.hpp"
 #include "micant/km/executive/dx941_hcsst_whp_webauthn123_baremetal.hpp"
 #include "micant/km/executive/dx940_whve_drm_dism124_baremetal.hpp"
 #include "micant/km/executive/dx939_wsl_xapo_x3d125_baremetal.hpp"
@@ -445,6 +447,7 @@ struct BareMetalFileHandleEntry {
     uint32_t ccMapIdx{micant::km::cc_baremetal::INVALID_MAP_IDX};
     char     path[128]{};
     char     origPath[128]{};
+    char     adsStream[48]{};
     uint64_t mftRecordNumber{0};
     uint64_t fileSize{0};
     uint64_t cursor{0};
@@ -728,6 +731,7 @@ void HalpFillIoFs137Telemetry(micant::abi::MicaIoFs137Telemetry& tel, bool isAp)
 uint32_t HalpExecuteIoFs137Op(uint32_t callerPid, bool isAp, micant::abi::MicaIoFs137OpReq& req) noexcept;
 void HalpFillMmHotPath138Telemetry(micant::abi::MicaMmHotPath138Telemetry& tel, bool isAp) noexcept;
 uint32_t HalpExecuteMmPartition138Op(uint32_t callerPid, uint64_t callerCr3Phys, bool isAp, micant::abi::MicaMmPartition138Req& req) noexcept;
+void HalpFillIoHotPath139Telemetry(micant::abi::MicaIoHotPath139Telemetry& tel, bool isAp) noexcept;
 uint64_t HalpComputeProcessCommittedBytes(const micant::km::ps_baremetal::Cr3ProcessSlot& sl, bool isCurrent) noexcept;
 void HalpFillSysInfoBasic(micant::abi::MicaSystemBasicInfo& out) noexcept;
 void HalpFillSysInfoTimeOfDay(micant::abi::MicaSystemTimeOfDayInfo& out) noexcept;

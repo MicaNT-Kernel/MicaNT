@@ -114,6 +114,7 @@
 #include "micant/shared/abi/ob_srm_closure136.hpp"
 #include "micant/shared/abi/io_fs_closure137.hpp"
 #include "micant/shared/abi/mm_hotpath138.hpp"
+#include "micant/shared/abi/io_hotpath139.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -5995,6 +5996,44 @@ __declspec(dllexport) uint64_t NtQueryMmHotPath138(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaMmHotPath138Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x189, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 139: Pillar 7 I/O, Storage, Cache & Filesystems True 100% Live
+//   Hot-Path (On-Disk Reparse [0x18A], Sparse [0x18B], $UsnJrnl [0x18C],
+//   Telemetry [0x18D])
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtCreateNtfsReparseSymlink139Mica(
+    micant::abi::MicaNtfsReparse139Req* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaNtfsReparse139Req)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x18A, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtWriteNtfsSparseFile139Mica(
+    micant::abi::MicaNtfsSparse139Req* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaNtfsSparse139Req)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x18B, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryNtfsUsnDisk139Mica(
+    micant::abi::MicaNtfsUsnDisk139Req* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaNtfsUsnDisk139Req)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x18C, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryIoHotPath139Mica(
+    micant::abi::MicaIoHotPath139Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaIoHotPath139Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x18D, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).
