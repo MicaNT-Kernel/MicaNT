@@ -5161,6 +5161,20 @@ def main():
         run_command(cmd_m140_ob, "win32_ob_hotpath140_test.exe")
         print(f"      {GREEN}Compiled win32_ob_hotpath140_test.exe ({m140_ob_out.stat().st_size:,} bytes, dynamic KERNEL32+ADVAPI32 IAT — Ob/Sync/IPC/SRM Live Hot-Path 100%){RESET}")
 
+    # Milestone 141: Pillar 4 Kernel Scheduler & SMP True 100% Live Hot-Path Closure (Live Per-Core MCS Lock + Live Mutex PIP + 4-Core CPU Sets + NUMA Work Stealing + 760 WDK!)
+    m141_sched_src = repo_root / "tools" / "win32_sched_hotpath141_test.cpp"
+    if kernel32_implib.exists() and m141_sched_src.exists():
+        m141_sched_out = system32 / "win32_sched_hotpath141_test.exe"
+        cmd_m141_sched = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m141_sched_src), str(kernel32_implib), "-o", str(m141_sched_out)
+        ]
+        run_command(cmd_m141_sched, "win32_sched_hotpath141_test.exe")
+        print(f"      {GREEN}Compiled win32_sched_hotpath141_test.exe ({m141_sched_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT — Scheduler & SMP Live Hot-Path 100%){RESET}")
+
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
         shutil.copy2(cmd_exe, micant_efi_dir / "app.exe")

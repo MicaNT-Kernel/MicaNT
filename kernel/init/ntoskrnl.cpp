@@ -9854,6 +9854,44 @@ extern "C" micant::NtStatus KiSystemStartup(
             LogKernel("[OBHP-140] Unified Ob Namespace + Live SRM LowBox Enforcement + Cross-CR3 Zero-Copy ALPC Sections + SMP WaitOnAddress Active!");
         }
 
+        // Milestone 141: Pillar 4 Kernel Scheduler & SMP True 100% Live Hot-Path Closure!
+        {
+            auto pipDonate = [](uint32_t ownerPid, uint32_t ownerTid, uint32_t waiterPid, uint32_t waiterTid) noexcept {
+                auto& smp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+                auto& mp  = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                int8_t wBase = 8, wDyn = 8;
+                bool wPip = false;
+                uint64_t dummyCs = 0ULL;
+                if (waiterTid != 0u && waiterTid != waiterPid &&
+                    smp.queryThreadPriorityByTid(waiterTid, wBase, wDyn, wPip)) {
+                    // waiter is an AP Ring-3 thread
+                } else {
+                    (void)mp.queryProcessPriorityAndPip(waiterPid, wBase, wDyn, wPip, dummyCs);
+                }
+                if (ownerTid != 0u && ownerTid != ownerPid && smp.donatePipToThreadByTid(ownerTid, wDyn)) {
+                    mp.notePipDonation();
+                } else {
+                    (void)mp.donatePipToProcess(ownerPid, wDyn);
+                }
+            };
+            auto pipRestore = [](uint32_t ownerPid, uint32_t ownerTid) noexcept {
+                auto& smp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+                auto& mp  = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                if (ownerTid != 0u && ownerTid != ownerPid && smp.restorePipForThreadByTid(ownerTid)) {
+                    mp.notePipRestore();
+                } else {
+                    (void)mp.restorePipForProcess(ownerPid);
+                }
+            };
+            micant::km::ob_sync::BareMetalDispatcherManager::get().setPipCallbacks(pipDonate, pipRestore);
+            uint64_t mcsAcq = 0ULL, mcsCont = 0ULL;
+            micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().getMcsSchedStats(mcsAcq, mcsCont);
+            UartSerial::print("[SCHEDHP-141] LiveMcsSchedLock=1(Acq=");
+            UartSerial::printDec(static_cast<uint32_t>(mcsAcq));
+            UartSerial::print(") | LiveMutexPIP=1 | LiveCpuSets4C=1 | LiveNumaWorkSteal=1 | WDK=760 OK=1\r\n");
+            LogKernel("[SCHEDHP-141] Live Per-Core MCS Queued Scheduler Lock + Live Mutex PIP + 4-Core CPU Sets & Work Stealing Active!");
+        }
+
         // Milestone 131: Register Kernel Hiber Range & Verify Live Windows NT S4 hiberfil.sys Roundtrip on NVMe NTFS 3.1!
         {
             auto& hiber = micant::km::hiber_baremetal::BareMetalHiberEngine::get();

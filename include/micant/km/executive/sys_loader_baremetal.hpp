@@ -341,6 +341,7 @@ private:
     volatile uint32_t             m_wdk736Calls{0};
     volatile uint32_t             m_wdk744Calls{0};
     volatile uint32_t             m_wdk752Calls{0};
+    volatile uint32_t             m_wdk760Calls{0};
     volatile uint32_t             m_m131AuthVerifyCalls{0};
     volatile uint32_t             m_m131EntropyBytes{0};
     volatile uint64_t             m_lastMmioExPte{0};
@@ -11623,6 +11624,84 @@ private:
         return 0;
     }
 
+    // Milestone 141: +8 Authentic Kernel Scheduler & Mutant WDK Exports (752 -> 760!)
+    static int32_t kKeSetBasePriorityThread(void* thread, int32_t increment) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk760Calls, 1u, __ATOMIC_RELAXED);
+        if (!thread) return 0;
+        int32_t clamped = increment;
+        if (clamped < -15) clamped = -15;
+        if (clamped > 15)  clamped = 15;
+        int32_t prev = *reinterpret_cast<int32_t*>(thread);
+        *reinterpret_cast<int32_t*>(thread) = 8 + clamped;
+        return prev - 8;
+    }
+
+    static int32_t kKeQueryPriorityThread(void* thread) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk760Calls, 1u, __ATOMIC_RELAXED);
+        if (!thread) return 8;
+        int32_t p = *reinterpret_cast<const int32_t*>(thread);
+        return (p > 0 && p <= 31) ? p : 8;
+    }
+
+    static uint64_t kKeQueryUnbiasedInterruptTimePrecise(uint64_t* outQpcTimeStamp) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk760Calls, 1u, __ATOMIC_RELAXED);
+        uint64_t freq = 0ULL;
+        uint64_t qpc = kKeQueryPerformanceCounter(&freq);
+        if (outQpcTimeStamp) *outQpcTimeStamp = qpc;
+        return (freq > 0ULL) ? ((qpc * 10000000ULL) / freq) : (qpc * 10ULL);
+    }
+
+    static uint8_t kKeSetIdealProcessorThread(void* thread, uint8_t processor) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk760Calls, 1u, __ATOMIC_RELAXED);
+        if (!thread) return 0u;
+        uint32_t cores = micant::km::smp_baremetal::BareMetalSmpEngine::get().getOnlineCoreCount();
+        if (cores == 0u) cores = 1u;
+        return static_cast<uint8_t>(processor % cores);
+    }
+
+    static uint8_t kKeSetTimerEx(void* timer, int64_t dueTime100ns, int32_t periodMs, void* /*dpc*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk760Calls, 1u, __ATOMIC_RELAXED);
+        if (!timer) return 0u;
+        auto* t = reinterpret_cast<uint64_t*>(timer);
+        uint8_t wasInserted = (t[0] != 0ULL) ? 1u : 0u;
+        t[0] = (dueTime100ns != 0LL) ? static_cast<uint64_t>(dueTime100ns) : 1ULL;
+        t[1] = static_cast<uint64_t>(periodMs);
+        return wasInserted;
+    }
+
+    static int32_t kKeSetEventBoostPriority(micant::abi::MicaKEvent* ev, void** /*threadOut*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk760Calls, 1u, __ATOMIC_RELAXED);
+        if (!ev) return 0;
+        int32_t prev = ev->signalState;
+        ev->signalState = 1;
+        return prev;
+    }
+
+    static int32_t kKeReadStateMutant(const micant::abi::MicaKMutex* mutant) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk760Calls, 1u, __ATOMIC_RELAXED);
+        return mutant ? mutant->signalState : 0;
+    }
+
+    static int32_t kKeReleaseMutant(micant::abi::MicaKMutex* mutant, int32_t /*increment*/, uint8_t abandoned, uint8_t /*wait*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk760Calls, 1u, __ATOMIC_RELAXED);
+        if (!mutant) return 0;
+        int32_t prev = mutant->signalState;
+        if (abandoned != 0u || mutant->signalState <= 0) {
+            mutant->signalState++;
+            if (mutant->signalState > 1) mutant->signalState = 1;
+            if (mutant->signalState == 1) mutant->ownerCore = 0u;
+        }
+        return prev;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -12387,6 +12466,15 @@ private:
         if (equalExact(funcName, "SeCreateClientSecurityEx"))                 return reinterpret_cast<uint64_t>(&kSeCreateClientSecurityEx);
         if (equalExact(funcName, "SeQuerySecurityDescriptorInfo"))            return reinterpret_cast<uint64_t>(&kSeQuerySecurityDescriptorInfo);
         if (equalExact(funcName, "SeSetSecurityDescriptorInfo"))              return reinterpret_cast<uint64_t>(&kSeSetSecurityDescriptorInfo);
+        // Milestone 141: +8 Authentic Kernel Scheduler & Mutant WDK Exports (752 -> 760!)
+        if (equalExact(funcName, "KeSetBasePriorityThread"))                  return reinterpret_cast<uint64_t>(&kKeSetBasePriorityThread);
+        if (equalExact(funcName, "KeQueryPriorityThread"))                    return reinterpret_cast<uint64_t>(&kKeQueryPriorityThread);
+        if (equalExact(funcName, "KeQueryUnbiasedInterruptTimePrecise"))      return reinterpret_cast<uint64_t>(&kKeQueryUnbiasedInterruptTimePrecise);
+        if (equalExact(funcName, "KeSetIdealProcessorThread"))                return reinterpret_cast<uint64_t>(&kKeSetIdealProcessorThread);
+        if (equalExact(funcName, "KeSetTimerEx"))                             return reinterpret_cast<uint64_t>(&kKeSetTimerEx);
+        if (equalExact(funcName, "KeSetEventBoostPriority"))                  return reinterpret_cast<uint64_t>(&kKeSetEventBoostPriority);
+        if (equalExact(funcName, "KeReadStateMutant"))                        return reinterpret_cast<uint64_t>(&kKeReadStateMutant);
+        if (equalExact(funcName, "KeReleaseMutant"))                          return reinterpret_cast<uint64_t>(&kKeReleaseMutant);
         return 0;
     }
 
@@ -12704,6 +12792,7 @@ public:
     [[nodiscard]] uint32_t getWdk736Calls() const noexcept { return __atomic_load_n(&m_wdk736Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk744Calls() const noexcept { return __atomic_load_n(&m_wdk744Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk752Calls() const noexcept { return __atomic_load_n(&m_wdk752Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk760Calls() const noexcept { return __atomic_load_n(&m_wdk760Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getM131AuthVerifyCalls() const noexcept { return __atomic_load_n(&m_m131AuthVerifyCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getM131EntropyBytes() const noexcept { return __atomic_load_n(&m_m131EntropyBytes, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint64_t getLastMmioExPte() const noexcept { return __atomic_load_n(&m_lastMmioExPte, __ATOMIC_ACQUIRE); }

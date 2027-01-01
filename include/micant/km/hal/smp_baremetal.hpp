@@ -192,7 +192,8 @@ struct alignas(64) SmpThreadSlot {
     uint64_t          tebVa{0};
     int8_t            basePriority{micant::abi::MICA_NT_PRIORITY_NORMAL};
     int8_t            dynamicPriority{micant::abi::MICA_NT_PRIORITY_NORMAL};
-    uint16_t          padPrio{0};
+    uint8_t           pipBoostActive{0};
+    int8_t            pipSavedPriority{0};
     volatile uint32_t suspendCount{0};
     uint32_t          idealCoreIdx{0xFFFFFFFFu};
     uint64_t          affinityMask{0xFULL};
@@ -1641,6 +1642,60 @@ public:
         if (__atomic_load_n(&th.state, __ATOMIC_ACQUIRE) == static_cast<uint32_t>(SmpThreadState::Free)) return false;
         outWin32Prio = micant::abi::ntPriorityToWin32(th.basePriority);
         return true;
+    }
+
+    // Milestone 141: Live Mutex Priority Inheritance Protocol (PIP) on AP Ring-3 Threads!
+    bool queryThreadPriorityByTid(uint32_t tid, int8_t& outBase, int8_t& outDyn, bool& outPip) const noexcept {
+        if (tid == 0u) return false;
+        for (size_t i = 1; i < MAX_SMP_THREADS; ++i) {
+            const auto& th = m_threads[i];
+            if (__atomic_load_n(&th.state, __ATOMIC_ACQUIRE) != static_cast<uint32_t>(SmpThreadState::Free) &&
+                th.threadId == tid) {
+                outBase = th.basePriority;
+                outDyn  = th.dynamicPriority;
+                outPip  = (th.pipBoostActive != 0u);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool donatePipToThreadByTid(uint32_t ownerTid, int8_t donorPrio) noexcept {
+        if (ownerTid == 0u) return false;
+        for (size_t i = 1; i < MAX_SMP_THREADS; ++i) {
+            auto& th = m_threads[i];
+            if (__atomic_load_n(&th.state, __ATOMIC_ACQUIRE) != static_cast<uint32_t>(SmpThreadState::Free) &&
+                th.threadId == ownerTid) {
+                if (donorPrio > th.dynamicPriority) {
+                    if (th.pipBoostActive == 0u) {
+                        th.pipSavedPriority = th.dynamicPriority;
+                        th.pipBoostActive   = 1u;
+                    }
+                    th.dynamicPriority = donorPrio;
+                    return true;
+                }
+                return false;
+            }
+        }
+        return false;
+    }
+
+    bool restorePipForThreadByTid(uint32_t ownerTid) noexcept {
+        if (ownerTid == 0u) return false;
+        for (size_t i = 1; i < MAX_SMP_THREADS; ++i) {
+            auto& th = m_threads[i];
+            if (__atomic_load_n(&th.state, __ATOMIC_ACQUIRE) != static_cast<uint32_t>(SmpThreadState::Free) &&
+                th.threadId == ownerTid) {
+                if (th.pipBoostActive != 0u) {
+                    th.dynamicPriority  = th.pipSavedPriority;
+                    th.pipBoostActive   = 0u;
+                    th.pipSavedPriority = 0;
+                    return true;
+                }
+                return false;
+            }
+        }
+        return false;
     }
 
     bool setThreadAffinityHandle(uint64_t hThread, uint64_t newMask, uint64_t& outPrevMask) noexcept {

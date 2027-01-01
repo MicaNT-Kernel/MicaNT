@@ -106,6 +106,7 @@
 #include "micant/shared/abi/mm_hotpath138.hpp"
 #include "micant/shared/abi/io_hotpath139.hpp"
 #include "micant/shared/abi/ob_hotpath140.hpp"
+#include "micant/shared/abi/sched_hotpath141.hpp"
 
 extern "C" {
 
@@ -493,6 +494,7 @@ __declspec(dllimport) uint64_t NtAlpcCreatePortSection140Mica(micant::abi::MicaA
 __declspec(dllimport) uint64_t NtAlpcCreateSectionView140Mica(micant::abi::MicaAlpcPortSection140Req* req, uint32_t reqLen) noexcept;
 __declspec(dllimport) uint64_t NtAlpcDeleteSectionView140Mica(micant::abi::MicaAlpcPortSection140Req* req, uint32_t reqLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryObHotPath140Mica(micant::abi::MicaObHotPath140Telemetry* outTel, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtQuerySchedHotPath141Mica(micant::abi::MicaSchedHotPath141Telemetry* outTel, uint32_t outLen) noexcept;
 
 static void K32EnsureCwdInit() noexcept;
 static void K32WideToAsciiPath(const wchar_t* src, char* dst, size_t dstCap) noexcept;
@@ -10548,6 +10550,27 @@ __declspec(dllexport) int32_t QueryObHotPath140Mica(
         return 0;
     }
     uint64_t nt = NtQueryObHotPath140Mica(outTel, outLen);
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// ============================================================================
+// Milestone 141: Pillar 4 Kernel Scheduler & SMP True 100% Live Hot-Path (0 syscalls)
+// ============================================================================
+
+__declspec(dllexport) int32_t QuerySchedHotPath141Mica(
+    micant::abi::MicaSchedHotPath141Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaSchedHotPath141Telemetry)) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    uint64_t nt = NtQuerySchedHotPath141Mica(outTel, outLen);
     if (!NtSucceeded(nt)) {
         K32SetLastErrorRaw(K32NtStatusToWin32(nt));
         return 0;

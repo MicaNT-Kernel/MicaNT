@@ -116,6 +116,7 @@
 #include "micant/shared/abi/mm_hotpath138.hpp"
 #include "micant/shared/abi/io_hotpath139.hpp"
 #include "micant/shared/abi/ob_hotpath140.hpp"
+#include "micant/shared/abi/sched_hotpath141.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -6081,6 +6082,18 @@ __declspec(dllexport) uint64_t NtQueryObHotPath140Mica(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaObHotPath140Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x192, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 141: Pillar 4 Kernel Scheduler & SMP True 100% Live Hot-Path [0x193]
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtQuerySchedHotPath141Mica(
+    micant::abi::MicaSchedHotPath141Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaSchedHotPath141Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x193, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

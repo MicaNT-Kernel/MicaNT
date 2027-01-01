@@ -1983,6 +1983,56 @@ void HalpFillObHotPath140Telemetry(
     tel.wdk752Calls  = micant::km::sys_loader::BareMetalSysDriverLoader::get().getWdk752Calls();
 }
 
+void HalpFillSchedHotPath141Telemetry(
+    uint32_t callerPid,
+    uint32_t callerTid,
+    micant::abi::MicaSchedHotPath141Telemetry& tel,
+    bool isAp
+) noexcept {
+    static volatile uint32_t s_apSched141Calls = 0u;
+    if (isAp) __atomic_add_fetch(&s_apSched141Calls, 1u, __ATOMIC_RELAXED);
+
+    std::memset(&tel, 0, sizeof(tel));
+    tel.magic          = micant::abi::MICA_M141_SCHEDHP_MAGIC;
+    tel.version        = micant::abi::MICA_M141_SCHEDHP_VERSION;
+    tel.wdkExportCount = 760u;
+
+    const auto& smp = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+    const auto& mp  = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+
+    tel.onlineCores   = smp.getOnlineCoreCount();
+    tel.callerCoreIdx = smp.getCurrentLogicalCoreIdx();
+
+    int8_t baseP = 8, dynP = 8;
+    bool pipAct = false;
+    uint64_t csMask = 0ULL;
+    (void)mp.queryProcessPriorityAndPip(callerPid, baseP, dynP, pipAct, csMask);
+    if (callerTid != 0u && callerTid != callerPid) {
+        int8_t tBase = 8, tDyn = 8;
+        bool tPip = false;
+        if (smp.queryThreadPriorityByTid(callerTid, tBase, tDyn, tPip)) {
+            baseP  = tBase;
+            dynP   = tDyn;
+            pipAct = tPip;
+        }
+    }
+    tel.callerBasePriority    = baseP;
+    tel.callerDynamicPriority = dynP;
+    tel.callerPipActive       = pipAct ? 1u : 0u;
+    tel.callerCpuSetMask      = csMask;
+
+    mp.getMcsSchedStats(tel.mcsSchedAcquisitions, tel.mcsSchedContended);
+    mp.getPipStats(tel.pipDonationsTotal, tel.pipRestoresTotal);
+    tel.balanceSetScans       = mp.getBalanceSetScans();
+    tel.starvationBoosts      = mp.getStarvationBoosts();
+    tel.workStealMigrations   = mp.getWorkStealMigrations();
+    tel.numaLocalDispatches   = mp.getNumaLocalDispatches();
+    tel.cpuSetDispatches      = mp.getCpuSetDispatches();
+    tel.lapicPreemptionsTotal = mp.getLapicPreemptionsTotal();
+    tel.apQueryCalls          = __atomic_load_n(&s_apSched141Calls, __ATOMIC_ACQUIRE);
+    tel.wdk760Calls           = micant::km::sys_loader::BareMetalSysDriverLoader::get().getWdk760Calls();
+}
+
 KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
 }

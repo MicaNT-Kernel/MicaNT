@@ -69,6 +69,7 @@ private:
         uint32_t                        ownerTid{0};     // Mutant owning TID (true intra-process multi-thread exclusion!)
         int32_t                         maximumCount{1}; // Semaphore max count
         bool                            abandoned{false};
+        bool                            pipDonated{false};
         bool                            timerActive{false};
         uint64_t                        dueTickMs{0};
         uint32_t                        periodMs{0};
@@ -161,6 +162,11 @@ private:
     uint64_t m_totalObPreOpCalls{0};
     uint64_t m_totalObPostOpCalls{0};
     uint64_t m_totalObAccessStrips{0};
+
+    using PipDonateFn  = void (*)(uint32_t ownerPid, uint32_t ownerTid, uint32_t waiterPid, uint32_t waiterTid) noexcept;
+    using PipRestoreFn = void (*)(uint32_t ownerPid, uint32_t ownerTid) noexcept;
+    PipDonateFn  m_pipDonateFn{nullptr};
+    PipRestoreFn m_pipRestoreFn{nullptr};
 
     uint64_t lockIrqSave() noexcept {
         uint64_t flags = 0;
@@ -1473,14 +1479,24 @@ public:
         }
         outPrevCount = obj.signalState;
         obj.signalState++;
+        uint32_t pipRestorePid = 0u, pipRestoreTid = 0u;
         if (obj.signalState == 1) {
+            if (obj.pipDonated) {
+                pipRestorePid  = obj.ownerPid;
+                pipRestoreTid  = obj.ownerTid;
+                obj.pipDonated = false;
+            }
             obj.ownerPid = 0;
             obj.ownerTid = 0;
             obj.abandoned = false;
             outBecameSignaled = true;
             outObjIdx = ent->objectIdx;
         }
+        PipRestoreFn restoreFn = m_pipRestoreFn;
         unlockIrqRestore(flags);
+        if (pipRestorePid != 0u && restoreFn) {
+            restoreFn(pipRestorePid, pipRestoreTid);
+        }
         return micant::abi::MICA_STATUS_SUCCESS;
     }
 
@@ -1899,6 +1915,7 @@ public:
 
         uint64_t flags = lockIrqSave();
         if (!waitAll) {
+            uint32_t pipOwnerPid = 0u, pipOwnerTid = 0u;
             for (uint32_t i = 0; i < count; ++i) {
                 uint32_t idx = objIndices[i];
                 if (idx >= MAX_OBJECTS) continue;
@@ -1910,8 +1927,19 @@ public:
                     unlockIrqRestore(flags);
                     return true;
                 }
+                // Milestone 141: Live Priority Inheritance Protocol (PIP) on contended Mutant!
+                if (obj.type == micant::abi::MicaDispatcherType::Mutant &&
+                    obj.signalState <= 0 && obj.ownerPid != 0u && obj.ownerTid != effTid && pipOwnerPid == 0u) {
+                    pipOwnerPid    = obj.ownerPid;
+                    pipOwnerTid    = obj.ownerTid;
+                    obj.pipDonated = true;
+                }
             }
+            PipDonateFn donateFn = m_pipDonateFn;
             unlockIrqRestore(flags);
+            if (pipOwnerPid != 0u && donateFn) {
+                donateFn(pipOwnerPid, pipOwnerTid, waiterPid, effTid);
+            }
             return false;
         }
 
@@ -2946,6 +2974,13 @@ public:
         }
         unlockAddrIrqRestore(af);
         return wokenCount;
+    }
+
+    void setPipCallbacks(PipDonateFn donateFn, PipRestoreFn restoreFn) noexcept {
+        uint64_t flags = lockIrqSave();
+        m_pipDonateFn  = donateFn;
+        m_pipRestoreFn = restoreFn;
+        unlockIrqRestore(flags);
     }
 
     void getAddressWakeStats(uint64_t& outSingles, uint64_t& outAlls) noexcept {

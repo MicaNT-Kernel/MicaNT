@@ -158,6 +158,8 @@ struct Cr3ProcessSlot {
     int8_t       basePriority{micant::abi::MICA_NT_PRIORITY_NORMAL};
     int8_t       dynamicPriority{micant::abi::MICA_NT_PRIORITY_NORMAL};
     uint32_t     priorityClass{micant::abi::MICA_NORMAL_PRIORITY_CLASS};
+    bool         pipBoostActive{false};
+    int8_t       pipSavedPriority{0};
     uint32_t     idealProcessor{0xFFFFFFFFu};
     uint32_t     quantumReset{2u};
     uint32_t     quantumRemaining{2u};
@@ -255,8 +257,20 @@ public:
     static constexpr size_t MAX_SMP_CORES = 16;
 
 private:
+    struct alignas(64) SchedMcsNode {
+        SchedMcsNode* volatile next{nullptr};
+        volatile uint32_t      locked{0};
+    };
+
     Cr3ProcessSlot m_procs[MAX_PROCS]{};
-    mutable volatile uint32_t m_schedLock{0};
+    mutable SchedMcsNode* volatile m_schedMcsTail{nullptr};
+    mutable SchedMcsNode           m_schedMcsNodes[MAX_SMP_CORES]{};
+    mutable uint32_t               m_schedMcsOwnerCore{0};
+    mutable uint64_t               m_mcsSchedAcquisitions{0};
+    mutable uint64_t               m_mcsSchedContended{0};
+    uint64_t                       m_pipDonationsTotal{0};
+    uint64_t                       m_pipRestoresTotal{0};
+    mutable uint64_t               m_numaLocalDispatches{0};
     size_t         m_currentIdx{0};
     size_t         m_apLastIdx[MAX_SMP_CORES]{};
     uint32_t       m_nextPid{2001};
@@ -300,19 +314,49 @@ private:
 
     uint64_t lockSchedIrqSave() const noexcept {
         uint64_t flags = 0;
+        uint32_t coreIdx = 0u;
 #if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
         __asm__ __volatile__("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
-#endif
-        while (__atomic_exchange_n(&m_schedLock, 1u, __ATOMIC_ACQUIRE) != 0u) {
-#if defined(__x86_64__)
-            __asm__ __volatile__("pause" ::: "memory");
-#endif
+        uint64_t gsBase = micant::cpu::cpuRdmsr(micant::cpu::MSR_GS_BASE);
+        if (gsBase >= 0xFFFF800000000000ULL) {
+            coreIdx = (*reinterpret_cast<const uint32_t*>(gsBase + 0x10ULL)) & (MAX_SMP_CORES - 1u);
         }
+#endif
+        SchedMcsNode* qh = &m_schedMcsNodes[coreIdx];
+        qh->next   = nullptr;
+        qh->locked = 1u;
+        SchedMcsNode* prev = __atomic_exchange_n(&m_schedMcsTail, qh, __ATOMIC_ACQ_REL);
+        if (prev != nullptr) {
+            __atomic_store_n(&prev->next, qh, __ATOMIC_RELEASE);
+            while (__atomic_load_n(&qh->locked, __ATOMIC_ACQUIRE) != 0u) {
+#if defined(__x86_64__)
+                __asm__ __volatile__("pause" ::: "memory");
+#endif
+            }
+            m_mcsSchedContended++;
+        }
+        m_schedMcsOwnerCore = coreIdx;
+        m_mcsSchedAcquisitions++;
         return flags;
     }
 
     void unlockSchedIrqRestore(uint64_t flags) const noexcept {
-        __atomic_store_n(&m_schedLock, 0u, __ATOMIC_RELEASE);
+        SchedMcsNode* qh = &m_schedMcsNodes[m_schedMcsOwnerCore];
+        SchedMcsNode* succ = __atomic_load_n(&qh->next, __ATOMIC_ACQUIRE);
+        if (succ == nullptr) {
+            SchedMcsNode* expected = qh;
+            if (!__atomic_compare_exchange_n(&m_schedMcsTail, &expected, static_cast<SchedMcsNode*>(nullptr),
+                                             false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                while ((succ = __atomic_load_n(&qh->next, __ATOMIC_ACQUIRE)) == nullptr) {
+#if defined(__x86_64__)
+                    __asm__ __volatile__("pause" ::: "memory");
+#endif
+                }
+                __atomic_store_n(&succ->locked, 0u, __ATOMIC_RELEASE);
+            }
+        } else {
+            __atomic_store_n(&succ->locked, 0u, __ATOMIC_RELEASE);
+        }
 #if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
         if (flags & 0x200ULL) __asm__ __volatile__("sti" ::: "memory");
 #else
@@ -668,6 +712,7 @@ private:
             if (outWorkSteal && chosen.idealProcessor != 0xFFFFFFFFu && chosen.idealProcessor != 0u) {
                 *outWorkSteal = true;
             }
+            if ((chosen.lastCoreIdx >> 1) == 0u) m_numaLocalDispatches++;
         }
         return bestIdx;
     }
@@ -774,7 +819,8 @@ public:
     }
 
     void reset(uint64_t kernelCr3Phys) noexcept {
-        m_schedLock = 0;
+        m_schedMcsTail = nullptr;
+        m_schedMcsOwnerCore = 0u;
         m_kernelCr3Phys = kernelCr3Phys & mm_baremetal::PTE_PHYS_MASK;
         m_active = false;
         m_currentIdx = 0;
@@ -912,6 +958,102 @@ public:
     [[nodiscard]] uint32_t getReadySummaryMask() const noexcept { return __atomic_load_n(&m_readySummaryMask, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint64_t getBalanceSetScans() const noexcept { return m_balanceSetScans; }
     [[nodiscard]] uint64_t getStarvationBoosts() const noexcept { return m_starvationBoosts; }
+    [[nodiscard]] uint64_t getLapicPreemptionsTotal() const noexcept { return m_totalPreemptiveSwitches + m_totalApPreemptions; }
+    [[nodiscard]] uint64_t getNumaLocalDispatches() const noexcept { return m_numaLocalDispatches; }
+
+    void getMcsSchedStats(uint64_t& outAcq, uint64_t& outContended) const noexcept {
+        uint64_t f = lockSchedIrqSave();
+        outAcq       = m_mcsSchedAcquisitions;
+        outContended = m_mcsSchedContended;
+        unlockSchedIrqRestore(f);
+    }
+
+    void getPipStats(uint64_t& outDonations, uint64_t& outRestores) const noexcept {
+        uint64_t f = lockSchedIrqSave();
+        outDonations = m_pipDonationsTotal;
+        outRestores  = m_pipRestoresTotal;
+        unlockSchedIrqRestore(f);
+    }
+
+    void notePipDonation() noexcept {
+        uint64_t f = lockSchedIrqSave();
+        m_pipDonationsTotal++;
+        m_totalPriorityBoosts++;
+        unlockSchedIrqRestore(f);
+    }
+
+    void notePipRestore() noexcept {
+        uint64_t f = lockSchedIrqSave();
+        m_pipRestoresTotal++;
+        unlockSchedIrqRestore(f);
+    }
+
+    bool queryProcessPriorityAndPip(
+        uint32_t pid,
+        int8_t& outBase,
+        int8_t& outDyn,
+        bool& outPip,
+        uint64_t& outCpuSetMask
+    ) const noexcept {
+        uint64_t f = lockSchedIrqSave();
+        int idx = findSlotByPid(pid);
+        if (idx < 0) {
+            unlockSchedIrqRestore(f);
+            return false;
+        }
+        const auto& sl = m_procs[idx];
+        outBase       = sl.basePriority;
+        outDyn        = sl.dynamicPriority;
+        outPip        = sl.pipBoostActive;
+        outCpuSetMask = (sl.threadSelectedCpuSetMask != 0ULL) ? sl.threadSelectedCpuSetMask : sl.procDefaultCpuSetMask;
+        unlockSchedIrqRestore(f);
+        return true;
+    }
+
+    bool donatePipToProcess(uint32_t ownerPid, int8_t donorPrio) noexcept {
+        uint64_t f = lockSchedIrqSave();
+        int idx = findSlotByPid(ownerPid);
+        if (idx < 0 || !m_procs[idx].inUse || m_procs[idx].state == Cr3ProcState::Terminated) {
+            unlockSchedIrqRestore(f);
+            return false;
+        }
+        auto& sl = m_procs[idx];
+        if (donorPrio > sl.dynamicPriority) {
+            if (!sl.pipBoostActive) {
+                sl.pipSavedPriority = sl.dynamicPriority;
+                sl.pipBoostActive   = true;
+            }
+            sl.dynamicPriority = donorPrio;
+            m_pipDonationsTotal++;
+            m_totalPriorityBoosts++;
+            recomputeReadySummaryLocked();
+            unlockSchedIrqRestore(f);
+            return true;
+        }
+        unlockSchedIrqRestore(f);
+        return false;
+    }
+
+    bool restorePipForProcess(uint32_t ownerPid) noexcept {
+        uint64_t f = lockSchedIrqSave();
+        int idx = findSlotByPid(ownerPid);
+        if (idx < 0 || !m_procs[idx].inUse) {
+            unlockSchedIrqRestore(f);
+            return false;
+        }
+        auto& sl = m_procs[idx];
+        if (sl.pipBoostActive) {
+            sl.dynamicPriority  = sl.pipSavedPriority;
+            sl.pipBoostActive   = false;
+            sl.pipSavedPriority = 0;
+            m_pipRestoresTotal++;
+            recomputeReadySummaryLocked();
+            unlockSchedIrqRestore(f);
+            return true;
+        }
+        unlockSchedIrqRestore(f);
+        return false;
+    }
     [[nodiscard]] uint64_t getPriorityClassChanges() const noexcept { return m_priorityClassChanges; }
     [[nodiscard]] uint64_t getRealtimePreemptions() const noexcept { return m_realtimePreemptions; }
     [[nodiscard]] uint64_t getIdealProcessorHits() const noexcept { return m_idealProcessorHits; }
