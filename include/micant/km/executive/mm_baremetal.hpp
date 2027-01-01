@@ -3075,6 +3075,51 @@ public:
     }
 
     /**
+     * @brief Collision-free NT VAD dynamic VA allocator (skips existing VADs, 1 MiB stack,
+     *        16 MiB DLL arena, and SMP worker stack/TEB arena so huge retail allocations never clobber!).
+     */
+    uint64_t findFreeDynamicVaUnlocked(size_t spanBytes, size_t alignment) noexcept {
+        uint64_t alignMask = (alignment > 0u) ? (static_cast<uint64_t>(alignment) - 1ULL) : PAGE_MASK_4KB;
+        uint64_t guardPad  = (alignment >= PAGE_SIZE_2MB) ? PAGE_SIZE_2MB : PAGE_SIZE_4KB;
+        uint64_t startCand = (m_nextDynamicVa + alignMask) & ~alignMask;
+        uint64_t cand      = startCand;
+
+        constexpr uint64_t kDllArenaStart   = 0x00000080'10000000ULL;
+        constexpr uint64_t kDllArenaEnd     = 0x00000080'11000000ULL;
+        constexpr uint64_t kSmpArenaStart   = 0x00000080'20000000ULL;
+        constexpr uint64_t kSmpArenaEnd     = 0x00000080'30000000ULL;
+
+        for (size_t iter = 0; iter < MAX_VADS + 16u; ++iter) {
+            uint64_t candEnd = cand + spanBytes;
+            if (candEnd < cand || candEnd > USER_SPACE_MAX) return 0ULL;
+            bool overlap = false;
+            if (cand < kDllArenaEnd && candEnd > kDllArenaStart) {
+                cand = (kDllArenaEnd + guardPad + alignMask) & ~alignMask;
+                overlap = true;
+            } else if (cand < kSmpArenaEnd && candEnd > kSmpArenaStart) {
+                cand = (kSmpArenaEnd + guardPad + alignMask) & ~alignMask;
+                overlap = true;
+            } else {
+                for (size_t i = 0; i < MAX_VADS; ++i) {
+                    const auto* v = vadPtrUnlocked(i);
+                    if (v && v->inUse && cand < v->endVa && candEnd > v->startVa) {
+                        cand = (v->endVa + guardPad + alignMask) & ~alignMask;
+                        overlap = true;
+                        break;
+                    }
+                }
+            }
+            if (!overlap) {
+                if (cand == startCand) {
+                    m_nextDynamicVa = candEnd + guardPad;
+                }
+                return cand;
+            }
+        }
+        return 0ULL;
+    }
+
+    /**
      * @brief Allocate/Reserve a new virtual memory region for userland (NtAllocateVirtualMemory).
      */
     NtStatus allocateVirtualMemory(
@@ -3136,10 +3181,9 @@ public:
             uint64_t targetVa = baseAddress;
             if (targetVa == 0) {
                 uint64_t fl = lockVadIrqSave();
-                uint64_t alignedNext = (m_nextDynamicVa + PAGE_MASK_2MB) & ~PAGE_MASK_2MB;
-                targetVa = alignedNext;
-                m_nextDynamicVa = targetVa + aligned2Mb + PAGE_SIZE_2MB;
+                targetVa = findFreeDynamicVaUnlocked(aligned2Mb, PAGE_SIZE_2MB);
                 unlockVadIrqRestore(fl);
+                if (targetVa == 0ULL) return NtStatus::InsufficientResources;
             } else {
                 if ((targetVa & PAGE_MASK_2MB) != 0) return NtStatus::InvalidParameter;
                 if (targetVa < USER_SPACE_MIN || targetVa + aligned2Mb > USER_SPACE_MAX) {
@@ -3190,10 +3234,10 @@ public:
                 m_heapPoolOffset += alignedSize;
                 fromHeapPool = true;
             } else {
-                targetVa = m_nextDynamicVa;
-                m_nextDynamicVa += alignedSize + PAGE_SIZE_4KB; // Include guard space
+                targetVa = findFreeDynamicVaUnlocked(alignedSize, PAGE_SIZE_4KB);
             }
             unlockVadIrqRestore(fl);
+            if (targetVa == 0ULL) return NtStatus::InsufficientResources;
         } else {
             targetVa &= ~PAGE_MASK_4KB;
             if (targetVa < USER_SPACE_MIN || targetVa + alignedSize > USER_SPACE_MAX) {

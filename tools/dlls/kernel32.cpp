@@ -1844,8 +1844,11 @@ __declspec(dllexport) void* FindFirstFileW(const wchar_t* lpFileName, Win32FindD
     return hDir;
 }
 
+static constexpr uint64_t K32_STREAM_FIND_HANDLE = 0x5354524D00000001ULL;
+
 __declspec(dllexport) int32_t FindClose(void* hFindFile) noexcept {
-    if (reinterpret_cast<uint64_t>(hFindFile) == K32_SINGLE_FIND_HANDLE) {
+    uint64_t hv = reinterpret_cast<uint64_t>(hFindFile);
+    if (hv == K32_SINGLE_FIND_HANDLE || hv == K32_STREAM_FIND_HANDLE) {
         K32SetLastErrorRaw(0u);
         return 1;
     }
@@ -11660,6 +11663,154 @@ __declspec(dllexport) int32_t GetTimeFormatW(
     for (int32_t i = 0; i < kNeed; ++i) lpTimeStr[i] = buf[i];
     K32SetLastErrorRaw(0u);
     return kNeed;
+}
+
+// ============================================================================
+// 26. Milestone 146: Retail Win32 Archiver / FileTime / Stream / Drive APIs (12)
+// ============================================================================
+
+__declspec(dllexport) uint32_t GetVersion() noexcept {
+    // Windows 10.0 Build 26100 (low byte = 10, next byte = 0, high word = 26100)
+    return (26100u << 16) | 10u;
+}
+
+__declspec(dllexport) size_t GetLargePageMinimum() noexcept {
+    return 2u * 1024u * 1024u; // 2 MiB x86-64 PSE large page
+}
+
+__declspec(dllexport) void SetFileApisToOEM() noexcept {
+    // UTF-16 W APIs unaffected; ANSI/OEM flag accepted cleanly
+}
+
+__declspec(dllexport) int32_t CompareFileTime(
+    const micant::abi::MicaFileTime* lpFileTime1,
+    const micant::abi::MicaFileTime* lpFileTime2
+) noexcept {
+    if (!lpFileTime1 || !lpFileTime2) return 0;
+    uint64_t t1 = static_cast<uint64_t>(lpFileTime1->dwLowDateTime) |
+                  (static_cast<uint64_t>(lpFileTime1->dwHighDateTime) << 32);
+    uint64_t t2 = static_cast<uint64_t>(lpFileTime2->dwLowDateTime) |
+                  (static_cast<uint64_t>(lpFileTime2->dwHighDateTime) << 32);
+    if (t1 < t2) return -1;
+    if (t1 > t2) return 1;
+    return 0;
+}
+
+__declspec(dllexport) int32_t FileTimeToLocalFileTime(
+    const micant::abi::MicaFileTime* lpFileTime,
+    micant::abi::MicaFileTime* lpLocalFileTime
+) noexcept {
+    if (!lpFileTime || !lpLocalFileTime) { K32SetLastErrorRaw(87u); return 0; }
+    *lpLocalFileTime = *lpFileTime; // System timezone is UTC (bias = 0)
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t LocalFileTimeToFileTime(
+    const micant::abi::MicaFileTime* lpLocalFileTime,
+    micant::abi::MicaFileTime* lpFileTime
+) noexcept {
+    if (!lpLocalFileTime || !lpFileTime) { K32SetLastErrorRaw(87u); return 0; }
+    *lpFileTime = *lpLocalFileTime; // System timezone is UTC (bias = 0)
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t FileTimeToDosDateTime(
+    const micant::abi::MicaFileTime* lpFileTime,
+    uint16_t* lpFatDate,
+    uint16_t* lpFatTime
+) noexcept {
+    if (!lpFileTime || !lpFatDate || !lpFatTime) { K32SetLastErrorRaw(87u); return 0; }
+    K32SystemTime st{};
+    if (!FileTimeToSystemTime(lpFileTime, &st)) return 0;
+    if (st.wYear < 1980u || st.wYear > 2107u) { K32SetLastErrorRaw(87u); return 0; }
+    *lpFatDate = static_cast<uint16_t>(((st.wYear - 1980u) << 9) | (st.wMonth << 5) | st.wDay);
+    *lpFatTime = static_cast<uint16_t>((st.wHour << 11) | (st.wMinute << 5) | (st.wSecond >> 1));
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t DosDateTimeToFileTime(
+    uint16_t wFatDate,
+    uint16_t wFatTime,
+    micant::abi::MicaFileTime* lpFileTime
+) noexcept {
+    if (!lpFileTime) { K32SetLastErrorRaw(87u); return 0; }
+    K32SystemTime st{};
+    st.wYear         = static_cast<uint16_t>(1980u + ((wFatDate >> 9) & 0x7Fu));
+    st.wMonth        = static_cast<uint16_t>((wFatDate >> 5) & 0x0Fu);
+    st.wDay          = static_cast<uint16_t>(wFatDate & 0x1Fu);
+    st.wHour         = static_cast<uint16_t>((wFatTime >> 11) & 0x1Fu);
+    st.wMinute       = static_cast<uint16_t>((wFatTime >> 5) & 0x3Fu);
+    st.wSecond       = static_cast<uint16_t>((wFatTime & 0x1Fu) * 2u);
+    st.wMilliseconds = 0u;
+    return SystemTimeToFileTime(&st, lpFileTime);
+}
+
+__declspec(dllexport) int32_t MoveFileWithProgressW(
+    const wchar_t* lpExistingFileName,
+    const wchar_t* lpNewFileName,
+    void* /*lpProgressRoutine*/,
+    void* /*lpData*/,
+    uint32_t dwFlags
+) noexcept {
+    return MoveFileExW(lpExistingFileName, lpNewFileName, dwFlags);
+}
+
+struct K32Win32FindStreamData {
+    int64_t StreamSize;
+    wchar_t cStreamName[296];
+};
+
+__declspec(dllexport) void* FindFirstStreamW(
+    const wchar_t* lpFileName,
+    uint32_t /*InfoLevel*/,
+    void* lpFindStreamData,
+    uint32_t /*dwFlags*/
+) noexcept {
+    if (!lpFileName || !lpFindStreamData) {
+        K32SetLastErrorRaw(87u);
+        return reinterpret_cast<void*>(-1);
+    }
+    K32FileAttributeData fad{};
+    if (!GetFileAttributesExW(lpFileName, 0u /*GetFileExInfoStandard*/, &fad)) {
+        return reinterpret_cast<void*>(-1);
+    }
+    if ((fad.dwFileAttributes & 0x10u /*FILE_ATTRIBUTE_DIRECTORY*/) != 0u) {
+        K32SetLastErrorRaw(38u); // ERROR_HANDLE_EOF (directories have no unnamed ::$DATA stream)
+        return reinterpret_cast<void*>(-1);
+    }
+    auto* out = static_cast<K32Win32FindStreamData*>(lpFindStreamData);
+    uint64_t sz = static_cast<uint64_t>(fad.nFileSizeLow) |
+                  (static_cast<uint64_t>(fad.nFileSizeHigh) << 32);
+    out->StreamSize = static_cast<int64_t>(sz);
+    static constexpr wchar_t kDefaultData[] = L"::$DATA";
+    for (size_t i = 0u; i < 8u; ++i) out->cStreamName[i] = kDefaultData[i];
+    K32SetLastErrorRaw(0u);
+    return reinterpret_cast<void*>(K32_STREAM_FIND_HANDLE);
+}
+
+__declspec(dllexport) int32_t FindNextStreamW(void* hFindStream, void* lpFindStreamData) noexcept {
+    if (reinterpret_cast<uint64_t>(hFindStream) != K32_STREAM_FIND_HANDLE || !lpFindStreamData) {
+        K32SetLastErrorRaw(6u);
+        return 0;
+    }
+    K32SetLastErrorRaw(38u); // ERROR_HANDLE_EOF
+    return 0;
+}
+
+__declspec(dllexport) uint32_t GetLogicalDriveStringsW(uint32_t nBufferLength, wchar_t* lpBuffer) noexcept {
+    // Multi-string: "C:\\\0E:\\\0\0" -> 8 WCHARs excluding final NUL (9 total)
+    static constexpr wchar_t kDrives[9] = { L'C', L':', L'\\', L'\0', L'E', L':', L'\\', L'\0', L'\0' };
+    constexpr uint32_t kChars = 8u;
+    if (!lpBuffer || nBufferLength <= kChars) {
+        K32SetLastErrorRaw(0u);
+        return kChars + 1u;
+    }
+    for (uint32_t i = 0u; i <= kChars; ++i) lpBuffer[i] = kDrives[i];
+    K32SetLastErrorRaw(0u);
+    return kChars;
 }
 
 } // extern "C"

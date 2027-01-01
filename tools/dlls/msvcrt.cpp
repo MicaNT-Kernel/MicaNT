@@ -38,6 +38,22 @@ __declspec(dllimport) int32_t     RemoveDirectoryA(const char* path) noexcept;
 __declspec(dllimport) uint32_t    GetCurrentDirectoryA(uint32_t cap, char* buf) noexcept;
 __declspec(dllimport) int32_t     SetCurrentDirectoryA(const char* path) noexcept;
 __declspec(dllimport) uint32_t    GetFileAttributesA(const char* path) noexcept;
+__declspec(dllimport) void*       GetStdHandle(uint32_t nStdHandle) noexcept;
+__declspec(dllimport) uint32_t    GetFileType(void* hFile) noexcept;
+__declspec(dllimport) void*       CreateThread(
+    void* lpThreadAttributes,
+    size_t dwStackSize,
+    uint32_t (*lpStartAddress)(void*),
+    void* lpParameter,
+    uint32_t dwCreationFlags,
+    uint32_t* lpThreadId
+) noexcept;
+__declspec(dllimport) void        RaiseException(
+    uint32_t dwExceptionCode,
+    uint32_t dwExceptionFlags,
+    uint32_t nNumberOfArguments,
+    const uint64_t* lpArguments
+) noexcept;
 
 // Non-colliding ucrtbase.dll PE32+ IAT imports (guarantees ucrtbase.dll is statically loaded!)
 __declspec(dllimport) void*       __acrt_iob_func(uint32_t idx) noexcept;
@@ -70,15 +86,16 @@ struct MsvcrtIobuf {
 };
 static_assert(sizeof(MsvcrtIobuf) == 48, "Classic Win64 MSVCRT _iobuf must be 48 bytes");
 
-namespace {
-
-static constexpr uint32_t HEAP_ZERO_MEM = 0x00000008u;
-
-static MsvcrtIobuf s_iob[3] = {
+// Classic MSVCRT exported _iob array (stdin=0, stdout=1, stderr=2)
+__declspec(dllexport) MsvcrtIobuf _iob[3] = {
     { nullptr, 0, 0, nullptr, 0x0001, 0, 0, 0, nullptr }, // stdin  (0)
     { nullptr, 0, 0, nullptr, 0x0002, 1, 0, 0, nullptr }, // stdout (1)
     { nullptr, 0, 0, nullptr, 0x0002, 2, 0, 0, nullptr }, // stderr (2)
 };
+
+namespace {
+
+static constexpr uint32_t HEAP_ZERO_MEM = 0x00000008u;
 
 static char*     s_argvPtrs[64]{};
 static char      s_argvBuf[2048]{};
@@ -88,6 +105,7 @@ static char*     s_envEmpty[2] = { nullptr, nullptr };
 static char      s_getenvBuf[512]{};
 static uint32_t  s_randSeed = 1u;
 static void*     s_ucrtMod  = nullptr;
+static void*     s_k32Mod   = nullptr;
 static void (*s_sigHandlers[32])(int32_t){};
 
 static void* GetUcrtSym(const char* name) noexcept {
@@ -95,10 +113,15 @@ static void* GetUcrtSym(const char* name) noexcept {
     return s_ucrtMod ? GetProcAddress(s_ucrtMod, name) : nullptr;
 }
 
+static void* GetK32Sym(const char* name) noexcept {
+    if (!s_k32Mod) s_k32Mod = GetModuleHandleA("kernel32.dll");
+    return s_k32Mod ? GetProcAddress(s_k32Mod, name) : nullptr;
+}
+
 static void* NormStream(void* stream) noexcept {
-    if (stream == &s_iob[0]) return __acrt_iob_func(0u);
-    if (stream == &s_iob[1]) return __acrt_iob_func(1u);
-    if (stream == &s_iob[2]) return __acrt_iob_func(2u);
+    if (stream == &_iob[0]) return __acrt_iob_func(0u);
+    if (stream == &_iob[1]) return __acrt_iob_func(1u);
+    if (stream == &_iob[2]) return __acrt_iob_func(2u);
     return stream;
 }
 
@@ -184,7 +207,7 @@ bool DllMain(void*, uint32_t reason, void*) noexcept {
 // 1. Classic MSVCRT CRT Startup, Stdio Table & Exception Hooks
 // ============================================================================
 
-__declspec(dllexport) MsvcrtIobuf* __iob_func() noexcept { return s_iob; }
+__declspec(dllexport) MsvcrtIobuf* __iob_func() noexcept { return _iob; }
 __declspec(dllexport) int32_t* _errno() noexcept {
     static int32_t s_fallbackErr = 0;
     using Fn = int32_t* (*)() noexcept;
@@ -380,7 +403,7 @@ __declspec(dllexport) int32_t fputc(int32_t c, void* f) noexcept {
     return fn ? fn(c, NormStream(f)) : -1;
 }
 __declspec(dllexport) int32_t putc(int32_t c, void* f) noexcept { return fputc(c, f); }
-__declspec(dllexport) int32_t putchar(int32_t c) noexcept { return fputc(c, &s_iob[1]); }
+__declspec(dllexport) int32_t putchar(int32_t c) noexcept { return fputc(c, &_iob[1]); }
 __declspec(dllexport) int32_t ungetc(int32_t c, void* f) noexcept {
     using Fn = int32_t (*)(int32_t, void*) noexcept;
     auto fn = reinterpret_cast<Fn>(GetUcrtSym("ungetc"));
@@ -397,8 +420,8 @@ __declspec(dllexport) int32_t fputs(const char* s, void* f) noexcept {
     return fn ? fn(s, NormStream(f)) : -1;
 }
 __declspec(dllexport) int32_t puts(const char* s) noexcept {
-    if (fputs(s, &s_iob[1]) < 0) return -1;
-    return fputc('\n', &s_iob[1]);
+    if (fputs(s, &_iob[1]) < 0) return -1;
+    return fputc('\n', &_iob[1]);
 }
 __declspec(dllexport) int32_t feof(void* f) noexcept {
     using Fn = int32_t (*)(void*) noexcept;
@@ -423,9 +446,9 @@ __declspec(dllexport) void setbuf(void* f, char* buf) noexcept {
     (void)setvbuf(f, buf, buf ? 0 : 4, 512u);
 }
 __declspec(dllexport) int32_t _fileno(void* f) noexcept {
-    if (f == &s_iob[0]) return 0;
-    if (f == &s_iob[1]) return 1;
-    if (f == &s_iob[2]) return 2;
+    if (f == &_iob[0]) return 0;
+    if (f == &_iob[1]) return 1;
+    if (f == &_iob[2]) return 2;
     using Fn = int32_t (*)(void*) noexcept;
     auto fn = reinterpret_cast<Fn>(GetUcrtSym("_fileno"));
     return fn ? fn(f) : -1;
@@ -753,5 +776,101 @@ __declspec(dllexport) int32_t isxdigit(int32_t c) noexcept { return (isdigit(c) 
 __declspec(dllexport) int32_t isupper(int32_t c) noexcept { return (c >= 'A' && c <= 'Z') ? 1 : 0; }
 __declspec(dllexport) int32_t islower(int32_t c) noexcept { return (c >= 'a' && c <= 'z') ? 1 : 0; }
 __declspec(dllexport) int32_t isprint(int32_t c) noexcept { return (c >= 0x20 && c <= 0x7E) ? 1 : 0; }
+
+// ============================================================================
+// 5. Milestone 146: Retail Classic MSVCRT Threading, Stdio FD, Wide String,
+//    SEH / C++ EH & MSVC Mangled Runtime Symbols (Unmodified 7-Zip / Win64)
+// ============================================================================
+
+__declspec(dllexport) const wchar_t* wcsstr(const wchar_t* hay, const wchar_t* needle) noexcept {
+    if (!hay || !needle) return nullptr;
+    if (*needle == L'\0') return hay;
+    for (size_t i = 0u; hay[i] != L'\0'; ++i) {
+        size_t j = 0u;
+        while (needle[j] != L'\0' && hay[i + j] == needle[j]) ++j;
+        if (needle[j] == L'\0') return hay + i;
+    }
+    return nullptr;
+}
+
+__declspec(dllexport) intptr_t _get_osfhandle(int32_t fd) noexcept {
+    if (fd == 0) return reinterpret_cast<intptr_t>(GetStdHandle(static_cast<uint32_t>(-10)));
+    if (fd == 1) return reinterpret_cast<intptr_t>(GetStdHandle(static_cast<uint32_t>(-11)));
+    if (fd == 2) return reinterpret_cast<intptr_t>(GetStdHandle(static_cast<uint32_t>(-12)));
+    *_errno() = 9; // EBADF
+    return -1;
+}
+
+__declspec(dllexport) int32_t _isatty(int32_t fd) noexcept {
+    intptr_t h = _get_osfhandle(fd);
+    if (h == -1 || h == 0) return 0;
+    return (GetFileType(reinterpret_cast<void*>(h)) == 2u /*FILE_TYPE_CHAR*/) ? 1 : 0;
+}
+
+__declspec(dllexport) uintptr_t _beginthreadex(
+    void* security,
+    uint32_t stackSize,
+    uint32_t (*startAddr)(void*),
+    void* argList,
+    uint32_t initFlag,
+    uint32_t* thrdAddr
+) noexcept {
+    if (!startAddr) {
+        *_errno() = 22; // EINVAL
+        return 0u;
+    }
+    uint32_t tid = 0u;
+    void* h = CreateThread(security, static_cast<size_t>(stackSize), startAddr, argList, initFlag, &tid);
+    if (thrdAddr) *thrdAddr = tid;
+    if (!h) {
+        *_errno() = 12; // ENOMEM
+        return 0u;
+    }
+    return reinterpret_cast<uintptr_t>(h);
+}
+
+__declspec(dllexport) int32_t _purecall() noexcept {
+    ExitProcess(0xC0000409u);
+    return 0;
+}
+
+__declspec(dllexport) uint32_t __C_specific_handler(
+    void* excRec,
+    void* establisherFrame,
+    void* ctx,
+    void* dispCtx
+) noexcept {
+    using Fn = uint32_t (*)(void*, void*, void*, void*) noexcept;
+    auto fn = reinterpret_cast<Fn>(GetK32Sym("__C_specific_handler"));
+    return fn ? fn(excRec, establisherFrame, ctx, dispCtx) : 1u /*ExceptionContinueSearch*/;
+}
+
+__declspec(dllexport) uint32_t __CxxFrameHandler(
+    void* /*excRec*/,
+    void* /*establisherFrame*/,
+    void* /*ctx*/,
+    void* /*dispCtx*/
+) noexcept {
+    return 1u; // ExceptionContinueSearch
+}
+
+__declspec(dllexport) void _CxxThrowException(void* pExceptionObject, const void* pThrowInfo) noexcept {
+    uint64_t args[4] = {
+        0x19930520ULL,
+        reinterpret_cast<uint64_t>(pExceptionObject),
+        reinterpret_cast<uint64_t>(pThrowInfo),
+        0ULL
+    };
+    RaiseException(0xE06D7363u, 1u /*EXCEPTION_NONCONTINUABLE*/, 4u, args);
+}
+
+// Canonical MSVC x64 mangled exports required by retail MSVCRT C++ binaries (e.g. 7z.exe / 7z.dll)
+__declspec(dllexport) void msvcrt_cxx_terminate() noexcept __asm__("?terminate@@YAXXZ");
+__declspec(dllexport) void msvcrt_cxx_terminate() noexcept {
+    abort();
+}
+
+__declspec(dllexport) void msvcrt_type_info_dtor(void* self) noexcept __asm__("??1type_info@@UEAA@XZ");
+__declspec(dllexport) void msvcrt_type_info_dtor(void* /*self*/) noexcept {}
 
 } // extern "C"

@@ -921,4 +921,47 @@ __declspec(dllexport) int32_t QueryWin32kTelemetryMica(micant::abi::MicaWin32kTe
 __declspec(dllexport) int MessageBoxW(void*, const wchar_t*, const wchar_t*, uint32_t) noexcept { return 1; }
 __declspec(dllexport) int MessageBoxA(void*, const char*, const char*, uint32_t) noexcept { return 1; }
 
+// ============================================================================
+// Milestone 146: Retail Win32 User Character Case & Multi-Byte Navigation APIs
+// ============================================================================
+
+static inline wchar_t UserToUpperCharW(wchar_t ch) noexcept {
+    if (ch >= L'a' && ch <= L'z') return static_cast<wchar_t>(ch - (L'a' - L'A'));
+    if ((ch >= 0x00E0u && ch <= 0x00F6u) || (ch >= 0x00F8u && ch <= 0x00FEu)) {
+        return static_cast<wchar_t>(ch - 32u);
+    }
+    return ch;
+}
+
+__declspec(dllexport) wchar_t* CharUpperW(wchar_t* lpsz) noexcept {
+    uintptr_t raw = reinterpret_cast<uintptr_t>(lpsz);
+    // Win32 IS_INTRESOURCE convention: high bits zero -> single UTF-16 character value!
+    if ((raw >> 16) == 0u) {
+        wchar_t up = UserToUpperCharW(static_cast<wchar_t>(raw & 0xFFFFu));
+        return reinterpret_cast<wchar_t*>(static_cast<uintptr_t>(static_cast<uint16_t>(up)));
+    }
+    for (wchar_t* p = lpsz; *p != L'\0'; ++p) {
+        *p = UserToUpperCharW(*p);
+    }
+    return lpsz;
+}
+
+__declspec(dllexport) char* CharPrevExA(
+    uint16_t CodePage,
+    const char* lpStart,
+    const char* lpCurrentChar,
+    uint32_t /*dwFlags*/
+) noexcept {
+    if (!lpStart || !lpCurrentChar) return const_cast<char*>(lpCurrentChar);
+    if (lpCurrentChar <= lpStart) return const_cast<char*>(lpStart);
+    const char* p = lpCurrentChar - 1;
+    if (CodePage == 65001u) {
+        // Step back over UTF-8 continuation bytes (10xxxxxx)
+        while (p > lpStart && (static_cast<uint8_t>(*p) & 0xC0u) == 0x80u) {
+            --p;
+        }
+    }
+    return const_cast<char*>(p);
+}
+
 } // extern "C"

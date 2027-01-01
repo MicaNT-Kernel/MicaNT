@@ -1213,6 +1213,7 @@ uint64_t KiDispatchMmObSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint6
 
         // Path B: Offset-Addressed OVERLAPPED Read & Write on Live NVMe NTFS 3.1 or AHCI Linux Ext4!
         //         (Critical for SQLite winRead/winWrite & retail Win32 random-access file I/O!)
+        ScopedFsIrqLock fsAsyncGuard;
         auto* he = lookupKernelFileHandle(req.fileHandle);
         if (!he || he->isDirectory) return micant::abi::MICA_STATUS_INVALID_HANDLE;
         uint64_t byteOff = static_cast<uint64_t>(ov.offset) | (static_cast<uint64_t>(ov.offsetHigh) << 32);

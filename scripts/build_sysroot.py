@@ -842,6 +842,9 @@ def main():
                 cmd.append(f"-Wl,--out-implib,{wevtapi_implib}")
             elif name == "oleaut32.dll":
                 cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                oleaut_def = repo_root / "tools" / "dlls" / "oleaut32.def"
+                if oleaut_def.exists():
+                    cmd.append(str(oleaut_def))
                 k32_implib = repo_root / "build" / "libkernel32.a"
                 if k32_implib.exists():
                     cmd.append(str(k32_implib))
@@ -5231,6 +5234,26 @@ def main():
         ]
         run_command(cmd_m145_compat, "win32_compat145_test.exe")
         print(f"      {GREEN}Compiled win32_compat145_test.exe ({m145_compat_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT, 1 MiB stack — Track 1 Retail Win64 Compat){RESET}")
+
+    # Milestone 146: Track 1 Retail 7-Zip / Multi-DLL Compatibility (OLEAUT32 Ordinals, MSVCRT _beginthreadex/_iob, ADVAPI32, USER32, KERNEL32 & 256 KiB NTFS DMA!)
+    m146_compat_src = repo_root / "tools" / "win32_compat146_test.cpp"
+    msvcrt_implib   = repo_root / "build" / "libmsvcrt.a"
+    advapi_implib   = repo_root / "build" / "libadvapi32.a"
+    user32_implib   = repo_root / "build" / "libuser32.a"
+    if kernel32_implib.exists() and msvcrt_implib.exists() and advapi_implib.exists() and user32_implib.exists() and m146_compat_src.exists():
+        m146_compat_out = system32 / "win32_compat146_test.exe"
+        cmd_m146_compat = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-Wl,--stack,1048576",
+            "-nostdlib", str(m146_compat_src),
+            str(kernel32_implib), str(msvcrt_implib), str(advapi_implib), str(user32_implib),
+            "-o", str(m146_compat_out)
+        ]
+        run_command(cmd_m146_compat, "win32_compat146_test.exe")
+        print(f"      {GREEN}Compiled win32_compat146_test.exe ({m146_compat_out.stat().st_size:,} bytes, dynamic 4-DLL IAT — Track 1 7-Zip Multi-DLL Compat){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

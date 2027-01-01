@@ -217,6 +217,7 @@ uint64_t KiDispatchIoSubsysSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, u
 
     // --- Milestone 55: Unified Cache Manager (Cc) & Coherent File Flush / Seek Syscalls (0xD9..0xDC, SMAP Locked!) ---
     if (ssn == 0xD9) { // NtFlushBuffersFile (arg1=hFile)
+        ScopedFsIrqLock fsGuard;
         auto* he = lookupKernelFileHandle(arg1);
         if (!he || he->isDirectory) return 0xC0000008ULL; // STATUS_INVALID_HANDLE
         if (he->ccMapIdx == micant::km::cc_baremetal::INVALID_MAP_IDX) return 0ULL;
@@ -233,20 +234,23 @@ uint64_t KiDispatchIoSubsysSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, u
         if (arg1 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
         micant::abi::MicaSetFilePointerReq req{};
         if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
-        auto* he = lookupKernelFileHandle(req.fileHandle);
-        if (!he || he->isDirectory) return 0xC0000008ULL;
-        if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX) {
-            he->fileSize = micant::km::cc_baremetal::BareMetalCacheManager::get().getCoherentFileSize(he->ccMapIdx, he->fileSize);
+        {
+            ScopedFsIrqLock fsGuard;
+            auto* he = lookupKernelFileHandle(req.fileHandle);
+            if (!he || he->isDirectory) return 0xC0000008ULL;
+            if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX) {
+                he->fileSize = micant::km::cc_baremetal::BareMetalCacheManager::get().getCoherentFileSize(he->ccMapIdx, he->fileSize);
+            }
+            int64_t basePos = 0;
+            if (req.moveMethod == micant::abi::MICA_FILE_BEGIN)        basePos = 0;
+            else if (req.moveMethod == micant::abi::MICA_FILE_CURRENT) basePos = static_cast<int64_t>(he->cursor);
+            else if (req.moveMethod == micant::abi::MICA_FILE_END)     basePos = static_cast<int64_t>(he->fileSize);
+            else return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            int64_t newPos = basePos + req.distanceToMove;
+            if (newPos < 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            he->cursor = static_cast<uint64_t>(newPos);
+            req.outNewPosition = he->cursor;
         }
-        int64_t basePos = 0;
-        if (req.moveMethod == micant::abi::MICA_FILE_BEGIN)        basePos = 0;
-        else if (req.moveMethod == micant::abi::MICA_FILE_CURRENT) basePos = static_cast<int64_t>(he->cursor);
-        else if (req.moveMethod == micant::abi::MICA_FILE_END)     basePos = static_cast<int64_t>(he->fileSize);
-        else return micant::abi::MICA_STATUS_INVALID_PARAMETER;
-        int64_t newPos = basePos + req.distanceToMove;
-        if (newPos < 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
-        he->cursor = static_cast<uint64_t>(newPos);
-        req.outNewPosition = he->cursor;
         return micant::km::smap::copyToUser(arg1, &req, sizeof(req)) ? 0ULL : 0xC0000005ULL;
     }
     if (ssn == 0xDC) { // NtControlCacheMica (arg1=MicaCcControlReq*)
@@ -949,202 +953,14 @@ uint64_t KiDispatchIoSubsysSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, u
         if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
         req.path[sizeof(req.path) - 1] = '\0';
         req.targetPath[sizeof(req.targetPath) - 1] = '\0';
-        auto& fsNotify = micant::km::fs_notify::BareMetalFsNotifyEngine::get();
-        auto& ntfs     = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
-        uint64_t nowFt = HalpQueryLiveFileTime100ns();
-
-        auto queryDiskPathMeta = [&](const char* rawPath, bool followReparse, micant::abi::MicaFsMetaReq& out) noexcept -> bool {
-            char norm[128]{};
-            micant::km::fs_notify::BareMetalFsNotifyEngine::normalizePath(rawPath, norm, sizeof(norm));
-            if (!norm[0]) return false;
-            // Check exact symlink first when not following reparse
-            char symTarget[128]{};
-            bool symIsDir = false;
-            if (!followReparse && fsNotify.findSymlinkExact(norm, symTarget, sizeof(symTarget), symIsDir)) {
-                out.attributes     = micant::abi::MICA_FILE_ATTR_REPARSE_POINT |
-                                     (symIsDir ? micant::abi::MICA_FILE_ATTR_DIRECTORY : micant::abi::MICA_FILE_ATTR_ARCHIVE);
-                out.reparseTag     = micant::abi::MICA_IO_REPARSE_TAG_SYMLINK;
-                out.fileSize       = 0ULL;
-                out.nNumberOfLinks = 1u;
-                out.fileIndex      = 0x53594D01ULL;
-                out.volumeSerial   = 0x4D494341u;
-                out.creationTime   = nowFt;
-                out.lastAccessTime = nowFt;
-                out.lastWriteTime  = nowFt;
-                copyStr(out.path, norm, sizeof(out.path));
-                copyStr(out.targetPath, symTarget, sizeof(out.targetPath));
-                fsNotify.applyOverrides(norm, out.attributes, out.creationTime, out.lastAccessTime, out.lastWriteTime);
-                return true;
-            }
-            char resolved[128]{};
-            if (followReparse) {
-                (void)fsNotify.resolveSymlinkPath(norm, resolved, sizeof(resolved));
-            } else {
-                copyStr(resolved, norm, sizeof(resolved));
-            }
-            char canonical[128]{};
-            (void)fsNotify.resolveHardLink(resolved, canonical, sizeof(canonical));
-
-            char ext4Rel[64]{};
-            if (extractExt4RelativePath(canonical, ext4Rel, sizeof(ext4Rel))) {
-                micant::abi::MicaExt4FileInfoReq infoReq{};
-                copyStr(infoReq.name, ext4Rel, sizeof(infoReq.name));
-                infoReq.createIfMissing = 0u;
-                uint64_t outInfo = 0;
-                if (dispatchExt4VfsIoctlLocked(micant::abi::MICA_IOCTL_EXT4_OPEN_STAT, &infoReq, sizeof(infoReq), outInfo) != 0) {
-                    return false;
-                }
-                out.attributes     = infoReq.isDirectory ? micant::abi::MICA_FILE_ATTR_DIRECTORY : micant::abi::MICA_FILE_ATTR_ARCHIVE;
-                out.reparseTag     = 0u;
-                out.fileSize       = infoReq.fileSize;
-                out.fileIndex      = infoReq.inodeNum;
-                out.nNumberOfLinks = fsNotify.getHardLinkCount(canonical);
-                out.volumeSerial   = 0x45585434u;
-                out.creationTime   = nowFt;
-                out.lastAccessTime = nowFt;
-                out.lastWriteTime  = nowFt;
-                copyStr(out.path, canonical, sizeof(out.path));
-                fsNotify.applyOverrides(canonical, out.attributes, out.creationTime, out.lastAccessTime, out.lastWriteTime);
-                return true;
-            }
-            micant::km::ntfs_baremetal::NtfsDirEntry ent{};
-            if (!ntfs.isMounted() || !ntfs.findPath(canonical, ent)) return false;
-            out.attributes     = ent.isDirectory ? micant::abi::MICA_FILE_ATTR_DIRECTORY : micant::abi::MICA_FILE_ATTR_ARCHIVE;
-            out.reparseTag     = 0u;
-            out.fileSize       = ent.fileSize;
-            out.fileIndex      = ent.mftRecordNumber;
-            out.nNumberOfLinks = fsNotify.getHardLinkCount(canonical);
-            out.volumeSerial   = 0x4D494341u;
-            out.creationTime   = nowFt;
-            out.lastAccessTime = nowFt;
-            out.lastWriteTime  = nowFt;
-            copyStr(out.path, canonical, sizeof(out.path));
-            fsNotify.applyOverrides(canonical, out.attributes, out.creationTime, out.lastAccessTime, out.lastWriteTime);
-            return true;
-        };
-
         uint64_t rc = 0ULL;
-        if (req.op == micant::abi::MICA_FS_OP_QUERY_BY_PATH) {
-            fsNotify.noteMetaQuery();
-            bool follow = (req.flags & 1u) != 0u;
-            if (!queryDiskPathMeta(req.path, follow, req)) return 0xC0000034ULL;
-        } else if (req.op == micant::abi::MICA_FS_OP_QUERY_BY_HANDLE) {
-            fsNotify.noteMetaQuery();
-            auto* he = lookupKernelFileHandle(req.handle);
-            if (!he) return micant::abi::MICA_STATUS_INVALID_HANDLE;
-            char fullP[128]{};
-            if (he->isExt4) { copyStr(fullP, "E:\\", sizeof(fullP)); concatStr(fullP, he->path, sizeof(fullP)); }
-            else { copyStr(fullP, he->path, sizeof(fullP)); }
-            if (he->isSymlinkHandle) {
-                if (!queryDiskPathMeta(he->path, false, req)) return 0xC0000034ULL;
-            } else {
-                req.attributes     = he->isDirectory ? micant::abi::MICA_FILE_ATTR_DIRECTORY : micant::abi::MICA_FILE_ATTR_ARCHIVE;
-                req.reparseTag     = 0u;
-                req.fileSize       = he->fileSize;
-                req.fileIndex      = he->isExt4 ? static_cast<uint64_t>(he->ext4Inode) : he->mftRecordNumber;
-                req.nNumberOfLinks = fsNotify.getHardLinkCount(fullP);
-                req.volumeSerial   = he->isExt4 ? 0x45585434u : 0x4D494341u;
-                req.creationTime   = nowFt;
-                req.lastAccessTime = nowFt;
-                req.lastWriteTime  = nowFt;
-                micant::km::fs_notify::BareMetalFsNotifyEngine::normalizePath(fullP, req.path, sizeof(req.path));
-                fsNotify.applyOverrides(req.path, req.attributes, req.creationTime, req.lastAccessTime, req.lastWriteTime);
-            }
-        } else if (req.op == micant::abi::MICA_FS_OP_SET_ATTR_PATH) {
-            char norm[128]{};
-            micant::km::fs_notify::BareMetalFsNotifyEngine::normalizePath(req.path, norm, sizeof(norm));
-            micant::abi::MicaFsMetaReq probe{};
-            if (!queryDiskPathMeta(norm, false, probe)) return 0xC0000034ULL;
-            fsNotify.setAttributes(probe.path, req.attributes);
-        } else if (req.op == micant::abi::MICA_FS_OP_SET_ATTR_HANDLE) {
-            auto* he = lookupKernelFileHandle(req.handle);
-            if (!he) return micant::abi::MICA_STATUS_INVALID_HANDLE;
-            char fullP[128]{};
-            if (he->isExt4) { copyStr(fullP, "E:\\", sizeof(fullP)); concatStr(fullP, he->path, sizeof(fullP)); }
-            else { copyStr(fullP, he->path, sizeof(fullP)); }
-            fsNotify.setAttributes(fullP, req.attributes);
-            if (req.creationTime || req.lastAccessTime || req.lastWriteTime) {
-                fsNotify.setTimes(fullP, req.creationTime, req.lastAccessTime, req.lastWriteTime);
-            }
-        } else if (req.op == micant::abi::MICA_FS_OP_SET_TIME_HANDLE) {
-            auto* he = lookupKernelFileHandle(req.handle);
-            if (!he) return micant::abi::MICA_STATUS_INVALID_HANDLE;
-            char fullP[128]{};
-            if (he->isExt4) { copyStr(fullP, "E:\\", sizeof(fullP)); concatStr(fullP, he->path, sizeof(fullP)); }
-            else { copyStr(fullP, he->path, sizeof(fullP)); }
-            fsNotify.setTimes(fullP, req.creationTime, req.lastAccessTime, req.lastWriteTime);
-        } else if (req.op == micant::abi::MICA_FS_OP_SET_END_OF_FILE) {
-            auto* he = lookupKernelFileHandle(req.handle);
-            if (!he || he->isDirectory || he->isSymlinkHandle) return micant::abi::MICA_STATUS_INVALID_HANDLE;
-            size_t newSize = static_cast<size_t>((req.flags & 1u) ? req.fileSize : he->cursor);
-            if (newSize > sizeof(s_ntfsSyscallWriteBuf)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
-            if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX) {
-                micant::km::cc_baremetal::BareMetalCacheManager::get().detachFileHandle(he->ccMapIdx);
-                he->ccMapIdx = micant::km::cc_baremetal::INVALID_MAP_IDX;
-            }
-            std::memset(s_ntfsSyscallWriteBuf, 0, newSize);
-            if (!he->isExt4) {
-                size_t got = 0;
-                if (he->fileSize > 0) ntfs.readFile(he->path, s_ntfsSyscallWriteBuf, sizeof(s_ntfsSyscallWriteBuf), got);
-                if (newSize > got) std::memset(s_ntfsSyscallWriteBuf + got, 0, newSize - got);
-                if (!ntfs.writeFile(he->path, s_ntfsSyscallWriteBuf, newSize)) return 0xC0000001ULL;
-                he->fileSize = newSize;
-                if (he->cursor > newSize) he->cursor = newSize;
-                micant::km::cc_baremetal::BareMetalCacheManager::get().purgeByPathOnDelete(micant::km::cc_baremetal::CC_VOL_NTFS, he->path);
-                fsNotify.noteSetEndOfFile();
-                fsNotify.publishEvent(micant::abi::MICA_FILE_ACTION_MODIFIED, he->path);
-            } else {
-                size_t keep = (he->fileSize < newSize) ? he->fileSize : newSize;
-                if (keep > 0 && he->ext4Inode != 0) {
-                    micant::abi::MicaExt4ReadRangeReq rr{};
-                    rr.inodeNum     = he->ext4Inode;
-                    rr.byteOffset   = 0u;
-                    rr.length       = static_cast<uint32_t>(keep);
-                    rr.dstKernelPtr = reinterpret_cast<uint64_t>(s_ntfsSyscallWriteBuf);
-                    uint64_t rrInfo = 0;
-                    (void)dispatchExt4VfsIoctlLocked(micant::abi::MICA_IOCTL_EXT4_READ_RANGE, &rr, sizeof(rr), rrInfo);
-                }
-                micant::abi::MicaExt4WriteFileReq wr{};
-                copyStr(wr.name, he->path, sizeof(wr.name));
-                wr.srcKernelPtr = reinterpret_cast<uint64_t>(s_ntfsSyscallWriteBuf);
-                wr.length = static_cast<uint32_t>(newSize);
-                uint64_t wrInfo = 0;
-                if (dispatchExt4VfsIoctlLocked(micant::abi::MICA_IOCTL_EXT4_WRITE_FILE, &wr, sizeof(wr), wrInfo) != 0) return 0xC0000001ULL;
-                he->fileSize = newSize;
-                if (he->cursor > newSize) he->cursor = newSize;
-                fsNotify.noteSetEndOfFile();
-                fsNotify.publishEvent(micant::abi::MICA_FILE_ACTION_MODIFIED, he->origPath);
-            }
-            req.fileSize = he->fileSize;
-        } else if (req.op == micant::abi::MICA_FS_OP_SET_DISPOSITION) {
-            auto* he = lookupKernelFileHandle(req.handle);
-            if (!he) return micant::abi::MICA_STATUS_INVALID_HANDLE;
-            he->deleteOnClose = (req.flags != 0u);
-        } else if (req.op == micant::abi::MICA_FS_OP_CREATE_SYMLINK) {
-            if (!fsNotify.createSymlink(req.path, req.targetPath, (req.flags & 1u) != 0u)) {
-                return 0xC0000035ULL;
-            }
-        } else if (req.op == micant::abi::MICA_FS_OP_CREATE_HARDLINK) {
-            micant::abi::MicaFsMetaReq probe{};
-            if (!queryDiskPathMeta(req.targetPath, true, probe) ||
-                (probe.attributes & micant::abi::MICA_FILE_ATTR_DIRECTORY) != 0u) {
-                return 0xC0000034ULL;
-            }
-            if (!fsNotify.createHardLink(req.path, probe.path)) return 0xC0000035ULL;
-        } else if (req.op == micant::abi::MICA_FS_OP_READ_SYMLINK) {
-            auto* he = lookupKernelFileHandle(req.handle);
-            const char* qPath = (he && he->isSymlinkHandle) ? he->path : req.path;
-            bool isDir = false;
-            if (!fsNotify.findSymlinkExact(qPath, req.targetPath, sizeof(req.targetPath), isDir)) {
-                return 0xC0000275ULL; // STATUS_NOT_A_REPARSE_POINT
-            }
-            req.reparseTag = micant::abi::MICA_IO_REPARSE_TAG_SYMLINK;
-            req.flags = isDir ? 1u : 0u;
-        } else {
-            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        {
+            ScopedFsIrqLock fsGuard;
+            rc = HalpExecuteFsMetaControlLocked(req);
         }
+        if (rc != 0ULL) return rc;
         if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
-        return rc;
+        return 0ULL;
     }
 
     if (ssn == 0xFB) { // NtQueryFs67Telemetry (Milestone 67, SMAP Locked!)
@@ -1169,6 +985,205 @@ uint64_t KiDispatchIoSubsysSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, u
 
 
     return MICA_SYSCALL_NOT_HANDLED;
+}
+
+uint64_t HalpExecuteFsMetaControlLocked(micant::abi::MicaFsMetaReq& req) noexcept {
+    auto& fsNotify = micant::km::fs_notify::BareMetalFsNotifyEngine::get();
+    auto& ntfs     = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
+    uint64_t nowFt = HalpQueryLiveFileTime100ns();
+
+    auto queryDiskPathMeta = [&](const char* rawPath, bool followReparse, micant::abi::MicaFsMetaReq& out) noexcept -> bool {
+        char norm[128]{};
+        micant::km::fs_notify::BareMetalFsNotifyEngine::normalizePath(rawPath, norm, sizeof(norm));
+        if (!norm[0]) return false;
+        char symTarget[128]{};
+        bool symIsDir = false;
+        if (!followReparse && fsNotify.findSymlinkExact(norm, symTarget, sizeof(symTarget), symIsDir)) {
+            out.attributes     = micant::abi::MICA_FILE_ATTR_REPARSE_POINT |
+                                 (symIsDir ? micant::abi::MICA_FILE_ATTR_DIRECTORY : micant::abi::MICA_FILE_ATTR_ARCHIVE);
+            out.reparseTag     = micant::abi::MICA_IO_REPARSE_TAG_SYMLINK;
+            out.fileSize       = 0ULL;
+            out.nNumberOfLinks = 1u;
+            out.fileIndex      = 0x53594D01ULL;
+            out.volumeSerial   = 0x4D494341u;
+            out.creationTime   = nowFt;
+            out.lastAccessTime = nowFt;
+            out.lastWriteTime  = nowFt;
+            copyStr(out.path, norm, sizeof(out.path));
+            copyStr(out.targetPath, symTarget, sizeof(out.targetPath));
+            fsNotify.applyOverrides(norm, out.attributes, out.creationTime, out.lastAccessTime, out.lastWriteTime);
+            return true;
+        }
+        char resolved[128]{};
+        if (followReparse) {
+            (void)fsNotify.resolveSymlinkPath(norm, resolved, sizeof(resolved));
+        } else {
+            copyStr(resolved, norm, sizeof(resolved));
+        }
+        char canonical[128]{};
+        (void)fsNotify.resolveHardLink(resolved, canonical, sizeof(canonical));
+
+        char ext4Rel[64]{};
+        if (extractExt4RelativePath(canonical, ext4Rel, sizeof(ext4Rel))) {
+            micant::abi::MicaExt4FileInfoReq infoReq{};
+            copyStr(infoReq.name, ext4Rel, sizeof(infoReq.name));
+            infoReq.createIfMissing = 0u;
+            uint64_t outInfo = 0;
+            if (dispatchExt4VfsIoctlLocked(micant::abi::MICA_IOCTL_EXT4_OPEN_STAT, &infoReq, sizeof(infoReq), outInfo) != 0) {
+                return false;
+            }
+            out.attributes     = infoReq.isDirectory ? micant::abi::MICA_FILE_ATTR_DIRECTORY : micant::abi::MICA_FILE_ATTR_ARCHIVE;
+            out.reparseTag     = 0u;
+            out.fileSize       = infoReq.fileSize;
+            out.fileIndex      = infoReq.inodeNum;
+            out.nNumberOfLinks = fsNotify.getHardLinkCount(canonical);
+            out.volumeSerial   = 0x45585434u;
+            out.creationTime   = nowFt;
+            out.lastAccessTime = nowFt;
+            out.lastWriteTime  = nowFt;
+            copyStr(out.path, canonical, sizeof(out.path));
+            fsNotify.applyOverrides(canonical, out.attributes, out.creationTime, out.lastAccessTime, out.lastWriteTime);
+            return true;
+        }
+        micant::km::ntfs_baremetal::NtfsDirEntry ent{};
+        if (!ntfs.isMounted() || !ntfs.findPath(canonical, ent)) return false;
+        out.attributes     = ent.isDirectory ? micant::abi::MICA_FILE_ATTR_DIRECTORY : micant::abi::MICA_FILE_ATTR_ARCHIVE;
+        out.reparseTag     = 0u;
+        out.fileSize       = ent.fileSize;
+        out.fileIndex      = ent.mftRecordNumber;
+        out.nNumberOfLinks = fsNotify.getHardLinkCount(canonical);
+        out.volumeSerial   = 0x4D494341u;
+        out.creationTime   = nowFt;
+        out.lastAccessTime = nowFt;
+        out.lastWriteTime  = nowFt;
+        copyStr(out.path, canonical, sizeof(out.path));
+        fsNotify.applyOverrides(canonical, out.attributes, out.creationTime, out.lastAccessTime, out.lastWriteTime);
+        return true;
+    };
+
+    if (req.op == micant::abi::MICA_FS_OP_QUERY_BY_PATH) {
+        fsNotify.noteMetaQuery();
+        bool follow = (req.flags & 1u) != 0u;
+        if (!queryDiskPathMeta(req.path, follow, req)) return 0xC0000034ULL;
+    } else if (req.op == micant::abi::MICA_FS_OP_QUERY_BY_HANDLE) {
+        fsNotify.noteMetaQuery();
+        auto* he = lookupKernelFileHandle(req.handle);
+        if (!he) return micant::abi::MICA_STATUS_INVALID_HANDLE;
+        char fullP[128]{};
+        if (he->isExt4) { copyStr(fullP, "E:\\", sizeof(fullP)); concatStr(fullP, he->path, sizeof(fullP)); }
+        else { copyStr(fullP, he->path, sizeof(fullP)); }
+        if (he->isSymlinkHandle) {
+            if (!queryDiskPathMeta(he->path, false, req)) return 0xC0000034ULL;
+        } else {
+            if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX) {
+                he->fileSize = micant::km::cc_baremetal::BareMetalCacheManager::get().getCoherentFileSize(he->ccMapIdx, he->fileSize);
+            }
+            req.attributes     = he->isDirectory ? micant::abi::MICA_FILE_ATTR_DIRECTORY : micant::abi::MICA_FILE_ATTR_ARCHIVE;
+            req.reparseTag     = 0u;
+            req.fileSize       = he->fileSize;
+            req.fileIndex      = he->isExt4 ? static_cast<uint64_t>(he->ext4Inode) : he->mftRecordNumber;
+            req.nNumberOfLinks = fsNotify.getHardLinkCount(fullP);
+            req.volumeSerial   = he->isExt4 ? 0x45585434u : 0x4D494341u;
+            req.creationTime   = nowFt;
+            req.lastAccessTime = nowFt;
+            req.lastWriteTime  = nowFt;
+            micant::km::fs_notify::BareMetalFsNotifyEngine::normalizePath(fullP, req.path, sizeof(req.path));
+            fsNotify.applyOverrides(req.path, req.attributes, req.creationTime, req.lastAccessTime, req.lastWriteTime);
+        }
+    } else if (req.op == micant::abi::MICA_FS_OP_SET_ATTR_PATH) {
+        char norm[128]{};
+        micant::km::fs_notify::BareMetalFsNotifyEngine::normalizePath(req.path, norm, sizeof(norm));
+        micant::abi::MicaFsMetaReq probe{};
+        if (!queryDiskPathMeta(norm, false, probe)) return 0xC0000034ULL;
+        fsNotify.setAttributes(probe.path, req.attributes);
+    } else if (req.op == micant::abi::MICA_FS_OP_SET_ATTR_HANDLE) {
+        auto* he = lookupKernelFileHandle(req.handle);
+        if (!he) return micant::abi::MICA_STATUS_INVALID_HANDLE;
+        char fullP[128]{};
+        if (he->isExt4) { copyStr(fullP, "E:\\", sizeof(fullP)); concatStr(fullP, he->path, sizeof(fullP)); }
+        else { copyStr(fullP, he->path, sizeof(fullP)); }
+        fsNotify.setAttributes(fullP, req.attributes);
+        if (req.creationTime || req.lastAccessTime || req.lastWriteTime) {
+            fsNotify.setTimes(fullP, req.creationTime, req.lastAccessTime, req.lastWriteTime);
+        }
+    } else if (req.op == micant::abi::MICA_FS_OP_SET_TIME_HANDLE) {
+        auto* he = lookupKernelFileHandle(req.handle);
+        if (!he) return micant::abi::MICA_STATUS_INVALID_HANDLE;
+        char fullP[128]{};
+        if (he->isExt4) { copyStr(fullP, "E:\\", sizeof(fullP)); concatStr(fullP, he->path, sizeof(fullP)); }
+        else { copyStr(fullP, he->path, sizeof(fullP)); }
+        fsNotify.setTimes(fullP, req.creationTime, req.lastAccessTime, req.lastWriteTime);
+    } else if (req.op == micant::abi::MICA_FS_OP_SET_END_OF_FILE) {
+        auto* he = lookupKernelFileHandle(req.handle);
+        if (!he || he->isDirectory || he->isSymlinkHandle) return micant::abi::MICA_STATUS_INVALID_HANDLE;
+        size_t newSize = static_cast<size_t>((req.flags & 1u) ? req.fileSize : he->cursor);
+        if (newSize > sizeof(s_ntfsSyscallWriteBuf)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX) {
+            micant::km::cc_baremetal::BareMetalCacheManager::get().detachFileHandle(he->ccMapIdx);
+            he->ccMapIdx = micant::km::cc_baremetal::INVALID_MAP_IDX;
+        }
+        std::memset(s_ntfsSyscallWriteBuf, 0, newSize);
+        if (!he->isExt4) {
+            size_t got = 0;
+            if (he->fileSize > 0) ntfs.readFile(he->path, s_ntfsSyscallWriteBuf, sizeof(s_ntfsSyscallWriteBuf), got);
+            if (newSize > got) std::memset(s_ntfsSyscallWriteBuf + got, 0, newSize - got);
+            if (!ntfs.writeFile(he->path, s_ntfsSyscallWriteBuf, newSize)) return 0xC0000001ULL;
+            he->fileSize = newSize;
+            if (he->cursor > newSize) he->cursor = newSize;
+            micant::km::cc_baremetal::BareMetalCacheManager::get().purgeByPathOnDelete(micant::km::cc_baremetal::CC_VOL_NTFS, he->path);
+            fsNotify.noteSetEndOfFile();
+            fsNotify.publishEvent(micant::abi::MICA_FILE_ACTION_MODIFIED, he->path);
+        } else {
+            size_t keep = (he->fileSize < newSize) ? he->fileSize : newSize;
+            if (keep > 0 && he->ext4Inode != 0) {
+                micant::abi::MicaExt4ReadRangeReq rr{};
+                rr.inodeNum     = he->ext4Inode;
+                rr.byteOffset   = 0u;
+                rr.length       = static_cast<uint32_t>(keep);
+                rr.dstKernelPtr = reinterpret_cast<uint64_t>(s_ntfsSyscallWriteBuf);
+                uint64_t rrInfo = 0;
+                (void)dispatchExt4VfsIoctlLocked(micant::abi::MICA_IOCTL_EXT4_READ_RANGE, &rr, sizeof(rr), rrInfo);
+            }
+            micant::abi::MicaExt4WriteFileReq wr{};
+            copyStr(wr.name, he->path, sizeof(wr.name));
+            wr.srcKernelPtr = reinterpret_cast<uint64_t>(s_ntfsSyscallWriteBuf);
+            wr.length = static_cast<uint32_t>(newSize);
+            uint64_t wrInfo = 0;
+            if (dispatchExt4VfsIoctlLocked(micant::abi::MICA_IOCTL_EXT4_WRITE_FILE, &wr, sizeof(wr), wrInfo) != 0) return 0xC0000001ULL;
+            he->fileSize = newSize;
+            if (he->cursor > newSize) he->cursor = newSize;
+            fsNotify.noteSetEndOfFile();
+            fsNotify.publishEvent(micant::abi::MICA_FILE_ACTION_MODIFIED, he->origPath);
+        }
+        req.fileSize = he->fileSize;
+    } else if (req.op == micant::abi::MICA_FS_OP_SET_DISPOSITION) {
+        auto* he = lookupKernelFileHandle(req.handle);
+        if (!he) return micant::abi::MICA_STATUS_INVALID_HANDLE;
+        he->deleteOnClose = (req.flags != 0u);
+    } else if (req.op == micant::abi::MICA_FS_OP_CREATE_SYMLINK) {
+        if (!fsNotify.createSymlink(req.path, req.targetPath, (req.flags & 1u) != 0u)) {
+            return 0xC0000035ULL;
+        }
+    } else if (req.op == micant::abi::MICA_FS_OP_CREATE_HARDLINK) {
+        micant::abi::MicaFsMetaReq probe{};
+        if (!queryDiskPathMeta(req.targetPath, true, probe) ||
+            (probe.attributes & micant::abi::MICA_FILE_ATTR_DIRECTORY) != 0u) {
+            return 0xC0000034ULL;
+        }
+        if (!fsNotify.createHardLink(req.path, probe.path)) return 0xC0000035ULL;
+    } else if (req.op == micant::abi::MICA_FS_OP_READ_SYMLINK) {
+        auto* he = lookupKernelFileHandle(req.handle);
+        const char* qPath = (he && he->isSymlinkHandle) ? he->path : req.path;
+        bool isDir = false;
+        if (!fsNotify.findSymlinkExact(qPath, req.targetPath, sizeof(req.targetPath), isDir)) {
+            return 0xC0000275ULL; // STATUS_NOT_A_REPARSE_POINT
+        }
+        req.reparseTag = micant::abi::MICA_IO_REPARSE_TAG_SYMLINK;
+        req.flags = isDir ? 1u : 0u;
+    } else {
+        return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+    }
+    return 0ULL;
 }
 
 KernelTuSingletonAddrs IoSubsysProbeTuSingletons74() noexcept {

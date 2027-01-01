@@ -585,8 +585,8 @@ extern uint32_t s_gdiRightPaneMinX;
 extern bool s_ntfsMounted;
 extern BareMetalDirSnapshot s_dirEnumSnaps[MAX_DIR_ENUM_SNAPS];
 extern BareMetalFileHandleEntry s_kernelFileHandles[MAX_KERNEL_FILE_HANDLES];
-extern uint8_t s_ntfsSyscallReadBuf[65536];
-extern uint8_t s_ntfsSyscallWriteBuf[65536];
+extern uint8_t s_ntfsSyscallReadBuf[262144];
+extern uint8_t s_ntfsSyscallWriteBuf[262144];
 extern uint64_t s_pendingIpcBlockDeadlineMs;
 extern micant::km::smp_baremetal::TicketSpinLock s_procVmLock;
 extern volatile uint32_t s_apVmAllocs;
@@ -597,8 +597,26 @@ extern ProcEnv71Counters s_procEnv71Cnt;
 extern uint16_t s_envStageW[2048];
 extern SysInfo69Counters s_sysInfo69Cnt;
 extern micant::km::smp_baremetal::TicketSpinLock s_apUartLock;
+extern micant::km::smp_baremetal::TicketSpinLock s_ntfsFsLock;
+extern volatile uint32_t s_apFileSyscalls;
 extern uint32_t g_kernelTuCount;
 extern uint32_t g_kernelSingletonParityMask;
+
+struct ScopedFsIrqLock {
+    uint64_t savedFlags{0};
+    ScopedFsIrqLock() noexcept {
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        __asm__ __volatile__("pushfq; popq %0; cli" : "=r"(savedFlags) :: "memory");
+#endif
+        s_ntfsFsLock.lock();
+    }
+    ~ScopedFsIrqLock() noexcept {
+        s_ntfsFsLock.unlock();
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        if (savedFlags & 0x200ULL) __asm__ __volatile__("sti" ::: "memory");
+#endif
+    }
+};
 
 // ============================================================================
 // Extern Core Helpers (Defined in TU 0: kernel/init/ntoskrnl.cpp)
@@ -611,8 +629,9 @@ bool extractExt4RelativePath(const char* asciiPath, char* outRel, size_t cap) no
 int32_t dispatchExt4VfsIoctlLocked(uint32_t ioctlCode, void* sysBuf, uint32_t bufLen, uint64_t& outInfo) noexcept;
 bool isExt4DrivePath(const char* asciiPath, const char*& outRel) noexcept;
 bool readExt4FileSmapLocked(const char* asciiPath, uint8_t* dstBuf, size_t maxBytes, size_t& outBytes) noexcept;
-uint64_t openNtfsKernelHandle(const char* asciiPath, uint32_t desiredAccess = 0, uint32_t creationDisposition = 3, uint32_t fileFlags = 0) noexcept;
-uint64_t openExt4KernelHandle(const char* relName, uint32_t desiredAccess = 0, uint32_t creationDisposition = 3, uint32_t fileFlags = 0) noexcept;
+uint64_t openNtfsKernelHandle(const char* asciiPath, uint32_t desiredAccess = 0, uint32_t creationDisposition = 3, uint32_t fileFlags = 0, uint32_t explicitOwnerPid = 0) noexcept;
+uint64_t openExt4KernelHandle(const char* relName, uint32_t desiredAccess = 0, uint32_t creationDisposition = 3, uint32_t fileFlags = 0, uint32_t explicitOwnerPid = 0) noexcept;
+uint64_t HalpExecuteFsMetaControlLocked(micant::abi::MicaFsMetaReq& req) noexcept;
 void releaseKernelFileHandlesForPid(uint32_t pid) noexcept;
 BareMetalFileHandleEntry* lookupKernelFileHandle(uint64_t handle) noexcept;
 uint64_t HalpQueryMonotonicMs() noexcept;

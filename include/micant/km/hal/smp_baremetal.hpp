@@ -1356,7 +1356,7 @@ public:
         // 3. Map a fresh 128 KB Ring-3 stack + 4 KB private TEB + 8 KB per-thread Static .tls block
         //    inside parent process's private CR3 (0x80'20000000 worker arena, disjoint from main/heap/DLLs!):
         uint64_t stackBaseVa = SMP_WORKER_STACK_BASE + (static_cast<uint64_t>(slotIdx) * SMP_WORKER_STACK_STRIDE);
-        uint64_t stackTopVa  = stackBaseVa + SMP_WORKER_STACK_STRIDE - 8ULL; // Win64 ABI: RSP % 16 == 8
+        uint64_t stackTopVa  = stackBaseVa + SMP_WORKER_STACK_STRIDE - 0x48ULL; // Win64 ABI: RSP % 16 == 8 + 64B shadow space
         uint64_t tebVa       = SMP_WORKER_TEB_BASE + (static_cast<uint64_t>(slotIdx) * SMP_WORKER_TEB_STRIDE);
         uint64_t tlsDataVa   = tebVa + 0x1000ULL; // 8 KiB (2 pages) per-thread static .tls block!
 

@@ -98,6 +98,7 @@ __declspec(dllimport) uint64_t NtQueryKey(micant::abi::MicaCmQueryKeyReq* req) n
 __declspec(dllimport) uint64_t NtNotifyChangeKey(micant::abi::MicaCmNotifyKeyReq* req) noexcept;
 __declspec(dllimport) uint64_t NtSetKeySecurityMica(void* keyHandle, const micant::abi::MicaSecurityDescriptor* sd) noexcept;
 __declspec(dllimport) uint64_t NtQueryKeySecurityMica(void* keyHandle, micant::abi::MicaSecurityDescriptor* outSd) noexcept;
+__declspec(dllimport) uint64_t NtGenRandom(void* outBuf, uint32_t byteLen) noexcept;
 __declspec(dllimport) uint64_t NtAlpcConnectPort(micant::abi::MicaAlpcConnectPortReq* req) noexcept;
 __declspec(dllimport) uint64_t NtCreateToken(micant::abi::MicaCreateTokenReq* req) noexcept;
 __declspec(dllimport) uint64_t NtImpersonateTokenMica(micant::abi::MicaImpersonateReq* req) noexcept;
@@ -2228,6 +2229,146 @@ __declspec(dllexport) int32_t ClearEventLogW(void* hEventLog, const wchar_t* /*l
 
 __declspec(dllexport) int32_t ClearEventLogA(void* hEventLog, const char* /*lpBackupFileName*/) noexcept {
     return ClearEventLogW(hEventLog, nullptr);
+}
+
+// ============================================================================
+// Milestone 146: Retail Win32 CSPRNG, Privilege Lookup & File Security APIs
+// ============================================================================
+
+static bool AdvWstrEqIgnoreCase(const wchar_t* a, const wchar_t* b) noexcept {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        wchar_t ca = (*a >= L'A' && *a <= L'Z') ? static_cast<wchar_t>(*a + 32) : *a;
+        wchar_t cb = (*b >= L'A' && *b <= L'Z') ? static_cast<wchar_t>(*b + 32) : *b;
+        if (ca != cb) return false;
+        ++a;
+        ++b;
+    }
+    return *a == L'\0' && *b == L'\0';
+}
+
+// RtlGenRandom (exported as SystemFunction036 in advapi32.dll) -> Ring-0 ChaCha20 CSPRNG
+__declspec(dllexport) uint8_t SystemFunction036(void* RandomBuffer, uint32_t RandomBufferLength) noexcept {
+    if (RandomBufferLength == 0u) return 1u;
+    if (!RandomBuffer) {
+        AdvSetLastError(WIN_ERROR_INVALID_PARAM);
+        return 0u;
+    }
+    uint64_t st = NtGenRandom(RandomBuffer, RandomBufferLength);
+    if (!NtOk(st)) {
+        AdvSetLastError(AdvNtStatusToWin32(st));
+        return 0u;
+    }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1u;
+}
+
+__declspec(dllexport) int32_t LookupPrivilegeValueW(
+    const wchar_t* /*lpSystemName*/,
+    const wchar_t* lpName,
+    micant::abi::MicaLuid* lpLuid
+) noexcept {
+    if (!lpName || !lpLuid) {
+        AdvSetLastError(WIN_ERROR_INVALID_PARAM);
+        return 0;
+    }
+    struct PrivMapEntry {
+        const wchar_t* name;
+        uint32_t       lowPart;
+    };
+    static constexpr PrivMapEntry kMap[] = {
+        { L"SeCreateTokenPrivilege",          2u  },
+        { L"SeAssignPrimaryTokenPrivilege",   3u  },
+        { L"SeLockMemoryPrivilege",           4u  },
+        { L"SeIncreaseQuotaPrivilege",        5u  },
+        { L"SeTcbPrivilege",                  7u  },
+        { L"SeSecurityPrivilege",             8u  },
+        { L"SeTakeOwnershipPrivilege",        9u  },
+        { L"SeLoadDriverPrivilege",           10u },
+        { L"SeSystemProfilePrivilege",        11u },
+        { L"SeSystemtimePrivilege",           12u },
+        { L"SeProfileSingleProcessPrivilege", 13u },
+        { L"SeIncreaseBasePriorityPrivilege", 14u },
+        { L"SeCreatePagefilePrivilege",       15u },
+        { L"SeCreatePermanentPrivilege",      16u },
+        { L"SeBackupPrivilege",               17u },
+        { L"SeRestorePrivilege",              18u },
+        { L"SeShutdownPrivilege",             19u },
+        { L"SeDebugPrivilege",                20u },
+        { L"SeAuditPrivilege",                21u },
+        { L"SeSystemEnvironmentPrivilege",    22u },
+        { L"SeChangeNotifyPrivilege",         23u },
+        { L"SeRemoteShutdownPrivilege",       24u },
+        { L"SeUndockPrivilege",               25u },
+        { L"SeManageVolumePrivilege",         28u },
+        { L"SeImpersonatePrivilege",          29u },
+        { L"SeCreateGlobalPrivilege",         30u },
+        { L"SeCreateSymbolicLinkPrivilege",   35u },
+    };
+    for (size_t i = 0u; i < sizeof(kMap) / sizeof(kMap[0]); ++i) {
+        if (AdvWstrEqIgnoreCase(lpName, kMap[i].name)) {
+            lpLuid->lowPart  = kMap[i].lowPart;
+            lpLuid->highPart = 0;
+            AdvSetLastError(WIN_ERROR_SUCCESS);
+            return 1;
+        }
+    }
+    AdvSetLastError(1313u); // ERROR_NO_SUCH_PRIVILEGE
+    return 0;
+}
+
+// Canonical 20-byte Win32 SECURITY_DESCRIPTOR_RELATIVE header
+struct AdvSecurityDescriptorRelative {
+    uint8_t  Revision;
+    uint8_t  Sbz1;
+    uint16_t Control;
+    uint32_t Owner;
+    uint32_t Group;
+    uint32_t Sacl;
+    uint32_t Dacl;
+};
+static_assert(sizeof(AdvSecurityDescriptorRelative) == 20);
+
+__declspec(dllexport) int32_t GetFileSecurityW(
+    const wchar_t* lpFileName,
+    uint32_t /*RequestedInformation*/,
+    void* pSecurityDescriptor,
+    uint32_t nLength,
+    uint32_t* lpnLengthNeeded
+) noexcept {
+    if (!lpFileName || !lpnLengthNeeded) {
+        AdvSetLastError(WIN_ERROR_INVALID_PARAM);
+        return 0;
+    }
+    constexpr uint32_t kNeed = static_cast<uint32_t>(sizeof(AdvSecurityDescriptorRelative));
+    *lpnLengthNeeded = kNeed;
+    if (!pSecurityDescriptor || nLength < kNeed) {
+        AdvSetLastError(122u); // ERROR_INSUFFICIENT_BUFFER
+        return 0;
+    }
+    auto* sd = static_cast<AdvSecurityDescriptorRelative*>(pSecurityDescriptor);
+    sd->Revision = 1u;
+    sd->Sbz1     = 0u;
+    sd->Control  = 0x8004u; // SE_SELF_RELATIVE | SE_DACL_PRESENT (NULL DACL -> full access)
+    sd->Owner    = 0u;
+    sd->Group    = 0u;
+    sd->Sacl     = 0u;
+    sd->Dacl     = 0u;
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t SetFileSecurityW(
+    const wchar_t* lpFileName,
+    uint32_t /*SecurityInformation*/,
+    void* pSecurityDescriptor
+) noexcept {
+    if (!lpFileName || !pSecurityDescriptor) {
+        AdvSetLastError(WIN_ERROR_INVALID_PARAM);
+        return 0;
+    }
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
 }
 
 } // extern "C"

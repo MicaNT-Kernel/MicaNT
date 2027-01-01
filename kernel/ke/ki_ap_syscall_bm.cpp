@@ -3844,6 +3844,427 @@ static uint64_t KiApSyscallDispatchImpl(
         frame->rax = st;
         return 0;
     }
+    if (ssn == 0x4B) { // NtCreateMutant from AP Core (Symmetric SMP Sync!)
+        micant::abi::MicaCreateMutantReq req{};
+        if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }
+        req.name[sizeof(req.name) - 1] = '\0';
+        uint32_t callerSid = ownerProc ? ownerProc->sessionId : 0u;
+        uint64_t outH = 0;
+        uint32_t st = micant::km::ob_sync::BareMetalDispatcherManager::get().createMutant(
+            apPid, req.name, req.desiredAccess, req.initialOwner, req.handleAttributes, outH, apTid, callerSid);
+        if (st == 0 || st == micant::abi::MICA_STATUS_OBJECT_NAME_EXISTS) {
+            req.outHandle = outH;
+            if (!ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req))) {
+                micant::km::ob_sync::BareMetalDispatcherManager::get().closeHandle(apPid, outH);
+                st = 0xC0000005u;
+            }
+        }
+        frame->rax = st;
+        return 0;
+    }
+    if (ssn == 0x4E) { // NtCreateSemaphore from AP Core (Symmetric SMP Sync!)
+        micant::abi::MicaCreateSemaphoreReq req{};
+        if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }
+        req.name[sizeof(req.name) - 1] = '\0';
+        uint32_t callerSid = ownerProc ? ownerProc->sessionId : 0u;
+        uint64_t outH = 0;
+        uint32_t st = micant::km::ob_sync::BareMetalDispatcherManager::get().createSemaphore(
+            apPid, req.name, req.desiredAccess, req.initialCount, req.maximumCount, req.handleAttributes, outH, callerSid);
+        if (st == 0 || st == micant::abi::MICA_STATUS_OBJECT_NAME_EXISTS) {
+            req.outHandle = outH;
+            if (!ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req))) {
+                micant::km::ob_sync::BareMetalDispatcherManager::get().closeHandle(apPid, outH);
+                st = 0xC0000005u;
+            }
+        }
+        frame->rax = st;
+        return 0;
+    }
+    if (ssn == 0x40 || ssn == 0x4C || ssn == 0x4F) { // NtOpenEvent / NtOpenMutant / NtOpenSemaphore from AP Core
+        micant::abi::MicaOpenSyncObjReq req{};
+        if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }
+        req.name[sizeof(req.name) - 1] = '\0';
+        uint32_t callerSid = ownerProc ? ownerProc->sessionId : 0u;
+        uint32_t expectedKind = (ssn == 0x40) ? 1u : ((ssn == 0x4C) ? 2u : 3u);
+        if (req.expectedKind != 0) expectedKind = req.expectedKind;
+        uint64_t outH = 0;
+        uint32_t st = micant::km::ob_sync::BareMetalDispatcherManager::get().openNamedObject(
+            apPid, req.name, req.desiredAccess, expectedKind, req.handleAttributes, outH, callerSid);
+        if (st == 0) {
+            req.outHandle = outH;
+            if (!ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req))) {
+                micant::km::ob_sync::BareMetalDispatcherManager::get().closeHandle(apPid, outH);
+                st = 0xC0000005u;
+            }
+        }
+        frame->rax = st;
+        return 0;
+    }
+    // --- Milestone 146: Symmetric All-Core File I/O & Filesystem Syscalls on Physical AP Cores 1..3! ---
+    //     Unlocks genuine multi-threaded retail Win64 apps (e.g. 7-Zip LZMA2 workers reading/writing NVMe NTFS!)
+    auto apReadWidePathToAscii = [&](uint64_t userWPathVa, char* outAscii, size_t cap) noexcept -> bool {
+        if (userWPathVa == 0 || cap == 0) return false;
+        size_t pos = 0u;
+        while (pos + 1u < cap) {
+            uint16_t wc = 0u;
+            if (!ApCopyFromUser(th, ownerProc, &wc, userWPathVa + pos * 2ULL, sizeof(uint16_t))) return false;
+            if (wc == 0u) break;
+            outAscii[pos++] = (wc < 128u) ? static_cast<char>(wc) : '?';
+        }
+        outAscii[pos] = '\0';
+        return true;
+    };
+    if (ssn == 0x52) { // NtCreateFile from AP Core (NVMe NTFS 3.1 / Ext4 / NPFS Named Pipe)
+        char asciiPath[128]{};
+        if (!apReadWidePathToAscii(arg1, asciiPath, sizeof(asciiPath))) { frame->rax = 0ULL; return 0; }
+        __atomic_fetch_add(&s_apFileSyscalls, 1u, __ATOMIC_RELAXED);
+        if (micant::km::ipc_baremetal::BareMetalPipeManager::isNamedPipePath(asciiPath)) {
+            uint64_t pipeH = 0;
+            uint32_t pst = micant::km::ipc_baremetal::BareMetalPipeManager::get().openNamedPipeClient(apPid, asciiPath, pipeH);
+            if (pst == 0 && pipeH != 0) { mp.wakeWaitersForIpc(); frame->rax = pipeH; return 0; }
+            frame->rax = 0ULL;
+            return 0;
+        }
+        char resolvedMountBuf[128]{};
+        const char* effectivePath = asciiPath;
+        {
+            uint32_t mVolIdx = 0u;
+            char mRel[96]{};
+            if (micant::km::storage_stack::BareMetalStorageStack::get().resolveMountPath(
+                    asciiPath, mVolIdx, mRel, sizeof(mRel))) {
+                if (mVolIdx == 1u) copyStr(resolvedMountBuf, "C:", sizeof(resolvedMountBuf));
+                else if (mVolIdx == 2u) copyStr(resolvedMountBuf, "E:", sizeof(resolvedMountBuf));
+                if (resolvedMountBuf[0] != '\0') {
+                    if (mRel[0] != '\\' && mRel[0] != '/') concatStr(resolvedMountBuf, "\\", sizeof(resolvedMountBuf));
+                    concatStr(resolvedMountBuf, mRel, sizeof(resolvedMountBuf));
+                    effectivePath = resolvedMountBuf;
+                }
+            }
+        }
+        uint32_t openDisp  = static_cast<uint32_t>(arg3 & 0xFFFFFFFFULL);
+        uint32_t openFlags = static_cast<uint32_t>(arg3 >> 32);
+        char normCreatePath[128]{};
+        if (!(effectivePath[0] == '\\' && effectivePath[1] == 'D' && effectivePath[2] == 'e')) {
+            micant::km::fs_notify::BareMetalFsNotifyEngine::normalizePath(effectivePath, normCreatePath, sizeof(normCreatePath));
+            if (normCreatePath[0] != '\0') effectivePath = normCreatePath;
+        }
+        ScopedFsIrqLock fsGuard;
+        auto& fsNotify = micant::km::fs_notify::BareMetalFsNotifyEngine::get();
+        bool openReparse = (openFlags & 0x00200000u) != 0u;
+        char symTargetTmp[128]{};
+        bool symIsDirTmp = false;
+        if (openReparse && fsNotify.findSymlinkExact(effectivePath, symTargetTmp, sizeof(symTargetTmp), symIsDirTmp)) {
+            uint64_t symH = openSymlinkKernelHandle(effectivePath, symIsDirTmp);
+            if (symH != 0) { frame->rax = symH; return 0; }
+        }
+        char symResolved[128]{};
+        if (!openReparse && fsNotify.resolveSymlinkPath(effectivePath, symResolved, sizeof(symResolved))) {
+            copyStr(normCreatePath, symResolved, sizeof(normCreatePath));
+            effectivePath = normCreatePath;
+        }
+        char hardResolved[128]{};
+        if (fsNotify.resolveHardLink(effectivePath, hardResolved, sizeof(hardResolved))) {
+            copyStr(normCreatePath, hardResolved, sizeof(normCreatePath));
+            effectivePath = normCreatePath;
+        }
+        char ext4Rel[64]{};
+        bool isExt4Drive = extractExt4RelativePath(effectivePath, ext4Rel, sizeof(ext4Rel));
+        if (!openReparse && !isExt4Drive) {
+            char diskReparseTarget[128]{};
+            if (micant::km::ntfs_baremetal::BareMetalNtfsVolume::get().resolveOnDiskReparsePath(
+                    effectivePath, diskReparseTarget, sizeof(diskReparseTarget))) {
+                copyStr(normCreatePath, diskReparseTarget, sizeof(normCreatePath));
+                effectivePath = normCreatePath;
+                isExt4Drive = extractExt4RelativePath(effectivePath, ext4Rel, sizeof(ext4Rel));
+            }
+        }
+        uint64_t h = isExt4Drive
+            ? openExt4KernelHandle(ext4Rel, static_cast<uint32_t>(arg2), openDisp ? openDisp : 3u, openFlags, apPid)
+            : openNtfsKernelHandle(effectivePath, static_cast<uint32_t>(arg2), openDisp ? openDisp : 3u, openFlags, apPid);
+        frame->rax = h;
+        return 0;
+    }
+    if (ssn == 0x24) { // NtReadFile from AP Core (Symmetric Disk File + NPFS Pipe Read!)
+        if (micant::km::ipc_baremetal::BareMetalPipeManager::isPipeHandle(arg1)) {
+            uint32_t reqLen = static_cast<uint32_t>(arg3);
+            if (reqLen > 4096u) reqLen = 4096u;
+            uint8_t kBuf[512]{};
+            uint32_t gotTotal = 0u;
+            auto& pipeMgr = micant::km::ipc_baremetal::BareMetalPipeManager::get();
+            while (gotTotal < reqLen) {
+                uint32_t chunk = reqLen - gotTotal;
+                if (chunk > sizeof(kBuf)) chunk = static_cast<uint32_t>(sizeof(kBuf));
+                uint32_t st = 0u;
+                uint64_t nr = pipeMgr.readPipe(apPid, arg1, kBuf, chunk, st);
+                if (nr == micant::abi::MICA_IPC_WOULD_BLOCK) {
+                    frame->rax = (gotTotal > 0u) ? gotTotal : micant::abi::MICA_IPC_WOULD_BLOCK;
+                    return 0;
+                }
+                if (st != 0u && st != micant::abi::MICA_STATUS_MORE_DATA) {
+                    frame->rax = (gotTotal > 0u) ? gotTotal : (0xFFFFFFFF00000000ULL | static_cast<uint64_t>(st));
+                    return 0;
+                }
+                if (nr > 0ULL && !ApCopyToUser(th, ownerProc, arg2 + gotTotal, kBuf, static_cast<size_t>(nr))) {
+                    frame->rax = 0xFFFFFFFF00000000ULL | 0xC0000005ULL;
+                    return 0;
+                }
+                gotTotal += static_cast<uint32_t>(nr);
+                if (nr < chunk || st == 0u) break;
+            }
+            mp.wakeWaitersForIpc();
+            frame->rax = gotTotal;
+            return 0;
+        }
+        if (arg1 >= 0x100ULL && arg1 < 0x100ULL + static_cast<uint64_t>(MAX_KERNEL_FILE_HANDLES * 4)) {
+            __atomic_fetch_add(&s_apFileSyscalls, 1u, __ATOMIC_RELAXED);
+            ScopedFsIrqLock fsGuard;
+            auto* he = lookupKernelFileHandle(arg1);
+            if (!he || he->isDirectory) { frame->rax = static_cast<uint64_t>(-1); return 0; }
+            if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX) {
+                he->fileSize = micant::km::cc_baremetal::BareMetalCacheManager::get().getCoherentFileSize(he->ccMapIdx, he->fileSize);
+            }
+            if (he->cursor >= he->fileSize) { frame->rax = 0ULL; return 0; }
+            uint64_t avail64 = he->fileSize - he->cursor;
+            size_t reqLen = static_cast<size_t>(arg3 ? arg3 : avail64);
+            size_t toRead = (avail64 < reqLen) ? static_cast<size_t>(avail64) : reqLen;
+            if (toRead > sizeof(s_ntfsSyscallReadBuf)) toRead = sizeof(s_ntfsSyscallReadBuf);
+            if (toRead == 0u) { frame->rax = 0ULL; return 0; }
+            size_t actualRead = 0u;
+            constexpr uint64_t kCcMaxCachedBytes =
+                static_cast<uint64_t>(micant::km::cc_baremetal::MAX_VACB_PAGES) * 4096ULL;
+            if (!he->isExt4 && he->adsStream[0] != '\0') {
+                if (!micant::km::ntfs_baremetal::BareMetalNtfsVolume::get().readNamedDataStream(
+                        he->mftRecordNumber, he->adsStream, he->cursor, s_ntfsSyscallReadBuf, toRead, actualRead)) {
+                    frame->rax = static_cast<uint64_t>(-1); return 0;
+                }
+            } else if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX &&
+                       he->cursor + toRead <= kCcMaxCachedBytes) {
+                if (!micant::km::cc_baremetal::BareMetalCacheManager::get().copyRead(
+                        he->ccMapIdx, he->cursor, s_ntfsSyscallReadBuf, toRead, he->noBuffering, actualRead)) {
+                    frame->rax = static_cast<uint64_t>(-1); return 0;
+                }
+            } else if (he->isExt4) {
+                micant::abi::MicaExt4ReadRangeReq rr{};
+                rr.inodeNum     = he->ext4Inode;
+                rr.byteOffset   = static_cast<uint32_t>(he->cursor);
+                rr.length       = static_cast<uint32_t>(toRead);
+                rr.dstKernelPtr = reinterpret_cast<uint64_t>(s_ntfsSyscallReadBuf);
+                uint64_t rrInfo = 0;
+                if (dispatchExt4VfsIoctlLocked(micant::abi::MICA_IOCTL_EXT4_READ_RANGE, &rr, sizeof(rr), rrInfo) != 0) {
+                    frame->rax = static_cast<uint64_t>(-1); return 0;
+                }
+                actualRead = rr.outBytesRead;
+            } else {
+                if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX) {
+                    (void)micant::km::cc_baremetal::BareMetalCacheManager::get().flushMap(he->ccMapIdx, false, false, false, nullptr);
+                }
+                if (!micant::km::ntfs_baremetal::BareMetalNtfsVolume::get().readFileRange(
+                        he->mftRecordNumber, he->cursor, s_ntfsSyscallReadBuf, toRead, actualRead)) {
+                    frame->rax = static_cast<uint64_t>(-1); return 0;
+                }
+            }
+            if (actualRead > 0u && !ApCopyToUser(th, ownerProc, arg2, s_ntfsSyscallReadBuf, actualRead)) {
+                frame->rax = static_cast<uint64_t>(-1); return 0;
+            }
+            he->cursor += actualRead;
+            frame->rax = static_cast<uint64_t>(actualRead);
+            return 0;
+        }
+        if (isCr3Proc) return bounceCr3ProcToBsp();
+        frame->rax = static_cast<uint64_t>(-1);
+        return 0;
+    }
+    if (ssn == 0xD9) { // NtFlushBuffersFile from AP Core
+        __atomic_fetch_add(&s_apFileSyscalls, 1u, __ATOMIC_RELAXED);
+        ScopedFsIrqLock fsGuard;
+        auto* he = lookupKernelFileHandle(arg1);
+        if (!he || he->isDirectory) { frame->rax = 0xC0000008ULL; return 0; }
+        if (he->ccMapIdx == micant::km::cc_baremetal::INVALID_MAP_IDX) { frame->rax = 0ULL; return 0; }
+        frame->rax = micant::km::cc_baremetal::BareMetalCacheManager::get().flushMap(he->ccMapIdx, false, false, false, nullptr)
+            ? 0ULL : 0xC0000001ULL;
+        return 0;
+    }
+    if (ssn == 0xDB) { // NtSetFilePointerMica from AP Core
+        if (arg1 == 0) { frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER; return 0; }
+        micant::abi::MicaSetFilePointerReq req{};
+        if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }
+        __atomic_fetch_add(&s_apFileSyscalls, 1u, __ATOMIC_RELAXED);
+        {
+            ScopedFsIrqLock fsGuard;
+            auto* he = lookupKernelFileHandle(req.fileHandle);
+            if (!he || he->isDirectory) { frame->rax = 0xC0000008ULL; return 0; }
+            if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX) {
+                he->fileSize = micant::km::cc_baremetal::BareMetalCacheManager::get().getCoherentFileSize(he->ccMapIdx, he->fileSize);
+            }
+            int64_t basePos = 0;
+            if (req.moveMethod == micant::abi::MICA_FILE_BEGIN)        basePos = 0;
+            else if (req.moveMethod == micant::abi::MICA_FILE_CURRENT) basePos = static_cast<int64_t>(he->cursor);
+            else if (req.moveMethod == micant::abi::MICA_FILE_END)     basePos = static_cast<int64_t>(he->fileSize);
+            else { frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER; return 0; }
+            int64_t newPos = basePos + req.distanceToMove;
+            if (newPos < 0) { frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER; return 0; }
+            he->cursor = static_cast<uint64_t>(newPos);
+            req.outNewPosition = he->cursor;
+        }
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0xFA) { // NtFsMetaControl from AP Core (GetFileAttributes, GetFileInfo, SetEndOfFile, SetFileTime!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaFsMetaReq)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return 0;
+        }
+        micant::abi::MicaFsMetaReq req{};
+        if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }
+        req.path[sizeof(req.path) - 1] = '\0';
+        req.targetPath[sizeof(req.targetPath) - 1] = '\0';
+        __atomic_fetch_add(&s_apFileSyscalls, 1u, __ATOMIC_RELAXED);
+        uint64_t rc = 0ULL;
+        {
+            ScopedFsIrqLock fsGuard;
+            rc = HalpExecuteFsMetaControlLocked(req);
+        }
+        if (rc != 0ULL) { frame->rax = rc; return 0; }
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0x36) { // NtDeleteFile / RemoveDirectory from AP Core
+        char asciiPath[128]{};
+        if (!apReadWidePathToAscii(arg1, asciiPath, sizeof(asciiPath))) { frame->rax = 0xC0000005ULL; return 0; }
+        __atomic_fetch_add(&s_apFileSyscalls, 1u, __ATOMIC_RELAXED);
+        bool isDirRemove = (arg2 != 0);
+        ScopedFsIrqLock fsGuard;
+        char normDel[128]{};
+        micant::km::fs_notify::BareMetalFsNotifyEngine::normalizePath(asciiPath, normDel, sizeof(normDel));
+        if (normDel[0]) copyStr(asciiPath, normDel, sizeof(asciiPath));
+        auto& fsNotify = micant::km::fs_notify::BareMetalFsNotifyEngine::get();
+        if (fsNotify.deleteSymlink(asciiPath)) { fsNotify.clearOverride(asciiPath); frame->rax = 0ULL; return 0; }
+        auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
+        if (!isDirRemove) {
+            micant::km::cc_baremetal::BareMetalCacheManager::get().purgeByPathOnDelete(micant::km::cc_baremetal::CC_VOL_NTFS, asciiPath);
+        }
+        bool ok = ntfs.isMounted() && (isDirRemove ? ntfs.removeDirectory(asciiPath) : ntfs.deleteFile(asciiPath));
+        if (ok) {
+            fsNotify.clearOverride(asciiPath);
+            fsNotify.publishEvent(micant::abi::MICA_FILE_ACTION_REMOVED, asciiPath);
+            frame->rax = 0ULL;
+            return 0;
+        }
+        frame->rax = isDirRemove ? 0xC0000101ULL : 0xC0000034ULL;
+        return 0;
+    }
+    if (ssn == 0x37) { // NtRenameFile from AP Core
+        char srcAscii[128]{}, dstAscii[128]{};
+        if (!apReadWidePathToAscii(arg1, srcAscii, sizeof(srcAscii)) ||
+            !apReadWidePathToAscii(arg2, dstAscii, sizeof(dstAscii))) {
+            frame->rax = 0xC0000005ULL; return 0;
+        }
+        __atomic_fetch_add(&s_apFileSyscalls, 1u, __ATOMIC_RELAXED);
+        ScopedFsIrqLock fsGuard;
+        char nSrc[128]{}, nDst[128]{};
+        micant::km::fs_notify::BareMetalFsNotifyEngine::normalizePath(srcAscii, nSrc, sizeof(nSrc));
+        micant::km::fs_notify::BareMetalFsNotifyEngine::normalizePath(dstAscii, nDst, sizeof(nDst));
+        if (nSrc[0]) copyStr(srcAscii, nSrc, sizeof(srcAscii));
+        if (nDst[0]) copyStr(dstAscii, nDst, sizeof(dstAscii));
+        auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
+        micant::km::cc_baremetal::BareMetalCacheManager::get().purgeByPathOnDelete(micant::km::cc_baremetal::CC_VOL_NTFS, srcAscii);
+        micant::km::cc_baremetal::BareMetalCacheManager::get().purgeByPathOnDelete(micant::km::cc_baremetal::CC_VOL_NTFS, dstAscii);
+        if (ntfs.isMounted() && ntfs.renamePath(srcAscii, dstAscii)) {
+            auto& fsNotify = micant::km::fs_notify::BareMetalFsNotifyEngine::get();
+            fsNotify.publishEvent(micant::abi::MICA_FILE_ACTION_RENAMED_OLD_NAME, srcAscii);
+            fsNotify.publishEvent(micant::abi::MICA_FILE_ACTION_RENAMED_NEW_NAME, dstAscii);
+            frame->rax = 0ULL;
+            return 0;
+        }
+        frame->rax = 0xC0000034ULL;
+        return 0;
+    }
+    if (ssn == 0xA5) { // NtAsyncIoFile (OVERLAPPED Disk File Read/Write from AP Core!)
+        micant::abi::MicaAsyncIoReq req{};
+        if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }
+        micant::abi::MicaOverlapped ov{};
+        if (req.overlappedVa == 0 || !ApCopyFromUser(th, ownerProc, &ov, req.overlappedVa, sizeof(ov))) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER; return 0;
+        }
+        if (req.fileHandle >= 0x100ULL && req.fileHandle < 0x100ULL + static_cast<uint64_t>(MAX_KERNEL_FILE_HANDLES * 4)) {
+            __atomic_fetch_add(&s_apFileSyscalls, 1u, __ATOMIC_RELAXED);
+            ScopedFsIrqLock fsGuard;
+            auto* he = lookupKernelFileHandle(req.fileHandle);
+            if (!he || he->isDirectory) { frame->rax = micant::abi::MICA_STATUS_INVALID_HANDLE; return 0; }
+            uint64_t byteOff = static_cast<uint64_t>(ov.offset) | (static_cast<uint64_t>(ov.offsetHigh) << 32);
+            auto& cc = micant::km::cc_baremetal::BareMetalCacheManager::get();
+            if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX) {
+                he->fileSize = cc.getCoherentFileSize(he->ccMapIdx, he->fileSize);
+            }
+            uint32_t actual = 0u, st = 0u;
+            if (req.isWrite) {
+                if (byteOff + req.length <= sizeof(s_ntfsSyscallWriteBuf)) {
+                    if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX && byteOff + req.length <= 65536ULL) {
+                        if (req.length > 0u && !ApCopyFromUser(th, ownerProc, s_ntfsSyscallWriteBuf, req.bufferVa, req.length)) {
+                            frame->rax = 0xC0000005ULL; return 0;
+                        }
+                        size_t ccWr = 0u; uint64_t newSz = he->fileSize;
+                        if (cc.copyWrite(he->ccMapIdx, byteOff, s_ntfsSyscallWriteBuf, req.length, he->writeThrough, he->noBuffering, ccWr, newSz)) {
+                            actual = static_cast<uint32_t>(ccWr); he->fileSize = newSz; he->cursor = byteOff + actual;
+                        } else { st = 0xC0000001u; }
+                    } else if (!he->isExt4) {
+                        if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX) {
+                            (void)cc.flushMap(he->ccMapIdx, true, false, false, nullptr);
+                            cc.detachFileHandle(he->ccMapIdx);
+                            he->ccMapIdx = micant::km::cc_baremetal::INVALID_MAP_IDX;
+                        }
+                        auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
+                        size_t existingLen = 0u;
+                        if (he->fileSize > 0ULL) (void)ntfs.readFile(he->path, s_ntfsSyscallWriteBuf, sizeof(s_ntfsSyscallWriteBuf), existingLen);
+                        if (byteOff > existingLen) std::memset(s_ntfsSyscallWriteBuf + existingLen, 0, static_cast<size_t>(byteOff - existingLen));
+                        if (req.length > 0u && !ApCopyFromUser(th, ownerProc, s_ntfsSyscallWriteBuf + byteOff, req.bufferVa, req.length)) {
+                            frame->rax = 0xC0000005ULL; return 0;
+                        }
+                        size_t newTotal = static_cast<size_t>(byteOff) + req.length;
+                        if (existingLen > newTotal) newTotal = existingLen;
+                        if (ntfs.writeFile(he->path, s_ntfsSyscallWriteBuf, newTotal)) {
+                            actual = req.length; he->fileSize = newTotal; he->cursor = byteOff + actual;
+                        } else { st = 0xC0000001u; }
+                    } else { st = micant::abi::MICA_STATUS_INVALID_PARAMETER; }
+                } else { st = micant::abi::MICA_STATUS_INVALID_PARAMETER; }
+            } else {
+                uint32_t toRead = (req.length <= sizeof(s_ntfsSyscallReadBuf)) ? req.length : static_cast<uint32_t>(sizeof(s_ntfsSyscallReadBuf));
+                if (byteOff >= he->fileSize) {
+                    st = 0xC0000011u; // STATUS_END_OF_FILE
+                } else {
+                    if (byteOff + toRead > he->fileSize) toRead = static_cast<uint32_t>(he->fileSize - byteOff);
+                    size_t got = 0u;
+                    bool rok = false;
+                    if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX && byteOff + toRead <= 65536ULL) {
+                        rok = cc.copyRead(he->ccMapIdx, byteOff, s_ntfsSyscallReadBuf, toRead, he->noBuffering, got);
+                    } else if (!he->isExt4) {
+                        if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX) {
+                            (void)cc.flushMap(he->ccMapIdx, false, false, false, nullptr);
+                        }
+                        rok = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get().readFileRange(
+                            he->mftRecordNumber, byteOff, s_ntfsSyscallReadBuf, toRead, got);
+                    }
+                    if (!rok) st = 0xC0000001u;
+                    else {
+                        if (got > 0u && !ApCopyToUser(th, ownerProc, req.bufferVa, s_ntfsSyscallReadBuf, got)) {
+                            frame->rax = 0xC0000005ULL; return 0;
+                        }
+                        actual = static_cast<uint32_t>(got);
+                        he->cursor = byteOff + actual;
+                    }
+                }
+            }
+            ov.internal = st; ov.internalHigh = actual;
+            (void)ApCopyToUser(th, ownerProc, req.overlappedVa, &ov, sizeof(ov));
+            req.outBytesTransferred = actual; req.outStatus = st;
+            (void)ApCopyToUser(th, ownerProc, arg1, &req, sizeof(req));
+            frame->rax = st;
+            return 0;
+        }
+        if (isCr3Proc) return bounceCr3ProcToBsp();
+        frame->rax = micant::abi::MICA_STATUS_INVALID_HANDLE;
+        return 0;
+    }
     // --- Milestone 39: Multi-Core IOCP Worker Thread Pool Syscalls Directly on Physical AP Cores 1..3! ---
     if (ssn == 0x7F) { // NtSetIoCompletion from AP Core
         micant::abi::MicaSetIocpReq req{};
@@ -4317,6 +4738,45 @@ static uint64_t KiApSyscallDispatchImpl(
             frame->rax = afd.socketOp(apPid, creq, nullptr, 0u);
             return 0;
         }
+        if (arg1 >= 0x100ULL && arg1 < 0x100ULL + static_cast<uint64_t>(MAX_KERNEL_FILE_HANDLES * 4)) {
+            ScopedFsIrqLock fsCloseGuard;
+            if (auto* he = lookupKernelFileHandle(arg1)) {
+                __atomic_fetch_add(&s_apFileSyscalls, 1u, __ATOMIC_RELAXED);
+                iocp.detachHandleAssociation(apPid, arg1);
+                uint32_t ccIdx = he->ccMapIdx;
+                bool doDel = he->deleteOnClose;
+                bool delIsDir = he->isDirectory;
+                bool delIsExt4 = he->isExt4;
+                bool delIsSym = he->isSymlinkHandle;
+                char delPath[128]{};
+                if (doDel) copyStr(delPath, he->path, sizeof(delPath));
+                he->ccMapIdx = micant::km::cc_baremetal::INVALID_MAP_IDX;
+                releaseDirSnap(he->dirSnapIdx);
+                he->deleteOnClose = false;
+                he->isSymlinkHandle = false;
+                he->inUse = false;
+                if (ccIdx != micant::km::cc_baremetal::INVALID_MAP_IDX) {
+                    micant::km::cc_baremetal::BareMetalCacheManager::get().detachFileHandle(ccIdx);
+                }
+                if (doDel && delPath[0]) {
+                    auto& fsNotify = micant::km::fs_notify::BareMetalFsNotifyEngine::get();
+                    if (delIsSym) {
+                        (void)fsNotify.deleteSymlink(delPath);
+                    } else if (!delIsExt4) {
+                        auto& ntfsD = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
+                        if (!delIsDir) micant::km::cc_baremetal::BareMetalCacheManager::get().purgeByPathOnDelete(micant::km::cc_baremetal::CC_VOL_NTFS, delPath);
+                        bool dok = ntfsD.isMounted() && (delIsDir ? ntfsD.removeDirectory(delPath) : ntfsD.deleteFile(delPath));
+                        if (dok) {
+                            fsNotify.clearOverride(delPath);
+                            fsNotify.publishEvent(micant::abi::MICA_FILE_ACTION_REMOVED, delPath);
+                        }
+                    }
+                    fsNotify.noteDeleteOnClose();
+                }
+                frame->rax = 0ULL;
+                return 0;
+            }
+        }
         if (isCr3Proc) {
             // File, Section, Job, Token, or Pipe handle -> bounce cleanly to BSP!
             return bounceCr3ProcToBsp();
@@ -4336,7 +4796,87 @@ static uint64_t KiApSyscallDispatchImpl(
         frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
         return 0;
     }
-    if (ssn == 0x25) { // NtWriteFile (NPFS pipe + local UART stdout on APs; bounce disk files for CR3 procs to BSP!)
+    if (ssn == 0x25) { // NtWriteFile (Symmetric Disk File + NPFS pipe + local UART stdout on AP Cores 1..3!)
+        if (arg3 >= 0x100ULL && arg3 < 0x100ULL + static_cast<uint64_t>(MAX_KERNEL_FILE_HANDLES * 4)) {
+            ScopedFsIrqLock fsWriteGuard;
+            if (auto* he = lookupKernelFileHandle(arg3)) {
+                __atomic_fetch_add(&s_apFileSyscalls, 1u, __ATOMIC_RELAXED);
+                if (he->isDirectory || arg1 == 0) { frame->rax = static_cast<uint64_t>(-1); return 0; }
+                size_t writeLen = static_cast<size_t>(arg2);
+                if (he->cursor >= sizeof(s_ntfsSyscallWriteBuf)) { frame->rax = static_cast<uint64_t>(-1); return 0; }
+                if (he->cursor + writeLen > sizeof(s_ntfsSyscallWriteBuf)) {
+                    writeLen = sizeof(s_ntfsSyscallWriteBuf) - static_cast<size_t>(he->cursor);
+                }
+                constexpr uint64_t kCcMaxWriteBytes =
+                    static_cast<uint64_t>(micant::km::cc_baremetal::MAX_VACB_PAGES) * 4096ULL;
+                if (!he->isExt4 && he->adsStream[0] != '\0') {
+                    auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
+                    size_t existingLen = 0u;
+                    if (he->cursor > 0 && he->fileSize > 0) {
+                        (void)ntfs.readNamedDataStream(he->mftRecordNumber, he->adsStream, 0, s_ntfsSyscallWriteBuf, sizeof(s_ntfsSyscallWriteBuf), existingLen);
+                    }
+                    if (writeLen > 0 && !ApCopyFromUser(th, ownerProc, s_ntfsSyscallWriteBuf + he->cursor, arg1, writeLen)) {
+                        frame->rax = static_cast<uint64_t>(-1); return 0;
+                    }
+                    size_t newTotal = static_cast<size_t>(he->cursor) + writeLen;
+                    if (existingLen > newTotal) newTotal = existingLen;
+                    if (!ntfs.writeNamedDataStream(he->path, he->adsStream, s_ntfsSyscallWriteBuf, newTotal)) {
+                        frame->rax = static_cast<uint64_t>(-1); return 0;
+                    }
+                    he->cursor += writeLen; he->fileSize = newTotal;
+                    frame->rax = static_cast<uint64_t>(writeLen);
+                    return 0;
+                }
+                if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX &&
+                    he->cursor + writeLen <= kCcMaxWriteBytes) {
+                    if (writeLen > 0 && !ApCopyFromUser(th, ownerProc, s_ntfsSyscallWriteBuf, arg1, writeLen)) {
+                        frame->rax = static_cast<uint64_t>(-1); return 0;
+                    }
+                    size_t ccWritten = 0u; uint64_t newFileSz = he->fileSize;
+                    if (!micant::km::cc_baremetal::BareMetalCacheManager::get().copyWrite(
+                            he->ccMapIdx, he->cursor, s_ntfsSyscallWriteBuf, writeLen,
+                            he->writeThrough, he->noBuffering, ccWritten, newFileSz)) {
+                        frame->rax = static_cast<uint64_t>(-1); return 0;
+                    }
+                    he->cursor += ccWritten; he->fileSize = newFileSz;
+                    if (ccWritten > 0) {
+                        micant::km::fs_notify::BareMetalFsNotifyEngine::get().publishEvent(
+                            micant::abi::MICA_FILE_ACTION_MODIFIED, he->origPath[0] ? he->origPath : he->path);
+                    }
+                    frame->rax = static_cast<uint64_t>(ccWritten);
+                    return 0;
+                }
+                if (!he->isExt4) {
+                    auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
+                    if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX) {
+                        auto& cc = micant::km::cc_baremetal::BareMetalCacheManager::get();
+                        (void)cc.flushMap(he->ccMapIdx, true, false, false, nullptr);
+                        cc.detachFileHandle(he->ccMapIdx);
+                        he->ccMapIdx = micant::km::cc_baremetal::INVALID_MAP_IDX;
+                    }
+                    size_t existingLen = 0u;
+                    if (he->cursor > 0 && he->fileSize > 0) {
+                        (void)ntfs.readFile(he->path, s_ntfsSyscallWriteBuf, sizeof(s_ntfsSyscallWriteBuf), existingLen);
+                    }
+                    if (he->cursor > existingLen) {
+                        std::memset(s_ntfsSyscallWriteBuf + existingLen, 0, static_cast<size_t>(he->cursor - existingLen));
+                    }
+                    if (writeLen > 0 && !ApCopyFromUser(th, ownerProc, s_ntfsSyscallWriteBuf + he->cursor, arg1, writeLen)) {
+                        frame->rax = static_cast<uint64_t>(-1); return 0;
+                    }
+                    size_t newTotal = static_cast<size_t>(he->cursor) + writeLen;
+                    if (existingLen > newTotal) newTotal = existingLen;
+                    if (!ntfs.writeFile(he->path, s_ntfsSyscallWriteBuf, newTotal)) {
+                        frame->rax = static_cast<uint64_t>(-1); return 0;
+                    }
+                    he->cursor += writeLen; he->fileSize = newTotal;
+                    micant::km::fs_notify::BareMetalFsNotifyEngine::get().publishEvent(
+                        micant::abi::MICA_FILE_ACTION_MODIFIED, he->origPath[0] ? he->origPath : he->path);
+                    frame->rax = static_cast<uint64_t>(writeLen);
+                    return 0;
+                }
+            }
+        }
         if (isCr3Proc && arg3 != 0ULL && arg3 != 0x14ULL && arg3 != 0x18ULL) {
             return bounceCr3ProcToBsp();
         }

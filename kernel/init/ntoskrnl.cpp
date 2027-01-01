@@ -490,10 +490,12 @@ bool readExt4FileSmapLocked(const char* asciiPath, uint8_t* dstBuf, size_t maxBy
 
 
 BareMetalFileHandleEntry s_kernelFileHandles[MAX_KERNEL_FILE_HANDLES]{};
-alignas(4096) uint8_t s_ntfsSyscallReadBuf[65536]{};
-alignas(4096) uint8_t s_ntfsSyscallWriteBuf[65536]{};
+alignas(4096) uint8_t s_ntfsSyscallReadBuf[262144]{};
+alignas(4096) uint8_t s_ntfsSyscallWriteBuf[262144]{};
+micant::km::smp_baremetal::TicketSpinLock s_ntfsFsLock{};
+volatile uint32_t s_apFileSyscalls{0};
 
-uint64_t openNtfsKernelHandle(const char* asciiPath, uint32_t desiredAccess, uint32_t creationDisposition, uint32_t fileFlags) noexcept {
+uint64_t openNtfsKernelHandle(const char* asciiPath, uint32_t desiredAccess, uint32_t creationDisposition, uint32_t fileFlags, uint32_t explicitOwnerPid) noexcept {
     auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
     if (!ntfs.isMounted() || !asciiPath) return 0;
 
@@ -586,8 +588,12 @@ uint64_t openNtfsKernelHandle(const char* asciiPath, uint32_t desiredAccess, uin
             s_kernelFileHandles[i].isSymlinkHandle = false;
             s_kernelFileHandles[i].ext4Inode = 0;
             s_kernelFileHandles[i].ccMapIdx = micant::km::cc_baremetal::INVALID_MAP_IDX;
-            auto* curProc = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().getCurrentProcess();
-            s_kernelFileHandles[i].ownerPid = curProc ? curProc->pid : 0u;
+            if (explicitOwnerPid != 0u) {
+                s_kernelFileHandles[i].ownerPid = explicitOwnerPid;
+            } else {
+                auto* curProc = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().getCurrentProcess();
+                s_kernelFileHandles[i].ownerPid = curProc ? curProc->pid : 0u;
+            }
             copyStr(s_kernelFileHandles[i].path, targetPath, sizeof(s_kernelFileHandles[i].path));
             copyStr(s_kernelFileHandles[i].origPath, asciiPath, sizeof(s_kernelFileHandles[i].origPath));
             copyStr(s_kernelFileHandles[i].adsStream, hasAdsStream ? adsStreamBuf : "", sizeof(s_kernelFileHandles[i].adsStream));
@@ -613,7 +619,7 @@ uint64_t openNtfsKernelHandle(const char* asciiPath, uint32_t desiredAccess, uin
     return 0;
 }
 
-uint64_t openExt4KernelHandle(const char* relName, uint32_t desiredAccess, uint32_t creationDisposition, uint32_t fileFlags) noexcept {
+uint64_t openExt4KernelHandle(const char* relName, uint32_t desiredAccess, uint32_t creationDisposition, uint32_t fileFlags, uint32_t explicitOwnerPid) noexcept {
     if (!relName) return 0;
     bool isDirCreate = (creationDisposition & 0x10000u) != 0;
     uint32_t disp = creationDisposition & 0xFFFFu;
@@ -674,8 +680,12 @@ uint64_t openExt4KernelHandle(const char* relName, uint32_t desiredAccess, uint3
             s_kernelFileHandles[i].isSymlinkHandle = false;
             s_kernelFileHandles[i].ext4Inode = infoReq.inodeNum;
             s_kernelFileHandles[i].ccMapIdx = micant::km::cc_baremetal::INVALID_MAP_IDX;
-            auto* curProc = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().getCurrentProcess();
-            s_kernelFileHandles[i].ownerPid = curProc ? curProc->pid : 0u;
+            if (explicitOwnerPid != 0u) {
+                s_kernelFileHandles[i].ownerPid = explicitOwnerPid;
+            } else {
+                auto* curProc = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().getCurrentProcess();
+                s_kernelFileHandles[i].ownerPid = curProc ? curProc->pid : 0u;
+            }
             copyStr(s_kernelFileHandles[i].path, relName, sizeof(s_kernelFileHandles[i].path));
             copyStr(s_kernelFileHandles[i].origPath, "E:\\", sizeof(s_kernelFileHandles[i].origPath));
             concatStr(s_kernelFileHandles[i].origPath, relName, sizeof(s_kernelFileHandles[i].origPath));
@@ -1528,9 +1538,13 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 }
             }
 
-            uint64_t handle = isExt4Drive
-                ? openExt4KernelHandle(ext4Rel, static_cast<uint32_t>(arg2), openDisp ? openDisp : 3u, openFlags)
-                : openNtfsKernelHandle(effectivePath, static_cast<uint32_t>(arg2), openDisp ? openDisp : 3u, openFlags);
+            uint64_t handle = 0;
+            {
+                ScopedFsIrqLock fsGuard;
+                handle = isExt4Drive
+                    ? openExt4KernelHandle(ext4Rel, static_cast<uint32_t>(arg2), openDisp ? openDisp : 3u, openFlags)
+                    : openNtfsKernelHandle(effectivePath, static_cast<uint32_t>(arg2), openDisp ? openDisp : 3u, openFlags);
+            }
 
             if (fltCreatePostCount > 0u) {
                 fltCreateData.ioStatus = (handle != 0) ? 0 : static_cast<int32_t>(0xC0000034u);
@@ -1971,6 +1985,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             }
             asciiPath[len] = '\0';
             bool isDirRemove = (arg2 != 0);
+            ScopedFsIrqLock fsDelGuard;
             {
                 char normDel[128]{};
                 micant::km::fs_notify::BareMetalFsNotifyEngine::normalizePath(asciiPath, normDel, sizeof(normDel));
@@ -2110,6 +2125,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 ++dl;
             }
             dstAscii[dl] = '\0';
+            ScopedFsIrqLock fsRenGuard;
             {
                 char nSrc[128]{}, nDst[128]{};
                 micant::km::fs_notify::BareMetalFsNotifyEngine::normalizePath(srcAscii, nSrc, sizeof(nSrc));
@@ -3374,58 +3390,64 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 micant::km::smp_baremetal::BareMetalSmpEngine::get().closeThreadHandle(arg1);
                 return 0;
             }
-            auto* he = lookupKernelFileHandle(arg1);
-            if (he) {
-                auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
-                uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
-                micant::km::io_baremetal::BareMetalIoCompletionManager::get().detachHandleAssociation(callerPid, arg1);
-                uint32_t ccIdx = he->ccMapIdx;
-                bool doDel = he->deleteOnClose;
-                bool delIsDir = he->isDirectory;
-                bool delIsExt4 = he->isExt4;
-                bool delIsSym = he->isSymlinkHandle;
-                char delPath[128]{};
-                if (doDel) copyStr(delPath, he->path, sizeof(delPath));
-                he->ccMapIdx = micant::km::cc_baremetal::INVALID_MAP_IDX;
-                releaseDirSnap(he->dirSnapIdx);
-                he->deleteOnClose = false;
-                he->isSymlinkHandle = false;
-                he->inUse = false;
-                if (ccIdx != micant::km::cc_baremetal::INVALID_MAP_IDX) {
-                    micant::km::smap::clacIfSmap();
-                    micant::km::cc_baremetal::BareMetalCacheManager::get().detachFileHandle(ccIdx);
-                    micant::km::smap::stacIfSmap();
-                }
-                if (doDel && delPath[0]) {
-                    micant::km::smap::clacIfSmap();
-                    auto& fsNotify = micant::km::fs_notify::BareMetalFsNotifyEngine::get();
-                    if (delIsSym) {
-                        (void)fsNotify.deleteSymlink(delPath);
-                    } else if (delIsExt4) {
-                        micant::abi::MicaExt4FileInfoReq dr{};
-                        copyStr(dr.name, delPath, sizeof(dr.name));
-                        uint64_t di = 0;
-                        (void)dispatchExt4VfsIoctlLocked(
-                            delIsDir ? micant::abi::MICA_IOCTL_EXT4_RMDIR : micant::abi::MICA_IOCTL_EXT4_DELETE,
-                            &dr, sizeof(dr), di);
-                        char fullE[128]{}; copyStr(fullE, "E:\\", sizeof(fullE)); concatStr(fullE, delPath, sizeof(fullE));
-                        fsNotify.publishEvent(micant::abi::MICA_FILE_ACTION_REMOVED, fullE);
-                    } else {
-                        auto& ntfsD = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
-                        if (!delIsDir) micant::km::cc_baremetal::BareMetalCacheManager::get().purgeByPathOnDelete(micant::km::cc_baremetal::CC_VOL_NTFS, delPath);
-                        bool dok = ntfsD.isMounted() && (delIsDir ? ntfsD.removeDirectory(delPath) : ntfsD.deleteFile(delPath));
-                        if (dok) {
-                            fsNotify.clearOverride(delPath);
-                            fsNotify.publishEvent(micant::abi::MICA_FILE_ACTION_REMOVED, delPath);
-                        }
+            if (arg1 >= 0x100ULL && arg1 < 0x100ULL + static_cast<uint64_t>(MAX_KERNEL_FILE_HANDLES * 4)) {
+                ScopedFsIrqLock fsCloseGuard;
+                auto* he = lookupKernelFileHandle(arg1);
+                if (he) {
+                    auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                    uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                    micant::km::io_baremetal::BareMetalIoCompletionManager::get().detachHandleAssociation(callerPid, arg1);
+                    uint32_t ccIdx = he->ccMapIdx;
+                    bool doDel = he->deleteOnClose;
+                    bool delIsDir = he->isDirectory;
+                    bool delIsExt4 = he->isExt4;
+                    bool delIsSym = he->isSymlinkHandle;
+                    char delPath[128]{};
+                    if (doDel) copyStr(delPath, he->path, sizeof(delPath));
+                    he->ccMapIdx = micant::km::cc_baremetal::INVALID_MAP_IDX;
+                    releaseDirSnap(he->dirSnapIdx);
+                    he->deleteOnClose = false;
+                    he->isSymlinkHandle = false;
+                    he->inUse = false;
+                    if (ccIdx != micant::km::cc_baremetal::INVALID_MAP_IDX) {
+                        micant::km::smap::clacIfSmap();
+                        micant::km::cc_baremetal::BareMetalCacheManager::get().detachFileHandle(ccIdx);
+                        micant::km::smap::stacIfSmap();
                     }
-                    fsNotify.noteDeleteOnClose();
-                    micant::km::smap::stacIfSmap();
+                    if (doDel && delPath[0]) {
+                        micant::km::smap::clacIfSmap();
+                        auto& fsNotify = micant::km::fs_notify::BareMetalFsNotifyEngine::get();
+                        if (delIsSym) {
+                            (void)fsNotify.deleteSymlink(delPath);
+                        } else if (delIsExt4) {
+                            micant::abi::MicaExt4FileInfoReq dr{};
+                            copyStr(dr.name, delPath, sizeof(dr.name));
+                            uint64_t di = 0;
+                            (void)dispatchExt4VfsIoctlLocked(
+                                delIsDir ? micant::abi::MICA_IOCTL_EXT4_RMDIR : micant::abi::MICA_IOCTL_EXT4_DELETE,
+                                &dr, sizeof(dr), di);
+                            char fullE[128]{}; copyStr(fullE, "E:\\", sizeof(fullE)); concatStr(fullE, delPath, sizeof(fullE));
+                            fsNotify.publishEvent(micant::abi::MICA_FILE_ACTION_REMOVED, fullE);
+                        } else {
+                            auto& ntfsD = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
+                            if (!delIsDir) micant::km::cc_baremetal::BareMetalCacheManager::get().purgeByPathOnDelete(micant::km::cc_baremetal::CC_VOL_NTFS, delPath);
+                            bool dok = ntfsD.isMounted() && (delIsDir ? ntfsD.removeDirectory(delPath) : ntfsD.deleteFile(delPath));
+                            if (dok) {
+                                fsNotify.clearOverride(delPath);
+                                fsNotify.publishEvent(micant::abi::MICA_FILE_ACTION_REMOVED, delPath);
+                            }
+                        }
+                        fsNotify.noteDeleteOnClose();
+                        micant::km::smap::stacIfSmap();
+                    }
+                    UartSerial::print("  -> NtClose: Closed Handle 0x");
+                    UartSerial::printHex64(arg1);
+                    UartSerial::print(" -> STATUS_SUCCESS\r\n");
+                    LogKernel("[Syscall] NtClose (0x0F): Kernel File Handle Closed");
+                    return 0;
                 }
-                UartSerial::print("  -> NtClose: Closed Handle 0x");
-                UartSerial::printHex64(arg1);
-                UartSerial::print(" -> STATUS_SUCCESS\r\n");
-                LogKernel("[Syscall] NtClose (0x0F): Kernel File Handle Closed");
+            }
+            if (false) {
             } else {
                 UartSerial::print("  -> NtClose: Handle 0x");
                 UartSerial::printHex64(arg1);
@@ -3908,162 +3930,171 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                     }
                 }
             }
-            auto* he = lookupKernelFileHandle(arg1);
-            if (he) {
-                if (he->isDirectory) return static_cast<uint64_t>(-1);
-                const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg2);
-                if (!vad || arg2 == 0) {
-                    UartSerial::print("  -> NtReadFile: Invalid user destination buffer -> STATUS_ACCESS_VIOLATION\r\n");
-                    return static_cast<uint64_t>(-1);
-                }
-                if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX) {
-                    he->fileSize = micant::km::cc_baremetal::BareMetalCacheManager::get().getCoherentFileSize(he->ccMapIdx, he->fileSize);
-                }
-                if (he->cursor >= he->fileSize) {
-                    return 0; // EOF
-                }
-                uint64_t avail64 = he->fileSize - he->cursor;
-                size_t reqLen = static_cast<size_t>(arg3 ? arg3 : avail64);
-                size_t maxVad = static_cast<size_t>(vad->endVa - arg2);
-                size_t toRead = (avail64 < reqLen) ? static_cast<size_t>(avail64) : reqLen;
-                if (maxVad < toRead) toRead = maxVad;
-                if (toRead == 0) return 0;
-
-                // Milestone 53 (FltMgr): Invoke altitude-sorted Ring-0 Pre-Op minifilters on file READ
-                micant::abi::MicaFltCallbackData fltReadData{};
-                micant::km::pnp_po_flt::BareMetalFltMgr::PostOpFrame fltReadPost[micant::km::pnp_po_flt::BareMetalFltMgr::MAX_FILTERS]{};
-                uint32_t fltReadPostCount = 0u;
-                {
-                    auto& fltMgr = micant::km::pnp_po_flt::BareMetalFltMgr::get();
-                    if (fltMgr.getActiveCount() > 0u) {
-                        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
-                        fltReadData.majorFunction   = micant::abi::MICA_IRP_MJ_READ;
-                        fltReadData.volumeId        = he->isExt4 ? 1u : 0u;
-                        fltReadData.callerPid       = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
-                        fltReadData.requestedLength = static_cast<uint64_t>(toRead);
-                        fltReadData.filePath        = he->path;
-                        micant::km::smap::clacIfSmap();
-                        bool preAllowed = fltMgr.invokePreOperation(fltReadData, fltReadPost, fltReadPostCount);
-                        micant::km::smap::stacIfSmap();
-                        if (!preAllowed) {
-                            return static_cast<uint64_t>(-1);
-                        }
-                    }
-                }
-
-                // Milestone 139: Direct On-Disk NTFS 3.1 Alternate Data Stream (named $DATA 0x80) Read!
-                if (!he->isExt4 && he->adsStream[0] != '\0') {
-                    size_t reqChunk = (toRead <= sizeof(s_ntfsSyscallReadBuf)) ? toRead : sizeof(s_ntfsSyscallReadBuf);
-                    size_t actualAds = 0;
-                    micant::km::smap::clacIfSmap();
-                    bool adsOk = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get().readNamedDataStream(
-                        he->mftRecordNumber, he->adsStream, he->cursor, s_ntfsSyscallReadBuf, reqChunk, actualAds
-                    );
-                    micant::km::smap::stacIfSmap();
-                    if (!adsOk) return static_cast<uint64_t>(-1);
-                    if (actualAds > 0) std::memcpy(reinterpret_cast<void*>(arg2), s_ntfsSyscallReadBuf, actualAds);
-                    he->cursor += actualAds;
-                    return static_cast<uint64_t>(actualAds);
-                }
-
-                // Milestone 55: Unified Cache Manager (Cc) Cached Read Path (with Sequential Read-Ahead & Mm Coherency!)
-                if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX &&
-                    he->cursor + toRead <= sizeof(s_ntfsSyscallReadBuf)) {
-                    size_t ccRead = 0;
-                    micant::km::smap::clacIfSmap();
-                    bool ccOk = micant::km::cc_baremetal::BareMetalCacheManager::get().copyRead(
-                        he->ccMapIdx, he->cursor, s_ntfsSyscallReadBuf, toRead, he->noBuffering, ccRead
-                    );
-                    micant::km::smap::stacIfSmap();
-                    if (!ccOk) return static_cast<uint64_t>(-1);
-                    if (ccRead > 0) {
-                        std::memcpy(reinterpret_cast<void*>(arg2), s_ntfsSyscallReadBuf, ccRead);
-                    }
-                    he->cursor += ccRead;
-                    if (fltReadPostCount > 0u) {
-                        fltReadData.ioStatus         = 0;
-                        fltReadData.bytesTransferred = static_cast<uint32_t>(ccRead);
-                        micant::km::smap::clacIfSmap();
-                        micant::km::pnp_po_flt::BareMetalFltMgr::get().invokePostOperation(
-                            fltReadData, fltReadPost, fltReadPostCount
-                        );
-                        micant::km::smap::stacIfSmap();
-                    }
-                    return static_cast<uint64_t>(ccRead);
-                }
-
-                if (he->isExt4) {
-                    if (toRead > sizeof(s_ntfsSyscallReadBuf)) toRead = sizeof(s_ntfsSyscallReadBuf);
-                    micant::abi::MicaExt4ReadRangeReq rr{};
-                    rr.inodeNum     = he->ext4Inode;
-                    rr.byteOffset   = static_cast<uint32_t>(he->cursor);
-                    rr.length       = static_cast<uint32_t>(toRead);
-                    rr.dstKernelPtr = reinterpret_cast<uint64_t>(s_ntfsSyscallReadBuf);
-                    uint64_t rrInfo = 0;
-                    int32_t rrSt = dispatchExt4VfsIoctlLocked(
-                        micant::abi::MICA_IOCTL_EXT4_READ_RANGE, &rr, sizeof(rr), rrInfo
-                    );
-                    if (rrSt != 0) {
-                        UartSerial::print("  -> NtReadFile (Ext4 E:\\): AHCI DMA range read failed\r\n");
+            if (arg1 >= 0x100ULL && arg1 < 0x100ULL + static_cast<uint64_t>(MAX_KERNEL_FILE_HANDLES * 4)) {
+                ScopedFsIrqLock fsReadGuard;
+                auto* he = lookupKernelFileHandle(arg1);
+                if (he) {
+                    if (he->isDirectory) return static_cast<uint64_t>(-1);
+                    const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg2);
+                    if (!vad || arg2 == 0) {
+                        UartSerial::print("  -> NtReadFile: Invalid user destination buffer -> STATUS_ACCESS_VIOLATION\r\n");
                         return static_cast<uint64_t>(-1);
                     }
-                    if (rr.outBytesRead > 0) {
-                        std::memcpy(reinterpret_cast<void*>(arg2), s_ntfsSyscallReadBuf, rr.outBytesRead);
+                    if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX) {
+                        he->fileSize = micant::km::cc_baremetal::BareMetalCacheManager::get().getCoherentFileSize(he->ccMapIdx, he->fileSize);
                     }
-                    he->cursor += rr.outBytesRead;
+                    if (he->cursor >= he->fileSize) {
+                        return 0; // EOF
+                    }
+                    uint64_t avail64 = he->fileSize - he->cursor;
+                    size_t reqLen = static_cast<size_t>(arg3 ? arg3 : avail64);
+                    size_t maxVad = static_cast<size_t>(vad->endVa - arg2);
+                    size_t toRead = (avail64 < reqLen) ? static_cast<size_t>(avail64) : reqLen;
+                    if (maxVad < toRead) toRead = maxVad;
+                    if (toRead == 0) return 0;
+
+                    // Milestone 53 (FltMgr): Invoke altitude-sorted Ring-0 Pre-Op minifilters on file READ
+                    micant::abi::MicaFltCallbackData fltReadData{};
+                    micant::km::pnp_po_flt::BareMetalFltMgr::PostOpFrame fltReadPost[micant::km::pnp_po_flt::BareMetalFltMgr::MAX_FILTERS]{};
+                    uint32_t fltReadPostCount = 0u;
+                    {
+                        auto& fltMgr = micant::km::pnp_po_flt::BareMetalFltMgr::get();
+                        if (fltMgr.getActiveCount() > 0u) {
+                            auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+                            fltReadData.majorFunction   = micant::abi::MICA_IRP_MJ_READ;
+                            fltReadData.volumeId        = he->isExt4 ? 1u : 0u;
+                            fltReadData.callerPid       = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+                            fltReadData.requestedLength = static_cast<uint64_t>(toRead);
+                            fltReadData.filePath        = he->path;
+                            micant::km::smap::clacIfSmap();
+                            bool preAllowed = fltMgr.invokePreOperation(fltReadData, fltReadPost, fltReadPostCount);
+                            micant::km::smap::stacIfSmap();
+                            if (!preAllowed) {
+                                return static_cast<uint64_t>(-1);
+                            }
+                        }
+                    }
+
+                    // Milestone 139: Direct On-Disk NTFS 3.1 Alternate Data Stream (named $DATA 0x80) Read!
+                    if (!he->isExt4 && he->adsStream[0] != '\0') {
+                        size_t reqChunk = (toRead <= sizeof(s_ntfsSyscallReadBuf)) ? toRead : sizeof(s_ntfsSyscallReadBuf);
+                        size_t actualAds = 0;
+                        micant::km::smap::clacIfSmap();
+                        bool adsOk = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get().readNamedDataStream(
+                            he->mftRecordNumber, he->adsStream, he->cursor, s_ntfsSyscallReadBuf, reqChunk, actualAds
+                        );
+                        micant::km::smap::stacIfSmap();
+                        if (!adsOk) return static_cast<uint64_t>(-1);
+                        if (actualAds > 0) std::memcpy(reinterpret_cast<void*>(arg2), s_ntfsSyscallReadBuf, actualAds);
+                        he->cursor += actualAds;
+                        return static_cast<uint64_t>(actualAds);
+                    }
+
+                    // Milestone 55: Unified Cache Manager (Cc) Cached Read Path (with Sequential Read-Ahead & Mm Coherency!)
+                    constexpr uint64_t kCcMaxCachedBytes =
+                        static_cast<uint64_t>(micant::km::cc_baremetal::MAX_VACB_PAGES) * 4096ULL;
+                    if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX &&
+                        he->cursor + toRead <= kCcMaxCachedBytes) {
+                        size_t ccRead = 0;
+                        micant::km::smap::clacIfSmap();
+                        bool ccOk = micant::km::cc_baremetal::BareMetalCacheManager::get().copyRead(
+                            he->ccMapIdx, he->cursor, s_ntfsSyscallReadBuf, toRead, he->noBuffering, ccRead
+                        );
+                        micant::km::smap::stacIfSmap();
+                        if (!ccOk) return static_cast<uint64_t>(-1);
+                        if (ccRead > 0) {
+                            std::memcpy(reinterpret_cast<void*>(arg2), s_ntfsSyscallReadBuf, ccRead);
+                        }
+                        he->cursor += ccRead;
+                        if (fltReadPostCount > 0u) {
+                            fltReadData.ioStatus         = 0;
+                            fltReadData.bytesTransferred = static_cast<uint32_t>(ccRead);
+                            micant::km::smap::clacIfSmap();
+                            micant::km::pnp_po_flt::BareMetalFltMgr::get().invokePostOperation(
+                                fltReadData, fltReadPost, fltReadPostCount
+                            );
+                            micant::km::smap::stacIfSmap();
+                        }
+                        return static_cast<uint64_t>(ccRead);
+                    }
+
+                    if (he->isExt4) {
+                        if (toRead > sizeof(s_ntfsSyscallReadBuf)) toRead = sizeof(s_ntfsSyscallReadBuf);
+                        micant::abi::MicaExt4ReadRangeReq rr{};
+                        rr.inodeNum     = he->ext4Inode;
+                        rr.byteOffset   = static_cast<uint32_t>(he->cursor);
+                        rr.length       = static_cast<uint32_t>(toRead);
+                        rr.dstKernelPtr = reinterpret_cast<uint64_t>(s_ntfsSyscallReadBuf);
+                        uint64_t rrInfo = 0;
+                        int32_t rrSt = dispatchExt4VfsIoctlLocked(
+                            micant::abi::MICA_IOCTL_EXT4_READ_RANGE, &rr, sizeof(rr), rrInfo
+                        );
+                        if (rrSt != 0) {
+                            UartSerial::print("  -> NtReadFile (Ext4 E:\\): AHCI DMA range read failed\r\n");
+                            return static_cast<uint64_t>(-1);
+                        }
+                        if (rr.outBytesRead > 0) {
+                            std::memcpy(reinterpret_cast<void*>(arg2), s_ntfsSyscallReadBuf, rr.outBytesRead);
+                        }
+                        he->cursor += rr.outBytesRead;
+                        if (fltReadPostCount > 0u) {
+                            fltReadData.ioStatus         = 0;
+                            fltReadData.bytesTransferred = rr.outBytesRead;
+                            micant::km::smap::clacIfSmap();
+                            micant::km::pnp_po_flt::BareMetalFltMgr::get().invokePostOperation(
+                                fltReadData, fltReadPost, fltReadPostCount
+                            );
+                            micant::km::smap::stacIfSmap();
+                        }
+                        UartSerial::print("  -> NtReadFile (Ext4 E:\\ via ext4fs.sys): Handle=0x");
+                        UartSerial::printHex64(arg1);
+                        UartSerial::print(" -> Copied ");
+                        UartSerial::printDec(rr.outBytesRead);
+                        UartSerial::print(" B (Pos=");
+                        UartSerial::printDec(static_cast<uint32_t>(he->cursor));
+                        UartSerial::print("/");
+                        UartSerial::printDec(static_cast<uint32_t>(he->fileSize));
+                        UartSerial::print(") -> STATUS_SUCCESS\r\n");
+                        return static_cast<uint64_t>(rr.outBytesRead);
+                    }
+
+                    auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
+                    if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX) {
+                        micant::km::smap::clacIfSmap();
+                        (void)micant::km::cc_baremetal::BareMetalCacheManager::get().flushMap(he->ccMapIdx, false, false, false, nullptr);
+                        micant::km::smap::stacIfSmap();
+                    }
+                    size_t actualRead = 0;
+                    if (!ntfs.readFileRange(he->mftRecordNumber, he->cursor, reinterpret_cast<void*>(arg2), toRead, actualRead)) {
+                        UartSerial::print("  -> NtReadFile: NTFS DMA range read failed\r\n");
+                        return static_cast<uint64_t>(-1);
+                    }
+                    he->cursor += actualRead;
                     if (fltReadPostCount > 0u) {
                         fltReadData.ioStatus         = 0;
-                        fltReadData.bytesTransferred = rr.outBytesRead;
+                        fltReadData.bytesTransferred = static_cast<uint32_t>(actualRead);
                         micant::km::smap::clacIfSmap();
                         micant::km::pnp_po_flt::BareMetalFltMgr::get().invokePostOperation(
                             fltReadData, fltReadPost, fltReadPostCount
                         );
                         micant::km::smap::stacIfSmap();
                     }
-                    UartSerial::print("  -> NtReadFile (Ext4 E:\\ via ext4fs.sys): Handle=0x");
-                    UartSerial::printHex64(arg1);
-                    UartSerial::print(" -> Copied ");
-                    UartSerial::printDec(rr.outBytesRead);
-                    UartSerial::print(" B (Pos=");
-                    UartSerial::printDec(static_cast<uint32_t>(he->cursor));
-                    UartSerial::print("/");
-                    UartSerial::printDec(static_cast<uint32_t>(he->fileSize));
-                    UartSerial::print(") -> STATUS_SUCCESS\r\n");
-                    return static_cast<uint64_t>(rr.outBytesRead);
+                    if (he->cursor <= actualRead || actualRead < 16384) {
+                        UartSerial::print("  -> NtReadFile (NTFS 3.1 ");
+                        UartSerial::print(ntfs.getTransportName());
+                        UartSerial::print("): Handle=0x");
+                        UartSerial::printHex64(arg1);
+                        UartSerial::print(" -> Copied ");
+                        UartSerial::printDec(static_cast<uint32_t>(actualRead));
+                        UartSerial::print(" B (Pos=");
+                        UartSerial::printDec(static_cast<uint32_t>(he->cursor));
+                        UartSerial::print("/");
+                        UartSerial::printDec(static_cast<uint32_t>(he->fileSize));
+                        UartSerial::print(") -> STATUS_SUCCESS\r\n");
+                        LogKernel("[Syscall] NtReadFile (0x24): Live NTFS DMA Read into Ring 3 OK");
+                    }
+                    return static_cast<uint64_t>(actualRead);
                 }
-
-                auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
-
-                size_t actualRead = 0;
-                if (!ntfs.readFileRange(he->mftRecordNumber, he->cursor, reinterpret_cast<void*>(arg2), toRead, actualRead)) {
-                    UartSerial::print("  -> NtReadFile: NTFS DMA range read failed\r\n");
-                    return static_cast<uint64_t>(-1);
-                }
-                he->cursor += actualRead;
-                if (fltReadPostCount > 0u) {
-                    fltReadData.ioStatus         = 0;
-                    fltReadData.bytesTransferred = static_cast<uint32_t>(actualRead);
-                    micant::km::smap::clacIfSmap();
-                    micant::km::pnp_po_flt::BareMetalFltMgr::get().invokePostOperation(
-                        fltReadData, fltReadPost, fltReadPostCount
-                    );
-                    micant::km::smap::stacIfSmap();
-                }
-                if (he->cursor <= actualRead || actualRead < 16384) {
-                    UartSerial::print("  -> NtReadFile (NTFS 3.1 ");
-                    UartSerial::print(ntfs.getTransportName());
-                    UartSerial::print("): Handle=0x");
-                    UartSerial::printHex64(arg1);
-                    UartSerial::print(" -> Copied ");
-                    UartSerial::printDec(static_cast<uint32_t>(actualRead));
-                    UartSerial::print(" B (Pos=");
-                    UartSerial::printDec(static_cast<uint32_t>(he->cursor));
-                    UartSerial::print("/");
-                    UartSerial::printDec(static_cast<uint32_t>(he->fileSize));
-                    UartSerial::print(") -> STATUS_SUCCESS\r\n");
-                    LogKernel("[Syscall] NtReadFile (0x24): Live NTFS DMA Read into Ring 3 OK");
-                }
-                return static_cast<uint64_t>(actualRead);
             }
             auto& iom = micant::km::io_baremetal::BareMetalIoManager::get();
             auto* dev = iom.findDevice("\\Device\\Harddisk0\\Partition2");
@@ -4081,7 +4112,9 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             return 0;
         }
         case 0x25: { // NtWriteFile (Live NTFS 3.1 AHCI DMA File Write OR Console Stdout)
-            if (auto* he = lookupKernelFileHandle(arg3)) {
+            if (arg3 >= 0x100ULL && arg3 < 0x100ULL + static_cast<uint64_t>(MAX_KERNEL_FILE_HANDLES * 4)) {
+                ScopedFsIrqLock fsWriteGuard;
+                if (auto* he = lookupKernelFileHandle(arg3)) {
                 if (he->isDirectory) return static_cast<uint64_t>(-1);
                 const auto* vad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg1);
                 if (!vad || arg1 == 0) {
@@ -4143,8 +4176,10 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 }
 
                 // Milestone 55: Unified Cache Manager (Cc) Cached Write Path (Lazy Write-Back / WRITE_THROUGH + Mm Coherency!)
+                constexpr uint64_t kCcMaxWriteBytes =
+                    static_cast<uint64_t>(micant::km::cc_baremetal::MAX_VACB_PAGES) * 4096ULL;
                 if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX &&
-                    he->cursor + writeLen <= sizeof(s_ntfsSyscallWriteBuf)) {
+                    he->cursor + writeLen <= kCcMaxWriteBytes) {
                     if (writeLen > 0) {
                         std::memcpy(s_ntfsSyscallWriteBuf, reinterpret_cast<const void*>(arg1), writeLen);
                     }
@@ -4232,6 +4267,15 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                     return static_cast<uint64_t>(writeLen);
                 }
                 auto& ntfs = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
+                // If file grew beyond 64 KiB Cc VACB window, flush & detach Cc cleanly before direct 256 KiB NTFS DMA commit!
+                if (he->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX) {
+                    micant::km::smap::clacIfSmap();
+                    auto& cc = micant::km::cc_baremetal::BareMetalCacheManager::get();
+                    (void)cc.flushMap(he->ccMapIdx, true, false, false, nullptr);
+                    cc.detachFileHandle(he->ccMapIdx);
+                    micant::km::smap::stacIfSmap();
+                    he->ccMapIdx = micant::km::cc_baremetal::INVALID_MAP_IDX;
+                }
                 size_t existingLen = 0;
                 if (he->cursor > 0 && he->fileSize > 0) {
                     ntfs.readFile(he->path, s_ntfsSyscallWriteBuf, sizeof(s_ntfsSyscallWriteBuf), existingLen);
@@ -4276,6 +4320,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                     micant::km::smap::stacIfSmap();
                 }
                 return static_cast<uint64_t>(writeLen);
+                }
             }
             auto& iom = micant::km::io_baremetal::BareMetalIoManager::get();
             auto* dev = iom.findDevice("\\Device\\Harddisk0\\Partition2");
