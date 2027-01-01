@@ -645,6 +645,9 @@ def main():
                 kbase_def = repo_root / "tools" / "dlls" / "kernelbase.def"
                 if kbase_def.exists():
                     cmd.append(str(kbase_def))
+                k32_implib = repo_root / "build" / "libkernel32.a"
+                if k32_implib.exists():
+                    cmd.append(str(k32_implib))
                 kbase_implib = repo_root / "build" / "libkernelbase.a"
                 cmd.append(f"-Wl,--out-implib,{kbase_implib}")
             elif name == "gdi32.dll":
@@ -669,6 +672,9 @@ def main():
                 adv_implib = repo_root / "build" / "libadvapi32.a"
                 cmd.append(f"-Wl,--out-implib,{adv_implib}")
             elif name == "ws2_32.dll":
+                ws2_def = repo_root / "tools" / "dlls" / "ws2_32.def"
+                if ws2_def.exists():
+                    cmd.append(str(ws2_def))
                 ntdll_implib = repo_root / "build" / "libntdll.a"
                 if ntdll_implib.exists():
                     cmd.append(str(ntdll_implib))
@@ -5254,6 +5260,24 @@ def main():
         ]
         run_command(cmd_m146_compat, "win32_compat146_test.exe")
         print(f"      {GREEN}Compiled win32_compat146_test.exe ({m146_compat_out.stat().st_size:,} bytes, dynamic 4-DLL IAT — Track 1 7-Zip Multi-DLL Compat){RESET}")
+
+    # Milestone 147: Track 1 Symmetric AP VM/Query Syscalls, 307-Forwarder kernelbase.dll, Canonical Winsock2 Ordinals & 100% Retail UCRT!
+    m147_compat_src = repo_root / "tools" / "win32_compat147_test.cpp"
+    ucrt_implib     = repo_root / "build" / "libucrtbase.a"
+    if kernel32_implib.exists() and ucrt_implib.exists() and user32_implib.exists() and m147_compat_src.exists():
+        m147_compat_out = system32 / "win32_compat147_test.exe"
+        cmd_m147_compat = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-Wl,--stack,1048576",
+            "-nostdlib", str(m147_compat_src),
+            str(kernel32_implib), str(ucrt_implib), str(user32_implib),
+            "-o", str(m147_compat_out)
+        ]
+        run_command(cmd_m147_compat, "win32_compat147_test.exe")
+        print(f"      {GREEN}Compiled win32_compat147_test.exe ({m147_compat_out.stat().st_size:,} bytes, dynamic 3-DLL IAT — Track 1 Symmetric AP/KernelBase/UCRT){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

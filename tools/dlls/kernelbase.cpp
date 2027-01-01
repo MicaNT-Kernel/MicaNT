@@ -2,10 +2,11 @@
  * @file kernelbase.cpp
  * @brief Sovereign Kernel Base Subsystem DLL (kernelbase.dll) for MicaNT System32.
  *
- * Authentic Windows NT 10/11-style KernelBase DLL:
+ * Authentic Windows NT 10/11-style KernelBase DLL (upgraded in Milestone 147):
  *   - Real DllMain lifecycle tracking (DLL_PROCESS_ATTACH / DLL_PROCESS_DETACH)
- *   - Real PE32+ Export Forwarding (kernelbase.def -> kernel32.dll & ntdll.dll)
+ *   - 220+ Real PE32+ Export Forwarders (kernelbase.def -> kernel32.dll & ntdll.dll)
  *   - Real PE32+ Ordinal Exports (@101 KBaseGetDllMainStats & @102 NONAME KBaseAddOrdinal)
+ *   - Real VirtualAllocEx / VirtualFreeEx delegating through kernel32.dll IAT
  *
  * Freestanding ISO C++23. Clean-Room design. ZERO direct syscalls.
  */
@@ -13,6 +14,13 @@
 #include <cstdint>
 #include <cstddef>
 #include "micant/shared/abi/cm_ldr.hpp"
+
+extern "C" {
+__declspec(dllimport) void*   GetCurrentProcess() noexcept;
+__declspec(dllimport) void*   VirtualAlloc(void* lpAddress, size_t dwSize, uint32_t flAllocationType, uint32_t flProtect) noexcept;
+__declspec(dllimport) int32_t VirtualFree(void* lpAddress, size_t dwSize, uint32_t dwFreeType) noexcept;
+__declspec(dllimport) void    SetLastError(uint32_t dwErrCode) noexcept;
+}
 
 namespace {
 
@@ -39,12 +47,21 @@ bool DllMain(void* hInst, uint32_t fdwReason, void* /*lpReserved*/) noexcept {
     return true;
 }
 
-bool QueryPerformanceCounter(int64_t*) noexcept { return true; }
-bool QueryPerformanceFrequency(int64_t*) noexcept { return true; }
-void* OpenProcess(uint32_t, bool, uint32_t) noexcept { return nullptr; }
-bool TerminateProcess(void*, uint32_t) noexcept { return true; }
-void* VirtualAllocEx(void*, void*, size_t, uint32_t, uint32_t) noexcept { return nullptr; }
-bool VirtualFreeEx(void*, void*, size_t, uint32_t) noexcept { return true; }
+void* VirtualAllocEx(void* hProcess, void* lpAddress, size_t dwSize, uint32_t flAllocationType, uint32_t flProtect) noexcept {
+    if (!hProcess || hProcess == GetCurrentProcess() || hProcess == reinterpret_cast<void*>(-1LL)) {
+        return VirtualAlloc(lpAddress, dwSize, flAllocationType, flProtect);
+    }
+    SetLastError(5u); // ERROR_ACCESS_DENIED for remote process VM
+    return nullptr;
+}
+
+bool VirtualFreeEx(void* hProcess, void* lpAddress, size_t dwSize, uint32_t dwFreeType) noexcept {
+    if (!hProcess || hProcess == GetCurrentProcess() || hProcess == reinterpret_cast<void*>(-1LL)) {
+        return VirtualFree(lpAddress, dwSize, dwFreeType) != 0;
+    }
+    SetLastError(5u);
+    return false;
+}
 
 void KBaseGetDllMainStats(micant::abi::MicaDllMainStats* outStats) noexcept {
     if (!outStats) return;

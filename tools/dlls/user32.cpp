@@ -964,4 +964,16 @@ __declspec(dllexport) char* CharPrevExA(
     return const_cast<char*>(p);
 }
 
+__declspec(dllexport) int32_t LoadStringW(
+    void* /*hInstance*/,
+    uint32_t /*uID*/,
+    wchar_t* lpBuffer,
+    int32_t cchBufferMax
+) noexcept {
+    if (lpBuffer && cchBufferMax > 0) {
+        lpBuffer[0] = L'\0';
+    }
+    return 0;
+}
+
 } // extern "C"

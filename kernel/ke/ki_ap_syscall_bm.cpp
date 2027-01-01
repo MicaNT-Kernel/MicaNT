@@ -3246,7 +3246,7 @@ static uint64_t KiApSyscallDispatchImpl(
         frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
         return 0;
     }
-    if ((ssn == 0x18 || ssn == 0x55) && !isCr3Proc) { // Milestone 66: SMP-Safe NtAllocateVirtualMemory on AP Cores 1..3!
+    if (ssn == 0x18 || ssn == 0x55) { // Milestone 66 / 147: Symmetric All-Core NtAllocateVirtualMemory on AP Cores 1..3!
         auto* ownerMut = mp.findProcessByPidMut(apPid);
         if (!ownerMut || ownerMut->cr3Phys == 0) { frame->rax = 0ULL; return 0; }
         uint64_t baseVa    = arg1;
@@ -3289,19 +3289,19 @@ static uint64_t KiApSyscallDispatchImpl(
         }
         return 0;
     }
-    if ((ssn == 0x1B || ssn == 0x1E) && !isCr3Proc) { // Milestone 66: SMP-Safe NtFreeVirtualMemory on AP Cores 1..3!
+    if (ssn == 0x1B || ssn == 0x1E) { // Milestone 66 / 147: Symmetric All-Core NtFreeVirtualMemory on AP Cores 1..3!
         auto* ownerMut = mp.findProcessByPidMut(apPid);
         if (!ownerMut || ownerMut->cr3Phys == 0) { frame->rax = 0xC0000001ULL; return 0; }
         uint64_t baseVa   = arg1;
         size_t regionSize = static_cast<size_t>(arg2);
         uint32_t freeType = arg3 ? static_cast<uint32_t>(arg3) : micant::km::mm_baremetal::MEM_RELEASE;
         uint64_t relBytes = (static_cast<uint64_t>(regionSize) + 4095ULL) & ~4095ULL;
+        s_procVmLock.lock();
         if (relBytes == 0u) {
             if (const auto* vad = ownerMut->vadTable.findVad(baseVa)) {
                 if (vad->endVa > vad->startVa) relBytes = vad->endVa - vad->startVa;
             }
         }
-        s_procVmLock.lock();
         micant::NtStatus st = ownerMut->vadTable.freeVirtualMemory(ownerMut->cr3Phys, baseVa, regionSize, freeType);
         s_procVmLock.unlock();
         if (NT_SUCCESS(st)) {
@@ -3314,6 +3314,218 @@ static uint64_t KiApSyscallDispatchImpl(
         }
         frame->rax = static_cast<uint64_t>(st);
         return 0;
+    }
+    if (ssn == 0x50) { // Milestone 147: Symmetric All-Core NtProtectVirtualMemory on AP Cores 1..3!
+        auto* ownerMut = mp.findProcessByPidMut(apPid);
+        if (!ownerMut || ownerMut->cr3Phys == 0) { frame->rax = 0xC0000001ULL; return 0; }
+        micant::abi::MicaProtectVmReq kReq{};
+        if (!ApCopyFromUser(th, ownerProc, &kReq, arg1, sizeof(kReq))) { frame->rax = 0xC0000005ULL; return 0; }
+        if ((ownerMut->mitigationFlags & micant::abi::MICA_MITFLAG_DYNAMIC_CODE_PROHIBIT) != 0u &&
+            HalpIsAcgBlockedProtect(kReq.newProtect)) {
+            micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get().recordAcgViolationBlocked();
+            frame->rax = static_cast<uint64_t>(micant::abi::MICA_STATUS_DYNAMIC_CODE_BLOCKED);
+            return 0;
+        }
+        uint32_t oldProt = 0u;
+        s_procVmLock.lock();
+        micant::NtStatus st = ownerMut->vadTable.protectVirtualMemory(
+            ownerMut->cr3Phys, kReq.baseAddress, static_cast<size_t>(kReq.regionSize), kReq.newProtect, oldProt
+        );
+        s_procVmLock.unlock();
+        if (!NT_SUCCESS(st)) {
+            frame->rax = static_cast<uint64_t>(static_cast<uint32_t>(st));
+            return 0;
+        }
+        kReq.outOldProtect = oldProt;
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &kReq, sizeof(kReq)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0x23 && arg2 == 0 && arg3 != 0) { // Milestone 147: Symmetric All-Core NtQueryVirtualMemory (MemoryBasicInformation)
+        auto* ownerMut = mp.findProcessByPidMut(apPid);
+        if (!ownerMut || ownerMut->cr3Phys == 0) { frame->rax = 0xC0000001ULL; return 0; }
+        micant::abi::MicaMemoryBasicInfo mbi{};
+        uint64_t alignedVa = arg1 & ~micant::km::mm_baremetal::PAGE_MASK_4KB;
+        mbi.baseAddress = alignedVa;
+        s_procVmLock.lock();
+        const auto* vad = ownerMut->vadTable.findVad(arg1);
+        if (!vad) {
+            mbi.allocationBase    = 0;
+            mbi.allocationProtect = 0;
+            mbi.regionSize        = micant::km::mm_baremetal::PAGE_SIZE_4KB;
+            mbi.state             = micant::abi::MICA_MEM_FREE;
+            mbi.protect           = micant::km::mm_baremetal::PAGE_NOACCESS;
+            mbi.type              = 0;
+        } else {
+            uint64_t cr3Phys = ownerMut->cr3Phys & micant::km::mm_baremetal::PTE_PHYS_MASK;
+            uint64_t rawPte = micant::km::mm_baremetal::BareMetalPaging::getRawPte(cr3Phys, alignedVa);
+            bool pageCommitted = (rawPte != 0);
+            uint32_t pageState = pageCommitted ? micant::abi::MICA_MEM_COMMIT : micant::abi::MICA_MEM_RESERVE;
+            uint32_t pageProt  = pageCommitted
+                ? micant::km::mm_baremetal::BareMetalPaging::userPteFlagsToWin32Protect(rawPte, vad->protection)
+                : 0u;
+            uint64_t scanVa = alignedVa + micant::km::mm_baremetal::PAGE_SIZE_4KB;
+            while (scanVa < vad->endVa) {
+                uint64_t nextPte = micant::km::mm_baremetal::BareMetalPaging::getRawPte(cr3Phys, scanVa);
+                bool nextCommitted = (nextPte != 0);
+                uint32_t nextState = nextCommitted ? micant::abi::MICA_MEM_COMMIT : micant::abi::MICA_MEM_RESERVE;
+                uint32_t nextProt  = nextCommitted
+                    ? micant::km::mm_baremetal::BareMetalPaging::userPteFlagsToWin32Protect(nextPte, vad->protection)
+                    : 0u;
+                if (nextState != pageState || nextProt != pageProt) break;
+                scanVa += micant::km::mm_baremetal::PAGE_SIZE_4KB;
+            }
+            mbi.allocationBase    = vad->startVa;
+            mbi.allocationProtect = vad->initialProtect ? vad->initialProtect : vad->protection;
+            mbi.regionSize        = scanVa - alignedVa;
+            mbi.state             = pageState;
+            mbi.protect           = pageProt;
+            mbi.type              = vad->isSectionView ? micant::abi::MICA_MEM_MAPPED : micant::abi::MICA_MEM_PRIVATE;
+        }
+        s_procVmLock.unlock();
+        frame->rax = ApCopyToUser(th, ownerProc, arg3, &mbi, sizeof(mbi)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
+    if (ssn == 0x11) { // Milestone 147: Symmetric All-Core NtQuerySystemInformation on AP Cores 1..3!
+        if (arg1 == micant::abi::MICA_SYSINFO_BASIC && arg2 != 0 &&
+            arg3 >= sizeof(micant::abi::MicaSystemBasicInfo)) {
+            micant::abi::MicaSystemBasicInfo bi{};
+            HalpFillSysInfoBasic(bi);
+            __atomic_add_fetch(&s_sysInfo69Cnt.sysBasicQueries, 1u, __ATOMIC_RELAXED);
+            frame->rax = ApCopyToUser(th, ownerProc, arg2, &bi, sizeof(bi)) ? 0ULL : 0xC0000005ULL;
+            return 0;
+        }
+        if (arg1 == micant::abi::MICA_SYSINFO_TIMEOFDAY && arg2 != 0 &&
+            arg3 >= sizeof(micant::abi::MicaSystemTimeOfDayInfo)) {
+            micant::abi::MicaSystemTimeOfDayInfo tod{};
+            HalpFillSysInfoTimeOfDay(tod);
+            __atomic_add_fetch(&s_sysInfo69Cnt.sysTimeOfDayQueries, 1u, __ATOMIC_RELAXED);
+            frame->rax = ApCopyToUser(th, ownerProc, arg2, &tod, sizeof(tod)) ? 0ULL : 0xC0000005ULL;
+            return 0;
+        }
+        if (arg1 == micant::abi::MICA_SYSINFO_PERFORMANCE && arg2 != 0 &&
+            arg3 >= sizeof(micant::abi::MicaMemoryStatusEx)) {
+            micant::abi::MicaMemoryStatusEx ms{};
+            HalpFillMemoryStatusEx(ms);
+            frame->rax = ApCopyToUser(th, ownerProc, arg2, &ms, sizeof(ms)) ? 0ULL : 0xC0000005ULL;
+            return 0;
+        }
+        if (arg1 == micant::abi::MICA_SYSINFO_PERF_COUNTERS && arg2 != 0 &&
+            arg3 >= sizeof(micant::abi::MicaPerformanceInfo)) {
+            micant::abi::MicaPerformanceInfo pi{};
+            HalpFillPerformanceInfo(pi);
+            __atomic_add_fetch(&s_sysInfo69Cnt.sysPerfCounterQueries, 1u, __ATOMIC_RELAXED);
+            frame->rax = ApCopyToUser(th, ownerProc, arg2, &pi, sizeof(pi)) ? 0ULL : 0xC0000005ULL;
+            return 0;
+        }
+        if (arg1 == micant::abi::MICA_SYSINFO_LOGICAL_PROCESSOR && arg2 != 0 &&
+            arg3 >= sizeof(micant::abi::MicaLogicalProcessorInfo)) {
+            auto& acpi = micant::km::acpi_baremetal::BareMetalAcpiHal::get();
+            micant::abi::MicaLogicalProcessorInfo topo{};
+            hwSmp.probeLogicalProcessorTopology(acpi.getSratNumaNodes(), topo);
+            frame->rax = ApCopyToUser(th, ownerProc, arg2, &topo, sizeof(topo)) ? 0ULL : 0xC0000005ULL;
+            return 0;
+        }
+        if (arg1 == micant::abi::MICA_SYSINFO_PROCESSOR_PERFORMANCE && arg2 != 0 &&
+            arg3 >= sizeof(micant::abi::MicaProcessorPerfInfo)) {
+            auto& irql = micant::km::irql_dpc::BareMetalIrqlDpcEngine::get();
+            uint32_t online = hwSmp.getOnlineCoreCount() ? hwSmp.getOnlineCoreCount() : 1u;
+            uint32_t maxSlots = static_cast<uint32_t>(arg3 / sizeof(micant::abi::MicaProcessorPerfInfo));
+            uint32_t nOut = (online < maxSlots) ? online : maxSlots;
+            if (nOut > 16u) nOut = 16u;
+            micant::abi::MicaProcessorPerfInfo tmpArr[16]{};
+            for (uint32_t i = 0; i < nOut; ++i) {
+                if (const auto* kp = hwSmp.getKpcr(i)) {
+                    uint64_t idleT = __atomic_load_n(&kp->prcb.idleTicks, __ATOMIC_ACQUIRE);
+                    uint64_t kernT = __atomic_load_n(&kp->prcb.kernelTicks, __ATOMIC_ACQUIRE);
+                    uint64_t userT = __atomic_load_n(&kp->prcb.userTicks, __ATOMIC_ACQUIRE);
+                    uint64_t dpcs  = irql.getPerCpuDpcsRetired(i);
+                    uint64_t irqs  = (i == 0)
+                        ? (irql.getPerCpuClockDpcs(0) + __atomic_load_n(&kp->ipiReceived, __ATOMIC_ACQUIRE))
+                        : (__atomic_load_n(&kp->prcb.apClockTicks, __ATOMIC_ACQUIRE) +
+                           __atomic_load_n(&kp->ipiReceived, __ATOMIC_ACQUIRE));
+                    tmpArr[i].idleTime100ns      = idleT * 100000ULL;
+                    tmpArr[i].kernelTime100ns    = (idleT + kernT) * 100000ULL + s_ring3Telemetry.syscallDispatchCount * (i == 0 ? 100ULL : 0ULL);
+                    tmpArr[i].userTime100ns      = userT * 100000ULL;
+                    tmpArr[i].dpcTime100ns       = dpcs * 250ULL;
+                    tmpArr[i].interruptTime100ns = irqs * 100ULL;
+                    tmpArr[i].interruptCount     = static_cast<uint32_t>(irqs);
+                    tmpArr[i].dpcCount           = static_cast<uint32_t>(dpcs);
+                }
+            }
+            frame->rax = ApCopyToUser(th, ownerProc, arg2, tmpArr, nOut * sizeof(tmpArr[0]))
+                ? static_cast<uint64_t>(nOut) : 0xC0000005ULL;
+            return 0;
+        }
+        // Other specialized classes fall through to bounceCr3ProcToBsp() for CR3 procs
+    }
+    if (ssn == 0x19) { // Milestone 147: Symmetric All-Core NtQueryInformationProcess on AP Cores 1..3!
+        uint32_t targetPid = (arg1 == 0ULL || arg1 == static_cast<uint64_t>(-1LL))
+            ? apPid : static_cast<uint32_t>(arg1);
+        if (arg2 == micant::abi::MICA_PROCESS_INFO_MITIGATION_POLICY) {
+            micant::abi::MicaProcessMitigationPolicyReq req{};
+            if (!ApCopyFromUser(th, ownerProc, &req, arg3, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }
+            uint32_t outFlags = 0u;
+            if (!mp.getProcessMitigationPolicy(targetPid, req.policyId, outFlags)) {
+                frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER; return 0;
+            }
+            req.flags = outFlags;
+            frame->rax = ApCopyToUser(th, ownerProc, arg3, &req, sizeof(req)) ? 0ULL : 0xC0000005ULL;
+            return 0;
+        }
+        if (arg2 == micant::abi::MICA_PROCESS_INFO_PRIORITY_CLASS) {
+            uint32_t cls = micant::abi::MICA_NORMAL_PRIORITY_CLASS;
+            if (!mp.getProcessPriorityClass(targetPid, cls)) { frame->rax = 0xC0000008ULL; return 0; }
+            frame->rax = ApCopyToUser(th, ownerProc, arg3, &cls, sizeof(cls)) ? 0ULL : 0xC0000005ULL;
+            return 0;
+        }
+        if (arg2 == micant::abi::MICA_PROCESS_INFO_TIMES) {
+            micant::abi::MicaProcessTimes pt{};
+            if (!mp.queryProcessTimes(targetPid, pt)) { frame->rax = 0xC0000008ULL; return 0; }
+            frame->rax = ApCopyToUser(th, ownerProc, arg3, &pt, sizeof(pt)) ? 0ULL : 0xC0000005ULL;
+            return 0;
+        }
+        if (arg2 == micant::abi::MICA_PROCESS_INFO_AFFINITY_MASK) {
+            uint32_t onlineCores = hwSmp.getOnlineCoreCount();
+            uint64_t onlineMask = (onlineCores >= 64u) ? ~0ULL : ((1ULL << onlineCores) - 1ULL);
+            micant::abi::MicaProcessAffinityInfo info{};
+            if (!mp.getProcessAffinityMask(targetPid, onlineMask, info.processAffinityMask, info.systemAffinityMask)) {
+                frame->rax = 0xC0000008ULL; return 0;
+            }
+            frame->rax = ApCopyToUser(th, ownerProc, arg3, &info, sizeof(info)) ? 0ULL : 0xC0000005ULL;
+            return 0;
+        }
+        if (arg2 == micant::abi::MICA_PROCESS_INFO_SESSION_ID) {
+            uint32_t sid = mp.getProcessSessionId(targetPid);
+            frame->rax = ApCopyToUser(th, ownerProc, arg3, &sid, sizeof(sid)) ? 0ULL : 0xC0000005ULL;
+            return 0;
+        }
+        if (arg2 == micant::abi::MICA_PROCESS_WOW64_INFORMATION) {
+            uint64_t peb32Va = mp.getProcessPeb32Va(targetPid);
+            frame->rax = ApCopyToUser(th, ownerProc, arg3, &peb32Va, sizeof(peb32Va)) ? 0ULL : 0xC0000005ULL;
+            return 0;
+        }
+        if (arg2 == micant::abi::MICA_PROCESS_INFO_VM_COUNTERS) {
+            micant::abi::MicaProcessMemCounters mc{};
+            if (!HalpFillProcessMemCounters(targetPid, mc)) { frame->rax = 0xC0000008ULL; return 0; }
+            __atomic_add_fetch(&s_sysInfo69Cnt.procVmQueries, 1u, __ATOMIC_RELAXED);
+            frame->rax = ApCopyToUser(th, ownerProc, arg3, &mc, sizeof(mc)) ? 0ULL : 0xC0000005ULL;
+            return 0;
+        }
+        if (arg2 == micant::abi::MICA_PROCESS_INFO_GROUP_AFFINITY) {
+            uint32_t onlineCores = hwSmp.getOnlineCoreCount();
+            uint64_t onlineMask = (onlineCores >= 64u) ? ~0ULL : ((1ULL << onlineCores) - 1ULL);
+            micant::abi::MicaGroupAffinity ga{};
+            if (!mp.getGroupAffinity(targetPid, onlineMask, ga.group, ga.mask)) { frame->rax = 0xC0000008ULL; return 0; }
+            frame->rax = ApCopyToUser(th, ownerProc, arg3, &ga, sizeof(ga)) ? 0ULL : 0xC0000005ULL;
+            return 0;
+        }
+        if (arg2 == 0ULL) {
+            uint32_t exitCode = 0u;
+            bool stillActive = false;
+            if (!mp.queryProcessExitCode(targetPid, exitCode, stillActive)) { frame->rax = 0xC0000008ULL; return 0; }
+            frame->rax = ApCopyToUser(th, ownerProc, arg3, &exitCode, sizeof(exitCode)) ? 0ULL : 0xC0000005ULL;
+            return 0;
+        }
     }
     if (ssn == 0x59 && !isCr3Proc) { // Milestone 66: Nested NtCreateThreadEx Directly from AP Cores 1..3!
         struct NtCreateThreadParamsAp {
