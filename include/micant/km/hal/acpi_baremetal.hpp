@@ -1416,6 +1416,7 @@ public:
     [[nodiscard]] uint32_t getTableCount() const noexcept { return m_tableCount; }
     [[nodiscard]] uint32_t getPm1aEvtPort() const noexcept { return m_pm1aEvtPort; }
     [[nodiscard]] bool     hasDsdt() const noexcept { return m_dsdtPhys != 0; }
+    [[nodiscard]] uint64_t getDsdtPhys() const noexcept { return m_dsdtPhys; }
     [[nodiscard]] bool     hasS3() const noexcept { return m_hasS3; }
     [[nodiscard]] bool     hasS4() const noexcept { return m_hasS4; }
     [[nodiscard]] uint16_t getS3SlpTypA() const noexcept { return m_s3SlpTypA; }

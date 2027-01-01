@@ -3328,6 +3328,30 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x197) { // NtRunHalHotPath143ProofMica (Milestone 143: Live Per-BDF VT-d Non-Identity DMA + Cross-Device FRCD Trap Re-Proof!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaHalHotPath143Telemetry)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        auto& vtd = micant::km::vtd_whea129::BareMetalVtdIommu129::get();
+        if (vtd.isPerBdfDomainsActive()) {
+            (void)vtd.runPerBdfIsolationProof(
+                [](uint64_t lba, uint64_t dstPhys) noexcept -> bool {
+                    return micant::km::nvme_baremetal::BareMetalNvmeController::get().probeDmaReadToPhys(lba, dstPhys);
+                }
+            );
+        }
+        micant::abi::MicaHalHotPath143Telemetry tel{};
+        HalpFillHalHotPath143Telemetry(tel, false);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
+    if (ssn == 0x198) { // NtQueryHalHotPath143Mica (Milestone 143: Pillar 2 Live Hot-Path Telemetry!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaHalHotPath143Telemetry)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaHalHotPath143Telemetry tel{};
+        HalpFillHalHotPath143Telemetry(tel, false);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 

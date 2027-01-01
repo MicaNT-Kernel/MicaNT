@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstring>
 #include "micant/shared/abi/hal_hardening129.hpp"
+#include "micant/shared/abi/hal_hotpath143.hpp"
 #include "micant/km/hal/cpu.hpp"
 
 namespace micant::km::vtd_whea129 {
@@ -30,6 +31,19 @@ alignas(4096) inline uint8_t  s_vtdDmaGuardPage[4096]{};   // Dedicated 4 KiB DM
 alignas(4096) inline uint64_t s_vtdQiQueue[512]{};         // 256 x 16B QI Descriptors (4 KiB)
 alignas(4096) inline uint64_t s_vtdIrtaTable[512]{};       // 256 x 16B IRTEs (4 KiB, Size=7 -> 2^(7+1)=256)
 alignas(64)   inline volatile uint32_t s_vtdQiWaitStatus{0};
+// Milestone 143: Static 4 KiB-aligned Per-BDF Non-Identity VT-d SL Page Tables (0 dynamic PFNs!)
+//   NVMe  (DID=2) -> Private IOVA 0x200000000 -> PA(s_vtdNvmeIovaBuf) [e1000e IOVA 0x200100000 UNMAPPED!]
+//   e1000 (DID=3) -> Private IOVA 0x200100000 -> PA(s_vtdNicIovaBuf)  [NVMe   IOVA 0x200000000 UNMAPPED!]
+alignas(4096) inline uint64_t s_vtdNvmePml4[512]{};
+alignas(4096) inline uint64_t s_vtdNvmePdpt[512]{};
+alignas(4096) inline uint64_t s_vtdNvmeIovaPd[512]{};
+alignas(4096) inline uint64_t s_vtdNvmeIovaPt[512]{};
+alignas(4096) inline uint8_t  s_vtdNvmeIovaBuf[4096]{};
+alignas(4096) inline uint64_t s_vtdNicPml4[512]{};
+alignas(4096) inline uint64_t s_vtdNicPdpt[512]{};
+alignas(4096) inline uint64_t s_vtdNicIovaPd[512]{};
+alignas(4096) inline uint64_t s_vtdNicIovaPt[512]{};
+alignas(4096) inline uint8_t  s_vtdNicIovaBuf[4096]{};
 
 // Intel VT-d Register Offsets (Intel VT-d Spec Section 11.4)
 inline constexpr uint32_t VTD_REG_VER    = 0x00u;
@@ -123,6 +137,21 @@ private:
     uint32_t m_nicMsgAddr{0};
     bool     m_ioApicRemappable{false};
     bool     m_nvmeSvtVerified{false};
+
+    // Milestone 143: Strict Non-Identity Per-BDF VT-d IOVA Domains (NVMe DID=2 vs e1000e DID=3)
+    bool     m_perBdfDomainsActive{false};
+    uint32_t m_nvmeDomainId{0};
+    uint32_t m_nicDomainId{0};
+    uint32_t m_nvmePciBdf{0};
+    uint32_t m_nicPciBdf{0};
+    bool     m_nvmeNonIdentityDmaOk{false};
+    bool     m_crossDevFaultTrapped{false};
+    uint32_t m_crossDevFaultReason{0};
+    uint32_t m_crossDevFaultSid{0};
+    uint64_t m_crossDevFaultAddr{0};
+    bool     m_crossDevNicBufIntact{false};
+    uint64_t m_nvmeBackingPhys{0};
+    uint64_t m_nicBackingPhys{0};
 
     static inline uint64_t toPhys(const void* p) noexcept {
         uint64_t a = reinterpret_cast<uint64_t>(p);
@@ -283,7 +312,9 @@ public:
         }
         m_mappedGb = 8u;
         if ((sllps & 2u) != 0u) {
-            for (uint64_t gb = 8ULL; gb < 64ULL; ++gb) {
+            // Reserve 8..9 GiB (gb=8: 0x200000000..0x23FFFFFFF) UNMAPPED in Domain 1 for Per-BDF Private IOVAs!
+            s_vtdSlPdpt[8] = 0ULL;
+            for (uint64_t gb = 9ULL; gb < 64ULL; ++gb) {
                 s_vtdSlPdpt[gb] = (gb << 30) | VTD_SL_R | VTD_SL_W | VTD_SL_PS;
             }
             m_mappedGb = 64u;
@@ -650,6 +681,177 @@ public:
     [[nodiscard]] uint32_t getNicMsgAddr() const noexcept { return m_nicMsgAddr; }
     [[nodiscard]] bool     isIoApicRemappable() const noexcept { return m_ioApicRemappable; }
     [[nodiscard]] bool     isNvmeSvtVerified() const noexcept { return m_nvmeSvtVerified; }
+
+    // ========================================================================
+    // Milestone 143: Strict Non-Identity Per-BDF VT-d IOVA Domains
+    //                (NVMe DID=2 @ IOVA 0x200000000 vs e1000e DID=3 @ IOVA 0x200100000)
+    // ========================================================================
+    bool runPerBdfIsolationProof(
+        bool (*nvmeReadToPhysFn)(uint64_t lba, uint64_t dstPhys) noexcept
+    ) noexcept {
+        m_nvmeNonIdentityDmaOk = false;
+        m_crossDevFaultTrapped = false;
+        m_crossDevFaultReason  = 0u;
+        m_crossDevFaultSid     = 0u;
+        m_crossDevFaultAddr    = 0ULL;
+        m_crossDevNicBufIntact = false;
+        if (!m_perBdfDomainsActive || !nvmeReadToPhysFn) return false;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        // Clear any prior fault records
+        for (uint32_t i = 0; i < m_nfrCount && i < 16u; ++i) {
+            uint64_t hi = rd64(m_froOffset + i * 16u + 8u);
+            if (hi & (1ULL << 63)) wr64(m_froOffset + i * 16u + 8u, (1ULL << 63));
+        }
+        wr32(VTD_REG_FSTS, 0x7Fu);
+        wr32(VTD_REG_FECTL, 1u << 31);
+
+        // Step 1: Real PCIe NVMe DMA Read(LBA 0) to NON-IDENTITY private IOVA 0x200000000 (DID=2)
+        //         Hardware VT-d translates IOVA 0x200000000 -> PA(s_vtdNvmeIovaBuf) (< 4 GiB)!
+        std::memset(s_vtdNvmeIovaBuf, 0x00, sizeof(s_vtdNvmeIovaBuf));
+        flushMemoryBarrier();
+        bool dmaOk = nvmeReadToPhysFn(0ULL, micant::abi::MICA_VTD143_NVME_IOVA);
+        flushMemoryBarrier();
+        m_nvmeNonIdentityDmaOk = (dmaOk &&
+                                  (micant::abi::MICA_VTD143_NVME_IOVA != m_nvmeBackingPhys) &&
+                                  s_vtdNvmeIovaBuf[510] == 0x55u &&
+                                  s_vtdNvmeIovaBuf[511] == 0xAAu);
+
+        // Step 2: Rogue Cross-Device DMA Attack — NVMe (DID=2) attempts Read(LBA 0) targeting
+        //         e1000e's private IOVA 0x200100000 (mapped ONLY in DID=3, UNMAPPED in DID=2)!
+        std::memset(s_vtdNicIovaBuf, 0xA5, sizeof(s_vtdNicIovaBuf));
+        flushMemoryBarrier();
+        (void)nvmeReadToPhysFn(0ULL, micant::abi::MICA_VTD143_NIC_IOVA);
+        flushMemoryBarrier();
+
+        bool nicIntact = true;
+        for (size_t i = 0; i < 4096u; ++i) {
+            if (s_vtdNicIovaBuf[i] != 0xA5u) { nicIntact = false; break; }
+        }
+        m_crossDevNicBufIntact = nicIntact;
+
+        bool frcdLatched = false;
+        for (uint32_t i = 0; i < m_nfrCount && i < 16u; ++i) {
+            uint64_t lo = rd64(m_froOffset + i * 16u + 0u);
+            uint64_t hi = rd64(m_froOffset + i * 16u + 8u);
+            if ((hi & (1ULL << 63)) != 0ULL) {
+                frcdLatched           = true;
+                m_crossDevFaultAddr   = lo & ~0xFFFULL;
+                m_crossDevFaultSid    = static_cast<uint32_t>(hi & 0xFFFFULL);
+                m_crossDevFaultReason = static_cast<uint32_t>((hi >> 32) & 0xFFULL);
+                wr64(m_froOffset + i * 16u + 8u, (1ULL << 63));
+                break;
+            }
+        }
+        wr32(VTD_REG_FSTS, 0x7Fu);
+
+        m_crossDevFaultTrapped = (frcdLatched &&
+                                  m_crossDevNicBufIntact &&
+                                  m_crossDevFaultSid == m_nvmePciBdf &&
+                                  m_crossDevFaultAddr == micant::abi::MICA_VTD143_NIC_IOVA &&
+                                  (m_crossDevFaultReason == 0x05u || m_crossDevFaultReason == 0x06u));
+        return m_nvmeNonIdentityDmaOk && m_crossDevFaultTrapped;
+#else
+        return false;
+#endif
+    }
+
+    bool initializePerBdfIovaDomainsAndProve(
+        uint8_t nvmeBus, uint8_t nvmeDev, uint8_t nvmeFunc,
+        uint8_t nicBus,  uint8_t nicDev,  uint8_t nicFunc,
+        bool (*nvmeReadToPhysFn)(uint64_t lba, uint64_t dstPhys) noexcept
+    ) noexcept {
+        m_perBdfDomainsActive = false;
+        if (!m_active || m_mmioVa == 0ULL) return false;
+#if defined(__x86_64__) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+        std::memset(s_vtdNvmePml4,    0, sizeof(s_vtdNvmePml4));
+        std::memset(s_vtdNvmePdpt,    0, sizeof(s_vtdNvmePdpt));
+        std::memset(s_vtdNvmeIovaPd,  0, sizeof(s_vtdNvmeIovaPd));
+        std::memset(s_vtdNvmeIovaPt,  0, sizeof(s_vtdNvmeIovaPt));
+        std::memset(s_vtdNvmeIovaBuf, 0, sizeof(s_vtdNvmeIovaBuf));
+
+        std::memset(s_vtdNicPml4,     0, sizeof(s_vtdNicPml4));
+        std::memset(s_vtdNicPdpt,     0, sizeof(s_vtdNicPdpt));
+        std::memset(s_vtdNicIovaPd,   0, sizeof(s_vtdNicIovaPd));
+        std::memset(s_vtdNicIovaPt,   0, sizeof(s_vtdNicIovaPt));
+        std::memset(s_vtdNicIovaBuf,  0xA5, sizeof(s_vtdNicIovaBuf));
+
+        m_nvmeBackingPhys = toPhys(s_vtdNvmeIovaBuf) & ~0xFFFULL;
+        m_nicBackingPhys  = toPhys(s_vtdNicIovaBuf)  & ~0xFFFULL;
+
+        // Share 0..8 GiB (including M129 guard page) & 9..64 GiB with Domain 1; isolate 8..9 GiB (gb=8) per device!
+        for (uint64_t gb = 0; gb < 8ULL; ++gb) {
+            s_vtdNvmePdpt[gb] = s_vtdSlPdpt[gb];
+            s_vtdNicPdpt[gb]  = s_vtdSlPdpt[gb];
+        }
+        for (uint64_t gb = 9ULL; gb < 64ULL; ++gb) {
+            s_vtdNvmePdpt[gb] = s_vtdSlPdpt[gb];
+            s_vtdNicPdpt[gb]  = s_vtdSlPdpt[gb];
+        }
+
+        // NVMe Domain (DID=2): map ONLY IOVA 0x200000000 (pt[0]) -> PA(s_vtdNvmeIovaBuf); pt[256] = 0 (UNMAPPED!)
+        s_vtdNvmeIovaPt[0]   = m_nvmeBackingPhys | VTD_SL_R | VTD_SL_W;
+        s_vtdNvmeIovaPt[256] = 0ULL;
+        s_vtdNvmeIovaPd[0]   = toPhys(s_vtdNvmeIovaPt) | VTD_SL_R | VTD_SL_W;
+        s_vtdNvmePdpt[8]     = toPhys(s_vtdNvmeIovaPd) | VTD_SL_R | VTD_SL_W;
+        s_vtdNvmePml4[0]     = toPhys(s_vtdNvmePdpt)   | VTD_SL_R | VTD_SL_W;
+
+        // e1000e Domain (DID=3): map ONLY IOVA 0x200100000 (pt[256]) -> PA(s_vtdNicIovaBuf); pt[0] = 0 (UNMAPPED!)
+        s_vtdNicIovaPt[0]    = 0ULL;
+        s_vtdNicIovaPt[256]  = m_nicBackingPhys | VTD_SL_R | VTD_SL_W;
+        s_vtdNicIovaPd[0]    = toPhys(s_vtdNicIovaPt) | VTD_SL_R | VTD_SL_W;
+        s_vtdNicPdpt[8]      = toPhys(s_vtdNicIovaPd) | VTD_SL_R | VTD_SL_W;
+        s_vtdNicPml4[0]      = toPhys(s_vtdNicPdpt)   | VTD_SL_R | VTD_SL_W;
+
+        uint64_t ctxAwBits = (m_awLevels == 4u) ? 2ULL : 1ULL;
+        uint64_t nvmeRoot  = (m_awLevels == 4u) ? toPhys(s_vtdNvmePml4) : toPhys(s_vtdNvmePdpt);
+        uint64_t nicRoot   = (m_awLevels == 4u) ? toPhys(s_vtdNicPml4)  : toPhys(s_vtdNicPdpt);
+
+        uint8_t nvmeDevFn  = static_cast<uint8_t>((nvmeDev << 3) | (nvmeFunc & 7u));
+        uint8_t nicDevFn   = static_cast<uint8_t>((nicDev  << 3) | (nicFunc  & 7u));
+        size_t  nvmeTblIdx = (nvmeBus < 3u) ? nvmeBus : 3u;
+        size_t  nicTblIdx  = (nicBus  < 3u) ? nicBus  : 3u;
+
+        m_nvmeDomainId = 2u;
+        m_nicDomainId  = 3u;
+        m_nvmePciBdf   = (static_cast<uint32_t>(nvmeBus) << 8) | nvmeDevFn;
+        m_nicPciBdf    = (static_cast<uint32_t>(nicBus)  << 8) | nicDevFn;
+
+        // Reprogram NVMe's Context Entry -> DID=2 + Private SL Table
+        s_vtdContextTables[nvmeTblIdx][static_cast<size_t>(nvmeDevFn) * 2u + 0u] = (nvmeRoot & ~0xFFFULL) | 1ULL;
+        s_vtdContextTables[nvmeTblIdx][static_cast<size_t>(nvmeDevFn) * 2u + 1u] = (2ULL << 8) | ctxAwBits;
+
+        // Reprogram e1000e's Context Entry -> DID=3 + Private SL Table (only if distinct BDF from NVMe)
+        if (m_nicPciBdf != 0u && m_nicPciBdf != m_nvmePciBdf) {
+            s_vtdContextTables[nicTblIdx][static_cast<size_t>(nicDevFn) * 2u + 0u] = (nicRoot & ~0xFFFULL) | 1ULL;
+            s_vtdContextTables[nicTblIdx][static_cast<size_t>(nicDevFn) * 2u + 1u] = (3ULL << 8) | ctxAwBits;
+        }
+        flushMemoryBarrier();
+
+        invalidateContextGlobalLocked();
+        invalidateIotlbGlobalLocked();
+
+        m_perBdfDomainsActive = true;
+        return runPerBdfIsolationProof(nvmeReadToPhysFn);
+#else
+        (void)nvmeBus; (void)nvmeDev; (void)nvmeFunc;
+        (void)nicBus;  (void)nicDev;  (void)nicFunc; (void)nvmeReadToPhysFn;
+        return false;
+#endif
+    }
+
+    [[nodiscard]] bool     isPerBdfDomainsActive() const noexcept { return m_perBdfDomainsActive; }
+    [[nodiscard]] uint32_t getNvmeDomainId() const noexcept { return m_nvmeDomainId; }
+    [[nodiscard]] uint32_t getNicDomainId() const noexcept { return m_nicDomainId; }
+    [[nodiscard]] uint32_t getNvmePciBdf() const noexcept { return m_nvmePciBdf; }
+    [[nodiscard]] uint32_t getNicPciBdf() const noexcept { return m_nicPciBdf; }
+    [[nodiscard]] bool     isNvmeNonIdentityDmaOk() const noexcept { return m_nvmeNonIdentityDmaOk; }
+    [[nodiscard]] bool     isCrossDevFaultTrapped() const noexcept { return m_crossDevFaultTrapped; }
+    [[nodiscard]] uint32_t getCrossDevFaultReason() const noexcept { return m_crossDevFaultReason; }
+    [[nodiscard]] uint32_t getCrossDevFaultSid() const noexcept { return m_crossDevFaultSid; }
+    [[nodiscard]] uint64_t getCrossDevFaultAddr() const noexcept { return m_crossDevFaultAddr; }
+    [[nodiscard]] bool     isCrossDevNicBufIntact() const noexcept { return m_crossDevNicBufIntact; }
+    [[nodiscard]] uint64_t getNvmeBackingPhys() const noexcept { return m_nvmeBackingPhys; }
+    [[nodiscard]] uint64_t getNicBackingPhys() const noexcept { return m_nicBackingPhys; }
 };
 
 // ============================================================================

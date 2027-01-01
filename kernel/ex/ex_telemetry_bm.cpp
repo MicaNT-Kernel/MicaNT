@@ -2067,6 +2067,52 @@ void HalpFillCpuSecHotPath142Telemetry(
     tel.wdk768Calls              = sysLdr.getWdk768Calls();
 }
 
+void HalpFillHalHotPath143Telemetry(
+    micant::abi::MicaHalHotPath143Telemetry& tel,
+    bool isAp
+) noexcept {
+    static volatile uint32_t s_apHal143Calls = 0u;
+    if (isAp) __atomic_add_fetch(&s_apHal143Calls, 1u, __ATOMIC_RELAXED);
+
+    std::memset(&tel, 0, sizeof(tel));
+    tel.magic          = micant::abi::MICA_M143_HALHP_MAGIC;
+    tel.version        = micant::abi::MICA_M143_HALHP_VERSION;
+    tel.wdkExportCount = 776u;
+
+    const auto& vtd    = micant::km::vtd_whea129::BareMetalVtdIommu129::get();
+    const auto& amlVm  = micant::km::aml_vm143::BareMetalAcpiAmlVm143::get();
+    const auto& sysLdr = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+
+    tel.vtdPerBdfDomainsActive  = vtd.isPerBdfDomainsActive() ? 1u : 0u;
+    tel.nvmeDomainId            = vtd.getNvmeDomainId();
+    tel.nicDomainId             = vtd.getNicDomainId();
+    tel.nvmePciBdf              = vtd.getNvmePciBdf();
+    tel.nicPciBdf               = vtd.getNicPciBdf();
+    tel.nvmeNonIdentityDmaOk    = vtd.isNvmeNonIdentityDmaOk() ? 1u : 0u;
+    tel.crossDeviceFaultTrapped = vtd.isCrossDevFaultTrapped() ? 1u : 0u;
+    tel.crossDeviceFaultReason  = vtd.getCrossDevFaultReason();
+    tel.crossDeviceFaultSid     = vtd.getCrossDevFaultSid();
+    tel.crossDeviceNicBufIntact = vtd.isCrossDevNicBufIntact() ? 1u : 0u;
+    tel.nvmePrivateIova         = micant::abi::MICA_VTD143_NVME_IOVA;
+    tel.nvmeBackingPhys         = vtd.getNvmeBackingPhys();
+    tel.nicPrivateIova          = micant::abi::MICA_VTD143_NIC_IOVA;
+    tel.nicBackingPhys          = vtd.getNicBackingPhys();
+    tel.crossDeviceFaultAddr    = vtd.getCrossDevFaultAddr();
+
+    tel.amlVmExecuted           = amlVm.isExecuted() ? 1u : 0u;
+    tel.amlDsdtLength           = amlVm.getDsdtLength();
+    tel.amlMethodsIndexed       = amlVm.getMethodsIndexed();
+    tel.amlMethodsEvaluated     = amlVm.getMethodsEvaluated();
+    tel.amlOpcodesExecuted      = amlVm.getOpcodesExecuted();
+    tel.amlStaEvaluatedOk       = amlVm.getStaEvaluatedOk();
+    tel.amlCrsEvaluatedOk       = amlVm.getCrsEvaluatedOk();
+    tel.amlS5PackageVal         = amlVm.getS5PackageVal();
+    tel.amlExprSelfTestVal      = amlVm.getExprSelfTestVal();
+
+    tel.apQueryCalls            = __atomic_load_n(&s_apHal143Calls, __ATOMIC_ACQUIRE);
+    tel.wdk776Calls             = sysLdr.getWdk776Calls();
+}
+
 KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
 }

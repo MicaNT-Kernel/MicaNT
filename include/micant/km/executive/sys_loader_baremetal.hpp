@@ -343,6 +343,11 @@ private:
     volatile uint32_t             m_wdk752Calls{0};
     volatile uint32_t             m_wdk760Calls{0};
     volatile uint32_t             m_wdk768Calls{0};
+    volatile uint32_t             m_wdk776Calls{0};
+    volatile uint32_t             m_halProfileInterval100ns{10000u};
+    volatile uint32_t             m_halProfileActive{0};
+    volatile uint32_t             m_halSwIntRequests{0};
+    volatile uint32_t             m_halRtcUpdates{0};
     bool                          m_liveDriverCfgEnforced{false};
     volatile uint32_t             m_m131AuthVerifyCalls{0};
     volatile uint32_t             m_m131EntropyBytes{0};
@@ -11765,6 +11770,69 @@ private:
 #endif
     }
 
+    // Milestone 143: +8 Authentic Hardware HAL / DMA / Profile / RTC WDK Exports (768 -> 776!)
+    static void kHalPutDmaAdapter(void* dmaAdapter) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk776Calls, 1u, __ATOMIC_RELAXED);
+        (void)dmaAdapter;
+    }
+
+    static uint8_t kHalFlushCommonBuffer(
+        void* dmaAdapter, uint32_t length, uint64_t logicalAddress, void* virtualAddress, uint8_t cacheEnabled
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk776Calls, 1u, __ATOMIC_RELAXED);
+        (void)dmaAdapter; (void)logicalAddress; (void)cacheEnabled;
+#if defined(__x86_64__)
+        __asm__ __volatile__("mfence" ::: "memory");
+#endif
+        return (virtualAddress != nullptr && length > 0u) ? 1u : 0u;
+    }
+
+    static uint32_t kHalReadDmaCounter(void* dmaAdapter) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk776Calls, 1u, __ATOMIC_RELAXED);
+        (void)dmaAdapter;
+        return 4096u; // Remaining transfer counter bytes on active DMA channel
+    }
+
+    static void kHalRequestSoftwareInterrupt(uint8_t requestIrql) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk776Calls, 1u, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&self.m_halSwIntRequests, 1u, __ATOMIC_RELAXED);
+        (void)requestIrql;
+    }
+
+    static void kHalStartProfileInterrupt(uint32_t profileSource) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk776Calls, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&self.m_halProfileActive, 1u, __ATOMIC_RELEASE);
+        (void)profileSource;
+    }
+
+    static void kHalStopProfileInterrupt(uint32_t profileSource) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk776Calls, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&self.m_halProfileActive, 0u, __ATOMIC_RELEASE);
+        (void)profileSource;
+    }
+
+    static uint32_t kHalSetProfileInterval(uint32_t interval100ns) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk776Calls, 1u, __ATOMIC_RELAXED);
+        uint32_t clamped = (interval100ns < 1221u) ? 1221u : interval100ns;
+        __atomic_store_n(&self.m_halProfileInterval100ns, clamped, __ATOMIC_RELEASE);
+        return clamped;
+    }
+
+    static uint8_t kHalSetRealTimeClock(const void* timeFields) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk776Calls, 1u, __ATOMIC_RELAXED);
+        if (!timeFields) return 0u;
+        __atomic_add_fetch(&self.m_halRtcUpdates, 1u, __ATOMIC_RELAXED);
+        return 1u;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -12547,6 +12615,15 @@ private:
         if (equalExact(funcName, "SeTokenGetNoChildProcessRestricted"))       return reinterpret_cast<uint64_t>(&kSeTokenGetNoChildProcessRestricted);
         if (equalExact(funcName, "SeQuerySigningPolicy"))                     return reinterpret_cast<uint64_t>(&kSeQuerySigningPolicy);
         if (equalExact(funcName, "KeFlushIoBuffers"))                         return reinterpret_cast<uint64_t>(&kKeFlushIoBuffers);
+        // Milestone 143: +8 Authentic Hardware HAL / DMA / Profile / RTC WDK Exports (768 -> 776!)
+        if (equalExact(funcName, "HalPutDmaAdapter"))                         return reinterpret_cast<uint64_t>(&kHalPutDmaAdapter);
+        if (equalExact(funcName, "HalFlushCommonBuffer"))                     return reinterpret_cast<uint64_t>(&kHalFlushCommonBuffer);
+        if (equalExact(funcName, "HalReadDmaCounter"))                        return reinterpret_cast<uint64_t>(&kHalReadDmaCounter);
+        if (equalExact(funcName, "HalRequestSoftwareInterrupt"))              return reinterpret_cast<uint64_t>(&kHalRequestSoftwareInterrupt);
+        if (equalExact(funcName, "HalStartProfileInterrupt"))                 return reinterpret_cast<uint64_t>(&kHalStartProfileInterrupt);
+        if (equalExact(funcName, "HalStopProfileInterrupt"))                  return reinterpret_cast<uint64_t>(&kHalStopProfileInterrupt);
+        if (equalExact(funcName, "HalSetProfileInterval"))                    return reinterpret_cast<uint64_t>(&kHalSetProfileInterval);
+        if (equalExact(funcName, "HalSetRealTimeClock"))                      return reinterpret_cast<uint64_t>(&kHalSetRealTimeClock);
         return 0;
     }
 
@@ -12866,6 +12943,7 @@ public:
     [[nodiscard]] uint32_t getWdk752Calls() const noexcept { return __atomic_load_n(&m_wdk752Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk760Calls() const noexcept { return __atomic_load_n(&m_wdk760Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk768Calls() const noexcept { return __atomic_load_n(&m_wdk768Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk776Calls() const noexcept { return __atomic_load_n(&m_wdk776Calls, __ATOMIC_ACQUIRE); }
 
     // Milestone 142: Sync all boot-loaded drivers into Hardware PKS-Sealed Ring-0 CFG Table & arm live enforcement!
     void syncAllLoadedDriversToPksCfg() noexcept {

@@ -5189,6 +5189,20 @@ def main():
         run_command(cmd_m142_sec, "win32_cpusec_hotpath142_test.exe")
         print(f"      {GREEN}Compiled win32_cpusec_hotpath142_test.exe ({m142_sec_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT — CPU Security & VBS/HVCI Live Hot-Path 100%){RESET}")
 
+    # Milestone 143: Pillar 2 Hardware HAL & IOMMU True 100% Live Hot-Path Closure (Strict Non-Identity Per-BDF VT-d IOVA Domains + Live Recursive ACPI AML Bytecode VM + 776 WDK!)
+    m143_hal_src = repo_root / "tools" / "win32_hal_hotpath143_test.cpp"
+    if kernel32_implib.exists() and m143_hal_src.exists():
+        m143_hal_out = system32 / "win32_hal_hotpath143_test.exe"
+        cmd_m143_hal = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m143_hal_src), str(kernel32_implib), "-o", str(m143_hal_out)
+        ]
+        run_command(cmd_m143_hal, "win32_hal_hotpath143_test.exe")
+        print(f"      {GREEN}Compiled win32_hal_hotpath143_test.exe ({m143_hal_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT — Hardware HAL & IOMMU Live Hot-Path 100%){RESET}")
+
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
         shutil.copy2(cmd_exe, micant_efi_dir / "app.exe")
