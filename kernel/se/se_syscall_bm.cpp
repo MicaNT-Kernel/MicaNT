@@ -3195,6 +3195,93 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x18E) { // NtCreateLowBoxToken140Mica (Milestone 140: Live SRM LowBox / AppContainer Primary Token!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaCreateLowBoxToken140Req)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaCreateLowBoxToken140Req req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        uint64_t outTokH = 0ULL;
+        uint32_t outRid  = 0u;
+        uint32_t st = micant::km::srm_baremetal::BareMetalSecurityMonitor::get().createLowBoxToken(
+            callerPid, req.baseTokenHandle, req.packageSidHash, req.capabilityMask, outTokH, outRid
+        );
+        req.outLowBoxTokenHandle = outTokH;
+        req.outIntegrityRid      = outRid;
+        req.outIsLowBox          = (st == 0u) ? 1u : 0u;
+        req.outStatus            = st;
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x18F) { // NtAlpcCreatePortSection140Mica (Milestone 140: Cross-CR3 Zero-Copy ALPC Port Section!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaAlpcPortSection140Req)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaAlpcPortSection140Req req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        auto* curP = mp.getCurrentProcess();
+        if (!curP || curP->cr3Phys == 0ULL) return micant::abi::MICA_STATUS_INVALID_HANDLE;
+        uint64_t secH = 0ULL, phys0 = 0ULL;
+        uint32_t pages = 0u;
+        uint32_t st = micant::km::ipc_baremetal::BareMetalAlpcManager::get().createPortSection(
+            curP->pid, curP->cr3Phys, req.portHandle, req.sectionSize, secH, phys0, pages
+        );
+        req.sectionHandle = secH;
+        req.outPhysAddr0  = phys0;
+        req.outCr3Phys    = curP->cr3Phys;
+        req.outViewPages  = pages;
+        req.outStatus     = st;
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x190) { // NtAlpcCreateSectionView140Mica (Milestone 140: Map Same Physical PFN Into Any Connected CR3!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaAlpcPortSection140Req)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaAlpcPortSection140Req req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        auto* curP = mp.getCurrentProcess();
+        if (!curP || curP->cr3Phys == 0ULL) return micant::abi::MICA_STATUS_INVALID_HANDLE;
+        uint64_t baseVa = 0ULL, phys0 = 0ULL;
+        uint32_t pages = 0u;
+        uint32_t st = micant::km::ipc_baremetal::BareMetalAlpcManager::get().createSectionView(
+            curP->pid, curP->cr3Phys, curP->vadTable, req.portHandle, req.sectionHandle, baseVa, phys0, pages
+        );
+        req.viewBaseVa   = baseVa;
+        req.outPhysAddr0 = phys0;
+        req.outCr3Phys   = curP->cr3Phys;
+        req.outViewPages = pages;
+        req.outStatus    = st;
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x191) { // NtAlpcDeleteSectionView140Mica (Milestone 140: Zero-Leak Unmap & PFN Reclamation!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaAlpcPortSection140Req)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaAlpcPortSection140Req req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        auto* curP = mp.getCurrentProcess();
+        if (!curP || curP->cr3Phys == 0ULL) return micant::abi::MICA_STATUS_INVALID_HANDLE;
+        bool closeSec = (req.flags & micant::abi::MICA_ALPC_SECVIEW_CLOSE_SECTION) != 0u;
+        uint32_t st = micant::km::ipc_baremetal::BareMetalAlpcManager::get().deleteSectionView(
+            curP->pid, curP->cr3Phys, curP->vadTable, req.viewBaseVa, closeSec
+        );
+        req.outStatus = st;
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x192) { // NtQueryObHotPath140Mica (Milestone 140: Pillar 6 Live Hot-Path Telemetry!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaObHotPath140Telemetry)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        micant::abi::MicaObHotPath140Telemetry tel{};
+        HalpFillObHotPath140Telemetry(callerPid, tel, false);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 

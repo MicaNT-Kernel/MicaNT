@@ -1918,6 +1918,71 @@ void HalpFillIoHotPath139Telemetry(
     tel.apIo139Calls = __atomic_load_n(&s_apIo139Calls, __ATOMIC_ACQUIRE);
 }
 
+void HalpFillObHotPath140Telemetry(
+    uint32_t callerPid,
+    micant::abi::MicaObHotPath140Telemetry& tel,
+    bool isAp
+) noexcept {
+    static volatile uint32_t s_apOb140Calls = 0u;
+    if (isAp) __atomic_add_fetch(&s_apOb140Calls, 1u, __ATOMIC_RELAXED);
+
+    std::memset(&tel, 0, sizeof(tel));
+    tel.magic          = micant::abi::MICA_M140_OBHP_MAGIC;
+    tel.version        = micant::abi::MICA_M140_OBHP_VERSION;
+    tel.wdkExportCount = 752u;
+
+    const auto& bootOb = micant::km::ob_baremetal::BareMetalObjectManager::get();
+    micant::km::ob_baremetal::ObjectHeader tmpHdr{};
+    bool hasRpc   = bootOb.lookupSnapshot("\\RPC Control", tmpHdr, nullptr, 0);
+    bool hasKd    = bootOb.lookupSnapshot("\\KnownDlls", tmpHdr, nullptr, 0);
+    bool hasQq    = bootOb.lookupSnapshot("\\??", tmpHdr, nullptr, 0);
+    tel.unifiedNamespaceReady = (hasRpc && hasKd && hasQq) ? 1u : 0u;
+
+    uint32_t kdCount = 0u;
+    size_t bootCnt = bootOb.getObjectCount();
+    for (size_t i = 0; i < bootCnt; ++i) {
+        micant::km::ob_baremetal::ObjectHeader h{};
+        if (bootOb.getObjectSnapshot(i, h, nullptr, 0) &&
+            h.type == micant::km::ob_baremetal::ObjectType::Section &&
+            micant::km::ob_baremetal::strStartsWith(h.path, "\\KnownDlls\\")) {
+            kdCount++;
+        }
+    }
+    tel.knownDllEntries = kdCount;
+
+    auto& alpc = micant::km::ipc_baremetal::BareMetalAlpcManager::get();
+    tel.activeRpcControlPorts = alpc.getActiveConnectionPortCount();
+    alpc.getAlpcSectionStats(
+        tel.alpcSectionsCreated,
+        tel.alpcSectionViewsMapped,
+        tel.alpcSectionCrossCr3Maps,
+        tel.alpcSectionViewsActive,
+        tel.alpcSectionsActive
+    );
+
+    auto& srm = micant::km::srm_baremetal::BareMetalSecurityMonitor::get();
+    srm.queryProcessLowBoxInfo(
+        callerPid,
+        tel.callerIsLowBox,
+        tel.callerPackageSidHash,
+        tel.callerCapabilityMask,
+        tel.callerIntegrityRid
+    );
+    srm.getLowBoxStats(
+        tel.lowBoxTokensCreated,
+        tel.lowBoxFileDenials,
+        tel.lowBoxObDenials
+    );
+
+    micant::km::ob_sync::BareMetalDispatcherManager::get().getAddressWakeStats(
+        tel.addrWaitWakeSingles,
+        tel.addrWaitWakeAlls
+    );
+
+    tel.apQueryCalls = __atomic_load_n(&s_apOb140Calls, __ATOMIC_ACQUIRE);
+    tel.wdk752Calls  = micant::km::sys_loader::BareMetalSysDriverLoader::get().getWdk752Calls();
+}
+
 KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
 }

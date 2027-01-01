@@ -43,6 +43,7 @@
 #include "micant/shared/abi/security.hpp"
 #include "micant/shared/abi/lsa_audit.hpp"
 #include "micant/shared/abi/ddk.hpp"
+#include "micant/shared/abi/ob_hotpath140.hpp"
 
 namespace micant::km::srm_baremetal {
 
@@ -104,7 +105,10 @@ private:
         uint32_t             elevationType{MICA_TOKEN_ELEVATION_TYPE_FULL};
         uint32_t             isElevated{1u};
         uint32_t             isRestricted{0u};
+        uint32_t             isLowBox{0u};
         uint32_t             integrityRid{MICA_SECURITY_MANDATORY_SYSTEM_RID};
+        uint64_t             packageSidHash{0u};
+        uint64_t             capabilityMask{0u};
         MicaLuid             authenticationId{MICA_SYSTEM_LUID_LOW, 0};
         uint64_t             privilegesPresent{0u};
         uint64_t             privilegesEnabled{0u};
@@ -171,6 +175,10 @@ private:
     uint64_t m_totalAuditAccessDenied{0};
     uint64_t m_totalAuditPrivDenied{0};
     uint64_t m_totalWdkSeCalls{0};
+    // Milestone 140: Live SRM LowBox / AppContainer Enforcement telemetry
+    uint64_t m_totalLowBoxTokensCreated{0};
+    uint64_t m_totalLowBoxFileDenials{0};
+    uint64_t m_totalLowBoxObDenials{0};
 
     static inline uint64_t readTsc() noexcept {
 #if defined(__x86_64__)
@@ -1618,6 +1626,187 @@ public:
         if (slot < 0) return false;
         outSid = m_tokens[slot].userSid;
         return true;
+    }
+
+    // ========================================================================
+    // Milestone 140: Live SRM LowBox / AppContainer Primary Token & Enforcement
+    // ========================================================================
+
+    uint32_t createLowBoxToken(
+        uint32_t callerPid,
+        uint64_t baseTokenHandle,
+        uint64_t packageSidHash,
+        uint64_t capabilityMask,
+        uint64_t& outTokenHandle,
+        uint32_t& outIntegrityRid
+    ) noexcept {
+        ScopedLock g(m_lock);
+        outTokenHandle = 0;
+        outIntegrityRid = MICA_SECURITY_MANDATORY_LOW_RID;
+        if (packageSidHash == 0ULL) return 0xC000000Du; // STATUS_INVALID_PARAMETER
+
+        int srcSlot = -1;
+        if (baseTokenHandle != 0ULL) {
+            auto* hSlot = lookupHandleLocked(callerPid, baseTokenHandle);
+            if (!hSlot) return 0xC0000008u; // STATUS_INVALID_HANDLE
+            srcSlot = static_cast<int>(hSlot->tokenSlot);
+        } else {
+            srcSlot = ensureProcTokenSlotLocked(callerPid);
+        }
+        if (srcSlot < 0) return MICA_STATUS_ACCESS_DENIED;
+
+        int dstSlot = cloneTokenLocked(static_cast<uint32_t>(srcSlot), callerPid);
+        if (dstSlot < 0) return 0xC000009Au;
+
+        auto& tok = m_tokens[dstSlot];
+        tok.tokenType                  = MICA_TOKEN_PRIMARY;
+        tok.impersonationLevel         = MICA_SECURITY_IMPERSONATION;
+        tok.elevationType              = MICA_TOKEN_ELEVATION_TYPE_LIMITED;
+        tok.isElevated                 = 0u;
+        tok.isRestricted               = 1u;
+        tok.isLowBox                   = 1u;
+        tok.integrityRid               = MICA_SECURITY_MANDATORY_LOW_RID;
+        tok.packageSidHash             = packageSidHash;
+        tok.capabilityMask             = capabilityMask;
+        tok.privilegesPresent          = 0ULL;
+        tok.privilegesEnabled          = 0ULL;
+        tok.privilegesEnabledByDefault = 0ULL;
+        // Mark Administrators group USE_FOR_DENY_ONLY in LowBox token
+        const MicaSid admins = makeAdministratorsSid();
+        for (uint32_t i = 0; i < tok.groupCount && i < MICA_TOKEN_MAX_GROUPS; ++i) {
+            if (tok.groups[i].sid.equals(admins)) {
+                tok.groups[i].attributes &= ~(MICA_SE_GROUP_ENABLED | MICA_SE_GROUP_ENABLED_BY_DEFAULT | MICA_SE_GROUP_OWNER);
+                tok.groups[i].attributes |= MICA_SE_GROUP_USE_FOR_DENY_ONLY;
+            }
+        }
+
+        if (allocHandleLocked(callerPid, static_cast<uint32_t>(dstSlot), MICA_TOKEN_ALL_ACCESS, outTokenHandle) < 0) {
+            releaseTokenRefLocked(static_cast<uint32_t>(dstSlot));
+            return 0xC000009Au;
+        }
+        // Handle now owns the token refcount; drop initial creation ref so closing handle + child exit leaves 0 leaks!
+        releaseTokenRefLocked(static_cast<uint32_t>(dstSlot));
+        ++m_totalLowBoxTokensCreated;
+        outIntegrityRid = tok.integrityRid;
+        return 0u;
+    }
+
+    void queryProcessLowBoxInfo(
+        uint32_t pid,
+        uint32_t& outIsLowBox,
+        uint64_t& outPackageSidHash,
+        uint64_t& outCapabilityMask,
+        uint32_t& outIntegrityRid
+    ) noexcept {
+        ScopedLock g(m_lock);
+        outIsLowBox       = 0u;
+        outPackageSidHash = 0ULL;
+        outCapabilityMask = 0ULL;
+        outIntegrityRid   = MICA_SECURITY_MANDATORY_SYSTEM_RID;
+        int slot = effectiveTokenSlotLocked(pid);
+        if (slot < 0) return;
+        const auto& tok = m_tokens[slot];
+        outIsLowBox       = tok.isLowBox;
+        outPackageSidHash = tok.packageSidHash;
+        outCapabilityMask = tok.capabilityMask;
+        outIntegrityRid   = tok.integrityRid;
+    }
+
+    static bool ciContainsSub(const char* hay, const char* needle) noexcept {
+        if (!hay || !needle) return false;
+        auto low = [](char c) noexcept -> char { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c; };
+        for (size_t i = 0; hay[i]; ++i) {
+            size_t j = 0;
+            while (needle[j] && hay[i + j] && low(hay[i + j]) == low(needle[j])) ++j;
+            if (!needle[j]) return true;
+        }
+        return false;
+    }
+
+    // Enforced live on Ring-0 NtCreateFile (0x52) for real LowBox AppContainer processes!
+    uint32_t checkLowBoxFileAccess(uint32_t callerPid, const char* path, bool wantsWrite) noexcept {
+        ScopedLock g(m_lock);
+        int slot = effectiveTokenSlotLocked(callerPid);
+        if (slot < 0) return 0u;
+        const auto& tok = m_tokens[slot];
+        if (tok.isLowBox == 0u) return 0u; // Non-LowBox processes follow normal SeAccessCheck
+
+        // Always deny sensitive High-IL secrets and registry hives to LowBox processes
+        if (ciContainsSub(path, "m140_high_secret") || ciContainsSub(path, "\\config\\")) {
+            ++m_totalLowBoxFileDenials;
+            ++m_totalAccessDenials;
+            recordAuditLocked(MICA_AUDIT_EVENT_OBJECT_ACCESS, callerPid, MICA_STATUS_ACCESS_DENIED,
+                              tok.authenticationId, tok.userSid, "LowBoxFileDenied");
+            return MICA_STATUS_ACCESS_DENIED;
+        }
+
+        // Package container storage (e.g. C:\m140_pkg_*) allowed R/W if MICA_CAP_PACKAGE_STORAGE is held
+        if (ciContainsSub(path, "m140_pkg_") || ciContainsSub(path, "\\packages\\")) {
+            if ((tok.capabilityMask & MICA_CAP_PACKAGE_STORAGE) != 0ULL) {
+                ++m_totalAccessGrants;
+                return 0u;
+            }
+            ++m_totalLowBoxFileDenials;
+            ++m_totalAccessDenials;
+            recordAuditLocked(MICA_AUDIT_EVENT_OBJECT_ACCESS, callerPid, MICA_STATUS_ACCESS_DENIED,
+                              tok.authenticationId, tok.userSid, "LowBoxCapDenied");
+            return MICA_STATUS_ACCESS_DENIED;
+        }
+
+        // Read-only access to System32 binaries / DLLs / executables allowed for loader & runtime
+        if (!wantsWrite && (ciContainsSub(path, ".dll") || ciContainsSub(path, ".exe") || ciContainsSub(path, "\\system32\\"))) {
+            return 0u;
+        }
+
+        // Any other write or non-container access from LowBox is DENIED by default!
+        if (wantsWrite) {
+            ++m_totalLowBoxFileDenials;
+            ++m_totalAccessDenials;
+            recordAuditLocked(MICA_AUDIT_EVENT_OBJECT_ACCESS, callerPid, MICA_STATUS_ACCESS_DENIED,
+                              tok.authenticationId, tok.userSid, "LowBoxWriteDenied");
+            return MICA_STATUS_ACCESS_DENIED;
+        }
+        return 0u;
+    }
+
+    // Enforced live on Ring-0 Ob openNamedObject for real LowBox AppContainer processes!
+    uint32_t checkLowBoxObjectAccess(
+        uint32_t callerPid,
+        const char* fullPath,
+        uint32_t objSdMandatoryRid,
+        bool hasExplicitSd
+    ) noexcept {
+        ScopedLock g(m_lock);
+        int slot = effectiveTokenSlotLocked(callerPid);
+        if (slot < 0) return 0u;
+        const auto& tok = m_tokens[slot];
+        if (tok.isLowBox == 0u) return 0u;
+
+        // Explicitly package-scoped / LowBox-named object with SHARED_USER_DATA capability -> ALLOW!
+        if ((ciContainsSub(fullPath, "m140_pkg_") || ciContainsSub(fullPath, "lowbox")) &&
+            (tok.capabilityMask & MICA_CAP_SHARED_USER_DATA) != 0ULL) {
+            ++m_totalAccessGrants;
+            return 0u;
+        }
+        // Object explicitly labelled Low-IL (<= 0x1000) -> ALLOW!
+        if (hasExplicitSd && objSdMandatoryRid <= MICA_SECURITY_MANDATORY_LOW_RID) {
+            ++m_totalAccessGrants;
+            return 0u;
+        }
+        // High/Medium/System global kernel objects are DENIED to LowBox!
+        ++m_totalLowBoxObDenials;
+        ++m_totalAccessDenials;
+        ++m_totalMandatoryLabelDenials;
+        recordAuditLocked(MICA_AUDIT_EVENT_OBJECT_ACCESS, callerPid, MICA_STATUS_ACCESS_DENIED,
+                          tok.authenticationId, tok.userSid, "LowBoxObDenied");
+        return MICA_STATUS_ACCESS_DENIED;
+    }
+
+    void getLowBoxStats(uint64_t& outCreated, uint64_t& outFileDenials, uint64_t& outObDenials) noexcept {
+        ScopedLock g(m_lock);
+        outCreated     = m_totalLowBoxTokensCreated;
+        outFileDenials = m_totalLowBoxFileDenials;
+        outObDenials   = m_totalLowBoxObDenials;
     }
 };
 

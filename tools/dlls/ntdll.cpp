@@ -115,6 +115,7 @@
 #include "micant/shared/abi/io_fs_closure137.hpp"
 #include "micant/shared/abi/mm_hotpath138.hpp"
 #include "micant/shared/abi/io_hotpath139.hpp"
+#include "micant/shared/abi/ob_hotpath140.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -6034,6 +6035,52 @@ __declspec(dllexport) uint64_t NtQueryIoHotPath139Mica(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaIoHotPath139Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x18D, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 140: Pillar 6 Object Manager, Sync, IPC & SRM True 100% Live
+//   Hot-Path (LowBox [0x18E], Cross-CR3 ALPC Sections [0x18F..0x191],
+//   Telemetry [0x192])
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtCreateLowBoxToken140Mica(
+    micant::abi::MicaCreateLowBoxToken140Req* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaCreateLowBoxToken140Req)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x18E, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtAlpcCreatePortSection140Mica(
+    micant::abi::MicaAlpcPortSection140Req* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaAlpcPortSection140Req)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x18F, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtAlpcCreateSectionView140Mica(
+    micant::abi::MicaAlpcPortSection140Req* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaAlpcPortSection140Req)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x190, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtAlpcDeleteSectionView140Mica(
+    micant::abi::MicaAlpcPortSection140Req* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaAlpcPortSection140Req)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x191, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryObHotPath140Mica(
+    micant::abi::MicaObHotPath140Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaObHotPath140Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x192, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

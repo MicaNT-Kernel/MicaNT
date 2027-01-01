@@ -31,6 +31,8 @@
 #include <cstring>
 #include "micant/shared/abi/sync.hpp"
 #include "micant/shared/abi/ipc.hpp"
+#include "micant/shared/abi/ob_hotpath140.hpp"
+#include "micant/km/executive/mm_baremetal.hpp"
 
 namespace micant::km::ipc_baremetal {
 
@@ -728,10 +730,13 @@ public:
 
 class BareMetalAlpcManager {
 public:
-    static constexpr size_t MAX_PORTS        = 16;
-    static constexpr size_t MAX_QUEUE_DEPTH  = 8;
-    static constexpr size_t MAX_PROC_TABLES  = 64;
-    static constexpr size_t HANDLES_PER_PROC = 16;
+    static constexpr size_t MAX_PORTS          = 16;
+    static constexpr size_t MAX_QUEUE_DEPTH    = 8;
+    static constexpr size_t MAX_PROC_TABLES    = 64;
+    static constexpr size_t HANDLES_PER_PROC   = 16;
+    static constexpr size_t MAX_ALPC_SECTIONS  = 16;
+    static constexpr size_t MAX_ALPC_SEC_PAGES = 4;
+    static constexpr size_t MAX_ALPC_SEC_VIEWS = 32;
 
 private:
     enum class AlpcPortKind : uint8_t {
@@ -791,9 +796,33 @@ private:
         AlpcHandleEntry entries[HANDLES_PER_PROC]{};
     };
 
+    // Milestone 140: True Cross-CR3 Zero-Copy ALPC Port Section & View Objects
+    struct AlpcPortSection {
+        bool     inUse{false};
+        bool     sectionHandleOpen{false};
+        uint32_t sectionId{0};
+        uint32_t ownerPid{0};
+        uint64_t creatorCr3{0};
+        uint32_t pageCount{0};
+        uint32_t viewRefCount{0};
+        uint64_t physPages[MAX_ALPC_SEC_PAGES]{};
+    };
+
+    struct AlpcSectionView {
+        bool     inUse{false};
+        uint32_t secIdx{0};
+        uint32_t ownerPid{0};
+        uint64_t ownerCr3{0};
+        uint64_t baseVa{0};
+        uint32_t pageCount{0};
+    };
+
     AlpcPortObject    m_ports[MAX_PORTS]{};
     ProcAlpcTable     m_tables[MAX_PROC_TABLES]{};
+    AlpcPortSection   m_alpcSections[MAX_ALPC_SECTIONS]{};
+    AlpcSectionView   m_alpcViews[MAX_ALPC_SEC_VIEWS]{};
     uint32_t          m_nextMessageId{1001};
+    uint32_t          m_nextAlpcSecId{1};
     volatile uint32_t m_lock{0};
 
     uint32_t m_activePorts{0};
@@ -803,6 +832,11 @@ private:
     uint64_t m_totalConnections{0};
     uint64_t m_totalMessages{0};
     uint64_t m_totalRoundTrips{0};
+    uint64_t m_alpcSectionsCreated{0};
+    uint64_t m_alpcSectionViewsMapped{0};
+    uint64_t m_alpcSectionCrossCr3Maps{0};
+    uint64_t m_alpcSectionViewsActive{0};
+    uint64_t m_alpcSectionsActive{0};
 
     uint64_t lockIrqSave() noexcept {
         uint64_t flags = 0;
@@ -1294,9 +1328,49 @@ public:
         return micant::abi::MICA_STATUS_SUCCESS;
     }
 
+    void tryReclaimAlpcSectionLocked(size_t secIdx) noexcept {
+        if (secIdx >= MAX_ALPC_SECTIONS) return;
+        auto& sec = m_alpcSections[secIdx];
+        if (!sec.inUse || sec.sectionHandleOpen || sec.viewRefCount != 0u) return;
+        auto& pfn = mm_baremetal::BareMetalPfnAllocator::get();
+        for (uint32_t p = 0; p < sec.pageCount && p < MAX_ALPC_SEC_PAGES; ++p) {
+            if (sec.physPages[p] != 0ULL) {
+                pfn.freePage(sec.physPages[p]);
+                sec.physPages[p] = 0ULL;
+            }
+        }
+        sec = AlpcPortSection{};
+        if (m_alpcSectionsActive > 0ULL) m_alpcSectionsActive--;
+    }
+
     void cleanupProcessPorts(uint32_t dyingPid) noexcept {
         if (dyingPid == 0) return;
         uint64_t flags = lockIrqSave();
+        // Zero-leak teardown of any lingering ALPC Section Views belonging to dyingPid
+        for (size_t i = 0; i < MAX_ALPC_SEC_VIEWS; ++i) {
+            auto& v = m_alpcViews[i];
+            if (!v.inUse || v.ownerPid != dyingPid) continue;
+            if (v.ownerCr3 != 0ULL && v.baseVa != 0ULL) {
+                for (uint32_t p = 0; p < v.pageCount; ++p) {
+                    mm_baremetal::BareMetalPaging::unmapVirtualPage(
+                        v.ownerCr3, v.baseVa + static_cast<uint64_t>(p) * mm_baremetal::PAGE_SIZE_4KB, false
+                    );
+                }
+            }
+            uint32_t sIdx = v.secIdx;
+            v = AlpcSectionView{};
+            if (m_alpcSectionViewsActive > 0ULL) m_alpcSectionViewsActive--;
+            if (sIdx < MAX_ALPC_SECTIONS && m_alpcSections[sIdx].inUse) {
+                if (m_alpcSections[sIdx].viewRefCount > 0u) m_alpcSections[sIdx].viewRefCount--;
+                tryReclaimAlpcSectionLocked(sIdx);
+            }
+        }
+        for (size_t i = 0; i < MAX_ALPC_SECTIONS; ++i) {
+            if (m_alpcSections[i].inUse && m_alpcSections[i].ownerPid == dyingPid) {
+                m_alpcSections[i].sectionHandleOpen = false;
+                tryReclaimAlpcSectionLocked(i);
+            }
+        }
         int tblIdx = findTableLocked(dyingPid);
         if (tblIdx >= 0) {
             auto& tbl = m_tables[tblIdx];
@@ -1309,6 +1383,255 @@ public:
             }
             tbl = ProcAlpcTable{};
         }
+        unlockIrqRestore(flags);
+    }
+
+    // Milestone 140: Enumerate active Connection ports for unified \RPC Control namespace
+    uint32_t enumerateConnectionPortNames(char outNames[][64], uint32_t maxCount) noexcept {
+        uint64_t flags = lockIrqSave();
+        uint32_t count = 0u;
+        for (size_t i = 0; i < MAX_PORTS && count < maxCount; ++i) {
+            if (!m_ports[i].inUse || m_ports[i].kind != AlpcPortKind::Connection) continue;
+            const char* p = m_ports[i].name;
+            const char* pfx = "\\RPC Control\\";
+            size_t k = 0;
+            bool matchPfx = true;
+            while (pfx[k]) {
+                if (toLower(p[k]) != toLower(pfx[k])) { matchPfx = false; break; }
+                ++k;
+            }
+            if (matchPfx) p += k;
+            else if (p[0] == '\\') ++p;
+            size_t j = 0;
+            while (p[j] && j + 1 < 64u) { outNames[count][j] = p[j]; ++j; }
+            outNames[count][j] = '\0';
+            if (outNames[count][0] != '\0') count++;
+        }
+        unlockIrqRestore(flags);
+        return count;
+    }
+
+    uint32_t getActiveConnectionPortCount() noexcept {
+        uint64_t flags = lockIrqSave();
+        uint32_t count = 0u;
+        for (size_t i = 0; i < MAX_PORTS; ++i) {
+            if (m_ports[i].inUse && m_ports[i].kind == AlpcPortKind::Connection) count++;
+        }
+        unlockIrqRestore(flags);
+        return count;
+    }
+
+    // Milestone 140: True 2-Process Cross-CR3 Zero-Copy ALPC Port Section Sharing!
+    uint32_t createPortSection(
+        uint32_t callerPid,
+        uint64_t callerCr3,
+        uint64_t portHandle,
+        uint64_t requestedSize,
+        uint64_t& outSecHandle,
+        uint64_t& outPhys0,
+        uint32_t& outPageCount
+    ) noexcept {
+        outSecHandle = 0;
+        outPhys0     = 0;
+        outPageCount = 0;
+        if (requestedSize == 0ULL) requestedSize = mm_baremetal::PAGE_SIZE_4KB;
+        uint64_t pages64 = (requestedSize + mm_baremetal::PAGE_MASK_4KB) / mm_baremetal::PAGE_SIZE_4KB;
+        if (pages64 == 0ULL || pages64 > MAX_ALPC_SEC_PAGES) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        uint32_t pageCount = static_cast<uint32_t>(pages64);
+
+        uint64_t flags = lockIrqSave();
+        if (!resolveLocked(callerPid, portHandle)) {
+            unlockIrqRestore(flags);
+            return micant::abi::MICA_STATUS_INVALID_HANDLE;
+        }
+        int freeSec = -1;
+        for (size_t i = 0; i < MAX_ALPC_SECTIONS; ++i) {
+            if (!m_alpcSections[i].inUse) { freeSec = static_cast<int>(i); break; }
+        }
+        if (freeSec < 0) {
+            unlockIrqRestore(flags);
+            return micant::abi::MICA_STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        auto& pfn = mm_baremetal::BareMetalPfnAllocator::get();
+        auto& sec = m_alpcSections[freeSec];
+        sec = AlpcPortSection{};
+        for (uint32_t p = 0; p < pageCount; ++p) {
+            uint64_t pa = pfn.allocatePage();
+            if (pa == 0ULL) {
+                for (uint32_t r = 0; r < p; ++r) pfn.freePage(sec.physPages[r]);
+                sec = AlpcPortSection{};
+                unlockIrqRestore(flags);
+                return micant::abi::MICA_STATUS_INSUFFICIENT_RESOURCES;
+            }
+            std::memset(reinterpret_cast<void*>(pa), 0, mm_baremetal::PAGE_SIZE_4KB);
+            sec.physPages[p] = pa;
+        }
+
+        uint32_t secId = m_nextAlpcSecId++;
+        if (secId == 0u) secId = m_nextAlpcSecId++;
+        sec.inUse             = true;
+        sec.sectionHandleOpen = true;
+        sec.sectionId         = secId;
+        sec.ownerPid          = callerPid;
+        sec.creatorCr3        = callerCr3;
+        sec.pageCount         = pageCount;
+        sec.viewRefCount      = 0u;
+        m_alpcSectionsCreated++;
+        m_alpcSectionsActive++;
+
+        outSecHandle = micant::abi::MICA_ALPC_SEC_HANDLE_TAG | static_cast<uint64_t>(secId);
+        outPhys0     = sec.physPages[0];
+        outPageCount = pageCount;
+        unlockIrqRestore(flags);
+        return micant::abi::MICA_STATUS_SUCCESS;
+    }
+
+    uint32_t createSectionView(
+        uint32_t callerPid,
+        uint64_t callerCr3,
+        mm_baremetal::BareMetalVadTable& vadTable,
+        uint64_t portHandle,
+        uint64_t secHandle,
+        uint64_t& outBaseVa,
+        uint64_t& outPhys0,
+        uint32_t& outPageCount
+    ) noexcept {
+        outBaseVa    = 0;
+        outPhys0     = 0;
+        outPageCount = 0;
+        if (callerCr3 == 0ULL || (secHandle & 0xFF000000ULL) != micant::abi::MICA_ALPC_SEC_HANDLE_TAG) {
+            return micant::abi::MICA_STATUS_INVALID_HANDLE;
+        }
+        uint32_t secId = static_cast<uint32_t>(secHandle & 0x00FFFFFFULL);
+
+        uint64_t flags = lockIrqSave();
+        if (!resolveLocked(callerPid, portHandle)) {
+            unlockIrqRestore(flags);
+            return micant::abi::MICA_STATUS_INVALID_HANDLE;
+        }
+        int secIdx = -1;
+        for (size_t i = 0; i < MAX_ALPC_SECTIONS; ++i) {
+            if (m_alpcSections[i].inUse && m_alpcSections[i].sectionId == secId) {
+                secIdx = static_cast<int>(i);
+                break;
+            }
+        }
+        if (secIdx < 0) {
+            unlockIrqRestore(flags);
+            return micant::abi::MICA_STATUS_INVALID_HANDLE;
+        }
+        int freeView = -1;
+        for (size_t i = 0; i < MAX_ALPC_SEC_VIEWS; ++i) {
+            if (!m_alpcViews[i].inUse) { freeView = static_cast<int>(i); break; }
+        }
+        if (freeView < 0) {
+            unlockIrqRestore(flags);
+            return micant::abi::MICA_STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        auto& sec = m_alpcSections[secIdx];
+        size_t mappedBytes = static_cast<size_t>(sec.pageCount) * mm_baremetal::PAGE_SIZE_4KB;
+        uint64_t baseVa = vadTable.allocateSectionVa(mappedBytes, mm_baremetal::PAGE_READWRITE);
+        if (baseVa == 0ULL) {
+            unlockIrqRestore(flags);
+            return micant::abi::MICA_STATUS_INSUFFICIENT_RESOURCES;
+        }
+        uint64_t pteFlags = mm_baremetal::BareMetalPaging::win32ProtectToUserPteFlags(mm_baremetal::PAGE_READWRITE)
+                          | mm_baremetal::PTE_SHARED_SECTION;
+        for (uint32_t p = 0; p < sec.pageCount; ++p) {
+            uint64_t va = baseVa + static_cast<uint64_t>(p) * mm_baremetal::PAGE_SIZE_4KB;
+            if (!mm_baremetal::BareMetalPaging::mapVirtualPage(callerCr3, va, sec.physPages[p], pteFlags)) {
+                for (uint32_t r = 0; r < p; ++r) {
+                    mm_baremetal::BareMetalPaging::unmapVirtualPage(
+                        callerCr3, baseVa + static_cast<uint64_t>(r) * mm_baremetal::PAGE_SIZE_4KB, false
+                    );
+                }
+                vadTable.removeSectionVad(baseVa);
+                unlockIrqRestore(flags);
+                return micant::abi::MICA_STATUS_INSUFFICIENT_RESOURCES;
+            }
+        }
+
+        auto& v = m_alpcViews[freeView];
+        v.inUse     = true;
+        v.secIdx    = static_cast<uint32_t>(secIdx);
+        v.ownerPid  = callerPid;
+        v.ownerCr3  = callerCr3;
+        v.baseVa    = baseVa;
+        v.pageCount = sec.pageCount;
+        sec.viewRefCount++;
+        m_alpcSectionViewsMapped++;
+        m_alpcSectionViewsActive++;
+        if (callerCr3 != sec.creatorCr3) {
+            m_alpcSectionCrossCr3Maps++;
+        }
+
+        outBaseVa    = baseVa;
+        outPhys0     = sec.physPages[0];
+        outPageCount = sec.pageCount;
+        unlockIrqRestore(flags);
+        return micant::abi::MICA_STATUS_SUCCESS;
+    }
+
+    uint32_t deleteSectionView(
+        uint32_t callerPid,
+        uint64_t callerCr3,
+        mm_baremetal::BareMetalVadTable& vadTable,
+        uint64_t viewBaseVa,
+        bool closeSectionHandle
+    ) noexcept {
+        uint64_t flags = lockIrqSave();
+        int viewIdx = -1;
+        for (size_t i = 0; i < MAX_ALPC_SEC_VIEWS; ++i) {
+            if (m_alpcViews[i].inUse && m_alpcViews[i].ownerPid == callerPid &&
+                m_alpcViews[i].baseVa == viewBaseVa) {
+                viewIdx = static_cast<int>(i);
+                break;
+            }
+        }
+        if (viewIdx < 0) {
+            unlockIrqRestore(flags);
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        auto& v = m_alpcViews[viewIdx];
+        uint32_t secIdx    = v.secIdx;
+        uint32_t pageCount = v.pageCount;
+        uint64_t cr3ToUnmap = (callerCr3 != 0ULL) ? callerCr3 : v.ownerCr3;
+        for (uint32_t p = 0; p < pageCount; ++p) {
+            mm_baremetal::BareMetalPaging::unmapVirtualPage(
+                cr3ToUnmap, viewBaseVa + static_cast<uint64_t>(p) * mm_baremetal::PAGE_SIZE_4KB, false
+            );
+        }
+        vadTable.removeSectionVad(viewBaseVa);
+        v = AlpcSectionView{};
+        if (m_alpcSectionViewsActive > 0ULL) m_alpcSectionViewsActive--;
+
+        if (secIdx < MAX_ALPC_SECTIONS && m_alpcSections[secIdx].inUse) {
+            auto& sec = m_alpcSections[secIdx];
+            if (sec.viewRefCount > 0u) sec.viewRefCount--;
+            if (closeSectionHandle && sec.ownerPid == callerPid) {
+                sec.sectionHandleOpen = false;
+            }
+            tryReclaimAlpcSectionLocked(secIdx);
+        }
+        unlockIrqRestore(flags);
+        return micant::abi::MICA_STATUS_SUCCESS;
+    }
+
+    void getAlpcSectionStats(
+        uint64_t& outCreated,
+        uint64_t& outViewsMapped,
+        uint64_t& outCrossCr3Maps,
+        uint64_t& outViewsActive,
+        uint64_t& outSectionsActive
+    ) noexcept {
+        uint64_t flags = lockIrqSave();
+        outCreated        = m_alpcSectionsCreated;
+        outViewsMapped    = m_alpcSectionViewsMapped;
+        outCrossCr3Maps   = m_alpcSectionCrossCr3Maps;
+        outViewsActive    = m_alpcSectionViewsActive;
+        outSectionsActive = m_alpcSectionsActive;
         unlockIrqRestore(flags);
     }
 

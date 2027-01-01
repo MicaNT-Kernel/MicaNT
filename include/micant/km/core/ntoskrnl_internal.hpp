@@ -210,6 +210,7 @@
 #include "micant/km/executive/mm_hotpath138_baremetal.hpp"
 #include "micant/shared/abi/io_hotpath139.hpp"
 #include "micant/km/executive/io_hotpath139_baremetal.hpp"
+#include "micant/shared/abi/ob_hotpath140.hpp"
 #include "micant/km/executive/dx941_hcsst_whp_webauthn123_baremetal.hpp"
 #include "micant/km/executive/dx940_whve_drm_dism124_baremetal.hpp"
 #include "micant/km/executive/dx939_wsl_xapo_x3d125_baremetal.hpp"
@@ -732,6 +733,7 @@ uint32_t HalpExecuteIoFs137Op(uint32_t callerPid, bool isAp, micant::abi::MicaIo
 void HalpFillMmHotPath138Telemetry(micant::abi::MicaMmHotPath138Telemetry& tel, bool isAp) noexcept;
 uint32_t HalpExecuteMmPartition138Op(uint32_t callerPid, uint64_t callerCr3Phys, bool isAp, micant::abi::MicaMmPartition138Req& req) noexcept;
 void HalpFillIoHotPath139Telemetry(micant::abi::MicaIoHotPath139Telemetry& tel, bool isAp) noexcept;
+void HalpFillObHotPath140Telemetry(uint32_t callerPid, micant::abi::MicaObHotPath140Telemetry& tel, bool isAp) noexcept;
 uint64_t HalpComputeProcessCommittedBytes(const micant::km::ps_baremetal::Cr3ProcessSlot& sl, bool isCurrent) noexcept;
 void HalpFillSysInfoBasic(micant::abi::MicaSystemBasicInfo& out) noexcept;
 void HalpFillSysInfoTimeOfDay(micant::abi::MicaSystemTimeOfDayInfo& out) noexcept;

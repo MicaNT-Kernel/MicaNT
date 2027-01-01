@@ -105,6 +105,7 @@
 #include "micant/shared/abi/io_fs_closure137.hpp"
 #include "micant/shared/abi/mm_hotpath138.hpp"
 #include "micant/shared/abi/io_hotpath139.hpp"
+#include "micant/shared/abi/ob_hotpath140.hpp"
 
 extern "C" {
 
@@ -487,6 +488,11 @@ __declspec(dllimport) uint64_t NtCreateNtfsReparseSymlink139Mica(micant::abi::Mi
 __declspec(dllimport) uint64_t NtWriteNtfsSparseFile139Mica(micant::abi::MicaNtfsSparse139Req* req, uint32_t reqLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryNtfsUsnDisk139Mica(micant::abi::MicaNtfsUsnDisk139Req* req, uint32_t reqLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryIoHotPath139Mica(micant::abi::MicaIoHotPath139Telemetry* outTel, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtCreateLowBoxToken140Mica(micant::abi::MicaCreateLowBoxToken140Req* req, uint32_t reqLen) noexcept;
+__declspec(dllimport) uint64_t NtAlpcCreatePortSection140Mica(micant::abi::MicaAlpcPortSection140Req* req, uint32_t reqLen) noexcept;
+__declspec(dllimport) uint64_t NtAlpcCreateSectionView140Mica(micant::abi::MicaAlpcPortSection140Req* req, uint32_t reqLen) noexcept;
+__declspec(dllimport) uint64_t NtAlpcDeleteSectionView140Mica(micant::abi::MicaAlpcPortSection140Req* req, uint32_t reqLen) noexcept;
+__declspec(dllimport) uint64_t NtQueryObHotPath140Mica(micant::abi::MicaObHotPath140Telemetry* outTel, uint32_t outLen) noexcept;
 
 static void K32EnsureCwdInit() noexcept;
 static void K32WideToAsciiPath(const wchar_t* src, char* dst, size_t dstCap) noexcept;
@@ -10452,6 +10458,96 @@ __declspec(dllexport) int32_t QueryIoHotPath139Mica(
         return 0;
     }
     uint64_t nt = NtQueryIoHotPath139Mica(outTel, outLen);
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// ============================================================================
+// Milestone 140: Pillar 6 Object Manager, Sync, IPC & SRM True 100% Live
+//   Hot-Path Win32 Wrappers (0 direct syscalls -> dynamic ntdll.dll IAT!)
+// ============================================================================
+
+__declspec(dllexport) int32_t CreateLowBoxToken140Mica(
+    micant::abi::MicaCreateLowBoxToken140Req* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaCreateLowBoxToken140Req)) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    uint64_t nt = NtCreateLowBoxToken140Mica(req, reqLen);
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t AlpcCreatePortSection140Mica(
+    micant::abi::MicaAlpcPortSection140Req* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaAlpcPortSection140Req)) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    uint64_t nt = NtAlpcCreatePortSection140Mica(req, reqLen);
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t AlpcCreateSectionView140Mica(
+    micant::abi::MicaAlpcPortSection140Req* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaAlpcPortSection140Req)) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    uint64_t nt = NtAlpcCreateSectionView140Mica(req, reqLen);
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t AlpcDeleteSectionView140Mica(
+    micant::abi::MicaAlpcPortSection140Req* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaAlpcPortSection140Req)) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    uint64_t nt = NtAlpcDeleteSectionView140Mica(req, reqLen);
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryObHotPath140Mica(
+    micant::abi::MicaObHotPath140Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaObHotPath140Telemetry)) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    uint64_t nt = NtQueryObHotPath140Mica(outTel, outLen);
     if (!NtSucceeded(nt)) {
         K32SetLastErrorRaw(K32NtStatusToWin32(nt));
         return 0;

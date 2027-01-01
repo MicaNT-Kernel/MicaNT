@@ -114,7 +114,7 @@ struct SymlinkPayload {
 };
 
 // --- Freestanding Namespace Storage ---
-inline constexpr size_t MAX_OBJECTS = 64;
+inline constexpr size_t MAX_OBJECTS = 96;
 
 class BareMetalObjectManager {
 private:
@@ -268,6 +268,24 @@ public:
         return true;
     }
 
+    bool createSection(const char* sectionPath) noexcept {
+        if (!sectionPath || m_objectCount >= MAX_OBJECTS) return false;
+        for (size_t i = 0; i < m_objectCount; ++i) {
+            if (strEqual(m_objects[i].path, sectionPath)) return true;
+        }
+        size_t idx = m_objectCount++;
+        auto& obj = m_objects[idx];
+        obj.type = ObjectType::Section;
+        obj.referenceCount = 1;
+        copyStr(obj.path, sectionPath, sizeof(obj.path));
+        const char* lastSlash = sectionPath;
+        for (const char* p = sectionPath; *p; ++p) {
+            if (*p == '\\' || *p == '/') lastSlash = p + 1;
+        }
+        copyStr(obj.name, lastSlash, sizeof(obj.name));
+        return true;
+    }
+
     ObjectHeader* lookupObject(const char* path) noexcept {
         if (!path) return nullptr;
         for (size_t i = 0; i < m_objectCount; ++i) {
@@ -282,22 +300,28 @@ public:
         if (!inPath || !outResolved || maxLen == 0) return false;
         copyStr(outResolved, inPath, maxLen);
 
-        // Check for symbolic link prefix (e.g. \DosDevices\C: -> \Device\Harddisk0\Partition1)
-        for (size_t i = 0; i < m_objectCount; ++i) {
-            if (m_objects[i].type == ObjectType::SymbolicLink) {
-                size_t lLen = 0;
-                while (m_objects[i].path[lLen]) ++lLen;
-                if (strStartsWith(outResolved, m_objects[i].path)) {
-                    auto* sym = static_cast<const SymlinkPayload*>(m_objects[i].body);
-                    if (sym) {
-                        char remainder[128]{};
-                        copyStr(remainder, outResolved + lLen, sizeof(remainder));
-                        copyStr(outResolved, sym->targetPath, maxLen);
-                        concatStr(outResolved, remainder, maxLen);
-                        return true;
+        // Multi-hop symbolic link prefix resolution (e.g. \??\C: -> \DosDevices\C: -> \Device\Harddisk0\Partition2)
+        for (uint32_t hop = 0; hop < 4u; ++hop) {
+            bool replaced = false;
+            for (size_t i = 0; i < m_objectCount; ++i) {
+                if (m_objects[i].type == ObjectType::SymbolicLink) {
+                    size_t lLen = 0;
+                    while (m_objects[i].path[lLen]) ++lLen;
+                    if (lLen > 0 && strStartsWith(outResolved, m_objects[i].path) &&
+                        (outResolved[lLen] == '\0' || outResolved[lLen] == '\\' || outResolved[lLen] == '/')) {
+                        auto* sym = static_cast<const SymlinkPayload*>(m_objects[i].body);
+                        if (sym) {
+                            char remainder[128]{};
+                            copyStr(remainder, outResolved + lLen, sizeof(remainder));
+                            copyStr(outResolved, sym->targetPath, maxLen);
+                            concatStr(outResolved, remainder, maxLen);
+                            replaced = true;
+                            break;
+                        }
                     }
                 }
             }
+            if (!replaced) break;
         }
         return true;
     }
@@ -361,6 +385,15 @@ public:
         createDirectory("\\Driver");
         createDirectory("\\BaseNamedObjects");
         createDirectory("\\KernelObjects");
+        // Milestone 140: Unified NT Object Namespace (\RPC Control, \KnownDlls, \?? -> \DosDevices)
+        createDirectory("\\RPC Control");
+        createDirectory("\\KnownDlls");
+        createSymbolicLink("\\??", "\\DosDevices");
+        createSection("\\KnownDlls\\ntdll.dll");
+        createSection("\\KnownDlls\\kernel32.dll");
+        createSection("\\KnownDlls\\user32.dll");
+        createSection("\\KnownDlls\\gdi32.dll");
+        createSection("\\KnownDlls\\advapi32.dll");
 
         // 2. Physical Storage & Volume Devices
         createDevice("\\Device\\Harddisk0", FILE_DEVICE_DISK);

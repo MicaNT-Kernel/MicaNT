@@ -340,6 +340,7 @@ private:
     volatile uint32_t             m_wdk728Calls{0};
     volatile uint32_t             m_wdk736Calls{0};
     volatile uint32_t             m_wdk744Calls{0};
+    volatile uint32_t             m_wdk752Calls{0};
     volatile uint32_t             m_m131AuthVerifyCalls{0};
     volatile uint32_t             m_m131EntropyBytes{0};
     volatile uint64_t             m_lastMmioExPte{0};
@@ -11522,6 +11523,106 @@ private:
         if (fileObject && mdlChain) mdlChain->flags &= ~0x0002u;
     }
 
+    // Milestone 140: +8 Authentic Ob & SRM Security WDK Exports (744 -> 752!)
+    static int32_t kObQueryObjectAuditingByHandle(void* handle, uint8_t* outGenerateOnClose) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk752Calls, 1u, __ATOMIC_RELAXED);
+        if (!outGenerateOnClose) return static_cast<int32_t>(0xC000000Du);
+        *outGenerateOnClose = (handle != nullptr) ? 1u : 0u;
+        return 0;
+    }
+
+    static void kObMakeTemporaryObject(void* object) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk752Calls, 1u, __ATOMIC_RELAXED);
+        (void)object;
+    }
+
+    static int32_t kObSetSecurityDescriptorInfo(
+        void* object, const uint32_t* securityInformation, const void* securityDescriptor,
+        void** objectsSecurityDescriptor, uint32_t /*poolType*/, const void* /*genericMapping*/
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk752Calls, 1u, __ATOMIC_RELAXED);
+        if (!object || !securityInformation || !securityDescriptor) return static_cast<int32_t>(0xC000000Du);
+        if (objectsSecurityDescriptor) *objectsSecurityDescriptor = const_cast<void*>(securityDescriptor);
+        return 0;
+    }
+
+    static uint8_t kSeAccessCheckEx(
+        const micant::abi::MicaSecurityDescriptor* sd,
+        const micant::abi::MicaSeSubjectContext* subjectContext,
+        uint8_t /*subjectContextLocked*/,
+        uint32_t desiredAccess,
+        uint32_t previouslyGrantedAccess,
+        uint32_t* outGrantedAccess,
+        int32_t* outAccessStatus
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk752Calls, 1u, __ATOMIC_RELAXED);
+        if (!sd || !subjectContext) {
+            if (outGrantedAccess) *outGrantedAccess = previouslyGrantedAccess;
+            if (outAccessStatus) *outAccessStatus = static_cast<int32_t>(0xC000000Du);
+            return 0u;
+        }
+        uint32_t granted = 0u;
+        int32_t st = 0;
+        uint8_t ok = micant::km::srm_baremetal::BareMetalSecurityMonitor::get().wdkAccessCheck(
+            sd, subjectContext, desiredAccess, &granted, &st
+        );
+        if (outGrantedAccess) *outGrantedAccess = granted | previouslyGrantedAccess;
+        if (outAccessStatus) *outAccessStatus = st;
+        return ok;
+    }
+
+    static void kSeAuditHardLinkCreation(const char* fileName, const char* linkName, uint8_t bSuccess) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk752Calls, 1u, __ATOMIC_RELAXED);
+        (void)fileName; (void)linkName; (void)bSuccess;
+    }
+
+    static int32_t kSeCreateClientSecurityEx(
+        void* clientThread, const void* clientSecurityQos, uint8_t /*remoteSession*/, void* outClientContext
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk752Calls, 1u, __ATOMIC_RELAXED);
+        if (!clientThread || !outClientContext) return static_cast<int32_t>(0xC000000Du);
+        (void)clientSecurityQos;
+        auto* ctx = static_cast<uint64_t*>(outClientContext);
+        ctx[0] = reinterpret_cast<uint64_t>(clientThread);
+        ctx[1] = 2u; // SecurityImpersonation
+        return 0;
+    }
+
+    static int32_t kSeQuerySecurityDescriptorInfo(
+        const uint32_t* securityInformation, void* outSecurityDescriptor, uint32_t* inOutLength,
+        void** objectsSecurityDescriptor
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk752Calls, 1u, __ATOMIC_RELAXED);
+        if (!securityInformation || !inOutLength) return static_cast<int32_t>(0xC000000Du);
+        if (*inOutLength < sizeof(micant::abi::MicaSecurityDescriptor)) {
+            *inOutLength = sizeof(micant::abi::MicaSecurityDescriptor);
+            return static_cast<int32_t>(0xC0000023u); // STATUS_BUFFER_TOO_SMALL
+        }
+        if (outSecurityDescriptor && objectsSecurityDescriptor && *objectsSecurityDescriptor) {
+            std::memcpy(outSecurityDescriptor, *objectsSecurityDescriptor, sizeof(micant::abi::MicaSecurityDescriptor));
+        }
+        *inOutLength = sizeof(micant::abi::MicaSecurityDescriptor);
+        return 0;
+    }
+
+    static int32_t kSeSetSecurityDescriptorInfo(
+        void* object, const uint32_t* securityInformation, const void* securityDescriptor,
+        void** objectsSecurityDescriptor, uint32_t /*poolType*/, const void* /*genericMapping*/
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk752Calls, 1u, __ATOMIC_RELAXED);
+        if (!object || !securityInformation || !securityDescriptor) return static_cast<int32_t>(0xC000000Du);
+        if (objectsSecurityDescriptor) *objectsSecurityDescriptor = const_cast<void*>(securityDescriptor);
+        return 0;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -12277,6 +12378,15 @@ private:
         if (equalExact(funcName, "CcFastCopyWrite"))                          return reinterpret_cast<uint64_t>(&kCcFastCopyWrite);
         if (equalExact(funcName, "CcMdlRead"))                                return reinterpret_cast<uint64_t>(&kCcMdlRead);
         if (equalExact(funcName, "CcMdlReadComplete"))                        return reinterpret_cast<uint64_t>(&kCcMdlReadComplete);
+        // Milestone 140: +8 Authentic Ob & SRM Security WDK Exports (744 -> 752!)
+        if (equalExact(funcName, "ObQueryObjectAuditingByHandle"))            return reinterpret_cast<uint64_t>(&kObQueryObjectAuditingByHandle);
+        if (equalExact(funcName, "ObMakeTemporaryObject"))                    return reinterpret_cast<uint64_t>(&kObMakeTemporaryObject);
+        if (equalExact(funcName, "ObSetSecurityDescriptorInfo"))              return reinterpret_cast<uint64_t>(&kObSetSecurityDescriptorInfo);
+        if (equalExact(funcName, "SeAccessCheckEx"))                          return reinterpret_cast<uint64_t>(&kSeAccessCheckEx);
+        if (equalExact(funcName, "SeAuditHardLinkCreation"))                  return reinterpret_cast<uint64_t>(&kSeAuditHardLinkCreation);
+        if (equalExact(funcName, "SeCreateClientSecurityEx"))                 return reinterpret_cast<uint64_t>(&kSeCreateClientSecurityEx);
+        if (equalExact(funcName, "SeQuerySecurityDescriptorInfo"))            return reinterpret_cast<uint64_t>(&kSeQuerySecurityDescriptorInfo);
+        if (equalExact(funcName, "SeSetSecurityDescriptorInfo"))              return reinterpret_cast<uint64_t>(&kSeSetSecurityDescriptorInfo);
         return 0;
     }
 
@@ -12593,6 +12703,7 @@ public:
     [[nodiscard]] uint32_t getWdk728Calls() const noexcept { return __atomic_load_n(&m_wdk728Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk736Calls() const noexcept { return __atomic_load_n(&m_wdk736Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk744Calls() const noexcept { return __atomic_load_n(&m_wdk744Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk752Calls() const noexcept { return __atomic_load_n(&m_wdk752Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getM131AuthVerifyCalls() const noexcept { return __atomic_load_n(&m_m131AuthVerifyCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getM131EntropyBytes() const noexcept { return __atomic_load_n(&m_m131EntropyBytes, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint64_t getLastMmioExPte() const noexcept { return __atomic_load_n(&m_lastMmioExPte, __ATOMIC_ACQUIRE); }

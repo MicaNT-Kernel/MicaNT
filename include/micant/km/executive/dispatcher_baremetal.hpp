@@ -34,6 +34,7 @@
 #include "micant/km/executive/ob_baremetal.hpp"
 #include "micant/km/executive/mm_baremetal.hpp"
 #include "micant/km/executive/srm_baremetal.hpp"
+#include "micant/km/executive/ipc_baremetal.hpp"
 
 namespace micant::km::ob_sync {
 
@@ -146,6 +147,8 @@ private:
     uint64_t m_totalSignalAndWaits{0};
     uint64_t m_totalAddressWaits{0};
     uint64_t m_totalAddressWakes{0};
+    uint64_t m_totalAddressWakeSingles{0};
+    uint64_t m_totalAddressWakeAlls{0};
     uint64_t m_totalSymlinkResolves{0};
     uint64_t m_totalHandleCompares{0};
     uint64_t m_totalMakePermanent{0};
@@ -1333,6 +1336,33 @@ public:
             return aclSt;
         }
 
+        // 1b. Milestone 140: Live SRM LowBox / AppContainer Object Isolation Enforcement!
+        {
+            char lbPath[128]{};
+            copyStrSafe(lbPath, sizeof(lbPath), m_objects[objIdx].fullPath);
+            int16_t lbSdSlot = m_objects[objIdx].sdSlot;
+            bool lbHasSd = (lbSdSlot >= 0 && static_cast<size_t>(lbSdSlot) < MAX_SECURITY_DESCS && m_sdPool[lbSdSlot].inUse);
+            uint32_t lbSdRid = lbHasSd ? m_sdPool[lbSdSlot].sd.mandatoryIntegrityRid : micant::abi::MICA_SECURITY_MANDATORY_MEDIUM_RID;
+            m_objects[objIdx].pointerCount++;
+            unlockIrqRestore(flags);
+            uint32_t lbSt = micant::km::srm_baremetal::BareMetalSecurityMonitor::get().checkLowBoxObjectAccess(
+                callerPid, lbPath, lbSdRid, lbHasSd
+            );
+            flags = lockIrqSave();
+            if (m_objects[objIdx].inUse && m_objects[objIdx].pointerCount > 0u) {
+                m_objects[objIdx].pointerCount--;
+            }
+            if (lbSt != micant::abi::MICA_STATUS_SUCCESS) {
+                maybeDestroyObjectLocked(static_cast<uint32_t>(objIdx));
+                unlockIrqRestore(flags);
+                return lbSt;
+            }
+            if (!m_objects[objIdx].inUse) {
+                unlockIrqRestore(flags);
+                return micant::abi::MICA_STATUS_OBJECT_NAME_NOT_FOUND;
+            }
+        }
+
         // 2. Live Ring-0 ObRegisterCallbacks Pre-Op filtering (outside m_lock!)
         auto objType = m_objects[objIdx].type;
         char objPathCopy[128]{};
@@ -2269,6 +2299,15 @@ public:
             }
         }
 
+        // 3. Milestone 140: Enumerate live active ALPC Connection Ports under \RPC Control!
+        if (equalIgnoreCase(dirPath, "\\RPC Control")) {
+            char alpcNames[16][64]{};
+            uint32_t alpcCnt = micant::km::ipc_baremetal::BareMetalAlpcManager::get().enumerateConnectionPortNames(alpcNames, 16u);
+            for (uint32_t i = 0; i < alpcCnt; ++i) {
+                addEntry(alpcNames[i], "ALPC Port", 12u, false);
+            }
+        }
+
         unlockIrqRestore(flags);
         return micant::abi::MICA_STATUS_SUCCESS;
     }
@@ -2883,6 +2922,7 @@ public:
                     m_totalAddressWakes++;
                 }
             }
+            if (wokenCount > 0u) m_totalAddressWakeAlls++;
         } else {
             // Wake oldest waiter (FIFO by seq) for authentic NT fairness
             int bestIdx = -1;
@@ -2901,10 +2941,18 @@ public:
                 __atomic_store_n(&m_addrWaiters[bestIdx].woken, 1u, __ATOMIC_RELEASE);
                 wokenCount = 1u;
                 m_totalAddressWakes++;
+                m_totalAddressWakeSingles++;
             }
         }
         unlockAddrIrqRestore(af);
         return wokenCount;
+    }
+
+    void getAddressWakeStats(uint64_t& outSingles, uint64_t& outAlls) noexcept {
+        uint64_t af = lockAddrIrqSave();
+        outSingles = m_totalAddressWakeSingles;
+        outAlls    = m_totalAddressWakeAlls;
+        unlockAddrIrqRestore(af);
     }
 
     // ========================================================================
