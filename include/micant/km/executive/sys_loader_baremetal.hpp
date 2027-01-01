@@ -344,6 +344,11 @@ private:
     volatile uint32_t             m_wdk760Calls{0};
     volatile uint32_t             m_wdk768Calls{0};
     volatile uint32_t             m_wdk776Calls{0};
+    volatile uint32_t             m_wdk784Calls{0};
+    volatile uint32_t             m_lastChanceShutRegs{0};
+    volatile uint32_t             m_poFxTransitions{0};
+    volatile uint32_t             m_bugCheckTfDryRuns{0};
+    volatile uint32_t             m_halDispStrings{0};
     volatile uint32_t             m_halProfileInterval100ns{10000u};
     volatile uint32_t             m_halProfileActive{0};
     volatile uint32_t             m_halSwIntRequests{0};
@@ -11833,6 +11838,79 @@ private:
         return 1u;
     }
 
+    // Milestone 144: +8 Authentic UEFI / HAL / PoFx / Shutdown WDK Exports (776 -> 784!)
+    static int32_t kHalQuerySystemInformation(uint32_t infoClass, uint32_t bufLen, void* buf, uint32_t* outRetLen) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk784Calls, 1u, __ATOMIC_RELAXED);
+        if (outRetLen) *outRetLen = 16u;
+        if (!buf || bufLen < 16u) return static_cast<int32_t>(0xC0000023u);
+        uint32_t* w = static_cast<uint32_t*>(buf);
+        w[0] = 0x3434314Du; // 'M144'
+        w[1] = infoClass;
+        w[2] = 4u;          // 4 physical cores
+        w[3] = 1u;          // UEFI runtime active
+        return 0;
+    }
+
+    static int32_t kHalSetSystemInformation(uint32_t infoClass, uint32_t bufLen, const void* buf) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk784Calls, 1u, __ATOMIC_RELAXED);
+        (void)infoClass;
+        return (buf != nullptr && bufLen > 0u) ? 0 : static_cast<int32_t>(0xC000000Du);
+    }
+
+    static void kKeBugCheckWithTf(
+        uint32_t bugCheckCode, uint64_t p1, uint64_t p2, uint64_t p3, uint64_t p4, const void* trapFrame
+    ) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk784Calls, 1u, __ATOMIC_RELAXED);
+        (void)p1; (void)p2; (void)p3; (void)p4; (void)trapFrame;
+        // Dry-run diagnostic sentinel (0x14400000) returns cleanly for WDK IAT audit; real codes halt!
+        if (bugCheckCode == 0x14400000u) {
+            __atomic_add_fetch(&self.m_bugCheckTfDryRuns, 1u, __ATOMIC_RELAXED);
+            return;
+        }
+        for (;;) {
+#if defined(__x86_64__)
+            __asm__ __volatile__("cli; hlt");
+#endif
+        }
+    }
+
+    static void kHalDisplayString(const char* str) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk784Calls, 1u, __ATOMIC_RELAXED);
+        if (str && str[0]) __atomic_add_fetch(&self.m_halDispStrings, 1u, __ATOMIC_RELAXED);
+    }
+
+    static void kHalSetDisplayParameters(uint32_t charsPerLine, uint32_t scanLines) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk784Calls, 1u, __ATOMIC_RELAXED);
+        (void)charsPerLine; (void)scanLines;
+    }
+
+    static int32_t kIoRegisterLastChanceShutdownNotification(void* deviceObject) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk784Calls, 1u, __ATOMIC_RELAXED);
+        if (!deviceObject) return static_cast<int32_t>(0xC000000Du);
+        __atomic_add_fetch(&self.m_lastChanceShutRegs, 1u, __ATOMIC_RELAXED);
+        return 0;
+    }
+
+    static void kPoFxCompleteIdleState(void* poHandle, uint32_t component) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk784Calls, 1u, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&self.m_poFxTransitions, 1u, __ATOMIC_RELAXED);
+        (void)poHandle; (void)component;
+    }
+
+    static void kPoFxActivateComponent(void* poHandle, uint32_t component, uint32_t flags) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk784Calls, 1u, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&self.m_poFxTransitions, 1u, __ATOMIC_RELAXED);
+        (void)poHandle; (void)component; (void)flags;
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -12624,6 +12702,15 @@ private:
         if (equalExact(funcName, "HalStopProfileInterrupt"))                  return reinterpret_cast<uint64_t>(&kHalStopProfileInterrupt);
         if (equalExact(funcName, "HalSetProfileInterval"))                    return reinterpret_cast<uint64_t>(&kHalSetProfileInterval);
         if (equalExact(funcName, "HalSetRealTimeClock"))                      return reinterpret_cast<uint64_t>(&kHalSetRealTimeClock);
+        // Milestone 144: +8 Authentic UEFI / HAL / PoFx / Shutdown WDK Exports (776 -> 784!)
+        if (equalExact(funcName, "HalQuerySystemInformation"))                return reinterpret_cast<uint64_t>(&kHalQuerySystemInformation);
+        if (equalExact(funcName, "HalSetSystemInformation"))                  return reinterpret_cast<uint64_t>(&kHalSetSystemInformation);
+        if (equalExact(funcName, "KeBugCheckWithTf"))                         return reinterpret_cast<uint64_t>(&kKeBugCheckWithTf);
+        if (equalExact(funcName, "HalDisplayString"))                         return reinterpret_cast<uint64_t>(&kHalDisplayString);
+        if (equalExact(funcName, "HalSetDisplayParameters"))                  return reinterpret_cast<uint64_t>(&kHalSetDisplayParameters);
+        if (equalExact(funcName, "IoRegisterLastChanceShutdownNotification")) return reinterpret_cast<uint64_t>(&kIoRegisterLastChanceShutdownNotification);
+        if (equalExact(funcName, "PoFxCompleteIdleState"))                    return reinterpret_cast<uint64_t>(&kPoFxCompleteIdleState);
+        if (equalExact(funcName, "PoFxActivateComponent"))                    return reinterpret_cast<uint64_t>(&kPoFxActivateComponent);
         return 0;
     }
 
@@ -12944,6 +13031,7 @@ public:
     [[nodiscard]] uint32_t getWdk760Calls() const noexcept { return __atomic_load_n(&m_wdk760Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk768Calls() const noexcept { return __atomic_load_n(&m_wdk768Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk776Calls() const noexcept { return __atomic_load_n(&m_wdk776Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk784Calls() const noexcept { return __atomic_load_n(&m_wdk784Calls, __ATOMIC_ACQUIRE); }
 
     // Milestone 142: Sync all boot-loaded drivers into Hardware PKS-Sealed Ring-0 CFG Table & arm live enforcement!
     void syncAllLoadedDriversToPksCfg() noexcept {

@@ -119,6 +119,7 @@
 #include "micant/shared/abi/sched_hotpath141.hpp"
 #include "micant/shared/abi/cpusec_hotpath142.hpp"
 #include "micant/shared/abi/hal_hotpath143.hpp"
+#include "micant/shared/abi/uefi_hotpath144.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -6146,6 +6147,27 @@ __declspec(dllexport) uint64_t NtQueryHalHotPath143Mica(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaHalHotPath143Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x198, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 144: Pillar 1 UEFI Boot & Firmware True 100% Live Hot-Path
+//   (Arm Cold Reboot NVRAM+Hiber [0x199], Telemetry [0x19A])
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtArmUefiColdReboot144Mica(
+    micant::abi::MicaUefiArmColdReboot144Req* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaUefiArmColdReboot144Req)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x199, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryUefiHotPath144Mica(
+    micant::abi::MicaUefiHotPath144Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaUefiHotPath144Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x19A, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

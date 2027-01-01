@@ -20,6 +20,7 @@
 #include "micant/shared/abi/boot_hal_sec.hpp"
 #include "micant/shared/abi/uefi_hardening128.hpp"
 #include "micant/shared/abi/uefi_closure131.hpp"
+#include "micant/shared/abi/uefi_hotpath144.hpp"
 #include "micant/shared/crypto/ed25519_boot.hpp"
 #include "micant/shared/crypto/authenticode_pe.hpp"
 #include "../test/unmodified_fixture.hpp"
@@ -1322,6 +1323,321 @@ alignas(16) static micant::abi::MicaBootSecurityBlock s_bootSecBlock{};
 alignas(16) static micant::abi::MicaBootScaleExtension s_bootScaleExt{};
 alignas(16) static micant::abi::MicaUefiHandover128 s_uefiHandover128{};
 alignas(16) static micant::abi::MicaUefiHandover131 s_uefiHandover131{};
+alignas(16) static micant::abi::MicaUefiHandover144 s_uefiHandover144{};
+alignas(512) static uint8_t s_bootHiberBuf144[16384]{};
+alignas(512) static uint8_t s_bootMftChunk144[8192]{};
+alignas(512) static uint8_t s_bootSecTmp144[512]{};
+
+static uint32_t bootComputeCrc32_144(const uint8_t* buf, size_t len) noexcept {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= buf[i];
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+        }
+    }
+    return ~crc;
+}
+
+static bool bootApplyNtfsUsa144(uint8_t* rec) noexcept {
+    if (rec[0] != 'F' || rec[1] != 'I' || rec[2] != 'L' || rec[3] != 'E') return false;
+    uint16_t usaOff = 0u, usaCnt = 0u;
+    std::memcpy(&usaOff, rec + 4u, 2u);
+    std::memcpy(&usaCnt, rec + 6u, 2u);
+    if (usaCnt < 2u || static_cast<size_t>(usaOff) + static_cast<size_t>(usaCnt) * 2u > 1024u) return false;
+    uint16_t usn = 0u;
+    std::memcpy(&usn, rec + usaOff, 2u);
+    for (uint16_t s = 0u; s + 1u < usaCnt; ++s) {
+        size_t tail = (static_cast<size_t>(s) + 1u) * 512u - 2u;
+        if (tail + 2u > 1024u) return false;
+        uint16_t cur = 0u;
+        std::memcpy(&cur, rec + tail, 2u);
+        if (cur != usn) return false;
+        std::memcpy(rec + tail, rec + usaOff + (static_cast<size_t>(s) + 1u) * 2u, 2u);
+    }
+    return true;
+}
+
+static bool bootNameEqHiberfil144(const uint8_t* utf16, uint8_t chLen) noexcept {
+    static constexpr char kTarget[] = "hiberfil.sys";
+    if (chLen != 12u) return false;
+    for (uint8_t i = 0u; i < 12u; ++i) {
+        uint16_t wc = static_cast<uint16_t>(utf16[i * 2u]) | (static_cast<uint16_t>(utf16[i * 2u + 1u]) << 8);
+        if (wc >= 'A' && wc <= 'Z') wc = static_cast<uint16_t>(wc + 32u);
+        if (wc != static_cast<uint16_t>(kTarget[i])) return false;
+    }
+    return true;
+}
+
+static void bootTryScanNtfsHiberOnHandle144(
+    uefi::EfiBlockIoProtocol* bio,
+    uint64_t partLba,
+    micant::abi::MicaUefiHandover144& out
+) noexcept {
+    if (!bio || !bio->media || !bio->readBlocks || bio->media->blockSize != 512u) return;
+    if (bio->readBlocks(bio, bio->media->mediaId, partLba, 512u, s_bootSecTmp144) != uefi::EFI_SUCCESS) return;
+    if (s_bootSecTmp144[3] != 'N' || s_bootSecTmp144[4] != 'T' || s_bootSecTmp144[5] != 'F' || s_bootSecTmp144[6] != 'S') return;
+
+    uint16_t bps = 0u;
+    std::memcpy(&bps, s_bootSecTmp144 + 11u, 2u);
+    uint8_t spc = s_bootSecTmp144[13];
+    uint64_t mftLcn = 0ULL;
+    std::memcpy(&mftLcn, s_bootSecTmp144 + 48u, 8u);
+    if (bps != 512u || spc == 0u || mftLcn == 0ULL) return;
+
+    out.s4NtfsPartitionFound = 1u;
+    uint64_t mftStartLba = partLba + mftLcn * static_cast<uint64_t>(spc);
+
+    // Scan MFT records 16..512 in 8-record (8 KiB) bursts
+    for (uint32_t recBase = 16u; recBase < 512u; recBase += 8u) {
+        uint64_t chunkLba = mftStartLba + static_cast<uint64_t>(recBase) * 2ULL;
+        if (bio->readBlocks(bio, bio->media->mediaId, chunkLba, sizeof(s_bootMftChunk144), s_bootMftChunk144) != uefi::EFI_SUCCESS) {
+            break;
+        }
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            uint8_t* rec = s_bootMftChunk144 + static_cast<size_t>(k) * 1024u;
+            if (rec[0] != 'F' || rec[1] != 'I' || rec[2] != 'L' || rec[3] != 'E') continue;
+            uint16_t flags = 0u;
+            std::memcpy(&flags, rec + 22u, 2u);
+            if ((flags & 1u) == 0u) continue;
+            if (!bootApplyNtfsUsa144(rec)) continue;
+
+            uint16_t aOff = 0u;
+            std::memcpy(&aOff, rec + 20u, 2u);
+            bool nameHit = false;
+            const uint8_t* dataAttr = nullptr;
+            uint32_t dataAttrLen = 0u;
+            while (aOff + 16u <= 1024u) {
+                uint32_t atype = 0u, alen = 0u;
+                std::memcpy(&atype, rec + aOff, 4u);
+                std::memcpy(&alen,  rec + aOff + 4u, 4u);
+                if (atype == 0xFFFFFFFFu || alen < 16u || static_cast<uint32_t>(aOff) + alen > 1024u) break;
+                uint8_t nonRes = rec[aOff + 8u];
+                uint8_t nLen   = rec[aOff + 9u];
+                if (atype == 0x30u && nonRes == 0u) {
+                    uint16_t vOff = 0u;
+                    std::memcpy(&vOff, rec + aOff + 20u, 2u);
+                    if (static_cast<uint32_t>(aOff) + vOff + 66u <= 1024u) {
+                        uint8_t fnLen = rec[aOff + vOff + 64u];
+                        if (static_cast<uint32_t>(aOff) + vOff + 66u + static_cast<uint32_t>(fnLen) * 2u <= 1024u) {
+                            if (bootNameEqHiberfil144(rec + aOff + vOff + 66u, fnLen)) nameHit = true;
+                        }
+                    }
+                } else if (atype == 0x80u && nonRes == 1u && nLen == 0u) {
+                    dataAttr    = rec + aOff;
+                    dataAttrLen = alen;
+                }
+                aOff = static_cast<uint16_t>(aOff + alen);
+            }
+            if (!nameHit || !dataAttr || dataAttrLen < 56u) continue;
+
+            out.s4HiberFileFound = 1u;
+            uint16_t mpOff = 0u;
+            uint64_t realSz = 0ULL;
+            std::memcpy(&mpOff,  dataAttr + 32u, 2u);
+            std::memcpy(&realSz, dataAttr + 48u, 8u);
+            if (realSz != sizeof(s_bootHiberBuf144) || mpOff >= dataAttrLen) return;
+
+            // Decode NTFS non-resident runlist & read all 16 KiB into s_bootHiberBuf144
+            size_t pos = mpOff;
+            int64_t curLcn = 0;
+            size_t filledBytes = 0u;
+            uint64_t firstLba = 0ULL;
+            const size_t clusterBytes = static_cast<size_t>(spc) * 512u;
+            while (pos < dataAttrLen && filledBytes < sizeof(s_bootHiberBuf144)) {
+                uint8_t h = dataAttr[pos++];
+                if (h == 0u) break;
+                uint8_t ls  = static_cast<uint8_t>(h & 0xFu);
+                uint8_t osz = static_cast<uint8_t>((h >> 4) & 0xFu);
+                if (ls == 0u || ls > 8u || osz > 8u || pos + ls + osz > dataAttrLen) break;
+                uint64_t cnt = 0ULL;
+                for (uint8_t i = 0u; i < ls; ++i) cnt |= (static_cast<uint64_t>(dataAttr[pos++]) << (i * 8u));
+                int64_t delta = 0;
+                for (uint8_t i = 0u; i < osz; ++i) delta |= (static_cast<int64_t>(dataAttr[pos++]) << (i * 8u));
+                if (osz > 0u && osz < 8u && (delta & (1LL << (osz * 8u - 1u)))) {
+                    delta |= (~0LL << (osz * 8u));
+                }
+                if (osz == 0u) break; // Sparse hole not valid for hiberfil.sys
+                curLcn += delta;
+                if (curLcn <= 0) break;
+                for (uint64_t ci = 0ULL; ci < cnt && filledBytes < sizeof(s_bootHiberBuf144); ++ci) {
+                    uint64_t cLba = partLba + static_cast<uint64_t>(curLcn + static_cast<int64_t>(ci)) * static_cast<uint64_t>(spc);
+                    if (firstLba == 0ULL) firstLba = cLba;
+                    size_t toRead = clusterBytes;
+                    if (filledBytes + toRead > sizeof(s_bootHiberBuf144)) toRead = sizeof(s_bootHiberBuf144) - filledBytes;
+                    if (bio->readBlocks(bio, bio->media->mediaId, cLba, toRead, s_bootHiberBuf144 + filledBytes) != uefi::EFI_SUCCESS) {
+                        return;
+                    }
+                    filledBytes += toRead;
+                }
+            }
+            if (filledBytes != sizeof(s_bootHiberBuf144) || firstLba == 0ULL) return;
+
+            // Validate PO_MEMORY_IMAGE 'hibr' signature, IEEE CRC32, and SHA-256(pages 1..3)!
+            uint32_t sig = 0u, savedCrc = 0u;
+            std::memcpy(&sig,      s_bootHiberBuf144 + 0u, 4u);
+            std::memcpy(&savedCrc, s_bootHiberBuf144 + 8u, 4u);
+            if (sig != micant::abi::MICA_HIBER_SIG_HIBR || savedCrc == 0u) return;
+
+            uint32_t zeroCrc = 0u;
+            std::memcpy(s_bootHiberBuf144 + 8u, &zeroCrc, 4u);
+            uint32_t calcCrc = bootComputeCrc32_144(s_bootHiberBuf144, sizeof(s_bootHiberBuf144));
+            std::memcpy(s_bootHiberBuf144 + 8u, &savedCrc, 4u);
+            if (calcCrc != savedCrc) return;
+
+            uint8_t calcSha[32]{};
+            micant::crypto::authenticode::Sha256::hash(s_bootHiberBuf144 + 4096u, sizeof(s_bootHiberBuf144) - 4096u, calcSha);
+            bool shaOk = true;
+            for (size_t bi = 0u; bi < 32u; ++bi) {
+                if (calcSha[bi] != s_bootHiberBuf144[micant::abi::MICA_PO_MEM_IMG_SHA256_OFFSET + bi]) {
+                    shaOk = false;
+                    break;
+                }
+            }
+            if (!shaOk) return;
+
+            // Genuine Cold-Boot S4 Resume verified! Flip on-disk 'hibr' -> 'wake' via EFI_BLOCK_IO_PROTOCOL!
+            uint32_t wakeSig = micant::abi::MICA_HIBER_SIG_WAKE;
+            std::memcpy(s_bootHiberBuf144 + 0u, &wakeSig, 4u);
+            bool wroteWake = false;
+            if (bio->writeBlocks && bio->writeBlocks(bio, bio->media->mediaId, firstLba, 512u, s_bootHiberBuf144) == uefi::EFI_SUCCESS) {
+                if (bio->flushBlocks) (void)bio->flushBlocks(bio);
+                wroteWake = true;
+            }
+            out.s4ColdResumed = 1u;
+            out.s4WakeWritten = wroteWake ? 1u : 0u;
+            out.s4HeaderCrc32 = savedCrc;
+            out.s4DiskLba     = firstLba;
+            std::memcpy(&out.s4PayloadShaPrefix, calcSha, sizeof(out.s4PayloadShaPrefix));
+            return;
+        }
+    }
+}
+
+static void processPersistentNvramAndColdS4Resume144(uefi::EfiSystemTable* systemTable) noexcept {
+    s_uefiHandover144 = micant::abi::MicaUefiHandover144{};
+    s_uefiHandover144.magic   = micant::abi::MICA_UEFI_HANDOVER144_MAGIC;
+    s_uefiHandover144.version = micant::abi::MICA_M144_UEFIHP_VERSION;
+    if (!systemTable) return;
+
+    // 1. Persistent SPI-Flash UEFI NVRAM (OVMF_VARS.fd) — MicaBootEpoch, MicaNvramCookie144, MicaBcdNextEntry144, BootNext!
+    if (systemTable->runtimeServices && systemTable->runtimeServices->getVariable && systemTable->runtimeServices->setVariable) {
+        using GetVarFn = uefi::EfiStatus (*)(const uint16_t*, const uefi::EfiGuid*, uint32_t*, uint64_t*, void*);
+        using SetVarFn = uefi::EfiStatus (*)(const uint16_t*, const uefi::EfiGuid*, uint32_t, uint64_t, const void*);
+        auto getVar = reinterpret_cast<GetVarFn>(systemTable->runtimeServices->getVariable);
+        auto setVar = reinterpret_cast<SetVarFn>(systemTable->runtimeServices->setVariable);
+
+        static constexpr uefi::EfiGuid kMicaVendorGuid144 = {
+            0x4D494341u, 0x3132u, 0x3830u, { 0x55, 0x45, 0x46, 0x49, 0x52, 0x54, 0x31, 0x32 }
+        };
+        static constexpr uefi::EfiGuid kGlobalVarGuid144 = {
+            0x8BE4DF61u, 0x93CAu, 0x11D2u, { 0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C }
+        };
+        constexpr uint32_t kNvBsRt = 0x7u;
+
+        // 1a. Monotonic Boot Epoch
+        static constexpr uint16_t kEpochName[] = { 'M','i','c','a','B','o','o','t','E','p','o','c','h', 0 };
+        uint32_t prevEpoch = 0u, attrs = 0u;
+        uint64_t sz = sizeof(prevEpoch);
+        if (getVar(kEpochName, &kMicaVendorGuid144, &attrs, &sz, &prevEpoch) == uefi::EFI_SUCCESS && sz == sizeof(prevEpoch)) {
+            s_uefiHandover144.nvramEpochReadOk = 1u;
+        }
+        uint32_t nextEpoch = prevEpoch + 1u;
+        s_uefiHandover144.bootEpoch = nextEpoch;
+        if (setVar(kEpochName, &kMicaVendorGuid144, kNvBsRt, sizeof(nextEpoch), &nextEpoch) == uefi::EFI_SUCCESS) {
+            s_uefiHandover144.nvramEpochWriteOk = 1u;
+        }
+
+        // 1b. Ring-3 Persistent Cookie written before cold reboot (MicaNvramCookie144)
+        static constexpr uint16_t kCookieName[] = {
+            'M','i','c','a','N','v','r','a','m','C','o','o','k','i','e','1','4','4', 0
+        };
+        uint64_t cookieVal = 0ULL;
+        sz = sizeof(cookieVal);
+        attrs = 0u;
+        if (getVar(kCookieName, &kMicaVendorGuid144, &attrs, &sz, &cookieVal) == uefi::EFI_SUCCESS && sz == sizeof(cookieVal)) {
+            s_uefiHandover144.nvramCookieFound = 1u;
+            s_uefiHandover144.nvramCookieVal   = cookieVal;
+        }
+
+        // 1c. One-Shot Multi-Entry BCD NVRAM Override (MicaBcdNextEntry144) — read & consume!
+        static constexpr uint16_t kBcdNextName[] = {
+            'M','i','c','a','B','c','d','N','e','x','t','E','n','t','r','y','1','4','4', 0
+        };
+        uint32_t bcdNext = 0u;
+        sz = sizeof(bcdNext);
+        attrs = 0u;
+        if (getVar(kBcdNextName, &kMicaVendorGuid144, &attrs, &sz, &bcdNext) == uefi::EFI_SUCCESS && sz == sizeof(bcdNext)) {
+            s_uefiHandover144.bcdNextEntryFound = 1u;
+            s_uefiHandover144.bcdNextEntryValue = bcdNext;
+            // Consume one-shot override just like standard UEFI BootNext!
+            (void)setVar(kBcdNextName, &kMicaVendorGuid144, 0u, 0ULL, nullptr);
+        }
+
+        // 1d. Standard UEFI Global BootNext variable (if present)
+        static constexpr uint16_t kBootNextName[] = { 'B','o','o','t','N','e','x','t', 0 };
+        uint16_t bootNext = 0u;
+        sz = sizeof(bootNext);
+        attrs = 0u;
+        if (getVar(kBootNextName, &kGlobalVarGuid144, &attrs, &sz, &bootNext) == uefi::EFI_SUCCESS && sz == sizeof(bootNext)) {
+            s_uefiHandover144.bootNextObserved = static_cast<uint32_t>(bootNext);
+        }
+    }
+
+    // 2. Scan live UEFI EFI_BLOCK_IO_PROTOCOL NVMe NTFS 3.1 partition for C:\hiberfil.sys ('hibr' -> 'wake')!
+    if (systemTable->bootServices && systemTable->bootServices->locateHandleBuffer && systemTable->bootServices->handleProtocol) {
+        uint64_t handleCount = 0ULL;
+        uefi::EfiHandle* handles = nullptr;
+        if (systemTable->bootServices->locateHandleBuffer(
+                2, &uefi::EFI_BLOCK_IO_PROTOCOL_GUID, nullptr, &handleCount, &handles) == uefi::EFI_SUCCESS && handles) {
+            // Pass 1: Logical partitions (direct NTFS volume handles)
+            for (uint64_t i = 0ULL; i < handleCount && s_uefiHandover144.s4ColdResumed == 0u; ++i) {
+                uefi::EfiBlockIoProtocol* bio = nullptr;
+                if (systemTable->bootServices->handleProtocol(
+                        handles[i], &uefi::EFI_BLOCK_IO_PROTOCOL_GUID, reinterpret_cast<void**>(&bio)) == uefi::EFI_SUCCESS &&
+                    bio && bio->media && bio->media->mediaPresent && bio->media->logicalPartition) {
+                    bootTryScanNtfsHiberOnHandle144(bio, 0ULL, s_uefiHandover144);
+                }
+            }
+            // Pass 2: Fallback to GPT Partition 1 on whole physical disks if no logical partition matched
+            if (s_uefiHandover144.s4NtfsPartitionFound == 0u) {
+                for (uint64_t i = 0ULL; i < handleCount && s_uefiHandover144.s4ColdResumed == 0u; ++i) {
+                    uefi::EfiBlockIoProtocol* bio = nullptr;
+                    if (systemTable->bootServices->handleProtocol(
+                            handles[i], &uefi::EFI_BLOCK_IO_PROTOCOL_GUID, reinterpret_cast<void**>(&bio)) == uefi::EFI_SUCCESS &&
+                        bio && bio->media && bio->media->mediaPresent && !bio->media->logicalPartition &&
+                        bio->media->blockSize == 512u && bio->media->lastBlock > 2048ULL && bio->readBlocks) {
+                        if (bio->readBlocks(bio, bio->media->mediaId, 1ULL, 512u, s_bootSecTmp144) == uefi::EFI_SUCCESS &&
+                            s_bootSecTmp144[0] == 'E' && s_bootSecTmp144[1] == 'F' && s_bootSecTmp144[2] == 'I' &&
+                            s_bootSecTmp144[3] == ' ' && s_bootSecTmp144[4] == 'P') {
+                            if (bio->readBlocks(bio, bio->media->mediaId, 2ULL, 512u, s_bootSecTmp144) == uefi::EFI_SUCCESS) {
+                                uint64_t firstLba = 0ULL;
+                                std::memcpy(&firstLba, s_bootSecTmp144 + 32u, 8u);
+                                if (firstLba >= 34ULL && firstLba < bio->media->lastBlock) {
+                                    bootTryScanNtfsHiberOnHandle144(bio, firstLba, s_uefiHandover144);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (systemTable->bootServices->freePool) (void)systemTable->bootServices->freePool(handles);
+        }
+    }
+
+    UartSerial::print("[MicaNT UEFI144] BootEpoch=");
+    UartSerial::printDec(s_uefiHandover144.bootEpoch);
+    UartSerial::print(" NvramWr="); UartSerial::printDec(s_uefiHandover144.nvramEpochWriteOk);
+    UartSerial::print(" CookieFound="); UartSerial::printDec(s_uefiHandover144.nvramCookieFound);
+    UartSerial::print("(0x"); UartSerial::printHex64(s_uefiHandover144.nvramCookieVal);
+    UartSerial::print(") BcdNext="); UartSerial::printDec(s_uefiHandover144.bcdNextEntryFound);
+    UartSerial::print("("); UartSerial::printDec(s_uefiHandover144.bcdNextEntryValue);
+    UartSerial::print(") NtfsPart="); UartSerial::printDec(s_uefiHandover144.s4NtfsPartitionFound);
+    UartSerial::print(" S4ColdResume="); UartSerial::printDec(s_uefiHandover144.s4ColdResumed);
+    UartSerial::print("(WakeWr="); UartSerial::printDec(s_uefiHandover144.s4WakeWritten);
+    UartSerial::print(" CRC=0x"); UartSerial::printHex32(s_uefiHandover144.s4HeaderCrc32);
+    UartSerial::print(")\r\n");
+}
 alignas(16) static uint8_t s_sbDbBuffer[4096]{};
 alignas(16) static uint8_t s_sbDbxBuffer[4096]{};
 
@@ -3377,6 +3693,14 @@ extern "C" micant::uefi::EfiStatus EfiMain(
                     .fullDllName = L"\\MicaUefi131",
                     .dllBase     = micant::bootloader::kBootHighHalfBase + reinterpret_cast<uint64_t>(&micant::bootloader::s_uefiHandover131),
                     .sizeOfImage = sizeof(micant::bootloader::s_uefiHandover131),
+                    .entryPoint  = 0
+                });
+                micant::bootloader::processPersistentNvramAndColdS4Resume144(systemTable);
+                engine.getLpb().bootModules.push_back({
+                    .baseDllName = L"MicaUefi144",
+                    .fullDllName = L"\\MicaUefi144",
+                    .dllBase     = micant::bootloader::kBootHighHalfBase + reinterpret_cast<uint64_t>(&micant::bootloader::s_uefiHandover144),
+                    .sizeOfImage = sizeof(micant::bootloader::s_uefiHandover144),
                     .entryPoint  = 0
                 });
                 micant::bootloader::UartSerial::print("[MicaNT Boot52] Multi-Entry BCD Entries=");

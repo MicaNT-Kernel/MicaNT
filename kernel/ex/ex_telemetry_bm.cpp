@@ -2113,6 +2113,51 @@ void HalpFillHalHotPath143Telemetry(
     tel.wdk776Calls             = sysLdr.getWdk776Calls();
 }
 
+void HalpFillUefiHotPath144Telemetry(
+    micant::abi::MicaUefiHotPath144Telemetry& tel,
+    bool isAp
+) noexcept {
+    static volatile uint32_t s_apUefi144Calls = 0u;
+    if (isAp) __atomic_add_fetch(&s_apUefi144Calls, 1u, __ATOMIC_RELAXED);
+
+    std::memset(&tel, 0, sizeof(tel));
+    tel.magic          = micant::abi::MICA_M144_UEFIHP_MAGIC;
+    tel.version        = micant::abi::MICA_M144_UEFIHP_VERSION;
+    tel.wdkExportCount = 784u;
+
+    const auto& u128   = micant::km::uefi128_baremetal::BareMetalUefiHardening128::get();
+    const auto& hiber  = micant::km::hiber_baremetal::BareMetalHiberEngine::get();
+    const auto& sysLdr = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+
+    tel.handoverValid = u128.isHandover144Valid() ? 1u : 0u;
+    if (u128.isHandover144Valid()) {
+        const auto& h = u128.getHandover144();
+        tel.bootEpoch              = h.bootEpoch;
+        tel.nvramEpochWriteOk      = h.nvramEpochWriteOk;
+        tel.nvramCookieFound       = h.nvramCookieFound;
+        tel.bcdNextEntryFound      = h.bcdNextEntryFound;
+        tel.bcdNextEntryValue      = h.bcdNextEntryValue;
+        tel.bootNextObserved       = h.bootNextObserved;
+        tel.s4NtfsPartitionFound   = h.s4NtfsPartitionFound;
+        tel.s4BootColdResumed      = h.s4ColdResumed;
+        tel.s4BootWakeWritten      = h.s4WakeWritten;
+        tel.s4BootHeaderCrc32      = h.s4HeaderCrc32;
+        tel.nvramCookieVal         = h.nvramCookieVal;
+        tel.s4BootDiskLba          = h.s4DiskLba;
+        tel.s4BootPayloadShaPrefix = h.s4PayloadShaPrefix;
+    }
+
+    tel.s4KernelWakeObserved  = hiber.isColdWakeObserved() ? 1u : 0u;
+    tel.s4KernelRstrCompleted = hiber.isColdRstrCompleted() ? 1u : 0u;
+    tel.s4KernelCleanedUp     = hiber.isColdCleanedUp() ? 1u : 0u;
+    tel.s4KernelCrcMatched    = hiber.isColdCrcMatched() ? 1u : 0u;
+    tel.s4KernelShaMatched    = hiber.isColdShaMatched() ? 1u : 0u;
+    tel.s4KernelLastSig       = hiber.getColdLastSig();
+
+    tel.apQueryCalls          = __atomic_load_n(&s_apUefi144Calls, __ATOMIC_ACQUIRE);
+    tel.wdk784Calls           = sysLdr.getWdk784Calls();
+}
+
 KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
 }

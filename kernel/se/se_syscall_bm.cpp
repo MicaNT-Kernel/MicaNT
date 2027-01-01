@@ -3352,6 +3352,45 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x199) { // NtArmUefiColdReboot144Mica (Milestone 144: Persist SPI-Flash NVRAM Cookie/BcdNext + C:\hiberfil.sys 'hibr' for Cold Reboot!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaUefiArmColdReboot144Req)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaUefiArmColdReboot144Req req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& u128  = micant::km::uefi128_baremetal::BareMetalUefiHardening128::get();
+        auto& hiber = micant::km::hiber_baremetal::BareMetalHiberEngine::get();
+        auto& ntfs  = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
+        const auto& ksec = micant::km::sec_baremetal::BareMetalKernelSec::get();
+        const auto& acpi = micant::km::acpi_baremetal::BareMetalAcpiHal::get();
+        const auto& smp  = micant::km::smp_baremetal::BareMetalSmpEngine::get();
+
+        (void)u128.armColdRebootNvram144(
+            req.cookieVal, req.bcdNextEntry,
+            req.nvramCookieSetOk, req.nvramBcdNextSetOk, req.nvramSetStatusLo
+        );
+        if (req.writePersistentHiber != 0u) {
+            uint32_t crc = 0u;
+            uint64_t shaPref = 0ULL;
+            bool okH = hiber.writePersistentHiberForColdBoot(
+                ntfs, ksec.getKppTextHashPrefix(), ksec.getKppIdtHashPrefix(),
+                smp.getOnlineCoreCount(), acpi.queryPerformanceCounter(),
+                crc, shaPref
+            );
+            req.hiberImagePersistedOk = okH ? 1u : 0u;
+            req.hiberImageCrc32       = crc;
+            req.hiberPayloadShaPrefix = shaPref;
+        }
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
+    if (ssn == 0x19A) { // NtQueryUefiHotPath144Mica (Milestone 144: Pillar 1 Persistent NVRAM + Cold S4 Resume Telemetry!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaUefiHotPath144Telemetry)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaUefiHotPath144Telemetry tel{};
+        HalpFillUefiHotPath144Telemetry(tel, false);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 

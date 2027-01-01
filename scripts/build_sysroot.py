@@ -5203,6 +5203,20 @@ def main():
         run_command(cmd_m143_hal, "win32_hal_hotpath143_test.exe")
         print(f"      {GREEN}Compiled win32_hal_hotpath143_test.exe ({m143_hal_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT — Hardware HAL & IOMMU Live Hot-Path 100%){RESET}")
 
+    # Milestone 144: Pillar 1 UEFI Boot & Firmware True 100% Live Hot-Path Closure (Persistent SPI-Flash OVMF_VARS.fd NVRAM Across Cold Reboot + Real BOOTX64.EFI Cold S4 Resume off NVMe NTFS C:\hiberfil.sys + 784 WDK!)
+    m144_uefi_src = repo_root / "tools" / "win32_uefi_hotpath144_test.cpp"
+    if kernel32_implib.exists() and m144_uefi_src.exists():
+        m144_uefi_out = system32 / "win32_uefi_hotpath144_test.exe"
+        cmd_m144_uefi = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-red-zone", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-nostdlib", str(m144_uefi_src), str(kernel32_implib), "-o", str(m144_uefi_out)
+        ]
+        run_command(cmd_m144_uefi, "win32_uefi_hotpath144_test.exe")
+        print(f"      {GREEN}Compiled win32_uefi_hotpath144_test.exe ({m144_uefi_out.stat().st_size:,} bytes, dynamic KERNEL32 IAT — UEFI Boot & Firmware Live Hot-Path 100%){RESET}")
+
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
         shutil.copy2(cmd_exe, micant_efi_dir / "app.exe")

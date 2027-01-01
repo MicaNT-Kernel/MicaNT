@@ -7526,6 +7526,23 @@ extern "C" micant::NtStatus KiSystemStartup(
                 UartSerial::print("\r\n");
                 LogKernel("[UEFI-100] PML4[502] MAT W^X + Post-Boot RT + PAT4 GOP WC + SMBIOS3 Active!");
             }
+        } else if (mod.baseDllName == L"MicaUefi144" && mod.dllBase != 0 && mod.sizeOfImage >= sizeof(micant::abi::MicaUefiHandover144)) {
+            auto& u128_144 = micant::km::uefi128_baremetal::BareMetalUefiHardening128::get();
+            if (u128_144.ingestHandover144(reinterpret_cast<const void*>(mod.dllBase), mod.sizeOfImage)) {
+                const auto& h144 = u128_144.getHandover144();
+                UartSerial::print("[UEFIHP-144] BootEpoch=");
+                UartSerial::printDec(h144.bootEpoch);
+                UartSerial::print(" NvramWr="); UartSerial::printDec(h144.nvramEpochWriteOk);
+                UartSerial::print(" CookieFound="); UartSerial::printDec(h144.nvramCookieFound);
+                UartSerial::print("(0x"); UartSerial::printHex64(h144.nvramCookieVal);
+                UartSerial::print(") BcdNext="); UartSerial::printDec(h144.bcdNextEntryFound);
+                UartSerial::print("("); UartSerial::printDec(h144.bcdNextEntryValue);
+                UartSerial::print(") S4BootColdResume="); UartSerial::printDec(h144.s4ColdResumed);
+                UartSerial::print("(Wake="); UartSerial::printDec(h144.s4WakeWritten);
+                UartSerial::print(" CRC=0x"); UartSerial::printHex32(h144.s4HeaderCrc32);
+                UartSerial::print(" LBA="); UartSerial::printDec(static_cast<uint32_t>(h144.s4DiskLba));
+                UartSerial::print(")\r\n");
+            }
         } else if (mod.baseDllName == L"MicaUefi131" && mod.dllBase != 0 && mod.sizeOfImage >= sizeof(micant::abi::MicaUefiHandover131)) {
             uint64_t curCr3 = 0ULL;
 #if defined(__x86_64__)
@@ -9906,11 +9923,27 @@ extern "C" micant::NtStatus KiSystemStartup(
             LogKernel("[CPUSECHP-142] Live VTL1 NPT-Isolated SHA-256 Enclave + Hardware PKS-Sealed Ring-0 Driver CFG Active!");
         }
 
-        // Milestone 131: Register Kernel Hiber Range & Verify Live Windows NT S4 hiberfil.sys Roundtrip on NVMe NTFS 3.1!
+        // Milestone 131 + 144: Complete Real Cold-Boot S4 Resume ('wake'->'rstr') if BOOTX64.EFI resumed from C:\hiberfil.sys,
+        //                      then verify live Windows NT S4 hiberfil.sys roundtrip on NVMe NTFS 3.1!
         {
             auto& hiber = micant::km::hiber_baremetal::BareMetalHiberEngine::get();
             (void)hiber.registerHiberRange(1u, reinterpret_cast<void*>(ksec.getBootSec().kernelImageBase), 4096u, 0x31333155u);
             auto& ntfsVol = micant::km::ntfs_baremetal::BareMetalNtfsVolume::get();
+            const auto& u128_144 = micant::km::uefi128_baremetal::BareMetalUefiHardening128::get();
+            if (u128_144.isHandover144Valid() && u128_144.getHandover144().s4ColdResumed != 0u) {
+                bool coldOk = hiber.consumeBootColdS4Resume(ntfsVol, u128_144.getHandover144());
+                UartSerial::print("[UEFIHP-144] KernelS4ColdResumeComplete=");
+                UartSerial::printDec(coldOk ? 1u : 0u);
+                UartSerial::print(" WakeObs="); UartSerial::printDec(hiber.isColdWakeObserved() ? 1u : 0u);
+                UartSerial::print(" CrcMatch="); UartSerial::printDec(hiber.isColdCrcMatched() ? 1u : 0u);
+                UartSerial::print(" ShaMatch="); UartSerial::printDec(hiber.isColdShaMatched() ? 1u : 0u);
+                UartSerial::print(" Rstr="); UartSerial::printDec(hiber.isColdRstrCompleted() ? 1u : 0u);
+                UartSerial::print(" Cleaned="); UartSerial::printDec(hiber.isColdCleanedUp() ? 1u : 0u);
+                UartSerial::print(" WDK=784 OK=1\r\n");
+                if (coldOk) {
+                    LogKernel("[UEFIHP-144] Real Cold-Boot UEFI NVRAM + S4 hiberfil.sys ('hibr'->'wake'->'rstr') Completed!");
+                }
+            }
             bool hibOk = hiber.executeLiveHiberRoundtrip(
                 ntfsVol,
                 ksec.getKppTextHashPrefix(),

@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstring>
 #include "micant/shared/abi/uefi_hardening128.hpp"
+#include "micant/shared/abi/uefi_hotpath144.hpp"
 #include "micant/km/hal/cpu.hpp"
 #include "micant/km/hal/acpi_baremetal.hpp"
 #include "micant/km/executive/mm_baremetal.hpp"
@@ -113,6 +114,8 @@ private:
 
     micant::abi::MicaUefiHandover128 m_handover{};
     bool     m_handoverValid{false};
+    micant::abi::MicaUefiHandover144 m_handover144{};
+    bool     m_handover144Valid{false};
 
     // Live Post-Boot UEFI Runtime Services Verification State
     bool     m_rtGetTimeOk{false};
@@ -385,6 +388,67 @@ public:
         // Parse captured raw SMBIOS 3.0 / 2.x table
         parseSmbiosRawTable();
         return true;
+    }
+
+    bool ingestHandover144(const void* data, size_t sizeBytes) noexcept {
+        if (!data || sizeBytes < sizeof(micant::abi::MicaUefiHandover144)) return false;
+        micant::abi::MicaUefiHandover144 tmp{};
+        std::memcpy(&tmp, data, sizeof(tmp));
+        if (tmp.magic != micant::abi::MICA_UEFI_HANDOVER144_MAGIC) return false;
+        m_handover144      = tmp;
+        m_handover144Valid = true;
+        return true;
+    }
+
+    [[nodiscard]] bool isHandover144Valid() const noexcept { return m_handover144Valid; }
+    [[nodiscard]] const micant::abi::MicaUefiHandover144& getHandover144() const noexcept { return m_handover144; }
+
+    /**
+     * @brief Milestone 144: Persist Ring-3 cookie + one-shot BCD entry override into live
+     *        UEFI SPI-Flash NVRAM (OVMF_VARS.fd) via PML4[502] EFI_RUNTIME_SERVICES->SetVariable!
+     */
+    bool armColdRebootNvram144(
+        uint64_t cookieVal,
+        uint32_t bcdNextEntry,
+        uint32_t& outCookieOk,
+        uint32_t& outBcdOk,
+        uint32_t& outSetStatusLo
+    ) noexcept {
+        outCookieOk = outBcdOk = outSetStatusLo = 0u;
+        constexpr uint32_t kRuntimeNvAttrs =
+            micant::abi::MICA_EFI_VAR_NON_VOLATILE |
+            micant::abi::MICA_EFI_VAR_BOOTSERVICE_ACCESS |
+            micant::abi::MICA_EFI_VAR_RUNTIME_ACCESS;
+        static constexpr uint16_t kCookieName[] = {
+            'M','i','c','a','N','v','r','a','m','C','o','o','k','i','e','1','4','4', 0
+        };
+        static constexpr uint16_t kBcdNextName[] = {
+            'M','i','c','a','B','c','d','N','e','x','t','E','n','t','r','y','1','4','4', 0
+        };
+
+        uint64_t st1 = setRuntimeVariable(kCookieName, kMicaVendorGuid, kRuntimeNvAttrs, &cookieVal, sizeof(cookieVal));
+        outSetStatusLo = static_cast<uint32_t>(st1 & 0xFFFFFFFFULL);
+        if (st1 == kEfiSuccess) {
+            uint64_t rb = 0ULL;
+            uint32_t attrs = 0u;
+            uint64_t rbLen = sizeof(rb);
+            if (getRuntimeVariable(kCookieName, kMicaVendorGuid, &attrs, &rb, rbLen) == kEfiSuccess &&
+                rbLen == sizeof(rb) && rb == cookieVal) {
+                outCookieOk = 1u;
+            }
+        }
+
+        uint64_t st2 = setRuntimeVariable(kBcdNextName, kMicaVendorGuid, kRuntimeNvAttrs, &bcdNextEntry, sizeof(bcdNextEntry));
+        if (st2 == kEfiSuccess) {
+            uint32_t rbBcd = 0xFFFFFFFFu;
+            uint32_t attrs = 0u;
+            uint64_t rbLen = sizeof(rbBcd);
+            if (getRuntimeVariable(kBcdNextName, kMicaVendorGuid, &attrs, &rbBcd, rbLen) == kEfiSuccess &&
+                rbLen == sizeof(rbBcd) && rbBcd == bcdNextEntry) {
+                outBcdOk = 1u;
+            }
+        }
+        return (outCookieOk == 1u && outBcdOk == 1u);
     }
 
     /**
