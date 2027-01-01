@@ -107,6 +107,7 @@
 #include "micant/shared/abi/io_hotpath139.hpp"
 #include "micant/shared/abi/ob_hotpath140.hpp"
 #include "micant/shared/abi/sched_hotpath141.hpp"
+#include "micant/shared/abi/cpusec_hotpath142.hpp"
 
 extern "C" {
 
@@ -495,6 +496,9 @@ __declspec(dllimport) uint64_t NtAlpcCreateSectionView140Mica(micant::abi::MicaA
 __declspec(dllimport) uint64_t NtAlpcDeleteSectionView140Mica(micant::abi::MicaAlpcPortSection140Req* req, uint32_t reqLen) noexcept;
 __declspec(dllimport) uint64_t NtQueryObHotPath140Mica(micant::abi::MicaObHotPath140Telemetry* outTel, uint32_t outLen) noexcept;
 __declspec(dllimport) uint64_t NtQuerySchedHotPath141Mica(micant::abi::MicaSchedHotPath141Telemetry* outTel, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtVtl1SecureService142Mica(micant::abi::MicaVtl1Service142Req* req, uint32_t reqLen) noexcept;
+__declspec(dllimport) uint64_t NtTriggerCpuSecHotPath142ProbeMica(micant::abi::MicaCpuSecProbe142Resp* outResp, uint32_t outLen) noexcept;
+__declspec(dllimport) uint64_t NtQueryCpuSecHotPath142Mica(micant::abi::MicaCpuSecHotPath142Telemetry* outTel, uint32_t outLen) noexcept;
 
 static void K32EnsureCwdInit() noexcept;
 static void K32WideToAsciiPath(const wchar_t* src, char* dst, size_t dstCap) noexcept;
@@ -10571,6 +10575,61 @@ __declspec(dllexport) int32_t QuerySchedHotPath141Mica(
         return 0;
     }
     uint64_t nt = NtQuerySchedHotPath141Mica(outTel, outLen);
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+// ============================================================================
+// Milestone 142: Pillar 3 CPU Security & VBS/HVCI True 100% Live Hot-Path (0 syscalls)
+// ============================================================================
+
+__declspec(dllexport) int32_t Vtl1SecureService142Mica(
+    micant::abi::MicaVtl1Service142Req* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaVtl1Service142Req)) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    uint64_t nt = NtVtl1SecureService142Mica(req, reqLen);
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t TriggerCpuSecHotPath142ProbeMica(
+    micant::abi::MicaCpuSecProbe142Resp* outResp,
+    uint32_t outLen
+) noexcept {
+    if (!outResp || outLen < sizeof(micant::abi::MicaCpuSecProbe142Resp)) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    uint64_t nt = NtTriggerCpuSecHotPath142ProbeMica(outResp, outLen);
+    if (!NtSucceeded(nt)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(nt));
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t QueryCpuSecHotPath142Mica(
+    micant::abi::MicaCpuSecHotPath142Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaCpuSecHotPath142Telemetry)) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    uint64_t nt = NtQueryCpuSecHotPath142Mica(outTel, outLen);
     if (!NtSucceeded(nt)) {
         K32SetLastErrorRaw(K32NtStatusToWin32(nt));
         return 0;

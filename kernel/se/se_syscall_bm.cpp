@@ -3294,6 +3294,40 @@ uint64_t KiDispatchSeDbgSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint
         return 0ULL;
     }
 
+    if (ssn == 0x194) { // NtVtl1SecureService142Mica (Milestone 142: Live VTL0->VTL1 NPT-Isolated AMD-V VMRUN SHA-256!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaVtl1Service142Req)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaVtl1Service142Req req{};
+        if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
+        auto& c133 = micant::km::cpusec133::BareMetalCpuSec133Engine::get();
+        uint32_t coreIdx = micant::km::smp_baremetal::BareMetalSmpEngine::get().getCurrentLogicalCoreIdx();
+        uint32_t st = c133.executeVtl1SecureService142(coreIdx, c133.getBootCr3Phys(), req);
+        if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) return 0xC0000005ULL;
+        return static_cast<uint64_t>(st);
+    }
+
+    if (ssn == 0x195) { // NtTriggerCpuSecHotPath142ProbeMica (Milestone 142: Forged Driver IRP CFG Block + PKS Key-5 CFG Tamper #PF!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaCpuSecProbe142Resp)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaCpuSecProbe142Resp resp{};
+        resp.forgedIrpCfgStatus = micant::km::sys_loader::BareMetalSysDriverLoader::get().probeForgedDriverIrpCfg();
+        uint32_t faultErr = 0u;
+        bool intact = false;
+        uint32_t coreIdx = micant::km::smp_baremetal::BareMetalSmpEngine::get().getCurrentLogicalCoreIdx();
+        bool faulted = micant::km::cpusec133::BareMetalCpuSec133Engine::get().probePksCfgTableTamper(coreIdx, faultErr, intact);
+        resp.pksCfgTamperFaulted = faulted ? 1u : 0u;
+        resp.pksCfgTamperErrCode = faultErr;
+        resp.pksCfgIntact        = intact ? 1u : 0u;
+        if (!micant::km::smap::copyToUser(arg1, &resp, sizeof(resp))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
+    if (ssn == 0x196) { // NtQueryCpuSecHotPath142Mica (Milestone 142: Pillar 3 Live Hot-Path Telemetry!)
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaCpuSecHotPath142Telemetry)) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        micant::abi::MicaCpuSecHotPath142Telemetry tel{};
+        HalpFillCpuSecHotPath142Telemetry(tel, false);
+        if (!micant::km::smap::copyToUser(arg1, &tel, sizeof(tel))) return 0xC0000005ULL;
+        return 0ULL;
+    }
+
     return MICA_SYSCALL_NOT_HANDLED;
 }
 

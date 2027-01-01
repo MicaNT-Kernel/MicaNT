@@ -149,6 +149,7 @@ private:
     uint64_t m_probeRdataVa{0};
 
     std::atomic<uint64_t> m_ibpbBarriersTotal{0};
+    std::atomic<uint64_t> m_crossPidSwitchesTotal{0};
     std::atomic<uint32_t> m_maliciousContextBlocked{0};
     std::atomic<uint32_t> m_acgViolationsBlocked{0};
 
@@ -496,10 +497,15 @@ public:
     }
 
     void onCrossPidContextSwitch() noexcept {
+        m_crossPidSwitchesTotal.fetch_add(1ULL, std::memory_order_relaxed);
         if (m_hasIbpb) {
             micant::cpu::issueIbpbIfSupported();
             m_ibpbBarriersTotal.fetch_add(1ULL, std::memory_order_relaxed);
         }
+    }
+
+    [[nodiscard]] uint64_t getCrossPidSwitchesTotal() const noexcept {
+        return m_crossPidSwitchesTotal.load(std::memory_order_relaxed);
     }
 
     void recordMaliciousContextBlocked() noexcept {

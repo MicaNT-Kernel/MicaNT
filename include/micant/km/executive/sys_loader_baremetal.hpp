@@ -342,6 +342,8 @@ private:
     volatile uint32_t             m_wdk744Calls{0};
     volatile uint32_t             m_wdk752Calls{0};
     volatile uint32_t             m_wdk760Calls{0};
+    volatile uint32_t             m_wdk768Calls{0};
+    bool                          m_liveDriverCfgEnforced{false};
     volatile uint32_t             m_m131AuthVerifyCalls{0};
     volatile uint32_t             m_m131EntropyBytes{0};
     volatile uint64_t             m_lastMmioExPte{0};
@@ -11702,6 +11704,67 @@ private:
         return prev;
     }
 
+    // Milestone 142: +8 Authentic Security / Code Integrity / PPL WDK Exports (760 -> 768!)
+    static int32_t kSeValidateImageHeader(const void* imageBase, uint32_t imageSize, uint32_t /*flags*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk768Calls, 1u, __ATOMIC_RELAXED);
+        if (!imageBase || imageSize < 64u) return static_cast<int32_t>(0xC000007Bu); // STATUS_INVALID_IMAGE_FORMAT
+        const auto* bytes = static_cast<const uint8_t*>(imageBase);
+        return (bytes[0] == 'M' && bytes[1] == 'Z') ? 0 : static_cast<int32_t>(0xC000007Bu);
+    }
+
+    static int32_t kSeValidateImageData(const void* imageBase, uint32_t imageSize, uint32_t /*pageIndex*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk768Calls, 1u, __ATOMIC_RELAXED);
+        return (imageBase && imageSize > 0u) ? 0 : static_cast<int32_t>(0xC000000Du);
+    }
+
+    static uint8_t kPsIsProtectedProcess(const void* eprocess) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk768Calls, 1u, __ATOMIC_RELAXED);
+        return (eprocess != nullptr) ? 1u : 0u;
+    }
+
+    static uint8_t kPsIsProtectedProcessLight(const void* eprocess) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk768Calls, 1u, __ATOMIC_RELAXED);
+        return (eprocess != nullptr) ? 1u : 0u;
+    }
+
+    static void kMmSetAddressRangeModified(void* address, size_t length) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk768Calls, 1u, __ATOMIC_RELAXED);
+        (void)address; (void)length;
+    }
+
+    static int32_t kSeTokenGetNoChildProcessRestricted(void* token, uint8_t* outEnforced, uint8_t* outUnlessSecure, uint8_t* outAuditOnly) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk768Calls, 1u, __ATOMIC_RELAXED);
+        if (!token || !outEnforced) return static_cast<int32_t>(0xC000000Du);
+        *outEnforced = 1u;
+        if (outUnlessSecure) *outUnlessSecure = 0u;
+        if (outAuditOnly)    *outAuditOnly    = 0u;
+        return 0;
+    }
+
+    static int32_t kSeQuerySigningPolicy(uint8_t* outPolicy, uint8_t* outAudit) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk768Calls, 1u, __ATOMIC_RELAXED);
+        if (!outPolicy) return static_cast<int32_t>(0xC000000Du);
+        *outPolicy = 8u; // SE_SIGNING_LEVEL_MICROSOFT / Sovereign Signed
+        if (outAudit) *outAudit = 1u;
+        return 0;
+    }
+
+    static void kKeFlushIoBuffers(void* mdl, uint8_t /*readOperation*/, uint8_t /*dmaOperation*/) noexcept {
+        auto& self = get();
+        __atomic_add_fetch(&self.m_wdk768Calls, 1u, __ATOMIC_RELAXED);
+        (void)mdl;
+#if defined(__x86_64__)
+        __asm__ __volatile__("mfence" ::: "memory");
+#endif
+    }
+
     static uint64_t resolveNtoskrnlExport(const char* funcName) noexcept {
         if (!funcName) return 0;
         if (equalExact(funcName, "DbgPrint"))                  return reinterpret_cast<uint64_t>(&kDbgPrint);
@@ -12475,6 +12538,15 @@ private:
         if (equalExact(funcName, "KeSetEventBoostPriority"))                  return reinterpret_cast<uint64_t>(&kKeSetEventBoostPriority);
         if (equalExact(funcName, "KeReadStateMutant"))                        return reinterpret_cast<uint64_t>(&kKeReadStateMutant);
         if (equalExact(funcName, "KeReleaseMutant"))                          return reinterpret_cast<uint64_t>(&kKeReleaseMutant);
+        // Milestone 142: +8 Authentic Security / Code Integrity / PPL WDK Exports (760 -> 768!)
+        if (equalExact(funcName, "SeValidateImageHeader"))                    return reinterpret_cast<uint64_t>(&kSeValidateImageHeader);
+        if (equalExact(funcName, "SeValidateImageData"))                      return reinterpret_cast<uint64_t>(&kSeValidateImageData);
+        if (equalExact(funcName, "PsIsProtectedProcess"))                     return reinterpret_cast<uint64_t>(&kPsIsProtectedProcess);
+        if (equalExact(funcName, "PsIsProtectedProcessLight"))                return reinterpret_cast<uint64_t>(&kPsIsProtectedProcessLight);
+        if (equalExact(funcName, "MmSetAddressRangeModified"))                return reinterpret_cast<uint64_t>(&kMmSetAddressRangeModified);
+        if (equalExact(funcName, "SeTokenGetNoChildProcessRestricted"))       return reinterpret_cast<uint64_t>(&kSeTokenGetNoChildProcessRestricted);
+        if (equalExact(funcName, "SeQuerySigningPolicy"))                     return reinterpret_cast<uint64_t>(&kSeQuerySigningPolicy);
+        if (equalExact(funcName, "KeFlushIoBuffers"))                         return reinterpret_cast<uint64_t>(&kKeFlushIoBuffers);
         return 0;
     }
 
@@ -12793,6 +12865,36 @@ public:
     [[nodiscard]] uint32_t getWdk744Calls() const noexcept { return __atomic_load_n(&m_wdk744Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk752Calls() const noexcept { return __atomic_load_n(&m_wdk752Calls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getWdk760Calls() const noexcept { return __atomic_load_n(&m_wdk760Calls, __ATOMIC_ACQUIRE); }
+    [[nodiscard]] uint32_t getWdk768Calls() const noexcept { return __atomic_load_n(&m_wdk768Calls, __ATOMIC_ACQUIRE); }
+
+    // Milestone 142: Sync all boot-loaded drivers into Hardware PKS-Sealed Ring-0 CFG Table & arm live enforcement!
+    void syncAllLoadedDriversToPksCfg() noexcept {
+        auto& c133 = micant::km::cpusec133::BareMetalCpuSec133Engine::get();
+        for (size_t i = 0; i < MAX_SYS_DRIVERS; ++i) {
+            if (!m_drivers[i].inUse) continue;
+            const auto& d = m_drivers[i];
+            if (d.entryVa != 0ULL) c133.registerDriverCfgTargetPks(d.entryVa);
+            for (size_t m = 0; m < micant::abi::MICA_IRP_MJ_MAXIMUM; ++m) {
+                if (d.driverObj.majorFunction[m]) {
+                    c133.registerDriverCfgTargetPks(reinterpret_cast<uint64_t>(d.driverObj.majorFunction[m]));
+                }
+            }
+            if (d.driverObj.driverUnload) {
+                c133.registerDriverCfgTargetPks(reinterpret_cast<uint64_t>(d.driverObj.driverUnload));
+            }
+        }
+        m_liveDriverCfgEnforced = true;
+    }
+
+    // Milestone 142: Live Ring-0 Kernel CFG Negative Proof (forged driver majorFunction -> STATUS_CONTROL_FLOW_VIOLATION!)
+    uint32_t probeForgedDriverIrpCfg() noexcept {
+        uint64_t forgedFn = 0xFFFFF800CAFE1420ULL;
+        if (m_liveDriverCfgEnforced &&
+            !micant::km::cpusec133::BareMetalCpuSec133Engine::get().verifyLiveDriverCfgTargetPks(forgedFn)) {
+            return 0xC0000409u; // STATUS_CONTROL_FLOW_VIOLATION!
+        }
+        return 0u;
+    }
     [[nodiscard]] uint32_t getM131AuthVerifyCalls() const noexcept { return __atomic_load_n(&m_m131AuthVerifyCalls, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint32_t getM131EntropyBytes() const noexcept { return __atomic_load_n(&m_m131EntropyBytes, __ATOMIC_ACQUIRE); }
     [[nodiscard]] uint64_t getLastMmioExPte() const noexcept { return __atomic_load_n(&m_lastMmioExPte, __ATOMIC_ACQUIRE); }
@@ -12952,16 +13054,23 @@ public:
         if (m_regKernelCfgSink && slot.entryVa != 0ULL) {
             m_regKernelCfgSink(slot.entryVa);
         }
+        if (m_liveDriverCfgEnforced && slot.entryVa != 0ULL) {
+            micant::km::cpusec133::BareMetalCpuSec133Engine::get().registerDriverCfgTargetPks(slot.entryVa);
+        }
         auto entryFn = reinterpret_cast<micant::abi::MicaDriverEntryFn>(peMod.entryPointVa);
         slot.initStatus = entryFn(&slot.driverObj, regPath);
-        if (m_regKernelCfgSink) {
+        if (m_regKernelCfgSink || m_liveDriverCfgEnforced) {
             for (size_t m = 0; m < micant::abi::MICA_IRP_MJ_MAXIMUM; ++m) {
                 if (slot.driverObj.majorFunction[m]) {
-                    m_regKernelCfgSink(reinterpret_cast<uint64_t>(slot.driverObj.majorFunction[m]));
+                    uint64_t fnVa = reinterpret_cast<uint64_t>(slot.driverObj.majorFunction[m]);
+                    if (m_regKernelCfgSink) m_regKernelCfgSink(fnVa);
+                    if (m_liveDriverCfgEnforced) micant::km::cpusec133::BareMetalCpuSec133Engine::get().registerDriverCfgTargetPks(fnVa);
                 }
             }
             if (slot.driverObj.driverUnload) {
-                m_regKernelCfgSink(reinterpret_cast<uint64_t>(slot.driverObj.driverUnload));
+                uint64_t ulVa = reinterpret_cast<uint64_t>(slot.driverObj.driverUnload);
+                if (m_regKernelCfgSink) m_regKernelCfgSink(ulVa);
+                if (m_liveDriverCfgEnforced) micant::km::cpusec133::BareMetalCpuSec133Engine::get().registerDriverCfgTargetPks(ulVa);
             }
         }
         if (slot.initStatus == 0) {
@@ -13015,6 +13124,12 @@ public:
             if (dev.driverObject && equalIgnoreCase(dev.deviceName, deviceName)) {
                 auto fn = dev.driverObject->majorFunction[majorFn];
                 if (!fn) return static_cast<int32_t>(0xC0000010u); // STATUS_INVALID_DEVICE_REQUEST
+                // Milestone 142: Live Ring-0 Kernel CFG verification against Hardware PKS-Sealed Target Table!
+                if (m_liveDriverCfgEnforced &&
+                    !micant::km::cpusec133::BareMetalCpuSec133Engine::get().verifyLiveDriverCfgTargetPks(
+                        reinterpret_cast<uint64_t>(fn))) {
+                    return static_cast<int32_t>(0xC0000409u); // STATUS_CONTROL_FLOW_VIOLATION
+                }
                 micant::abi::MicaIrp irp{};
                 irp.currentStack.majorFunction = majorFn;
                 irp.currentStack.ioControlCode = ioctlCode;

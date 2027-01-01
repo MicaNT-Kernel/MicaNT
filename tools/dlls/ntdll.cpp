@@ -117,6 +117,7 @@
 #include "micant/shared/abi/io_hotpath139.hpp"
 #include "micant/shared/abi/ob_hotpath140.hpp"
 #include "micant/shared/abi/sched_hotpath141.hpp"
+#include "micant/shared/abi/cpusec_hotpath142.hpp"
 #include "micant/shared/abi/pnp_power76.hpp"
 #include "micant/shared/abi/dns_trust77.hpp"
 #include "micant/shared/abi/proc_env.hpp"
@@ -6094,6 +6095,35 @@ __declspec(dllexport) uint64_t NtQuerySchedHotPath141Mica(
 ) noexcept {
     if (!outTel || outLen < sizeof(micant::abi::MicaSchedHotPath141Telemetry)) return NT_STATUS_INVALID_PARAMETER;
     return NtSyscall3(0x193, reinterpret_cast<uint64_t>(outTel), outLen, 0);
+}
+
+// ============================================================================
+// Milestone 142: Pillar 3 CPU Security & VBS/HVCI True 100% Live Hot-Path
+//   (VTL1 Service [0x194], CFG/PKS Probe [0x195], Telemetry [0x196])
+// ============================================================================
+
+__declspec(dllexport) uint64_t NtVtl1SecureService142Mica(
+    micant::abi::MicaVtl1Service142Req* req,
+    uint32_t reqLen
+) noexcept {
+    if (!req || reqLen < sizeof(micant::abi::MicaVtl1Service142Req)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x194, reinterpret_cast<uint64_t>(req), reqLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtTriggerCpuSecHotPath142ProbeMica(
+    micant::abi::MicaCpuSecProbe142Resp* outResp,
+    uint32_t outLen
+) noexcept {
+    if (!outResp || outLen < sizeof(micant::abi::MicaCpuSecProbe142Resp)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x195, reinterpret_cast<uint64_t>(outResp), outLen, 0);
+}
+
+__declspec(dllexport) uint64_t NtQueryCpuSecHotPath142Mica(
+    micant::abi::MicaCpuSecHotPath142Telemetry* outTel,
+    uint32_t outLen
+) noexcept {
+    if (!outTel || outLen < sizeof(micant::abi::MicaCpuSecHotPath142Telemetry)) return NT_STATUS_INVALID_PARAMETER;
+    return NtSyscall3(0x196, reinterpret_cast<uint64_t>(outTel), outLen, 0);
 }
 
 // Auto-armed by Ring-0 PE loader for EVERY process (runs on BSP and Physical AP Cores 1..3!).

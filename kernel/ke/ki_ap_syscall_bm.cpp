@@ -3024,6 +3024,15 @@ static uint64_t KiApSyscallDispatchImpl(
         frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
         return 0;
     }
+    if (ssn == 0x196) { // Milestone 142: NtQueryCpuSecHotPath142Mica from any AP core!
+        if (arg1 == 0 || arg2 < sizeof(micant::abi::MicaCpuSecHotPath142Telemetry)) {
+            frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER; return 0;
+        }
+        micant::abi::MicaCpuSecHotPath142Telemetry tel{};
+        HalpFillCpuSecHotPath142Telemetry(tel, true);
+        frame->rax = ApCopyToUser(th, ownerProc, arg1, &tel, sizeof(tel)) ? 0ULL : 0xC0000005ULL;
+        return 0;
+    }
     if (ssn == 0x67 && !isCr3Proc) { // Milestone 72: Multi-Core AP NtAlpcCreatePort
         micant::abi::MicaAlpcCreatePortReq req{};
         if (!ApCopyFromUser(th, ownerProc, &req, arg1, sizeof(req))) { frame->rax = 0xC0000005ULL; return 0; }

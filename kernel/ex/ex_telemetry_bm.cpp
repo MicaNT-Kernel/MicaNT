@@ -2033,6 +2033,40 @@ void HalpFillSchedHotPath141Telemetry(
     tel.wdk760Calls           = micant::km::sys_loader::BareMetalSysDriverLoader::get().getWdk760Calls();
 }
 
+void HalpFillCpuSecHotPath142Telemetry(
+    micant::abi::MicaCpuSecHotPath142Telemetry& tel,
+    bool isAp
+) noexcept {
+    static volatile uint32_t s_apCpuSec142Calls = 0u;
+    if (isAp) __atomic_add_fetch(&s_apCpuSec142Calls, 1u, __ATOMIC_RELAXED);
+
+    std::memset(&tel, 0, sizeof(tel));
+    tel.magic          = micant::abi::MICA_M142_CPUSECHP_MAGIC;
+    tel.version        = micant::abi::MICA_M142_CPUSECHP_VERSION;
+    tel.wdkExportCount = 768u;
+
+    const auto& c133   = micant::km::cpusec133::BareMetalCpuSec133Engine::get();
+    const auto& csec   = micant::km::cpu_sec_baremetal::BareMetalCpuSecurityEngine::get();
+    const auto& sysLdr = micant::km::sys_loader::BareMetalSysDriverLoader::get();
+
+    tel.vtl1EnclaveReady         = c133.isVtl1EnclaveReady() ? 1u : 0u;
+    tel.pksCfgTableSealed        = c133.isPksCfgSealed() ? 1u : 0u;
+    tel.pksTamperFaultErr        = c133.getPksCfgTamperErr();
+    tel.liveDriverCfgTargetCount = c133.getLiveDriverCfgTargetCount();
+    tel.specCtrlMsrPresent       = (csec.getIbpbBarriersTotal() > 0ULL) ? 1u : 0u;
+    tel.vtl1ServiceCallsTotal    = c133.getVtl1ServiceCallsTotal();
+    tel.vtl1KeyNpfTrapsTotal     = c133.getVtl1KeyNpfTrapsTotal();
+    tel.liveDriverCfgChecks      = c133.getLiveDriverCfgChecks();
+    tel.liveDriverCfgBlocked     = c133.getLiveDriverCfgBlocked();
+    tel.pksUnsealWriteResealOps  = c133.getPksUnsealWriteResealOps();
+    tel.crossPidContextSwitches  = csec.getCrossPidSwitchesTotal();
+    tel.ibpbBarriersTotal        = csec.getIbpbBarriersTotal();
+    tel.kptiEntriesTotal         = micant::km::cpu_sec_baremetal::g_kvaTrampolineState.entriesTotal;
+    tel.pksCurrentPkrs           = c133.querySupervisorProtectionKeys();
+    tel.apQueryCalls             = __atomic_load_n(&s_apCpuSec142Calls, __ATOMIC_ACQUIRE);
+    tel.wdk768Calls              = sysLdr.getWdk768Calls();
+}
+
 KernelTuSingletonAddrs ExProbeTuSingletons74() noexcept {
     return HalpCaptureLocalSingletons74();
 }
