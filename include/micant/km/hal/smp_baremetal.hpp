@@ -1404,6 +1404,7 @@ public:
 
         *reinterpret_cast<uint64_t*>(tebMem + 0x08) = stackTopVa;  // NtTib.StackBase
         *reinterpret_cast<uint64_t*>(tebMem + 0x10) = stackBaseVa; // NtTib.StackLimit
+        *reinterpret_cast<uint64_t*>(tebMem + 0x170) = stackBaseVa; // DeallocationStack low limit
         *reinterpret_cast<uint64_t*>(tebMem + 0x30) = tebVa;       // NtTib.Self
         *reinterpret_cast<uint32_t*>(tebMem + 0x40) = ownerPid;    // ClientId.UniqueProcess
         *reinterpret_cast<uint32_t*>(tebMem + 0x48) = tid;         // ClientId.UniqueThread

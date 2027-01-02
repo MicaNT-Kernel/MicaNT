@@ -112,7 +112,8 @@ namespace {
 static constexpr uint32_t UCRT_HEAP_ZERO_MEMORY = 0x00000008u;
 static constexpr size_t   UCRT_IOBUF_SIZE       = 4096u;
 static constexpr size_t   UCRT_MAX_ATEXIT       = 32u;
-static constexpr size_t   UCRT_MAX_OPEN_FILES   = 32u;
+static constexpr size_t   UCRT_MAX_OPEN_FILES   = 128u;
+static constexpr size_t   UCRT_MAX_FDS          = 128u;
 
 static constexpr int UCRT_ENOENT = 2;
 static constexpr int UCRT_EBADF  = 9;
@@ -765,8 +766,42 @@ __declspec(dllexport) void* __acrt_iob_func(unsigned idx) noexcept {
     return (idx < 3u) ? static_cast<void*>(&s_stdFiles[idx]) : nullptr;
 }
 
-__declspec(dllexport) void* fopen(const char* filename, const char* mode) noexcept {
-    if (!filename || !mode || !filename[0] || !mode[0]) {
+struct UcrtFdEntry {
+    bool     inUse;
+    uint32_t flags;
+    void*    hFile;
+};
+static UcrtFdEntry s_ucrtFds[UCRT_MAX_FDS]{};
+
+static int ucrtAllocFdForHandle(void* hFile, uint32_t fflags) noexcept {
+    ucrtLockAcquire();
+    int outFd = -1;
+    for (size_t i = 0u; i < UCRT_MAX_FDS; ++i) {
+        if (!s_ucrtFds[i].inUse) {
+            s_ucrtFds[i].inUse = true;
+            s_ucrtFds[i].flags = fflags;
+            s_ucrtFds[i].hFile = hFile;
+            outFd = static_cast<int>(i + 3u);
+            break;
+        }
+    }
+    ucrtLockRelease();
+    return outFd;
+}
+
+static void ucrtReleaseFdSlotOnly(int fd) noexcept {
+    if (fd < 3) return;
+    size_t idx = static_cast<size_t>(fd - 3);
+    if (idx >= UCRT_MAX_FDS) return;
+    ucrtLockAcquire();
+    s_ucrtFds[idx].inUse = false;
+    s_ucrtFds[idx].hFile = nullptr;
+    s_ucrtFds[idx].flags = 0u;
+    ucrtLockRelease();
+}
+
+static void* ucrtFopenWideImpl(const wchar_t* wpath, const char* mode) noexcept {
+    if (!wpath || !mode || !wpath[0] || !mode[0]) {
         *_errno() = UCRT_EINVAL;
         return nullptr;
     }
@@ -775,6 +810,7 @@ __declspec(dllexport) void* fopen(const char* filename, const char* mode) noexce
     uint32_t access = 0u;
     uint32_t disp   = 3u; // OPEN_EXISTING
     bool plus = (strchr(mode, '+') != nullptr);
+    bool excl = (strchr(mode, 'x') != nullptr);
     if (mode[0] == 'r') {
         fflags = FFLAG_READ | (plus ? FFLAG_WRITE : 0u);
         access = 0x80000000u | (plus ? 0x40000000u : 0u);
@@ -782,7 +818,7 @@ __declspec(dllexport) void* fopen(const char* filename, const char* mode) noexce
     } else if (mode[0] == 'w') {
         fflags = FFLAG_WRITE | (plus ? FFLAG_READ : 0u);
         access = 0x40000000u | (plus ? 0x80000000u : 0u);
-        disp   = 2u; // CREATE_ALWAYS
+        disp   = excl ? 1u /*CREATE_NEW*/ : 2u /*CREATE_ALWAYS*/;
     } else if (mode[0] == 'a') {
         fflags = FFLAG_WRITE | FFLAG_APPEND | (plus ? FFLAG_READ : 0u);
         access = 0x40000000u | (plus ? 0x80000000u : 0u);
@@ -791,14 +827,6 @@ __declspec(dllexport) void* fopen(const char* filename, const char* mode) noexce
         *_errno() = UCRT_EINVAL;
         return nullptr;
     }
-
-    wchar_t wpath[260]{};
-    size_t i = 0u;
-    while (filename[i] && i + 1u < 260u) {
-        wpath[i] = static_cast<wchar_t>(static_cast<unsigned char>(filename[i]));
-        ++i;
-    }
-    wpath[i] = 0;
 
     void* hFile = CreateFileW(wpath, access, 3u /*FILE_SHARE_READ|WRITE*/, nullptr, disp, 0x80u, nullptr);
     if (!hFile || hFile == reinterpret_cast<void*>(-1)) {
@@ -811,11 +839,19 @@ __declspec(dllexport) void* fopen(const char* filename, const char* mode) noexce
         (void)SetFilePointerEx(hFile, 0, &endPos, 2u /*FILE_END*/);
     }
 
+    int fd = ucrtAllocFdForHandle(hFile, fflags);
+    if (fd < 0) {
+        CloseHandle(hFile);
+        *_errno() = UCRT_ENOMEM;
+        return nullptr;
+    }
+
     auto* f = static_cast<MicaCrtFile*>(calloc(1u, sizeof(MicaCrtFile)));
     auto* b = static_cast<uint8_t*>(malloc(UCRT_IOBUF_SIZE));
     if (!f || !b) {
         if (b) free(b);
         if (f) free(f);
+        ucrtReleaseFdSlotOnly(fd);
         CloseHandle(hFile);
         *_errno() = UCRT_ENOMEM;
         return nullptr;
@@ -829,7 +865,7 @@ __declspec(dllexport) void* fopen(const char* filename, const char* mode) noexce
     f->bufPos    = 0u;
     f->bufLen    = 0u;
     f->ungetChar = -1;
-    f->ownedFd   = -1;
+    f->ownedFd   = fd;
 
     ucrtLockAcquire();
     for (size_t s = 0u; s < UCRT_MAX_OPEN_FILES; ++s) {
@@ -837,6 +873,21 @@ __declspec(dllexport) void* fopen(const char* filename, const char* mode) noexce
     }
     ucrtLockRelease();
     return f;
+}
+
+__declspec(dllexport) void* fopen(const char* filename, const char* mode) noexcept {
+    if (!filename || !mode || !filename[0] || !mode[0]) {
+        *_errno() = UCRT_EINVAL;
+        return nullptr;
+    }
+    wchar_t wpath[512]{};
+    size_t i = 0u;
+    while (filename[i] && i + 1u < 512u) {
+        wpath[i] = static_cast<wchar_t>(static_cast<unsigned char>(filename[i]));
+        ++i;
+    }
+    wpath[i] = 0;
+    return ucrtFopenWideImpl(wpath, mode);
 }
 
 __declspec(dllexport) int fflush(void* stream) noexcept {
@@ -848,25 +899,6 @@ __declspec(dllexport) int fflush(void* stream) noexcept {
         return rc;
     }
     return ucrtFlushInternal(static_cast<MicaCrtFile*>(stream));
-}
-
-static constexpr size_t UCRT_MAX_FDS = 32u;
-struct UcrtFdEntry {
-    bool     inUse;
-    uint32_t flags;
-    void*    hFile;
-};
-static UcrtFdEntry s_ucrtFds[UCRT_MAX_FDS]{};
-
-static void ucrtReleaseFdSlotOnly(int fd) noexcept {
-    if (fd < 3) return;
-    size_t idx = static_cast<size_t>(fd - 3);
-    if (idx >= UCRT_MAX_FDS) return;
-    ucrtLockAcquire();
-    s_ucrtFds[idx].inUse = false;
-    s_ucrtFds[idx].hFile = nullptr;
-    s_ucrtFds[idx].flags = 0u;
-    ucrtLockRelease();
 }
 
 __declspec(dllexport) int fclose(void* stream) noexcept {
@@ -1441,7 +1473,7 @@ __declspec(dllexport) int _fileno(void* stream) noexcept {
     if (stream == &s_stdFiles[2]) return 2;
     auto* f = static_cast<MicaCrtFile*>(stream);
     if (!f || f->magic != UCRT_FILE_MAGIC) return -1;
-    return (f->ownedFd >= 0) ? f->ownedFd : 3;
+    return (f->ownedFd >= 0) ? f->ownedFd : -1;
 }
 
 __declspec(dllexport) int _setmode(int /*fd*/, int mode) noexcept { return mode; }
@@ -2046,11 +2078,9 @@ __declspec(dllexport) int64_t _ftelli64(void* stream) noexcept {
 
 __declspec(dllexport) void* _wfopen(const wchar_t* filename, const wchar_t* mode) noexcept {
     if (!filename || !mode) { *_errno() = UCRT_EINVAL; return nullptr; }
-    char narrowPath[260]{};
     char narrowMode[16]{};
-    ucrtNarrowCopy(narrowPath, sizeof(narrowPath), filename);
     ucrtNarrowCopy(narrowMode, sizeof(narrowMode), mode);
-    return fopen(narrowPath, narrowMode);
+    return ucrtFopenWideImpl(filename, narrowMode);
 }
 
 __declspec(dllexport) int getc(void* stream) noexcept {
@@ -2490,22 +2520,6 @@ static constexpr double UCRT_LN2     = 0.6931471805599453094172321214582;
 static constexpr double UCRT_INV_LN2 = 1.4426950408889634073599246810019;
 static constexpr double UCRT_LN10    = 2.3025850929940456840179914546844;
 
-static int ucrtAllocFdForHandle(void* hFile, uint32_t fflags) noexcept {
-    ucrtLockAcquire();
-    int outFd = -1;
-    for (size_t i = 0u; i < UCRT_MAX_FDS; ++i) {
-        if (!s_ucrtFds[i].inUse) {
-            s_ucrtFds[i].inUse = true;
-            s_ucrtFds[i].flags = fflags;
-            s_ucrtFds[i].hFile = hFile;
-            outFd = static_cast<int>(i + 3u);
-            break;
-        }
-    }
-    ucrtLockRelease();
-    return outFd;
-}
-
 static void* ucrtFdToHandle(int fd) noexcept {
     ucrtEnsureStdFiles();
     if (fd >= 0 && fd < 3) return s_stdFiles[fd].hFile;
@@ -2908,12 +2922,19 @@ __declspec(dllexport) void* _wfreopen(const wchar_t* path, const wchar_t* mode, 
     if (!nf) return nullptr;
     auto* nfCrt = static_cast<MicaCrtFile*>(nf);
     if ((f->flags & FFLAG_STD) == 0u && f->hFile && f->hFile != reinterpret_cast<void*>(-1)) {
+        if (f->ownedFd >= 3) ucrtReleaseFdSlotOnly(f->ownedFd);
         (void)CloseHandle(f->hFile);
     }
-    f->hFile = nfCrt->hFile;
-    f->flags = (f->flags & FFLAG_STD) | (nfCrt->flags & ~FFLAG_STD);
-    f->bufPos = 0u; f->bufLen = 0u; f->ungetChar = -1;
-    nfCrt->hFile = nullptr;
+    f->hFile   = nfCrt->hFile;
+    f->flags   = (f->flags & FFLAG_STD) | (nfCrt->flags & ~FFLAG_STD);
+    f->bufPos  = 0u; f->bufLen = 0u; f->ungetChar = -1;
+    if ((f->flags & FFLAG_STD) == 0u) {
+        f->ownedFd = nfCrt->ownedFd;
+    } else if (nfCrt->ownedFd >= 3) {
+        ucrtReleaseFdSlotOnly(nfCrt->ownedFd);
+    }
+    nfCrt->ownedFd = -1;
+    nfCrt->hFile   = nullptr;
     (void)fclose(nfCrt);
     return f;
 }
@@ -3630,10 +3651,27 @@ __declspec(dllexport) double pow(double x, double y) noexcept {
     if (y == 0.0) return 1.0;
     if (x == 1.0) return 1.0;
     if (ucrtIsNaN(x) || ucrtIsNaN(y)) return ucrtQNaN();
+    if (y == 1.0) return x;
+    if (y == -1.0) return 1.0 / x;
+    if (y == 2.0) return x * x;
     if (x == 0.0) return (y > 0.0) ? 0.0 : ucrtPosInf();
-    bool negX = (x < 0.0);
-    if (negX) {
-        double iy = trunc(y);
+    if (y == 0.5)  return (x > 0.0) ? sqrt(x) : ucrtQNaN();
+    if (y == -0.5) return (x > 0.0) ? (1.0 / sqrt(x)) : ucrtQNaN();
+    double iy = trunc(y);
+    if (iy == y && fabs(iy) <= 1024.0) {
+        int n = static_cast<int>(iy);
+        bool inv = (n < 0);
+        uint32_t expU = static_cast<uint32_t>(inv ? -n : n);
+        double base = x;
+        double res  = 1.0;
+        while (expU > 0u) {
+            if (expU & 1u) res *= base;
+            base *= base;
+            expU >>= 1u;
+        }
+        return inv ? (1.0 / res) : res;
+    }
+    if (x < 0.0) {
         if (iy != y) return ucrtQNaN();
         double mag = exp(y * log(-x));
         bool odd = (fmod(fabs(iy), 2.0) == 1.0);

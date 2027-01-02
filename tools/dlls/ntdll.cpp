@@ -1817,6 +1817,25 @@ static inline micant::abi::MicaPebLdrTable* NtGetPebLdrTable() noexcept {
 using LdrDllMainFn     = bool (*)(void*, uint32_t, void*) noexcept;
 using LdrTlsCallbackFn = void (*)(void*, uint32_t, void*) noexcept;
 
+static void LdrInvokeModuleTlsCallbacks(uint64_t imageBase, uint32_t sizeOfImage) noexcept {
+    if (imageBase == 0ULL || sizeOfImage < 0x100u) return;
+    const auto* base = reinterpret_cast<const uint8_t*>(imageBase);
+    if (base[0] != 'M' || base[1] != 'Z') return;
+    uint32_t peOff = *reinterpret_cast<const uint32_t*>(base + 0x3C);
+    if (peOff + 0x108u > sizeOfImage) return;
+    if (*reinterpret_cast<const uint32_t*>(base + peOff) != 0x00004550u) return;
+    // PE32+ OptionalHeader starts at peOff+24; DataDirectory[9] (TLS) is at +112 + 9*8 = +184 -> peOff+208
+    uint32_t tlsRva = *reinterpret_cast<const uint32_t*>(base + peOff + 24u + 112u + 9u * 8u);
+    if (tlsRva == 0u || tlsRva + 40u > sizeOfImage) return;
+    // IMAGE_TLS_DIRECTORY64.AddressOfCallBacks is at offset +24
+    uint64_t cbArrayVa = *reinterpret_cast<const uint64_t*>(base + tlsRva + 24u);
+    if (cbArrayVa < imageBase || cbArrayVa + 8u > imageBase + sizeOfImage) return;
+    const auto* cbs = reinterpret_cast<const LdrTlsCallbackFn*>(cbArrayVa);
+    for (uint32_t k = 0u; k < 16u && cbs[k] != nullptr; ++k) {
+        cbs[k](reinterpret_cast<void*>(imageBase), micant::abi::MICA_DLL_PROCESS_ATTACH, nullptr);
+    }
+}
+
 __declspec(dllexport) void LdrInitializeThunk() noexcept {
     auto* tbl = NtGetPebLdrTable();
     if (!tbl || tbl->count == 0u) {
@@ -1826,14 +1845,18 @@ __declspec(dllexport) void LdrInitializeThunk() noexcept {
     uint32_t cnt = tbl->count;
     if (cnt > micant::abi::MICA_PEB_LDR_MAX_MODULES) cnt = micant::abi::MICA_PEB_LDR_MAX_MODULES;
 
-    // 1. Run DllMain(DLL_PROCESS_ATTACH) for all statically bound DLLs (in load order, skipping ntdll/exe)
-    for (uint32_t i = 1u; i < cnt; ++i) {
-        auto& e = tbl->entries[i];
-        if (e.imageBase != 0ULL && e.entryPointVa != 0ULL &&
-            (e.flags & micant::abi::MICA_LDR_FLAG_DLLMAIN_CALLED) == 0u) {
+    // 1. Run TLS callbacks & DllMain(DLL_PROCESS_ATTACH) bottom-up (dependencies before dependents, e.g. kernel32/ucrtbase before python314.dll!)
+    for (uint32_t i = cnt; i > 1u; --i) {
+        auto& e = tbl->entries[i - 1u];
+        if (e.imageBase != 0ULL && (e.flags & micant::abi::MICA_LDR_FLAG_DLLMAIN_CALLED) == 0u) {
             e.flags |= micant::abi::MICA_LDR_FLAG_DLLMAIN_CALLED;
-            auto dllMain = reinterpret_cast<LdrDllMainFn>(e.entryPointVa);
-            (void)dllMain(reinterpret_cast<void*>(e.imageBase), micant::abi::MICA_DLL_PROCESS_ATTACH, nullptr);
+            if ((e.flags & micant::abi::MICA_LDR_FLAG_HAS_TLS) != 0u) {
+                LdrInvokeModuleTlsCallbacks(e.imageBase, e.sizeOfImage);
+            }
+            if (e.entryPointVa != 0ULL) {
+                auto dllMain = reinterpret_cast<LdrDllMainFn>(e.entryPointVa);
+                (void)dllMain(reinterpret_cast<void*>(e.imageBase), micant::abi::MICA_DLL_PROCESS_ATTACH, nullptr);
+            }
         }
     }
 

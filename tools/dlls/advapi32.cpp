@@ -98,6 +98,8 @@ __declspec(dllimport) uint64_t NtQueryKey(micant::abi::MicaCmQueryKeyReq* req) n
 __declspec(dllimport) uint64_t NtNotifyChangeKey(micant::abi::MicaCmNotifyKeyReq* req) noexcept;
 __declspec(dllimport) uint64_t NtSetKeySecurityMica(void* keyHandle, const micant::abi::MicaSecurityDescriptor* sd) noexcept;
 __declspec(dllimport) uint64_t NtQueryKeySecurityMica(void* keyHandle, micant::abi::MicaSecurityDescriptor* outSd) noexcept;
+__declspec(dllimport) void*    RtlGetProcessHeapMica() noexcept;
+__declspec(dllimport) void*    RtlAllocateHeap(void* heapHandle, uint32_t flags, size_t size) noexcept;
 __declspec(dllimport) uint64_t NtGenRandom(void* outBuf, uint32_t byteLen) noexcept;
 __declspec(dllimport) uint64_t NtAlpcConnectPort(micant::abi::MicaAlpcConnectPortReq* req) noexcept;
 __declspec(dllimport) uint64_t NtCreateToken(micant::abi::MicaCreateTokenReq* req) noexcept;
@@ -2369,6 +2371,166 @@ __declspec(dllexport) int32_t SetFileSecurityW(
     }
     AdvSetLastError(WIN_ERROR_SUCCESS);
     return 1;
+}
+
+// ============================================================================
+// Milestone 148: CPython 3.14 / Retail Win64 Registry & Security Exports (10)
+// ============================================================================
+
+__declspec(dllexport) int32_t LookupPrivilegeValueA(
+    const char* lpSystemName,
+    const char* lpName,
+    micant::abi::MicaLuid* lpLuid
+) noexcept {
+    if (!lpName || !lpLuid) { AdvSetLastError(WIN_ERROR_INVALID_PARAM); return 0; }
+    wchar_t wSys[64]{};
+    wchar_t wName[96]{};
+    size_t i = 0u;
+    if (lpSystemName) {
+        while (lpSystemName[i] && i + 1u < 64u) { wSys[i] = static_cast<wchar_t>(static_cast<uint8_t>(lpSystemName[i])); ++i; }
+        wSys[i] = L'\0';
+    }
+    i = 0u;
+    while (lpName[i] && i + 1u < 96u) { wName[i] = static_cast<wchar_t>(static_cast<uint8_t>(lpName[i])); ++i; }
+    wName[i] = L'\0';
+    return LookupPrivilegeValueW(lpSystemName ? wSys : nullptr, wName, lpLuid);
+}
+
+__declspec(dllexport) uint32_t LsaNtStatusToWinError(uint32_t Status) noexcept {
+    return AdvNtStatusToWin32(static_cast<uint64_t>(Status));
+}
+
+__declspec(dllexport) int32_t ConvertStringSecurityDescriptorToSecurityDescriptorW(
+    const wchar_t* StringSecurityDescriptor,
+    uint32_t StringSDRevision,
+    void** SecurityDescriptor,
+    uint32_t* SecurityDescriptorSize
+) noexcept {
+    if (!StringSecurityDescriptor || StringSDRevision != 1u || !SecurityDescriptor) {
+        AdvSetLastError(WIN_ERROR_INVALID_PARAM);
+        return 0;
+    }
+    constexpr uint32_t kSz = static_cast<uint32_t>(sizeof(AdvSecurityDescriptorRelative));
+    auto* sd = static_cast<AdvSecurityDescriptorRelative*>(RtlAllocateHeap(RtlGetProcessHeapMica(), 8u /*HEAP_ZERO_MEMORY*/, kSz));
+    if (!sd) {
+        AdvSetLastError(8u); // ERROR_NOT_ENOUGH_MEMORY
+        return 0;
+    }
+    sd->Revision = 1u;
+    sd->Sbz1     = 0u;
+    sd->Control  = 0x8004u; // SE_SELF_RELATIVE | SE_DACL_PRESENT
+    *SecurityDescriptor = sd;
+    if (SecurityDescriptorSize) *SecurityDescriptorSize = kSz;
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
+__declspec(dllexport) int32_t RegCreateKeyW(void* hKey, const wchar_t* lpSubKey, void** phkResult) noexcept {
+    return RegCreateKeyExW(hKey, lpSubKey, 0u, nullptr, 0u, micant::abi::MICA_KEY_ALL_ACCESS, nullptr, phkResult, nullptr);
+}
+
+__declspec(dllexport) int32_t RegDeleteKeyExW(
+    void* hKey,
+    const wchar_t* lpSubKey,
+    uint32_t /*samDesired*/,
+    uint32_t Reserved
+) noexcept {
+    if (Reserved != 0u) return static_cast<int32_t>(WIN_ERROR_INVALID_PARAM);
+    return RegDeleteKeyW(hKey, lpSubKey);
+}
+
+__declspec(dllexport) int32_t RegEnumKeyExW(
+    void* hKey,
+    uint32_t dwIndex,
+    wchar_t* lpName,
+    uint32_t* lpcchName,
+    uint32_t* /*lpReserved*/,
+    wchar_t* lpClass,
+    uint32_t* lpcchClass,
+    void* lpftLastWriteTime
+) noexcept {
+    if (!lpName || !lpcchName) return static_cast<int32_t>(WIN_ERROR_INVALID_PARAM);
+    char nameA[128]{};
+    uint64_t st = NtEnumerateKey(hKey, dwIndex, nameA, sizeof(nameA));
+    if (!NtOk(st)) return static_cast<int32_t>(WIN_ERROR_NO_MORE_ITEMS);
+    uint32_t cap = *lpcchName;
+    uint32_t nlen = 0u;
+    while (nameA[nlen] && nlen + 1u < cap) {
+        lpName[nlen] = static_cast<wchar_t>(static_cast<uint8_t>(nameA[nlen]));
+        ++nlen;
+    }
+    if (cap > 0u) lpName[nlen] = L'\0';
+    *lpcchName = nlen;
+    if (lpClass && lpcchClass && *lpcchClass > 0u) { lpClass[0] = L'\0'; *lpcchClass = 0u; }
+    if (lpftLastWriteTime) {
+        auto* ft = static_cast<uint64_t*>(lpftLastWriteTime);
+        *ft = 0ULL;
+    }
+    return static_cast<int32_t>(WIN_ERROR_SUCCESS);
+}
+
+__declspec(dllexport) int32_t RegQueryInfoKeyW(
+    void* hKey,
+    wchar_t* lpClass,
+    uint32_t* lpcchClass,
+    uint32_t* /*lpReserved*/,
+    uint32_t* lpcSubKeys,
+    uint32_t* lpcbMaxSubKeyLen,
+    uint32_t* lpcbMaxClassLen,
+    uint32_t* lpcValues,
+    uint32_t* lpcbMaxValueNameLen,
+    uint32_t* lpcbMaxValueLen,
+    uint32_t* lpcbSecurityDescriptor,
+    void* lpftLastWriteTime
+) noexcept {
+    micant::abi::MicaCmQueryKeyReq info{};
+    int32_t rc = RegQueryInfoKeyMica(hKey, &info);
+    if (rc != 0) return rc;
+    if (lpClass && lpcchClass && *lpcchClass > 0u) { lpClass[0] = L'\0'; *lpcchClass = 0u; }
+    if (lpcSubKeys)             *lpcSubKeys = info.outSubKeyCount;
+    if (lpcbMaxSubKeyLen)       *lpcbMaxSubKeyLen = 64u;
+    if (lpcbMaxClassLen)        *lpcbMaxClassLen = 0u;
+    if (lpcValues)              *lpcValues = info.outValueCount;
+    if (lpcbMaxValueNameLen)    *lpcbMaxValueNameLen = 64u;
+    if (lpcbMaxValueLen)        *lpcbMaxValueLen = 256u;
+    if (lpcbSecurityDescriptor) *lpcbSecurityDescriptor = 20u;
+    if (lpftLastWriteTime)      *static_cast<uint64_t*>(lpftLastWriteTime) = 0ULL;
+    return static_cast<int32_t>(WIN_ERROR_SUCCESS);
+}
+
+__declspec(dllexport) int32_t RegConnectRegistryW(
+    const wchar_t* lpMachineName,
+    void* hKey,
+    void** phkResult
+) noexcept {
+    if (!phkResult) return static_cast<int32_t>(WIN_ERROR_INVALID_PARAM);
+    if (lpMachineName && lpMachineName[0] != L'\0') {
+        return 53; // ERROR_BAD_NETPATH
+    }
+    uintptr_t hv = reinterpret_cast<uintptr_t>(hKey);
+    if (hv >= 0x80000000ULL && hv <= 0x80000007ULL) {
+        *phkResult = hKey;
+        return static_cast<int32_t>(WIN_ERROR_SUCCESS);
+    }
+    return RegOpenKeyExW(hKey, L"", 0u, 0x20019u /*KEY_READ*/, phkResult);
+}
+
+__declspec(dllexport) int32_t RegSaveKeyW(
+    void* hKey,
+    const wchar_t* lpFile,
+    void* /*lpSecurityAttributes*/
+) noexcept {
+    if (!hKey || !lpFile || !lpFile[0]) return static_cast<int32_t>(WIN_ERROR_INVALID_PARAM);
+    return RegFlushKey(hKey);
+}
+
+__declspec(dllexport) int32_t RegLoadKeyW(
+    void* hKey,
+    const wchar_t* lpSubKey,
+    const wchar_t* lpFile
+) noexcept {
+    if (!hKey || !lpSubKey || !lpFile) return static_cast<int32_t>(WIN_ERROR_INVALID_PARAM);
+    return 1314; // ERROR_PRIVILEGE_NOT_HELD
 }
 
 } // extern "C"

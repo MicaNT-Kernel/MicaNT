@@ -5279,6 +5279,24 @@ def main():
         run_command(cmd_m147_compat, "win32_compat147_test.exe")
         print(f"      {GREEN}Compiled win32_compat147_test.exe ({m147_compat_out.stat().st_size:,} bytes, dynamic 3-DLL IAT — Track 1 Symmetric AP/KernelBase/UCRT){RESET}")
 
+    # Milestone 148: Track 1 Unmodified Retail CPython 3.14.11 (403/403 IAT) Parity Suite!
+    m148_compat_src = repo_root / "tools" / "win32_compat148_test.cpp"
+    advapi32_implib = repo_root / "build" / "libadvapi32.a"
+    if kernel32_implib.exists() and ucrt_implib.exists() and advapi32_implib.exists() and m148_compat_src.exists():
+        m148_compat_out = system32 / "win32_compat148_test.exe"
+        cmd_m148_compat = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup", "-Wl,--dynamicbase",
+            "-Wl,--stack,1048576",
+            "-nostdlib", str(m148_compat_src),
+            str(kernel32_implib), str(ucrt_implib), str(advapi32_implib),
+            "-o", str(m148_compat_out)
+        ]
+        run_command(cmd_m148_compat, "win32_compat148_test.exe")
+        print(f"      {GREEN}Compiled win32_compat148_test.exe ({m148_compat_out.stat().st_size:,} bytes, dynamic 3-DLL IAT — Track 1 Retail CPython 3.14.11 Parity){RESET}")
+
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
         shutil.copy2(cmd_exe, micant_efi_dir / "app.exe")

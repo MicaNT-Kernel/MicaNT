@@ -192,6 +192,14 @@ int main() {
     // ------------------------------------------------------------------
     HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
     HANDLE hIn  = GetStdHandle(STD_INPUT_HANDLE);
+    if (GetFileType(hOut) != FILE_TYPE_CHAR) {
+        HANDLE hConOut = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (hConOut != INVALID_HANDLE_VALUE) hOut = hConOut;
+    }
+    if (GetFileType(hIn) != FILE_TYPE_CHAR) {
+        HANDLE hConIn = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (hConIn != INVALID_HANDLE_VALUE) hIn = hConIn;
+    }
     DWORD mode = 0, mode2 = 0;
     CONSOLE_SCREEN_BUFFER_INFO csbi{};
     wchar_t titleBuf[64]{};

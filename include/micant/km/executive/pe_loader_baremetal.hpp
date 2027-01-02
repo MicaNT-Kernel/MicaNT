@@ -753,7 +753,7 @@ public:
             buildPath(fullPath, sizeof(fullPath), "\\", dllName);
             found = ntfs.findPath(fullPath, dirEnt) && !dirEnt.isDirectory;
         }
-        if (!found || dirEnt.fileSize < sizeof(DosHeader) || dirEnt.fileSize > 8u * 1024u * 1024u) {
+        if (!found || dirEnt.fileSize < sizeof(DosHeader) || dirEnt.fileSize > 16u * 1024u * 1024u) {
             return nullptr;
         }
 

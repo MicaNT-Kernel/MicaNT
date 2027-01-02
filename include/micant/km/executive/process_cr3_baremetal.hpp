@@ -1837,6 +1837,7 @@ public:
         bool mapped = false;
         bool importsOk = false;
         bool allDllsOk = true;
+        bool anyDllHasTls = false;
         uint32_t dllCount = 0;
         uint32_t dllImports = 0;
         uint32_t pid = 0;
@@ -1881,6 +1882,7 @@ public:
                 *reinterpret_cast<uint64_t*>(PROC_VA_TEB + 0x00) = ~0ULL;
                 *reinterpret_cast<uint64_t*>(PROC_VA_TEB + 0x08) = chosenStackBase + PROC_STACK_SIZE;
                 *reinterpret_cast<uint64_t*>(PROC_VA_TEB + 0x10) = chosenStackBase;
+                *reinterpret_cast<uint64_t*>(PROC_VA_TEB + 0x170) = chosenStackGuardLimit; // Full reserved DeallocationStack low limit!
                 *reinterpret_cast<uint64_t*>(PROC_VA_TEB + 0x30) = PROC_VA_TEB;
                 *reinterpret_cast<uint32_t*>(PROC_VA_TEB + 0x40) = pid;
                 *reinterpret_cast<uint32_t*>(PROC_VA_TEB + 0x48) = tid;
@@ -1922,18 +1924,51 @@ public:
                 );
                 *reinterpret_cast<uint64_t*>(PROC_VA_PEB + micant::abi::MICA_PEB_APISET_PTR_OFFSET) = apiSetVa;
 
-                // Canonical Windows x64 Static TLS array (TEB+0x58 ThreadLocalStoragePointer)
+                // Canonical Windows x64 Multi-Module Static TLS array (TEB+0x58 ThreadLocalStoragePointer)
+                // Slot 0 = EXE static TLS; Slots 1..15 = loaded DLLs with IMAGE_DIRECTORY_ENTRY_TLS (e.g. python314.dll)!
                 const uint64_t tlsArrVa  = PROC_VA_PEB + micant::abi::MICA_PEB_TLS_ARRAY_OFFSET;
                 const uint64_t tlsDataVa = PROC_VA_PEB + micant::abi::MICA_PEB_TLS_DATA_OFFSET;
                 auto* tlsArr = reinterpret_cast<uint64_t*>(tlsArrVa);
-                tlsArr[0] = tlsDataVa;
+                uint64_t tlsCursor = tlsDataVa;
+                const uint64_t tlsEndMax = PROC_VA_PEB + micant::abi::MICA_PEB_APISET_TABLE_OFFSET;
+                tlsArr[0] = tlsCursor;
                 if (exeMod.tlsStartVa != 0ULL && exeMod.tlsEndVa > exeMod.tlsStartVa) {
                     size_t rawTlsLen = static_cast<size_t>(exeMod.tlsEndVa - exeMod.tlsStartVa);
-                    if (rawTlsLen > 1920u) rawTlsLen = 1920u;
-                    std::memcpy(reinterpret_cast<void*>(tlsDataVa),
+                    size_t totalTlsLen = rawTlsLen + exeMod.tlsZeroFill;
+                    if (totalTlsLen > 1024u) totalTlsLen = 1024u;
+                    if (rawTlsLen > totalTlsLen) rawTlsLen = totalTlsLen;
+                    std::memcpy(reinterpret_cast<void*>(tlsCursor),
                                 reinterpret_cast<const void*>(exeMod.tlsStartVa), rawTlsLen);
                     slot.exeTlsTemplateVa   = exeMod.tlsStartVa;
                     slot.exeTlsTemplateSize = static_cast<uint32_t>(exeMod.tlsEndVa - exeMod.tlsStartVa);
+                    tlsCursor = (tlsCursor + ((totalTlsLen + 15u) & ~15u));
+                } else {
+                    tlsCursor += 64u;
+                }
+                uint32_t nextTlsIdx = 1u;
+                for (size_t d = 0; d < slot.peLoader.getModuleSlotCap() && nextTlsIdx < 16u; ++d) {
+                    const auto* mod = slot.peLoader.getModule(d);
+                    if (!mod || !mod->inUse) continue;
+                    if (mod->tlsIndexVa != 0ULL || mod->tlsCallbacksVa != 0ULL || mod->tlsStartVa != 0ULL) {
+                        anyDllHasTls = true;
+                        size_t rawLen = (mod->tlsStartVa != 0ULL && mod->tlsEndVa > mod->tlsStartVa)
+                                        ? static_cast<size_t>(mod->tlsEndVa - mod->tlsStartVa) : 0u;
+                        size_t totLen = rawLen + mod->tlsZeroFill;
+                        if (totLen < 64u) totLen = 64u;
+                        totLen = (totLen + 15u) & ~15u;
+                        if (tlsCursor + totLen <= tlsEndMax) {
+                            tlsArr[nextTlsIdx] = tlsCursor;
+                            if (rawLen > 0u && rawLen <= totLen) {
+                                std::memcpy(reinterpret_cast<void*>(tlsCursor),
+                                            reinterpret_cast<const void*>(mod->tlsStartVa), rawLen);
+                            }
+                            if (mod->tlsIndexVa != 0ULL) {
+                                *reinterpret_cast<uint32_t*>(mod->tlsIndexVa) = nextTlsIdx;
+                            }
+                            tlsCursor += totLen;
+                            nextTlsIdx++;
+                        }
+                    }
                 }
                 *reinterpret_cast<uint64_t*>(PROC_VA_TEB + micant::abi::MICA_TEB_TLS_PTR_OFFSET) = tlsArrVa;
 
@@ -2064,9 +2099,9 @@ public:
             __atomic_fetch_add(&m_totalLargeExeLoads, 1u, __ATOMIC_RELAXED);
         }
 
-        // Hardware IRETQ frame: route PE32+ images with static TLS directory through ntdll!LdrInitializeThunk
-        // so PIMAGE_TLS_CALLBACK(DLL_PROCESS_ATTACH) & static DllMain execute BEFORE WinMainEntry!
-        slot.trapFrame.rip    = (exeMod.tlsCallbacksVa != 0ULL && autoLdrInitThunkVa != 0ULL)
+        // Hardware IRETQ frame: route PE32+ images with EXE or DLL static TLS directory through ntdll!LdrInitializeThunk
+        // so PIMAGE_TLS_CALLBACK(DLL_PROCESS_ATTACH) & bottom-up static DllMain execute BEFORE WinMainEntry!
+        slot.trapFrame.rip    = ((exeMod.tlsCallbacksVa != 0ULL || anyDllHasTls) && autoLdrInitThunkVa != 0ULL)
                                 ? autoLdrInitThunkVa
                                 : exeMod.entryPointVa;
         slot.trapFrame.cs     = micant::cpu::SELECTOR_UCODE64;

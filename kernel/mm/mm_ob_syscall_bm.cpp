@@ -606,6 +606,14 @@ uint64_t KiDispatchMmObSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint6
         }
         if (arg2 == micant::abi::MICA_OBJECT_HANDLE_FLAG_CLASS) {
             if (arg3 == 0) return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            if (auto* fh = lookupKernelFileHandle(arg1)) {
+                uint32_t winFlags = fh->handleFlags & (micant::abi::MICA_HANDLE_FLAG_INHERIT | micant::abi::MICA_HANDLE_FLAG_PROTECT_FROM_CLOSE);
+                return micant::km::smap::copyToUser(arg3, &winFlags, sizeof(winFlags)) ? 0ULL : 0xC0000005ULL;
+            }
+            if (arg1 == 0x10ULL || arg1 == 0x14ULL || arg1 == 0x18ULL) {
+                uint32_t winFlags = 0u;
+                return micant::km::smap::copyToUser(arg3, &winFlags, sizeof(winFlags)) ? 0ULL : 0xC0000005ULL;
+            }
             micant::abi::MicaObjectBasicInfo info{};
             uint32_t st = disp.queryObjectBasicInfo(callerPid, arg1, info);
             if (st != 0) return st;
@@ -619,6 +627,15 @@ uint64_t KiDispatchMmObSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint6
     if (ssn == 0x57) { // NtSetInformationObject (SetHandleInformation: Inherit & ProtectFromClose flags)
         auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
         uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        if (auto* fh = lookupKernelFileHandle(arg1)) {
+            uint32_t mask  = static_cast<uint32_t>(arg2) & (micant::abi::MICA_HANDLE_FLAG_INHERIT | micant::abi::MICA_HANDLE_FLAG_PROTECT_FROM_CLOSE);
+            uint32_t flags = static_cast<uint32_t>(arg3) & mask;
+            fh->handleFlags = (fh->handleFlags & ~mask) | flags;
+            return 0ULL;
+        }
+        if (arg1 == 0x10ULL || arg1 == 0x14ULL || arg1 == 0x18ULL) {
+            return 0ULL;
+        }
         if (micant::km::ipc_baremetal::BareMetalPipeManager::isPipeHandle(arg1)) {
             return micant::km::ipc_baremetal::BareMetalPipeManager::get().setHandleInfo(
                 callerPid, arg1, static_cast<uint32_t>(arg2), static_cast<uint32_t>(arg3)

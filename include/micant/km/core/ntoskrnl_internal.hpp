@@ -460,6 +460,7 @@ struct BareMetalFileHandleEntry {
     uint32_t dirEnumCursor{0};
     uint32_t watchLastSeq{0};
     uint32_t dirSnapIdx{0xFFu};
+    uint32_t handleFlags{0};
 };
 
 struct BareMetalDirSnapEntry {

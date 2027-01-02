@@ -1320,11 +1320,11 @@ __declspec(dllexport) void* CreateFileW(
             }
             return *a == L'\0' && *b == L'\0';
         };
-        if (eqCi(dev, L"CONOUT$")) { K32SetLastErrorRaw(0u); return GetStdHandle(0xFFFFFFF5u); }
-        if (eqCi(dev, L"CONIN$"))  { K32SetLastErrorRaw(0u); return GetStdHandle(0xFFFFFFF6u); }
+        if (eqCi(dev, L"CONOUT$")) { K32SetLastErrorRaw(0u); return reinterpret_cast<void*>(0x14ULL); }
+        if (eqCi(dev, L"CONIN$"))  { K32SetLastErrorRaw(0u); return reinterpret_cast<void*>(0x10ULL); }
         if (eqCi(dev, L"CON")) {
             K32SetLastErrorRaw(0u);
-            return GetStdHandle((dwDesiredAccess & 0x40000000u) ? 0xFFFFFFF5u : 0xFFFFFFF6u);
+            return reinterpret_cast<void*>((dwDesiredAccess & 0x40000000u) ? 0x14ULL : 0x10ULL);
         }
     }
 
@@ -8188,24 +8188,49 @@ static bool K32IsStdInputHandle(void* h) noexcept {
     return (hv == 0xFFFFFFF6ULL || hv == 0xFFFFFFFFFFFFFFF6ULL || hv == 0x10ULL || hv == 1ULL);
 }
 
+static bool K32IsStdOutputHandle(void* h) noexcept {
+    uint64_t hv = reinterpret_cast<uint64_t>(h);
+    return (hv == 0xFFFFFFF5ULL || hv == 0xFFFFFFFFFFFFFFF5ULL ||
+            hv == 0xFFFFFFF4ULL || hv == 0xFFFFFFFFFFFFFFF4ULL ||
+            hv == 0x14ULL || hv == 0x18ULL || hv == 2ULL || hv == 3ULL);
+}
+
 __declspec(dllexport) int32_t GetConsoleMode(void* hConsoleHandle, uint32_t* lpMode) noexcept {
     if (!lpMode) { K32SetLastErrorRaw(87u); return 0; }
-    *lpMode = K32IsStdInputHandle(hConsoleHandle) ? s_conInMode : s_conOutMode;
-    K32SetLastErrorRaw(0u);
-    return 1;
+    if (K32IsStdInputHandle(hConsoleHandle)) {
+        *lpMode = s_conInMode;
+        K32SetLastErrorRaw(0u);
+        return 1;
+    }
+    if (K32IsStdOutputHandle(hConsoleHandle)) {
+        *lpMode = s_conOutMode;
+        K32SetLastErrorRaw(0u);
+        return 1;
+    }
+    K32SetLastErrorRaw(6u); // ERROR_INVALID_HANDLE
+    return 0;
 }
 
 __declspec(dllexport) int32_t SetConsoleMode(void* hConsoleHandle, uint32_t dwMode) noexcept {
-    if (K32IsStdInputHandle(hConsoleHandle)) s_conInMode = dwMode;
-    else s_conOutMode = dwMode;
-    K32SetLastErrorRaw(0u);
-    return 1;
+    if (K32IsStdInputHandle(hConsoleHandle)) {
+        s_conInMode = dwMode;
+        K32SetLastErrorRaw(0u);
+        return 1;
+    }
+    if (K32IsStdOutputHandle(hConsoleHandle)) {
+        s_conOutMode = dwMode;
+        K32SetLastErrorRaw(0u);
+        return 1;
+    }
+    K32SetLastErrorRaw(6u);
+    return 0;
 }
 
 __declspec(dllexport) int32_t GetConsoleScreenBufferInfo(
-    void* /*hConsoleOutput*/, Win32ConsoleScreenBufferInfo* lpInfo
+    void* hConsoleOutput, Win32ConsoleScreenBufferInfo* lpInfo
 ) noexcept {
     if (!lpInfo) { K32SetLastErrorRaw(87u); return 0; }
+    if (!K32IsStdOutputHandle(hConsoleOutput)) { K32SetLastErrorRaw(6u); return 0; }
     lpInfo->dwSize              = s_conSize;
     lpInfo->dwCursorPosition    = s_conCursor;
     lpInfo->wAttributes         = s_conAttr;
@@ -8309,6 +8334,7 @@ __declspec(dllexport) int32_t WriteConsoleW(
     void* hConsoleOutput, const void* lpBuffer, uint32_t nNumberOfCharsToWrite,
     uint32_t* lpNumberOfCharsWritten, void* /*lpReserved*/
 ) noexcept {
+    if (!K32IsStdOutputHandle(hConsoleOutput)) { K32SetLastErrorRaw(6u); return 0; }
     if (!lpBuffer && nNumberOfCharsToWrite > 0u) { K32SetLastErrorRaw(87u); return 0; }
     const auto* ws = static_cast<const wchar_t*>(lpBuffer);
     if (s_conLineLen > 0u && s_conLineHandle != hConsoleOutput) {
@@ -8354,8 +8380,9 @@ __declspec(dllexport) int32_t WriteConsoleInputW(
 }
 
 __declspec(dllexport) int32_t PeekConsoleInputW(
-    void* /*hConsoleInput*/, Win32InputRecord* lpBuffer, uint32_t nLength, uint32_t* lpNumberOfEventsRead
+    void* hConsoleInput, Win32InputRecord* lpBuffer, uint32_t nLength, uint32_t* lpNumberOfEventsRead
 ) noexcept {
+    if (!K32IsStdInputHandle(hConsoleInput)) { K32SetLastErrorRaw(6u); return 0; }
     if (!lpBuffer && nLength > 0u) { K32SetLastErrorRaw(87u); return 0; }
     uint32_t cnt = (s_conInCount < nLength) ? s_conInCount : nLength;
     for (uint32_t i = 0u; i < cnt; ++i) {
@@ -8367,8 +8394,9 @@ __declspec(dllexport) int32_t PeekConsoleInputW(
 }
 
 __declspec(dllexport) int32_t ReadConsoleInputW(
-    void* /*hConsoleInput*/, Win32InputRecord* lpBuffer, uint32_t nLength, uint32_t* lpNumberOfEventsRead
+    void* hConsoleInput, Win32InputRecord* lpBuffer, uint32_t nLength, uint32_t* lpNumberOfEventsRead
 ) noexcept {
+    if (!K32IsStdInputHandle(hConsoleInput)) { K32SetLastErrorRaw(6u); return 0; }
     if (!lpBuffer && nLength > 0u) { K32SetLastErrorRaw(87u); return 0; }
     uint32_t cnt = (s_conInCount < nLength) ? s_conInCount : nLength;
     for (uint32_t i = 0u; i < cnt; ++i) {
@@ -8381,7 +8409,8 @@ __declspec(dllexport) int32_t ReadConsoleInputW(
     return 1;
 }
 
-__declspec(dllexport) int32_t GetNumberOfConsoleInputEvents(void* /*hConsoleInput*/, uint32_t* lpcNumberOfEvents) noexcept {
+__declspec(dllexport) int32_t GetNumberOfConsoleInputEvents(void* hConsoleInput, uint32_t* lpcNumberOfEvents) noexcept {
+    if (!K32IsStdInputHandle(hConsoleInput)) { K32SetLastErrorRaw(6u); return 0; }
     if (!lpcNumberOfEvents) { K32SetLastErrorRaw(87u); return 0; }
     *lpcNumberOfEvents = s_conInCount;
     K32SetLastErrorRaw(0u);
@@ -11212,6 +11241,7 @@ __declspec(dllexport) int32_t ReadConsoleW(
     uint32_t* lpNumberOfCharsRead,
     void* /*pInputControl*/
 ) noexcept {
+    if (!K32IsStdInputHandle(hConsoleInput)) { K32SetLastErrorRaw(6u); return 0; }
     if (!lpBuffer || !lpNumberOfCharsRead) { K32SetLastErrorRaw(87u); return 0; }
     *lpNumberOfCharsRead = 0u;
     if (nNumberOfCharsToRead == 0u) { K32SetLastErrorRaw(0u); return 1; }
@@ -11811,6 +11841,627 @@ __declspec(dllexport) uint32_t GetLogicalDriveStringsW(uint32_t nBufferLength, w
     for (uint32_t i = 0u; i <= kChars; ++i) lpBuffer[i] = kDrives[i];
     K32SetLastErrorRaw(0u);
     return kChars;
+}
+
+// ============================================================================
+// 27. Milestone 148: CPython 3.14 & Retail Win64 Kernel32 + PathCch APIs (37)
+//     (0 Direct Syscalls — 100% chained via ntdll.dll IAT / canonical NT_TIB!)
+// ============================================================================
+
+static inline bool K32IsSlashW(wchar_t c) noexcept {
+    return c == L'\\' || c == L'/';
+}
+
+__declspec(dllexport) int32_t PathCchSkipRoot(
+    const wchar_t* pszPath,
+    const wchar_t** ppszRootEnd
+) noexcept {
+    if (!pszPath || !ppszRootEnd) return static_cast<int32_t>(0x80070057u); // E_INVALIDARG
+    *ppszRootEnd = nullptr;
+    const wchar_t* p = pszPath;
+    // Handle \\?\ or \\.\ extended prefix
+    if (K32IsSlashW(p[0]) && K32IsSlashW(p[1]) && (p[2] == L'?' || p[2] == L'.') && K32IsSlashW(p[3])) {
+        p += 4;
+        if (((p[0] >= L'A' && p[0] <= L'Z') || (p[0] >= L'a' && p[0] <= L'z')) && p[1] == L':') {
+            p += 2;
+            if (K32IsSlashW(*p)) ++p;
+            *ppszRootEnd = p;
+            return 0; // S_OK
+        }
+        *ppszRootEnd = p;
+        return 0;
+    }
+    // Handle UNC \\server\share\...
+    if (K32IsSlashW(p[0]) && K32IsSlashW(p[1])) {
+        p += 2;
+        while (*p && !K32IsSlashW(*p)) ++p;
+        if (K32IsSlashW(*p)) {
+            ++p;
+            while (*p && !K32IsSlashW(*p)) ++p;
+            if (K32IsSlashW(*p)) ++p;
+        }
+        *ppszRootEnd = p;
+        return 0;
+    }
+    // Handle Drive root X: or X:\ ...
+    if (((p[0] >= L'A' && p[0] <= L'Z') || (p[0] >= L'a' && p[0] <= L'z')) && p[1] == L':') {
+        p += 2;
+        if (K32IsSlashW(*p)) ++p;
+        *ppszRootEnd = p;
+        return 0;
+    }
+    // Handle Root-relative \...
+    if (K32IsSlashW(p[0])) {
+        *ppszRootEnd = p + 1;
+        return 0;
+    }
+    return static_cast<int32_t>(0x80070057u); // E_INVALIDARG (no root)
+}
+
+__declspec(dllexport) int32_t PathCchCombineEx(
+    wchar_t* pszPathOut,
+    size_t cchPathOut,
+    const wchar_t* pszPathIn,
+    const wchar_t* pszMore,
+    uint32_t /*dwFlags*/
+) noexcept {
+    if (!pszPathOut || cchPathOut == 0u) return static_cast<int32_t>(0x80070057u);
+    pszPathOut[0] = L'\0';
+    bool hasIn   = (pszPathIn && pszPathIn[0] != L'\0');
+    bool hasMore = (pszMore && pszMore[0] != L'\0');
+    if (!hasIn && !hasMore) return 0;
+
+    wchar_t joined[520]{};
+    size_t pos = 0u;
+    auto appendStr = [&](const wchar_t* s) noexcept {
+        for (size_t i = 0u; s[i] != L'\0' && pos + 1u < 520u; ++i) {
+            joined[pos++] = (s[i] == L'/') ? L'\\' : s[i];
+        }
+    };
+
+    const wchar_t* moreRoot = nullptr;
+    bool moreHasRoot = hasMore && (PathCchSkipRoot(pszMore, &moreRoot) == 0);
+    if (moreHasRoot) {
+        // Root-relative "\foo" inherits drive prefix from pszPathIn if present
+        if (K32IsSlashW(pszMore[0]) && !K32IsSlashW(pszMore[1]) && hasIn &&
+            ((pszPathIn[0] >= L'A' && pszPathIn[0] <= L'Z') || (pszPathIn[0] >= L'a' && pszPathIn[0] <= L'z')) &&
+            pszPathIn[1] == L':') {
+            joined[pos++] = pszPathIn[0];
+            joined[pos++] = L':';
+        }
+        appendStr(pszMore);
+    } else if (hasIn) {
+        appendStr(pszPathIn);
+        if (hasMore) {
+            if (pos > 0u && joined[pos - 1u] != L'\\' && pos + 1u < 520u) joined[pos++] = L'\\';
+            appendStr(pszMore);
+        }
+    } else {
+        appendStr(pszMore);
+    }
+    joined[pos] = L'\0';
+
+    // Canonicalize "." and ".." segments while preserving root prefix
+    const wchar_t* rootEnd = joined;
+    if (PathCchSkipRoot(joined, &rootEnd) != 0 || !rootEnd) rootEnd = joined;
+    size_t rootLen = static_cast<size_t>(rootEnd - joined);
+
+    wchar_t outTmp[520]{};
+    size_t outPos = 0u;
+    for (size_t i = 0u; i < rootLen && outPos + 1u < 520u; ++i) outTmp[outPos++] = joined[i];
+
+    size_t segStarts[64]{};
+    size_t segCount = 0u;
+    const wchar_t* p = rootEnd;
+    while (*p != L'\0') {
+        while (*p == L'\\') ++p;
+        if (*p == L'\0') break;
+        const wchar_t* seg = p;
+        while (*p != L'\0' && *p != L'\\') ++p;
+        size_t slen = static_cast<size_t>(p - seg);
+        if (slen == 1u && seg[0] == L'.') continue;
+        if (slen == 2u && seg[0] == L'.' && seg[1] == L'.') {
+            if (segCount > 0u) {
+                outPos = segStarts[--segCount];
+                continue;
+            }
+            if (rootLen > 0u) continue;
+        }
+        if (segCount < 64u) segStarts[segCount++] = outPos;
+        if (outPos > rootLen && outTmp[outPos - 1u] != L'\\' && outPos + 1u < 520u) outTmp[outPos++] = L'\\';
+        for (size_t k = 0u; k < slen && outPos + 1u < 520u; ++k) outTmp[outPos++] = seg[k];
+    }
+    outTmp[outPos] = L'\0';
+
+    if (outPos + 1u > cchPathOut) {
+        pszPathOut[0] = L'\0';
+        return static_cast<int32_t>(0x8007007Au); // STRSAFE_E_INSUFFICIENT_BUFFER
+    }
+    for (size_t i = 0u; i <= outPos; ++i) pszPathOut[i] = outTmp[i];
+    return 0; // S_OK
+}
+
+__declspec(dllexport) int32_t CompareStringOrdinal(
+    const wchar_t* lpString1,
+    int32_t cchCount1,
+    const wchar_t* lpString2,
+    int32_t cchCount2,
+    int32_t bIgnoreCase
+) noexcept {
+    if (!lpString1 || !lpString2) { K32SetLastErrorRaw(87u); return 0; }
+    size_t n1 = 0u, n2 = 0u;
+    if (cchCount1 < 0) { while (lpString1[n1] != L'\0') ++n1; } else n1 = static_cast<size_t>(cchCount1);
+    if (cchCount2 < 0) { while (lpString2[n2] != L'\0') ++n2; } else n2 = static_cast<size_t>(cchCount2);
+    size_t nmin = (n1 < n2) ? n1 : n2;
+    for (size_t i = 0u; i < nmin; ++i) {
+        wchar_t a = bIgnoreCase ? K32ToUpperW(lpString1[i]) : lpString1[i];
+        wchar_t b = bIgnoreCase ? K32ToUpperW(lpString2[i]) : lpString2[i];
+        if (a < b) return 1; // CSTR_LESS_THAN
+        if (a > b) return 3; // CSTR_GREATER_THAN
+    }
+    if (n1 < n2) return 1;
+    if (n1 > n2) return 3;
+    return 2; // CSTR_EQUAL
+}
+
+__declspec(dllexport) int32_t LCMapStringEx(
+    const wchar_t* /*lpLocaleName*/,
+    uint32_t dwMapFlags,
+    const wchar_t* lpSrcStr,
+    int32_t cchSrc,
+    wchar_t* lpDestStr,
+    int32_t cchDest,
+    void* /*lpVersionInfo*/,
+    void* /*lpReserved*/,
+    intptr_t /*sortHandle*/
+) noexcept {
+    return LCMapStringW(0x0409u, dwMapFlags, lpSrcStr, cchSrc, lpDestStr, cchDest);
+}
+
+__declspec(dllexport) int32_t GetLocaleInfoA(
+    uint32_t Locale,
+    uint32_t LCType,
+    char* lpLCData,
+    int32_t cchData
+) noexcept {
+    wchar_t wbuf[128]{};
+    int32_t wn = GetLocaleInfoW(Locale, LCType, wbuf, 128);
+    if (wn <= 0) return 0;
+    if (cchData == 0) return wn;
+    if (!lpLCData || cchData < wn) { K32SetLastErrorRaw(122u); return 0; }
+    for (int32_t i = 0; i < wn; ++i) lpLCData[i] = static_cast<char>(wbuf[i] & 0x7Fu);
+    return wn;
+}
+
+__declspec(dllexport) void* CreateEventA(
+    void* lpEventAttributes,
+    int32_t bManualReset,
+    int32_t bInitialState,
+    const char* lpName
+) noexcept {
+    if (!lpName) return CreateEventW(lpEventAttributes, bManualReset, bInitialState, nullptr);
+    wchar_t wname[128]{};
+    size_t i = 0u;
+    while (lpName[i] && i + 1u < 128u) { wname[i] = static_cast<wchar_t>(static_cast<uint8_t>(lpName[i])); ++i; }
+    wname[i] = L'\0';
+    return CreateEventW(lpEventAttributes, bManualReset, bInitialState, wname);
+}
+
+__declspec(dllexport) void* CreateFileMappingA(
+    void* hFile,
+    void* lpFileMappingAttributes,
+    uint32_t flProtect,
+    uint32_t dwMaximumSizeHigh,
+    uint32_t dwMaximumSizeLow,
+    const char* lpName
+) noexcept {
+    if (!lpName) return CreateFileMappingW(hFile, lpFileMappingAttributes, flProtect, dwMaximumSizeHigh, dwMaximumSizeLow, nullptr);
+    wchar_t wname[128]{};
+    size_t i = 0u;
+    while (lpName[i] && i + 1u < 128u) { wname[i] = static_cast<wchar_t>(static_cast<uint8_t>(lpName[i])); ++i; }
+    wname[i] = L'\0';
+    return CreateFileMappingW(hFile, lpFileMappingAttributes, flProtect, dwMaximumSizeHigh, dwMaximumSizeLow, wname);
+}
+
+__declspec(dllexport) void* CreateSemaphoreA(
+    void* lpSemaphoreAttributes,
+    int32_t lInitialCount,
+    int32_t lMaximumCount,
+    const char* lpName
+) noexcept {
+    if (!lpName) return CreateSemaphoreW(lpSemaphoreAttributes, lInitialCount, lMaximumCount, nullptr);
+    wchar_t wname[128]{};
+    size_t i = 0u;
+    while (lpName[i] && i + 1u < 128u) { wname[i] = static_cast<wchar_t>(static_cast<uint8_t>(lpName[i])); ++i; }
+    wname[i] = L'\0';
+    return CreateSemaphoreW(lpSemaphoreAttributes, lInitialCount, lMaximumCount, wname);
+}
+
+__declspec(dllexport) void* CreateWaitableTimerExW(
+    void* lpTimerAttributes,
+    const wchar_t* lpTimerName,
+    uint32_t dwFlags,
+    uint32_t /*dwDesiredAccess*/
+) noexcept {
+    return CreateWaitableTimerW(lpTimerAttributes, (dwFlags & 1u /*CREATE_WAITABLE_TIMER_MANUAL_RESET*/) != 0u ? 1 : 0, lpTimerName);
+}
+
+__declspec(dllexport) int32_t SetWaitableTimerEx(
+    void* hTimer,
+    const int64_t* lpDueTime,
+    int32_t lPeriod,
+    void* pfnCompletionRoutine,
+    void* lpArgToCompletionRoutine,
+    void* /*WakeContext*/,
+    uint32_t /*TolerableDelay*/
+) noexcept {
+    return SetWaitableTimer(hTimer, lpDueTime, lPeriod, pfnCompletionRoutine, lpArgToCompletionRoutine, 0);
+}
+
+__declspec(dllexport) void GetCurrentThreadStackLimits(
+    uint64_t* LowLimit,
+    uint64_t* HighLimit
+) noexcept {
+    uint64_t hi = 0ULL, lo = 0ULL, dealloc = 0ULL;
+#if defined(__x86_64__)
+    __asm__ __volatile__(
+        "movq %%gs:0x08, %0\n\t"
+        "movq %%gs:0x10, %1\n\t"
+        "movq %%gs:0x170, %2\n\t"
+        : "=r"(hi), "=r"(lo), "=r"(dealloc)
+    );
+#endif
+    if (dealloc != 0ULL && dealloc <= lo) lo = dealloc;
+    if (LowLimit)  *LowLimit  = lo;
+    if (HighLimit) *HighLimit = hi;
+}
+
+static volatile uint32_t s_k32StackGuarantee = 0u;
+
+__declspec(dllexport) int32_t SetThreadStackGuarantee(uint32_t* StackSizeInBytes) noexcept {
+    if (!StackSizeInBytes) { K32SetLastErrorRaw(87u); return 0; }
+    uint32_t req = *StackSizeInBytes;
+    uint32_t prev = __atomic_load_n(&s_k32StackGuarantee, __ATOMIC_ACQUIRE);
+    if (req > 0u) {
+        if (req > 262144u) req = 262144u;
+        __atomic_store_n(&s_k32StackGuarantee, req, __ATOMIC_RELEASE);
+    }
+    *StackSizeInBytes = prev;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetThreadTimes(
+    void* /*hThread*/,
+    uint64_t* lpCreationTime,
+    uint64_t* lpExitTime,
+    uint64_t* lpKernelTime,
+    uint64_t* lpUserTime
+) noexcept {
+    return GetProcessTimes(GetCurrentProcess(), lpCreationTime, lpExitTime, lpKernelTime, lpUserTime);
+}
+
+__declspec(dllexport) int32_t TerminateThread(void* hThread, uint32_t dwExitCode) noexcept {
+    if (!hThread) { K32SetLastErrorRaw(6u); return 0; }
+    uint64_t st = NtTerminateThread(hThread, dwExitCode);
+    if (!NtSucceeded(st)) { K32SetLastErrorRaw(K32NtStatusToWin32(st)); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetModuleHandleExA(
+    uint32_t dwFlags,
+    const char* lpModuleName,
+    void** phModule
+) noexcept {
+    if ((dwFlags & 0x00000004u /*GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS*/) != 0u || !lpModuleName) {
+        return GetModuleHandleExW(dwFlags, reinterpret_cast<const wchar_t*>(lpModuleName), phModule);
+    }
+    wchar_t wname[260]{};
+    size_t i = 0u;
+    while (lpModuleName[i] && i + 1u < 260u) { wname[i] = static_cast<wchar_t>(static_cast<uint8_t>(lpModuleName[i])); ++i; }
+    wname[i] = L'\0';
+    return GetModuleHandleExW(dwFlags, wname, phModule);
+}
+
+__declspec(dllexport) uint32_t GetLongPathNameW(
+    const wchar_t* lpszShortPath,
+    wchar_t* lpszLongPath,
+    uint32_t cchBuffer
+) noexcept {
+    if (!lpszShortPath) { K32SetLastErrorRaw(87u); return 0u; }
+    uint32_t len = 0u;
+    while (lpszShortPath[len] != L'\0') ++len;
+    if (!lpszLongPath || cchBuffer <= len) { K32SetLastErrorRaw(0u); return len + 1u; }
+    for (uint32_t i = 0u; i <= len; ++i) lpszLongPath[i] = lpszShortPath[i];
+    K32SetLastErrorRaw(0u);
+    return len;
+}
+
+__declspec(dllexport) uint32_t GetShortPathNameW(
+    const wchar_t* lpszLongPath,
+    wchar_t* lpszShortPath,
+    uint32_t cchBuffer
+) noexcept {
+    return GetLongPathNameW(lpszLongPath, lpszShortPath, cchBuffer);
+}
+
+__declspec(dllexport) int32_t NeedCurrentDirectoryForExePathW(const wchar_t* ExeName) noexcept {
+    if (ExeName) {
+        for (size_t i = 0u; ExeName[i] != L'\0'; ++i) {
+            if (ExeName[i] == L'\\' || ExeName[i] == L'/') return 1;
+        }
+    }
+    wchar_t tmp[8]{};
+    if (GetEnvironmentVariableW(L"NoDefaultCurrentDirectoryInExePath", tmp, 8u) > 0u) return 0;
+    return 1;
+}
+
+__declspec(dllexport) int32_t CopyFile2(
+    const wchar_t* pwszExistingFileName,
+    const wchar_t* pwszNewFileName,
+    void* /*pExtendedParameters*/
+) noexcept {
+    if (!pwszExistingFileName || !pwszNewFileName) return static_cast<int32_t>(0x80070057u);
+    if (CopyFileW(pwszExistingFileName, pwszNewFileName, 0)) return 0; // S_OK
+    uint32_t err = GetLastError();
+    return static_cast<int32_t>(0x80070000u | (err & 0xFFFFu));
+}
+
+static volatile uint32_t s_k32ErrorMode = 0u;
+
+__declspec(dllexport) uint32_t SetErrorMode(uint32_t uMode) noexcept {
+    return __atomic_exchange_n(&s_k32ErrorMode, uMode, __ATOMIC_ACQ_REL);
+}
+
+__declspec(dllexport) uint32_t GetErrorMode() noexcept {
+    return __atomic_load_n(&s_k32ErrorMode, __ATOMIC_ACQUIRE);
+}
+
+static bool    s_k32DllDirUsed[16]{};
+static wchar_t s_k32DllDirs[16][260]{};
+
+__declspec(dllexport) void* AddDllDirectory(const wchar_t* NewDirectory) noexcept {
+    if (!NewDirectory || !NewDirectory[0]) { K32SetLastErrorRaw(87u); return nullptr; }
+    for (size_t s = 0u; s < 16u; ++s) {
+        if (!s_k32DllDirUsed[s]) {
+            s_k32DllDirUsed[s] = true;
+            size_t i = 0u;
+            while (NewDirectory[i] && i + 1u < 260u) { s_k32DllDirs[s][i] = NewDirectory[i]; ++i; }
+            s_k32DllDirs[s][i] = L'\0';
+            K32SetLastErrorRaw(0u);
+            return reinterpret_cast<void*>(0x444C4400ULL + s + 1ULL);
+        }
+    }
+    K32SetLastErrorRaw(8u);
+    return nullptr;
+}
+
+__declspec(dllexport) int32_t RemoveDllDirectory(void* Cookie) noexcept {
+    uintptr_t v = reinterpret_cast<uintptr_t>(Cookie);
+    if (v <= 0x444C4400ULL || v > 0x444C4410ULL) { K32SetLastErrorRaw(87u); return 0; }
+    size_t idx = static_cast<size_t>(v - 0x444C4401ULL);
+    if (!s_k32DllDirUsed[idx]) { K32SetLastErrorRaw(87u); return 0; }
+    s_k32DllDirUsed[idx] = false;
+    s_k32DllDirs[idx][0] = L'\0';
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t AttachConsole(uint32_t /*dwProcessId*/) noexcept {
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetNamedPipeHandleStateW(
+    void* hNamedPipe,
+    uint32_t* lpState,
+    uint32_t* lpCurInstances,
+    uint32_t* lpMaxCollectionCount,
+    uint32_t* lpCollectDataTimeout,
+    wchar_t* lpUserName,
+    uint32_t nMaxUserNameSize
+) noexcept {
+    if (!hNamedPipe || hNamedPipe == reinterpret_cast<void*>(-1)) { K32SetLastErrorRaw(6u); return 0; }
+    if (lpState)              *lpState = 0u; // PIPE_WAIT | PIPE_READMODE_BYTE
+    if (lpCurInstances)       *lpCurInstances = 1u;
+    if (lpMaxCollectionCount) *lpMaxCollectionCount = 0u;
+    if (lpCollectDataTimeout) *lpCollectDataTimeout = 0u;
+    if (lpUserName && nMaxUserNameSize > 0u) lpUserName[0] = L'\0';
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t SetNamedPipeHandleState(
+    void* hNamedPipe,
+    uint32_t* /*lpMode*/,
+    uint32_t* /*lpMaxCollectionCount*/,
+    uint32_t* /*lpCollectDataTimeout*/
+) noexcept {
+    if (!hNamedPipe || hNamedPipe == reinterpret_cast<void*>(-1)) { K32SetLastErrorRaw(6u); return 0; }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+struct K32ProcThreadAttrEntry {
+    uintptr_t attribute;
+    size_t    cbSize;
+    void*     lpValue;
+};
+struct K32ProcThreadAttrList {
+    uint32_t magic;
+    uint32_t capacity;
+    uint32_t count;
+    uint32_t reserved;
+    K32ProcThreadAttrEntry entries[1];
+};
+
+__declspec(dllexport) int32_t InitializeProcThreadAttributeList(
+    void* lpAttributeList,
+    uint32_t dwAttributeCount,
+    uint32_t dwFlags,
+    size_t* lpSize
+) noexcept {
+    if (dwFlags != 0u || !lpSize) { K32SetLastErrorRaw(87u); return 0; }
+    size_t needed = sizeof(K32ProcThreadAttrList) +
+                    (dwAttributeCount > 1u ? static_cast<size_t>(dwAttributeCount - 1u) * sizeof(K32ProcThreadAttrEntry) : 0u);
+    if (!lpAttributeList || *lpSize < needed) {
+        *lpSize = needed;
+        K32SetLastErrorRaw(122u); // ERROR_INSUFFICIENT_BUFFER
+        return 0;
+    }
+    auto* lst = static_cast<K32ProcThreadAttrList*>(lpAttributeList);
+    lst->magic    = 0x5054414Cu; // 'PTAL'
+    lst->capacity = dwAttributeCount;
+    lst->count    = 0u;
+    lst->reserved = 0u;
+    *lpSize = needed;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t UpdateProcThreadAttribute(
+    void* lpAttributeList,
+    uint32_t dwFlags,
+    uintptr_t Attribute,
+    void* lpValue,
+    size_t cbSize,
+    void* /*lpPreviousValue*/,
+    size_t* /*lpReturnSize*/
+) noexcept {
+    if (!lpAttributeList || dwFlags != 0u) { K32SetLastErrorRaw(87u); return 0; }
+    auto* lst = static_cast<K32ProcThreadAttrList*>(lpAttributeList);
+    if (lst->magic != 0x5054414Cu || lst->count >= lst->capacity) { K32SetLastErrorRaw(87u); return 0; }
+    lst->entries[lst->count++] = K32ProcThreadAttrEntry{ Attribute, cbSize, lpValue };
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) void DeleteProcThreadAttributeList(void* lpAttributeList) noexcept {
+    if (!lpAttributeList) return;
+    auto* lst = static_cast<K32ProcThreadAttrList*>(lpAttributeList);
+    if (lst->magic == 0x5054414Cu) { lst->magic = 0u; lst->count = 0u; }
+}
+
+static uint32_t s_k32VolFindIdx = 0u;
+static constexpr uint64_t K32_VOL_FIND_HANDLE = 0x564F4C46ULL;
+static constexpr wchar_t kVolGuidC[] = L"\\\\?\\Volume{4d494341-0001-0001-0001-4e5446530001}\\";
+static constexpr wchar_t kVolGuidE[] = L"\\\\?\\Volume{4d494341-0002-0002-0002-455854340002}\\";
+
+__declspec(dllexport) void* FindFirstVolumeW(wchar_t* lpszVolumeName, uint32_t cchBufferLength) noexcept {
+    if (!lpszVolumeName || cchBufferLength < 50u) { K32SetLastErrorRaw(122u); return reinterpret_cast<void*>(-1); }
+    for (size_t i = 0u; i < 50u; ++i) lpszVolumeName[i] = kVolGuidC[i];
+    s_k32VolFindIdx = 1u;
+    K32SetLastErrorRaw(0u);
+    return reinterpret_cast<void*>(K32_VOL_FIND_HANDLE);
+}
+
+__declspec(dllexport) int32_t FindNextVolumeW(void* hFindVolume, wchar_t* lpszVolumeName, uint32_t cchBufferLength) noexcept {
+    if (reinterpret_cast<uint64_t>(hFindVolume) != K32_VOL_FIND_HANDLE || !lpszVolumeName) { K32SetLastErrorRaw(6u); return 0; }
+    if (s_k32VolFindIdx == 1u) {
+        if (cchBufferLength < 50u) { K32SetLastErrorRaw(122u); return 0; }
+        for (size_t i = 0u; i < 50u; ++i) lpszVolumeName[i] = kVolGuidE[i];
+        s_k32VolFindIdx = 2u;
+        K32SetLastErrorRaw(0u);
+        return 1;
+    }
+    K32SetLastErrorRaw(18u); // ERROR_NO_MORE_FILES
+    return 0;
+}
+
+__declspec(dllexport) int32_t FindVolumeClose(void* hFindVolume) noexcept {
+    if (reinterpret_cast<uint64_t>(hFindVolume) != K32_VOL_FIND_HANDLE) { K32SetLastErrorRaw(6u); return 0; }
+    s_k32VolFindIdx = 0u;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetVolumePathNameW(
+    const wchar_t* lpszFileName,
+    wchar_t* lpszVolumePathName,
+    uint32_t cchBufferLength
+) noexcept {
+    if (!lpszFileName || !lpszVolumePathName || cchBufferLength < 4u) { K32SetLastErrorRaw(87u); return 0; }
+    wchar_t drv = L'C';
+    if (((lpszFileName[0] >= L'A' && lpszFileName[0] <= L'Z') || (lpszFileName[0] >= L'a' && lpszFileName[0] <= L'z')) &&
+        lpszFileName[1] == L':') {
+        drv = K32ToUpperW(lpszFileName[0]);
+    }
+    lpszVolumePathName[0] = drv;
+    lpszVolumePathName[1] = L':';
+    lpszVolumePathName[2] = L'\\';
+    lpszVolumePathName[3] = L'\0';
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetVolumePathNamesForVolumeNameW(
+    const wchar_t* lpszVolumeName,
+    wchar_t* lpszVolumePathNames,
+    uint32_t cchBufferLength,
+    uint32_t* lpcchReturnLength
+) noexcept {
+    if (!lpszVolumeName || !lpcchReturnLength) { K32SetLastErrorRaw(87u); return 0; }
+    bool isE = false;
+    for (size_t i = 0u; lpszVolumeName[i]; ++i) {
+        if (lpszVolumeName[i] == L'2' && i > 10u) { isE = true; break; }
+    }
+    constexpr uint32_t kNeed = 5u; // "X:\\\0\0"
+    *lpcchReturnLength = kNeed;
+    if (!lpszVolumePathNames || cchBufferLength < kNeed) { K32SetLastErrorRaw(234u); return 0; }
+    lpszVolumePathNames[0] = isE ? L'E' : L'C';
+    lpszVolumePathNames[1] = L':';
+    lpszVolumePathNames[2] = L'\\';
+    lpszVolumePathNames[3] = L'\0';
+    lpszVolumePathNames[4] = L'\0';
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+struct K32PssSnapshotObj {
+    uint32_t magic;
+    uint32_t pid;
+    uint32_t flags;
+};
+
+__declspec(dllexport) uint32_t PssCaptureSnapshot(
+    void* /*ProcessHandle*/,
+    uint32_t CaptureFlags,
+    uint32_t /*ThreadContextFlags*/,
+    void** SnapshotHandle
+) noexcept {
+    if (!SnapshotHandle) return 87u;
+    auto* obj = static_cast<K32PssSnapshotObj*>(HeapAlloc(GetProcessHeap(), 8u, sizeof(K32PssSnapshotObj)));
+    if (!obj) return 8u;
+    obj->magic = 0x50535331u;
+    obj->pid   = GetCurrentProcessId();
+    obj->flags = CaptureFlags;
+    *SnapshotHandle = obj;
+    return 0u; // ERROR_SUCCESS
+}
+
+__declspec(dllexport) uint32_t PssQuerySnapshot(
+    void* SnapshotHandle,
+    uint32_t /*InformationClass*/,
+    void* Buffer,
+    uint32_t BufferLength
+) noexcept {
+    if (!SnapshotHandle || !Buffer || BufferLength == 0u) return 87u;
+    auto* obj = static_cast<K32PssSnapshotObj*>(SnapshotHandle);
+    if (obj->magic != 0x50535331u) return 6u;
+    auto* b = static_cast<uint8_t*>(Buffer);
+    for (uint32_t i = 0u; i < BufferLength; ++i) b[i] = 0u;
+    if (BufferLength >= 8u) *reinterpret_cast<uint32_t*>(b + 4u) = obj->pid;
+    return 0u;
+}
+
+__declspec(dllexport) uint32_t PssFreeSnapshot(void* /*ProcessHandle*/, void* SnapshotHandle) noexcept {
+    if (!SnapshotHandle) return 6u;
+    auto* obj = static_cast<K32PssSnapshotObj*>(SnapshotHandle);
+    if (obj->magic != 0x50535331u) return 6u;
+    obj->magic = 0u;
+    (void)HeapFree(GetProcessHeap(), 0u, obj);
+    return 0u;
 }
 
 } // extern "C"
