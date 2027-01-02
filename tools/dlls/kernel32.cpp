@@ -1052,7 +1052,7 @@ __declspec(dllexport) int32_t CreateProcessA(
     ProcessInformation* lpProcessInformation
 ) noexcept {
     wchar_t appW[260]{};
-    wchar_t cmdW[512]{};
+    wchar_t cmdW[2048]{};
     wchar_t cwdW[260]{};
     const wchar_t* pApp = nullptr;
     wchar_t* pCmd = nullptr;
@@ -1065,7 +1065,7 @@ __declspec(dllexport) int32_t CreateProcessA(
     }
     if (lpCommandLine) {
         size_t i = 0u;
-        while (lpCommandLine[i] && i + 1u < 512u) { cmdW[i] = static_cast<wchar_t>(static_cast<unsigned char>(lpCommandLine[i])); ++i; }
+        while (lpCommandLine[i] && i + 1u < 2048u) { cmdW[i] = static_cast<wchar_t>(static_cast<unsigned char>(lpCommandLine[i])); ++i; }
         cmdW[i] = L'\0';
         pCmd = cmdW;
     }
@@ -1959,6 +1959,8 @@ __declspec(dllexport) const char* GetCommandLineA() noexcept {
     uint64_t peb = 0;
     __asm__ __volatile__("movq %%gs:0x60, %0" : "=r"(peb));
     if (peb) {
+        const char* pExt = reinterpret_cast<const char*>(peb + 0x10000ULL);
+        if (pExt[0] != '\0') return pExt;
         const char* p = reinterpret_cast<const char*>(peb + 0x1000ULL);
         if (p[0] != '\0') return p;
     }
@@ -1971,6 +1973,8 @@ __declspec(dllexport) const wchar_t* GetCommandLineW() noexcept {
     uint64_t peb = 0;
     __asm__ __volatile__("movq %%gs:0x60, %0" : "=r"(peb));
     if (peb) {
+        const wchar_t* pExt = reinterpret_cast<const wchar_t*>(peb + 0x10800ULL);
+        if (pExt[0] != L'\0') return pExt;
         const wchar_t* p = reinterpret_cast<const wchar_t*>(peb + 0x1400ULL);
         if (p[0] != L'\0') return p;
     }
@@ -13037,6 +13041,174 @@ __declspec(dllexport) int32_t EnumResourceLanguagesA(
 ) noexcept {
     K32SetLastErrorRaw(1813u); // ERROR_RESOURCE_TYPE_NOT_FOUND
     return 0;
+}
+
+// ============================================================================
+// Milestone 151: Retail GNU GCC 16.2.0 Toolchain Win32 Exports
+//                (6 Freestanding Exports, 0 Direct Syscalls!)
+// ============================================================================
+
+struct K32MemoryStatus {
+    uint32_t dwLength;        // 0
+    uint32_t dwMemoryLoad;    // 4
+    size_t   dwTotalPhys;     // 8
+    size_t   dwAvailPhys;     // 16
+    size_t   dwTotalPageFile; // 24
+    size_t   dwAvailPageFile; // 32
+    size_t   dwTotalVirtual;  // 40
+    size_t   dwAvailVirtual;  // 48
+};
+static_assert(sizeof(K32MemoryStatus) == 56);
+
+struct Win32ModuleEntry32A {
+    uint32_t dwSize;          // 0
+    uint32_t th32ModuleID;    // 4
+    uint32_t th32ProcessID;   // 8
+    uint32_t GlblcntUsage;    // 12
+    uint32_t ProccntUsage;    // 16
+    uint32_t pad0;            // 20
+    uint8_t* modBaseAddr;     // 24
+    uint32_t modBaseSize;     // 32
+    uint32_t pad1;            // 36
+    void*    hModule;         // 40
+    char     szModule[256];   // 48..303
+    char     szExePath[260];  // 304..563
+    uint32_t pad2;            // 564..567
+};
+static_assert(sizeof(Win32ModuleEntry32A) == 568);
+static_assert(offsetof(Win32ModuleEntry32A, szModule) == 48);
+static_assert(offsetof(Win32ModuleEntry32A, szExePath) == 304);
+
+__declspec(dllexport) int32_t FillConsoleOutputAttribute(
+    void* hConsoleOutput,
+    uint16_t wAttribute,
+    uint32_t nLength,
+    Win32Coord /*dwWriteCoord*/,
+    uint32_t* lpNumberOfAttrsWritten
+) noexcept {
+    if (!K32IsStdOutputHandle(hConsoleOutput)) { K32SetLastErrorRaw(6u); return 0; }
+    if (!lpNumberOfAttrsWritten) { K32SetLastErrorRaw(87u); return 0; }
+    s_conAttr = wAttribute;
+    *lpNumberOfAttrsWritten = nLength;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t FillConsoleOutputCharacterW(
+    void* hConsoleOutput,
+    wchar_t /*cCharacter*/,
+    uint32_t nLength,
+    Win32Coord /*dwWriteCoord*/,
+    uint32_t* lpNumberOfCharsWritten
+) noexcept {
+    if (!K32IsStdOutputHandle(hConsoleOutput)) { K32SetLastErrorRaw(6u); return 0; }
+    if (!lpNumberOfCharsWritten) { K32SetLastErrorRaw(87u); return 0; }
+    *lpNumberOfCharsWritten = nLength;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) void GlobalMemoryStatus(K32MemoryStatus* lpBuffer) noexcept {
+    if (!lpBuffer) return;
+    micant::abi::MicaMemoryStatusEx ex{};
+    ex.dwLength = sizeof(ex);
+    lpBuffer->dwLength = sizeof(K32MemoryStatus);
+    if (GlobalMemoryStatusEx(&ex)) {
+        lpBuffer->dwMemoryLoad    = ex.dwMemoryLoad;
+        lpBuffer->dwTotalPhys     = static_cast<size_t>(ex.ullTotalPhys);
+        lpBuffer->dwAvailPhys     = static_cast<size_t>(ex.ullAvailPhys);
+        lpBuffer->dwTotalPageFile = static_cast<size_t>(ex.ullTotalPageFile);
+        lpBuffer->dwAvailPageFile = static_cast<size_t>(ex.ullAvailPageFile);
+        lpBuffer->dwTotalVirtual  = static_cast<size_t>(ex.ullTotalVirtual);
+        lpBuffer->dwAvailVirtual  = static_cast<size_t>(ex.ullAvailVirtual);
+    } else {
+        lpBuffer->dwMemoryLoad    = 0u;
+        lpBuffer->dwTotalPhys     = 0u;
+        lpBuffer->dwAvailPhys     = 0u;
+        lpBuffer->dwTotalPageFile = 0u;
+        lpBuffer->dwAvailPageFile = 0u;
+        lpBuffer->dwTotalVirtual  = 0u;
+        lpBuffer->dwAvailVirtual  = 0u;
+    }
+}
+
+__declspec(dllexport) void* MapViewOfFileEx(
+    void* hFileMappingObject,
+    uint32_t dwDesiredAccess,
+    uint32_t dwFileOffsetHigh,
+    uint32_t dwFileOffsetLow,
+    size_t dwNumberOfBytesToMap,
+    void* lpBaseAddress
+) noexcept {
+    if (!hFileMappingObject) { K32SetLastErrorRaw(6u); return nullptr; }
+    uint32_t win32Protect = 0x02u; // PAGE_READONLY
+    bool wantCopy  = (dwDesiredAccess & micant::abi::MICA_FILE_MAP_COPY) != 0;
+    bool wantWrite = (dwDesiredAccess & micant::abi::MICA_FILE_MAP_WRITE) != 0;
+    bool wantExec  = (dwDesiredAccess & 0x20u) != 0; // FILE_MAP_EXECUTE
+    if (wantCopy && !wantWrite) {
+        win32Protect = wantExec ? micant::abi::MICA_PAGE_EXECUTE_WRITECOPY : micant::abi::MICA_PAGE_WRITECOPY;
+    } else if (wantWrite && wantExec) {
+        win32Protect = 0x40u; // PAGE_EXECUTE_READWRITE
+    } else if (wantWrite) {
+        win32Protect = 0x04u; // PAGE_READWRITE
+    } else if (wantExec) {
+        win32Protect = 0x20u; // PAGE_EXECUTE_READ
+    }
+
+    uint64_t offset = (static_cast<uint64_t>(dwFileOffsetHigh) << 32) | dwFileOffsetLow;
+    void* baseAddr = lpBaseAddress;
+    size_t viewSz = dwNumberOfBytesToMap;
+    uint64_t st = NtMapViewOfSection(
+        hFileMappingObject, GetCurrentProcess(), &baseAddr, 0, 0,
+        &offset, &viewSz, 2 /* ViewUnmap */, 0, win32Protect
+    );
+    if (!NtSucceeded(st)) {
+        K32SetLastErrorRaw(K32NtStatusToWin32(st));
+        return nullptr;
+    }
+    K32SetLastErrorRaw(0u);
+    return baseAddr;
+}
+
+static void K32FillModEntryA(uint32_t pid, const micant::abi::MicaProcModuleEntry& src, Win32ModuleEntry32A& dst) noexcept {
+    uint32_t sz = dst.dwSize;
+    auto* p = reinterpret_cast<uint8_t*>(&dst);
+    for (size_t i = 0u; i < sizeof(dst); ++i) p[i] = 0u;
+    dst.dwSize        = sz;
+    dst.th32ModuleID  = 1u;
+    dst.th32ProcessID = pid;
+    dst.GlblcntUsage  = 1u;
+    dst.ProccntUsage  = 1u;
+    dst.modBaseAddr   = reinterpret_cast<uint8_t*>(src.baseVa);
+    dst.modBaseSize   = src.sizeOfImage;
+    dst.hModule       = reinterpret_cast<void*>(src.baseVa);
+    (void)K32CopyAsciiToAscii(dst.szModule, 256u, src.moduleName);
+    char fullA[260]{};
+    static constexpr char kPfx[] = "C:\\Windows\\System32\\";
+    size_t pos = 0u;
+    for (size_t i = 0u; kPfx[i]; ++i) fullA[pos++] = kPfx[i];
+    for (size_t i = 0u; src.moduleName[i] && pos + 1u < sizeof(fullA); ++i) fullA[pos++] = src.moduleName[i];
+    fullA[pos] = '\0';
+    (void)K32CopyAsciiToAscii(dst.szExePath, 260u, fullA);
+}
+
+__declspec(dllexport) int32_t Module32First(void* hSnapshot, Win32ModuleEntry32A* lpme) noexcept {
+    auto* snap = K32LookupToolhelp(hSnapshot);
+    if (!snap || !lpme || lpme->dwSize < sizeof(Win32ModuleEntry32A)) { K32SetLastErrorRaw(87u); return 0; }
+    if (snap->modCount == 0u) { K32SetLastErrorRaw(18u); return 0; }
+    snap->modCursor = 1u;
+    K32FillModEntryA(snap->targetPid, snap->mods[0], *lpme);
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t Module32Next(void* hSnapshot, Win32ModuleEntry32A* lpme) noexcept {
+    auto* snap = K32LookupToolhelp(hSnapshot);
+    if (!snap || !lpme || lpme->dwSize < sizeof(Win32ModuleEntry32A)) { K32SetLastErrorRaw(87u); return 0; }
+    if (snap->modCursor >= snap->modCount) { K32SetLastErrorRaw(18u); return 0; }
+    K32FillModEntryA(snap->targetPid, snap->mods[snap->modCursor++], *lpme);
+    K32SetLastErrorRaw(0u);
+    return 1;
 }
 
 } // extern "C"

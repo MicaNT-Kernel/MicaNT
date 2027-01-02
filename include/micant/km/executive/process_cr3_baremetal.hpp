@@ -65,10 +65,10 @@ namespace micant::km::ps_baremetal {
 inline constexpr uint64_t PROC_VA_IMAGE_BASE       = 0x00000080'00000000ULL;
 inline constexpr size_t   PROC_IMAGE_SIZE          = 1536 * 1024;           // 1.5 MiB standard EXE window (below 0x1F0000 stack guard!)
 inline constexpr uint64_t PROC_VA_LARGE_IMAGE_BASE = 0x00000080'08000000ULL;
-inline constexpr size_t   PROC_LARGE_IMAGE_SIZE    = 16 * 1024 * 1024;      // 16 MiB large PE32+ EXE window
+inline constexpr size_t   PROC_LARGE_IMAGE_SIZE    = 128 * 1024 * 1024;     // 128 MiB large PE32+ EXE window (cc1.exe 38 MiB, node/ffmpeg/clang)
 
 inline constexpr uint64_t PROC_VA_DLL_BASE         = 0x00000080'10000000ULL;
-inline constexpr size_t   PROC_DLL_SIZE            = 16 * 1024 * 1024;      // 16 MiB on-demand PFN-mapped DLL arena (32 modules, multi-MB retail DLLs)
+inline constexpr size_t   PROC_DLL_SIZE            = 32 * 1024 * 1024;      // 32 MiB on-demand PFN-mapped DLL arena (32 modules, multi-MB retail DLLs)
 
 inline constexpr uint64_t PROC_VA_STACK_GUARD_LIMIT = 0x00000080'001F0000ULL; // 64 KiB auto-grow reserve (0x1F0000 = overflow tripwire)
 inline constexpr size_t   PROC_STACK_RESERVE_TOTAL  = 128 * 1024;             // 64 KiB reserved/guard + 64 KiB committed
@@ -77,14 +77,14 @@ inline constexpr size_t   PROC_STACK_SIZE           = 64 * 1024;  // 64 KB (16 x
 // Windows x64 ABI requires >= 32 B caller shadow/home space above entry RSP + (RSP % 16 == 8)!
 inline constexpr uint64_t PROC_VA_STACK_TOP         = PROC_VA_STACK_BASE + PROC_STACK_SIZE - 0x48ULL;
 
-// Milestone 145: 1 MiB Retail Application Stack (auto-selected when OptionalHeader.SizeOfStackReserve >= 512 KiB!)
-inline constexpr uint64_t PROC_VA_LARGE_STACK_GUARD_LIMIT = 0x00000080'07E00000ULL; // 960 KiB auto-grow reserve + 64 KiB committed
-inline constexpr size_t   PROC_LARGE_STACK_RESERVE_TOTAL  = 1024 * 1024;            // 1 MiB total stack reservation
+// Milestone 145 / 151: 4 MiB Retail Application Stack (auto-selected when OptionalHeader.SizeOfStackReserve >= 512 KiB!)
+inline constexpr uint64_t PROC_VA_LARGE_STACK_GUARD_LIMIT = 0x00000080'07B00000ULL; // 4032 KiB auto-grow reserve + 64 KiB initial commit
+inline constexpr size_t   PROC_LARGE_STACK_RESERVE_TOTAL  = 4 * 1024 * 1024;        // 4 MiB total stack reservation (deep recursive compilers)
 inline constexpr uint64_t PROC_VA_LARGE_STACK_BASE        = 0x00000080'07EF0000ULL; // Initial 64 KiB committed top
 inline constexpr uint64_t PROC_VA_LARGE_STACK_TOP         = PROC_VA_LARGE_STACK_BASE + PROC_STACK_SIZE - 0x48ULL;
 
 inline constexpr uint64_t PROC_VA_TEB_BASE   = 0x00000080'00300000ULL;
-inline constexpr size_t   PROC_TEB_SIZE      = 64 * 1024;  // 64 KB (16 x 4KB pages: PEB/TEB + Cmd/Env + 32-mod Ldr + TLS + 48 KiB API-Set v6)
+inline constexpr size_t   PROC_TEB_SIZE      = 72 * 1024;  // 72 KB (18 x 4KB pages: PEB/TEB + Cmd/Env + 32-mod Ldr + TLS + 48 KiB API-Set v6 + 8 KiB ExtCmd)
 inline constexpr uint64_t PROC_VA_PEB        = PROC_VA_TEB_BASE + 0x0000ULL;
 inline constexpr uint64_t PROC_VA_TEB        = PROC_VA_TEB_BASE + 0x0200ULL;
 
@@ -2023,16 +2023,26 @@ public:
 
                 const char* effectiveCmd = (cmdLineAscii && cmdLineAscii[0]) ? cmdLineAscii : ntfsExePath;
                 if (effectiveCmd) {
-                    auto* cmdA = reinterpret_cast<char*>(PROC_VA_PEB + 0x1000ULL);
-                    auto* cmdW = reinterpret_cast<uint16_t*>(PROC_VA_PEB + 0x1400ULL);
+                    auto* cmdA    = reinterpret_cast<char*>(PROC_VA_PEB + 0x1000ULL);
+                    auto* cmdW    = reinterpret_cast<uint16_t*>(PROC_VA_PEB + 0x1400ULL);
+                    auto* cmdExtA = reinterpret_cast<char*>(PROC_VA_PEB + 0x10000ULL);
+                    auto* cmdExtW = reinterpret_cast<uint16_t*>(PROC_VA_PEB + 0x10800ULL);
                     size_t ci = 0;
-                    while (effectiveCmd[ci] && ci < 254) {
-                        cmdA[ci] = effectiveCmd[ci];
-                        cmdW[ci] = static_cast<uint16_t>(static_cast<unsigned char>(effectiveCmd[ci]));
+                    while (effectiveCmd[ci] && ci < 2046) {
+                        uint16_t wc = static_cast<uint16_t>(static_cast<unsigned char>(effectiveCmd[ci]));
+                        cmdExtA[ci] = effectiveCmd[ci];
+                        cmdExtW[ci] = wc;
+                        if (ci < 254) {
+                            cmdA[ci] = effectiveCmd[ci];
+                            cmdW[ci] = wc;
+                        }
                         ++ci;
                     }
-                    cmdA[ci] = '\0';
-                    cmdW[ci] = 0;
+                    cmdExtA[ci] = '\0';
+                    cmdExtW[ci] = 0;
+                    size_t legLen = (ci < 254) ? ci : 254u;
+                    cmdA[legLen] = '\0';
+                    cmdW[legLen] = 0;
                 }
 
                 // 5b. Enforce Per-Section Hardware W^X PTEs on EXE, all loaded DLLs, Stack (NX), & TEB/PEB (NX)!

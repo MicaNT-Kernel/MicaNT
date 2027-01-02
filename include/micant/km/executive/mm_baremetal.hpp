@@ -888,37 +888,77 @@ public:
     }
 
     /**
-     * @brief Allocate `pageCount` physically contiguous 4 KiB pages (< 4 GiB) for HAL DMA Common Buffers / Big-Pool.
+     * @brief Allocate `pageCount` physically contiguous 4 KiB pages (up to 128 MiB) for HAL DMA Common Buffers / Big-Pool / Retail PE32+ staging.
+     *        Scans Base Segment 0 first with fast 64-bit word skipping, then falls back seamlessly across identity-mapped Extended PFN Segments!
      */
     uint64_t allocateContiguousPages(size_t pageCount) noexcept {
-        if (pageCount == 0 || pageCount > 4096) return 0;
+        if (pageCount == 0 || pageCount > 32768) return 0;
         uint64_t flags = lockIrqSave();
         drainFreeAndZeroedListsLocked();
-        size_t runStart = 0;
-        size_t runLen = 0;
-        bool found = false;
-        for (size_t idx = 0; idx < PFN_POOL_PAGES; ++idx) {
-            size_t w = idx / 64;
-            int b = static_cast<int>(idx % 64);
-            if ((m_bitmap[w] & (1ULL << b)) == 0ULL) {
-                if (runLen == 0) runStart = idx;
-                runLen++;
-                if (runLen == pageCount) {
-                    found = true;
-                    break;
+
+        auto findRunInBitmap = [](const uint64_t* bm, size_t totalPages, size_t needed, size_t& outStart) noexcept -> bool {
+            if (!bm || needed == 0 || needed > totalPages) return false;
+            size_t runStart = 0;
+            size_t runLen = 0;
+            size_t totalWords = (totalPages + 63u) / 64u;
+            for (size_t w = 0; w < totalWords; ++w) {
+                uint64_t word = bm[w];
+                size_t baseIdx = w * 64u;
+                size_t bitsInWord = (baseIdx + 64u <= totalPages) ? 64u : (totalPages - baseIdx);
+                if (word == 0xFFFFFFFFFFFFFFFFULL) {
+                    runLen = 0;
+                    continue;
                 }
-            } else {
-                runLen = 0;
+                if (word == 0ULL && bitsInWord == 64u) {
+                    if (runLen == 0) runStart = baseIdx;
+                    runLen += 64u;
+                    if (runLen >= needed) {
+                        outStart = runStart;
+                        return true;
+                    }
+                    continue;
+                }
+                for (size_t b = 0; b < bitsInWord; ++b) {
+                    if ((word & (1ULL << b)) == 0ULL) {
+                        if (runLen == 0) runStart = baseIdx + b;
+                        runLen++;
+                        if (runLen == needed) {
+                            outStart = runStart;
+                            return true;
+                        }
+                    } else {
+                        runLen = 0;
+                    }
+                }
             }
-        }
+            return false;
+        };
+
         uint64_t physAddr = 0;
-        if (found) {
+        size_t runStart = 0;
+        if (findRunInBitmap(m_bitmap, PFN_POOL_PAGES, pageCount, runStart)) {
             for (size_t k = 0; k < pageCount; ++k) {
                 size_t idx = runStart + k;
                 m_bitmap[idx / 64] |= (1ULL << (idx % 64));
+                m_pfnLockCount[idx] = 0;
             }
             m_allocatedPages += pageCount;
             physAddr = PFN_POOL_PHYS_BASE + (static_cast<uint64_t>(runStart) * PAGE_SIZE_4KB);
+        } else {
+            for (size_t s = 0; s < m_extSegCount; ++s) {
+                auto& seg = m_extSegs[s];
+                if (!seg.inUse || !seg.bitmap || seg.pageCount < pageCount) continue;
+                if (findRunInBitmap(seg.bitmap, seg.pageCount, pageCount, runStart)) {
+                    for (size_t k = 0; k < pageCount; ++k) {
+                        size_t idx = runStart + k;
+                        seg.bitmap[idx / 64] |= (1ULL << (idx % 64));
+                        seg.lockPages[idx >> 12][idx & 0xFFFu] = 0;
+                    }
+                    seg.allocatedPages += pageCount;
+                    physAddr = seg.physBase + (static_cast<uint64_t>(runStart) * PAGE_SIZE_4KB);
+                    break;
+                }
+            }
         }
         unlockIrqRestore(flags);
         if (physAddr != 0) {
@@ -3111,7 +3151,7 @@ public:
         uint64_t cand      = startCand;
 
         constexpr uint64_t kDllArenaStart   = 0x00000080'10000000ULL;
-        constexpr uint64_t kDllArenaEnd     = 0x00000080'11000000ULL;
+        constexpr uint64_t kDllArenaEnd     = 0x00000080'12000000ULL;
         constexpr uint64_t kSmpArenaStart   = 0x00000080'20000000ULL;
         constexpr uint64_t kSmpArenaEnd     = 0x00000080'30000000ULL;
 
@@ -3470,7 +3510,7 @@ public:
 
         // Path 3: NUMA-Aware 4 KiB VirtualAllocExNuma (genuine ACPI SRAT physical node targeting!)
         size_t alignedSize = (size + PAGE_MASK_4KB) & ~PAGE_MASK_4KB;
-        if (alignedSize == 0 || alignedSize > (64ULL * 1024ULL * 1024ULL)) return NtStatus::InvalidParameter;
+        if (alignedSize == 0 || alignedSize > (256ULL * 1024ULL * 1024ULL)) return NtStatus::InvalidParameter;
 
         uint64_t targetVa = baseAddress;
         if (targetVa == 0) {
@@ -3657,7 +3697,7 @@ public:
      */
     NtStatus reservePlaceholder(uint64_t desiredVa, size_t sizeBytes, uint64_t& outBaseVa) noexcept {
         outBaseVa = 0ULL;
-        if (sizeBytes == 0 || sizeBytes > (64ULL * 1024ULL * 1024ULL)) return NtStatus::InvalidParameter;
+        if (sizeBytes == 0 || sizeBytes > (256ULL * 1024ULL * 1024ULL)) return NtStatus::InvalidParameter;
         size_t alignedSize = (sizeBytes + PAGE_MASK_4KB) & ~PAGE_MASK_4KB;
         if (alignedSize == 0) return NtStatus::InvalidParameter;
 

@@ -396,3 +396,11 @@ EXPORTS
     GetFinalPathNameByHandleA = kernel32.GetFinalPathNameByHandleA
     GetStartupInfoA = kernel32.GetStartupInfoA
     GetThreadLocale = kernel32.GetThreadLocale
+
+    ; --- Milestone 151: Retail GNU GCC 16.2.0 Toolchain Forwarders (6) ---
+    FillConsoleOutputAttribute = kernel32.FillConsoleOutputAttribute
+    FillConsoleOutputCharacterW = kernel32.FillConsoleOutputCharacterW
+    GlobalMemoryStatus = kernel32.GlobalMemoryStatus
+    MapViewOfFileEx = kernel32.MapViewOfFileEx
+    Module32First = kernel32.Module32First
+    Module32Next = kernel32.Module32Next

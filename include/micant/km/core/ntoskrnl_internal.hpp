@@ -635,6 +635,7 @@ uint64_t openExt4KernelHandle(const char* relName, uint32_t desiredAccess = 0, u
 uint64_t HalpExecuteFsMetaControlLocked(micant::abi::MicaFsMetaReq& req) noexcept;
 void releaseKernelFileHandlesForPid(uint32_t pid) noexcept;
 BareMetalFileHandleEntry* lookupKernelFileHandle(uint64_t handle) noexcept;
+uint32_t duplicateKernelFileHandle(uint64_t srcHandle, uint32_t dstPid, uint32_t options, uint64_t& outHandle) noexcept;
 uint64_t HalpQueryMonotonicMs() noexcept;
 uint64_t HalpQueryLiveFileTime100ns() noexcept;
 uint64_t openSymlinkKernelHandle(const char* symPath, bool isDir) noexcept;

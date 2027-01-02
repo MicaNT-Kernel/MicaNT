@@ -738,6 +738,65 @@ BareMetalFileHandleEntry* lookupKernelFileHandle(uint64_t handle) noexcept {
     return &s_kernelFileHandles[idx];
 }
 
+uint32_t duplicateKernelFileHandle(uint64_t srcHandle, uint32_t dstPid, uint32_t options, uint64_t& outHandle) noexcept {
+    outHandle = 0ULL;
+    ScopedFsIrqLock fsDupGuard;
+    auto* src = lookupKernelFileHandle(srcHandle);
+    if (!src) return 0xC0000008u; // STATUS_INVALID_HANDLE
+    size_t dstIdx = MAX_KERNEL_FILE_HANDLES;
+    for (size_t i = 0; i < MAX_KERNEL_FILE_HANDLES; ++i) {
+        if (!s_kernelFileHandles[i].inUse) {
+            dstIdx = i;
+            break;
+        }
+    }
+    if (dstIdx >= MAX_KERNEL_FILE_HANDLES) return 0xC000009Au; // STATUS_INSUFFICIENT_RESOURCES
+
+    auto& dst = s_kernelFileHandles[dstIdx];
+    dst = *src;
+    dst.inUse        = true;
+    dst.ownerPid     = dstPid;
+    dst.dirSnapIdx   = 0xFFu;
+    dst.ccMapIdx     = micant::km::cc_baremetal::INVALID_MAP_IDX;
+    bool closeSource = (options & 0x00000001u /*DUPLICATE_CLOSE_SOURCE*/) != 0u;
+    dst.deleteOnClose = closeSource ? src->deleteOnClose : false;
+
+    if (src->ccMapIdx != micant::km::cc_baremetal::INVALID_MAP_IDX) {
+        uint32_t mapIdx = micant::km::cc_baremetal::INVALID_MAP_IDX;
+        uint64_t cohSz  = src->fileSize;
+        if (src->isExt4) {
+            if (micant::km::cc_baremetal::BareMetalCacheManager::get().attachFileHandle(
+                    micant::km::cc_baremetal::CC_VOL_EXT4, src->path,
+                    0ULL, src->ext4Inode, src->fileSize, false, mapIdx, cohSz)) {
+                dst.ccMapIdx = mapIdx;
+                dst.fileSize = cohSz;
+            }
+        } else {
+            if (micant::km::cc_baremetal::BareMetalCacheManager::get().attachFileHandle(
+                    micant::km::cc_baremetal::CC_VOL_NTFS, src->origPath[0] ? src->origPath : src->path,
+                    src->mftRecordNumber, 0u, src->fileSize, false, mapIdx, cohSz)) {
+                dst.ccMapIdx = mapIdx;
+                dst.fileSize = cohSz;
+            }
+        }
+    }
+
+    if (closeSource) {
+        uint32_t srcCc = src->ccMapIdx;
+        src->ccMapIdx = micant::km::cc_baremetal::INVALID_MAP_IDX;
+        releaseDirSnap(src->dirSnapIdx);
+        src->deleteOnClose = false;
+        src->isSymlinkHandle = false;
+        src->inUse = false;
+        if (srcCc != micant::km::cc_baremetal::INVALID_MAP_IDX) {
+            micant::km::cc_baremetal::BareMetalCacheManager::get().detachFileHandle(srcCc);
+        }
+    }
+
+    outHandle = 0x100ULL + static_cast<uint64_t>(dstIdx * 4);
+    return 0u; // STATUS_SUCCESS
+}
+
 // Monotonic hardware millisecond clock backed by live ACPI 2.0 100 MHz HPET / PM Timer
 uint64_t HalpQueryMonotonicMs() noexcept {
     auto& acpi = micant::km::acpi_baremetal::BareMetalAcpiHal::get();
@@ -1600,7 +1659,7 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
             }
             asciiPath[len] = '\0';
 
-            char cmdLineAscii[256]{};
+            char cmdLineAscii[2048]{};
             if (arg2 != 0) {
                 const auto* cmdVad = micant::km::mm_baremetal::BareMetalVadTable::get().findVad(arg2);
                 if (cmdVad) {
@@ -3873,9 +3932,9 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 size_t maxLen = static_cast<size_t>(arg3 ? arg3 : 128);
                 size_t maxVad = static_cast<size_t>(vad->endVa - arg2);
                 if (maxLen > maxVad) maxLen = maxVad;
-                if (maxLen > 156) maxLen = 156;
+                if (maxLen > 508) maxLen = 508;
 
-                char lineBuf[160]{};
+                char lineBuf[512]{};
                 size_t lineLen = 0;
                 bool ps2Ext = false;
                 RepaintRing3ConsoleGop(s_ring3ActivePrompt, "");

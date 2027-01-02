@@ -121,7 +121,7 @@ namespace {
 
 static constexpr uint32_t UCRT_HEAP_ZERO_MEMORY = 0x00000008u;
 static constexpr size_t   UCRT_IOBUF_SIZE       = 4096u;
-static constexpr size_t   UCRT_MAX_ATEXIT       = 32u;
+static constexpr size_t   UCRT_MAX_ATEXIT       = 1024u;
 static constexpr size_t   UCRT_MAX_OPEN_FILES   = 128u;
 static constexpr size_t   UCRT_MAX_FDS          = 128u;
 
@@ -1284,8 +1284,8 @@ static int    s_crtCommode = 0;
 static int    s_crtFmode   = 0x4000; // _O_TEXT
 static int    s_crtNewMode = 0;
 static int    s_crtArgc    = 0;
-static char*  s_crtArgv[64]{};
-static char   s_crtArgBuf[512]{};
+static char*  s_crtArgv[256]{};
+static char   s_crtArgBuf[2048]{};
 static bool   s_crtArgvInit = false;
 static char*  s_crtEnvPtrs[40]{};
 static char   s_crtEnvBuf[2048]{};
@@ -1303,7 +1303,7 @@ __declspec(dllexport) int _configure_narrow_argv(int /*mode*/) noexcept {
     size_t dst = 0u;
     int argc = 0;
     const char* p = cmd;
-    while (*p != '\0' && argc < 63) {
+    while (*p != '\0' && argc < 255) {
         while (*p == ' ' || *p == '\t') ++p;
         if (*p == '\0') break;
         if (dst + 2u >= sizeof(s_crtArgBuf)) break;
@@ -3150,9 +3150,9 @@ __declspec(dllexport) int raise(int sig) noexcept {
 
 __declspec(dllexport) int _wsystem(const wchar_t* command) noexcept {
     if (!command) return 1;
-    wchar_t cmdLine[512]{};
+    wchar_t cmdLine[2048]{};
     size_t i = 0u;
-    while (command[i] && i + 1u < 512u) { cmdLine[i] = command[i]; ++i; }
+    while (command[i] && i + 1u < 2048u) { cmdLine[i] = command[i]; ++i; }
     cmdLine[i] = L'\0';
     uint8_t si[104]{};
     *reinterpret_cast<uint32_t*>(si) = sizeof(si);
@@ -3171,15 +3171,15 @@ __declspec(dllexport) int _wsystem(const wchar_t* command) noexcept {
 
 static intptr_t ucrtSpawnImplW(int mode, const wchar_t* cmdname, const wchar_t* const* argv) noexcept {
     if (!cmdname || !cmdname[0]) { *_errno() = UCRT_EINVAL; return -1; }
-    wchar_t cmdLine[512]{};
+    wchar_t cmdLine[2048]{};
     size_t pos = 0u;
     if (argv && argv[0]) {
-        for (size_t a = 0u; argv[a] && pos + 2u < 512u; ++a) {
+        for (size_t a = 0u; argv[a] && pos + 2u < 2048u; ++a) {
             if (a > 0u) cmdLine[pos++] = L' ';
-            for (size_t k = 0u; argv[a][k] && pos + 2u < 512u; ++k) cmdLine[pos++] = argv[a][k];
+            for (size_t k = 0u; argv[a][k] && pos + 2u < 2048u; ++k) cmdLine[pos++] = argv[a][k];
         }
     } else {
-        for (size_t k = 0u; cmdname[k] && pos + 2u < 512u; ++k) cmdLine[pos++] = cmdname[k];
+        for (size_t k = 0u; cmdname[k] && pos + 2u < 2048u; ++k) cmdLine[pos++] = cmdname[k];
     }
     cmdLine[pos] = L'\0';
     uint8_t si[104]{};
@@ -4543,6 +4543,377 @@ __declspec(dllexport) int __stdio_common_vsscanf(
         break;
     }
     return assigned;
+}
+
+// ============================================================================
+// Milestone 151: Retail GNU GCC 16.2.0 Toolchain UCRT Exports
+//                (6 Freestanding Exports, 0 Direct Syscalls!)
+// ============================================================================
+
+static char  s_pgmptrBuf[512]{};
+static char* s_pgmptrPtr = s_pgmptrBuf;
+static bool  s_pgmptrInit = false;
+
+__declspec(dllexport) char** __p__pgmptr() noexcept {
+    if (!s_pgmptrInit) {
+        if (!s_crtArgvInit) (void)_configure_narrow_argv(1);
+        const char* src = (s_crtArgc > 0 && s_crtArgv[0] && s_crtArgv[0][0]) ? s_crtArgv[0] : "app.exe";
+        size_t i = 0u;
+        while (src[i] && i + 1u < sizeof(s_pgmptrBuf)) { s_pgmptrBuf[i] = src[i]; ++i; }
+        s_pgmptrBuf[i] = '\0';
+        s_pgmptrPtr = s_pgmptrBuf;
+        s_pgmptrInit = true;
+    }
+    return &s_pgmptrPtr;
+}
+
+static char s_asctimeBuf[32]{};
+
+__declspec(dllexport) char* asctime(const UcrtTm* tm) noexcept {
+    if (!tm) { *_errno() = UCRT_EINVAL; return nullptr; }
+    static constexpr const char* kWday[7] = {"Sun","Mon","Tue","Wed","Thu","Fri","Sat"};
+    static constexpr const char* kMon[12] = {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+    int wd = (tm->tm_wday >= 0 && tm->tm_wday < 7) ? tm->tm_wday : 0;
+    int mo = (tm->tm_mon >= 0 && tm->tm_mon < 12) ? tm->tm_mon : 0;
+    snprintf(s_asctimeBuf, sizeof(s_asctimeBuf), "%s %s %2d %02d:%02d:%02d %04d\n",
+             kWday[wd], kMon[mo], tm->tm_mday, tm->tm_hour, tm->tm_min, tm->tm_sec, tm->tm_year + 1900);
+    return s_asctimeBuf;
+}
+
+__declspec(dllexport) void* freopen(const char* path, const char* mode, void* stream) noexcept {
+    if (!path || !mode || !stream) { *_errno() = UCRT_EINVAL; return nullptr; }
+    wchar_t wpath[520]{};
+    wchar_t wmode[32]{};
+    size_t i = 0u;
+    while (path[i] && i + 1u < 520u) { wpath[i] = static_cast<wchar_t>(static_cast<unsigned char>(path[i])); ++i; }
+    wpath[i] = L'\0';
+    size_t m = 0u;
+    while (mode[m] && m + 1u < 32u) { wmode[m] = static_cast<wchar_t>(static_cast<unsigned char>(mode[m])); ++m; }
+    wmode[m] = L'\0';
+    return _wfreopen(wpath, wmode, stream);
+}
+
+__declspec(dllexport) int __stdio_common_vfscanf(
+    uint64_t /*options*/,
+    void* stream,
+    const char* format,
+    void* /*locale*/,
+    va_list argList
+) noexcept {
+    if (!stream || !format) return -1;
+    size_t consumed = 0u;
+    int assigned = 0;
+    const char* f = format;
+
+    auto nextCh = [&]() noexcept -> int {
+        int c = fgetc(stream);
+        if (c >= 0) ++consumed;
+        return c;
+    };
+    auto pushCh = [&](int c) noexcept {
+        if (c >= 0) {
+            (void)ungetc(c, stream);
+            if (consumed > 0u) --consumed;
+        }
+    };
+
+    while (*f) {
+        if (ucrtIsScanSpace(*f)) {
+            while (ucrtIsScanSpace(*f)) ++f;
+            int c = nextCh();
+            while (c >= 0 && ucrtIsScanSpace(static_cast<char>(c))) c = nextCh();
+            pushCh(c);
+            continue;
+        }
+        if (*f != '%') {
+            int c = nextCh();
+            if (c < 0) { if (assigned == 0) return -1; break; }
+            if (static_cast<char>(c) != *f) { pushCh(c); break; }
+            ++f;
+            continue;
+        }
+        ++f;
+        if (*f == '%') {
+            int c = nextCh();
+            if (c < 0) { if (assigned == 0) return -1; break; }
+            if (static_cast<char>(c) != '%') { pushCh(c); break; }
+            ++f;
+            continue;
+        }
+        bool suppress = false;
+        if (*f == '*') { suppress = true; ++f; }
+        size_t width = 0u;
+        while (*f >= '0' && *f <= '9') {
+            width = width * 10u + static_cast<size_t>(*f - '0');
+            ++f;
+        }
+        int lenMod = 0;
+        if (f[0] == 'h' && f[1] == 'h') { lenMod = -2; f += 2; }
+        else if (f[0] == 'h') { lenMod = -1; ++f; }
+        else if (f[0] == 'l' && f[1] == 'l') { lenMod = 2; f += 2; }
+        else if (f[0] == 'l') { lenMod = 1; ++f; }
+        else if (f[0] == 'z' || f[0] == 'j' || f[0] == 't') { lenMod = 2; ++f; }
+        else if (f[0] == 'I' && f[1] == '6' && f[2] == '4') { lenMod = 2; f += 3; }
+        else if (f[0] == 'I' && f[1] == '3' && f[2] == '2') { lenMod = 0; f += 3; }
+
+        char spec = *f++;
+        if (spec == '\0') break;
+
+        if (spec == 'n') {
+            if (!suppress) {
+                if (lenMod == 2) *va_arg(argList, int64_t*) = static_cast<int64_t>(consumed);
+                else if (lenMod == -1) *va_arg(argList, short*) = static_cast<short>(consumed);
+                else *va_arg(argList, int*) = static_cast<int>(consumed);
+            }
+            continue;
+        }
+
+        if (spec == 'c') {
+            size_t cnt = width ? width : 1u;
+            char* dst = suppress ? nullptr : va_arg(argList, char*);
+            size_t got = 0u;
+            while (got < cnt) {
+                int c = nextCh();
+                if (c < 0) break;
+                if (dst) dst[got] = static_cast<char>(c);
+                ++got;
+            }
+            if (got < cnt) { if (assigned == 0 && got == 0u) return -1; break; }
+            if (!suppress) ++assigned;
+            continue;
+        }
+
+        if (spec == '[') {
+            bool invert = false;
+            if (*f == '^') { invert = true; ++f; }
+            bool setMap[256]{};
+            bool first = true;
+            while (*f && (*f != ']' || first)) {
+                first = false;
+                if (f[1] == '-' && f[2] && f[2] != ']') {
+                    unsigned char lo = static_cast<unsigned char>(f[0]);
+                    unsigned char hi = static_cast<unsigned char>(f[2]);
+                    for (unsigned int ch = lo; ch <= hi; ++ch) setMap[ch] = true;
+                    f += 3;
+                } else {
+                    setMap[static_cast<unsigned char>(*f++)] = true;
+                }
+            }
+            if (*f == ']') ++f;
+            size_t lim = width ? width : static_cast<size_t>(-1);
+            char* dst = suppress ? nullptr : va_arg(argList, char*);
+            size_t got = 0u;
+            bool hitEof = false;
+            while (got < lim) {
+                int c = nextCh();
+                if (c < 0) { hitEof = true; break; }
+                bool inSet = setMap[static_cast<unsigned char>(c)];
+                if (invert) inSet = !inSet;
+                if (!inSet) { pushCh(c); break; }
+                if (dst) dst[got] = static_cast<char>(c);
+                ++got;
+            }
+            if (got == 0u) { if (hitEof && assigned == 0) return -1; break; }
+            if (dst) dst[got] = '\0';
+            if (!suppress) ++assigned;
+            continue;
+        }
+
+        int c = nextCh();
+        while (c >= 0 && ucrtIsScanSpace(static_cast<char>(c))) c = nextCh();
+        if (c < 0) { if (assigned == 0) return -1; break; }
+        pushCh(c);
+
+        if (spec == 's') {
+            size_t lim = width ? width : static_cast<size_t>(-1);
+            char* dst = suppress ? nullptr : va_arg(argList, char*);
+            size_t got = 0u;
+            while (got < lim) {
+                int ch = nextCh();
+                if (ch < 0) break;
+                if (ucrtIsScanSpace(static_cast<char>(ch))) { pushCh(ch); break; }
+                if (dst) dst[got] = static_cast<char>(ch);
+                ++got;
+            }
+            if (got == 0u) break;
+            if (dst) dst[got] = '\0';
+            if (!suppress) ++assigned;
+            continue;
+        }
+
+        if (spec == 'd' || spec == 'i' || spec == 'u' || spec == 'o' || spec == 'x' || spec == 'X' || spec == 'p') {
+            size_t rem = width ? width : static_cast<size_t>(-1);
+            bool neg = false;
+            int ch = nextCh();
+            if (rem > 0u && (ch == '+' || ch == '-')) {
+                neg = (ch == '-');
+                --rem;
+                ch = (rem > 0u) ? nextCh() : -1;
+            }
+            int base = 10;
+            if (spec == 'o') base = 8;
+            else if (spec == 'x' || spec == 'X' || spec == 'p') base = 16;
+            else if (spec == 'i') base = 0;
+
+            uint64_t val = 0ULL;
+            size_t digits = 0u;
+            if ((base == 0 || base == 16) && rem > 0u && ch == '0') {
+                --rem;
+                int ch2 = (rem > 0u) ? nextCh() : -1;
+                if (ch2 == 'x' || ch2 == 'X') {
+                    base = 16;
+                    --rem;
+                    ch = (rem > 0u) ? nextCh() : -1;
+                } else {
+                    if (base == 0) base = 8;
+                    digits = 1u;
+                    ch = ch2;
+                }
+            } else if (base == 0) {
+                base = 10;
+            }
+            while (ch >= 0 && rem > 0u) {
+                int dv = ucrtHexVal(static_cast<char>(ch));
+                if (dv < 0 || dv >= base) { pushCh(ch); break; }
+                val = val * static_cast<uint64_t>(base) + static_cast<uint64_t>(dv);
+                ++digits;
+                --rem;
+                ch = (rem > 0u) ? nextCh() : -1;
+            }
+            if (rem == 0u && ch >= 0) { /* already consumed inside limit? ch only fetched when rem > 0 */ }
+            if (digits == 0u) break;
+            if (neg) val = static_cast<uint64_t>(-static_cast<int64_t>(val));
+            if (!suppress) {
+                if (spec == 'p') *va_arg(argList, void**) = reinterpret_cast<void*>(static_cast<uintptr_t>(val));
+                else if (lenMod == 2) *va_arg(argList, uint64_t*) = val;
+                else if (lenMod == -1) *va_arg(argList, uint16_t*) = static_cast<uint16_t>(val);
+                else if (lenMod == -2) *va_arg(argList, uint8_t*) = static_cast<uint8_t>(val);
+                else *va_arg(argList, uint32_t*) = static_cast<uint32_t>(val);
+                ++assigned;
+            }
+            continue;
+        }
+
+        if (spec == 'f' || spec == 'F' || spec == 'e' || spec == 'E' || spec == 'g' || spec == 'G') {
+            char tmp[64]{};
+            size_t lim = width ? width : 63u;
+            if (lim > 63u) lim = 63u;
+            size_t k = 0u;
+            while (k < lim) {
+                int ch = nextCh();
+                if (ch < 0) break;
+                char cc = static_cast<char>(ch);
+                bool ok = (cc >= '0' && cc <= '9') || cc == '+' || cc == '-' || cc == '.' || cc == 'e' || cc == 'E';
+                if (!ok) { pushCh(ch); break; }
+                tmp[k++] = cc;
+            }
+            tmp[k] = '\0';
+            char* ep = nullptr;
+            double dv = strtod(tmp, &ep);
+            if (!ep || ep == tmp) break;
+            if (!suppress) {
+                if (lenMod >= 1) *va_arg(argList, double*) = dv;
+                else *va_arg(argList, float*) = static_cast<float>(dv);
+                ++assigned;
+            }
+            continue;
+        }
+        break;
+    }
+    return assigned;
+}
+
+struct UcrtPopenEntry {
+    void* stream;
+    void* hProcess;
+};
+static constexpr size_t UCRT_MAX_POPEN = 16u;
+static UcrtPopenEntry s_popenTable[UCRT_MAX_POPEN]{};
+
+__declspec(dllexport) void* _popen(const char* command, const char* mode) noexcept {
+    if (!command || !command[0] || !mode || !mode[0]) { *_errno() = UCRT_EINVAL; return nullptr; }
+    bool wantRead  = (mode[0] == 'r');
+    bool wantWrite = (mode[0] == 'w');
+    if (!wantRead && !wantWrite) { *_errno() = UCRT_EINVAL; return nullptr; }
+
+    void* hRead = nullptr;
+    void* hWrite = nullptr;
+    if (!CreatePipe(&hRead, &hWrite, nullptr, 16384u)) {
+        *_errno() = UCRT_ENOMEM;
+        return nullptr;
+    }
+
+    wchar_t wcmd[2048]{};
+    size_t ci = 0u;
+    while (command[ci] && ci + 1u < 2048u) {
+        wcmd[ci] = static_cast<wchar_t>(static_cast<unsigned char>(command[ci]));
+        ++ci;
+    }
+    wcmd[ci] = L'\0';
+
+    uint8_t si[104]{};
+    *reinterpret_cast<uint32_t*>(si + 0u)  = 104u;        // cb
+    *reinterpret_cast<uint32_t*>(si + 60u) = 0x00000100u; // STARTF_USESTDHANDLES
+    *reinterpret_cast<void**>(si + 80u)    = wantWrite ? hRead  : GetStdHandle(0xFFFFFFF6u);
+    *reinterpret_cast<void**>(si + 88u)    = wantRead  ? hWrite : GetStdHandle(0xFFFFFFF5u);
+    *reinterpret_cast<void**>(si + 96u)    = GetStdHandle(0xFFFFFFF4u);
+
+    UcrtProcessInfo pi{};
+    if (!CreateProcessW(nullptr, wcmd, nullptr, nullptr, 1, 0u, nullptr, nullptr, si, &pi)) {
+        (void)CloseHandle(hRead);
+        (void)CloseHandle(hWrite);
+        *_errno() = UCRT_ENOENT;
+        return nullptr;
+    }
+    if (pi.hThread) (void)CloseHandle(pi.hThread);
+    if (wantRead) (void)CloseHandle(hWrite);
+    else          (void)CloseHandle(hRead);
+
+    void* parentPipe = wantRead ? hRead : hWrite;
+    int fd = _open_osfhandle(reinterpret_cast<intptr_t>(parentPipe), wantRead ? 0 : 1);
+    if (fd < 0) {
+        (void)CloseHandle(parentPipe);
+        if (pi.hProcess) (void)CloseHandle(pi.hProcess);
+        return nullptr;
+    }
+    void* f = _fdopen(fd, wantRead ? "rb" : "wb");
+    if (!f) {
+        (void)_close(fd);
+        if (pi.hProcess) (void)CloseHandle(pi.hProcess);
+        return nullptr;
+    }
+    ucrtLockAcquire();
+    for (size_t s = 0u; s < UCRT_MAX_POPEN; ++s) {
+        if (!s_popenTable[s].stream) {
+            s_popenTable[s].stream   = f;
+            s_popenTable[s].hProcess = pi.hProcess;
+            break;
+        }
+    }
+    ucrtLockRelease();
+    return f;
+}
+
+__declspec(dllexport) int _pclose(void* stream) noexcept {
+    if (!stream) { *_errno() = UCRT_EINVAL; return -1; }
+    void* hProc = nullptr;
+    ucrtLockAcquire();
+    for (size_t s = 0u; s < UCRT_MAX_POPEN; ++s) {
+        if (s_popenTable[s].stream == stream) {
+            hProc = s_popenTable[s].hProcess;
+            s_popenTable[s].stream   = nullptr;
+            s_popenTable[s].hProcess = nullptr;
+            break;
+        }
+    }
+    ucrtLockRelease();
+    (void)fclose(stream);
+    if (!hProc) return -1;
+    (void)WaitForSingleObject(hProc, 0xFFFFFFFFu);
+    uint32_t code = 0u;
+    (void)GetExitCodeProcess(hProc, &code);
+    (void)CloseHandle(hProc);
+    return static_cast<int>(code);
 }
 
 } // extern "C"

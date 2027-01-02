@@ -573,6 +573,9 @@ uint64_t KiDispatchMmObSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint6
                    req.sourceHandle == 0x18ULL || req.sourceHandle == 0x1CULL) {
             outH = req.sourceHandle;
             st = 0;
+        } else if (req.sourceHandle >= 0x100ULL &&
+                   req.sourceHandle < 0x100ULL + static_cast<uint64_t>(MAX_KERNEL_FILE_HANDLES * 4)) {
+            st = duplicateKernelFileHandle(req.sourceHandle, dstPid, req.options, outH);
         } else if (micant::km::ipc_baremetal::BareMetalPipeManager::isPipeHandle(req.sourceHandle)) {
             st = micant::km::ipc_baremetal::BareMetalPipeManager::get().duplicateHandle(
                 srcPid, req.sourceHandle, dstPid, req.handleAttributes, req.options, outH

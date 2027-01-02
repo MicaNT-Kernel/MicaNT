@@ -521,9 +521,9 @@ static void cmdSpawnExe(void* hOut, const char* fullCmdLine) noexcept {
     wchar_t wExe[160];
     asciiToWide(exePath, wExe, sizeof(wExe) / sizeof(wExe[0]));
 
-    wchar_t wCmdLine[256];
+    wchar_t wCmdLine[1024];
     size_t cl = 0;
-    while (fullCmdLine[cl] && cl + 1 < 256) {
+    while (fullCmdLine[cl] && cl + 1 < 1024) {
         wCmdLine[cl] = static_cast<wchar_t>(static_cast<unsigned char>(fullCmdLine[cl]));
         ++cl;
     }
@@ -574,7 +574,7 @@ void WinMainEntry() {
     writeLine(hOut, banner);
     writeLine(hOut, "Type 'ver', 'dir', 'cd', 'type', 'echo >', 'mkdir', 'del', '<app>.exe', or 'exit'.");
 
-    char lineBuf[160];
+    char lineBuf[512];
     while (true) {
         char prompt[140];
         size_t pp = 0;
