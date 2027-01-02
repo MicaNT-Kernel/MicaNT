@@ -443,6 +443,31 @@ public:
         return ok;
     }
 
+    uint32_t duplicateProcessOrThreadHandle(
+        uint32_t srcPid,
+        uint64_t srcHandle,
+        uint32_t dstPid,
+        uint32_t desiredAccess,
+        uint32_t options,
+        uint64_t& outHandle
+    ) noexcept {
+        outHandle = 0ULL;
+        uint64_t tag = srcHandle & 0xFF000000ULL;
+        bool isThread = (tag == micant::abi::MICA_THREAD_HANDLE_TAG);
+        if (!isThread && tag != micant::abi::MICA_PROC_HANDLE_TAG) {
+            return 0xC0000008u; // STATUS_INVALID_HANDLE
+        }
+        uint32_t targetPid = 0u, targetTid = 0u;
+        if (!resolveProcessOrThreadHandle(srcPid, srcHandle, isThread, 0u, targetPid, targetTid)) {
+            return 0xC0000008u;
+        }
+        uint32_t st = openProcessOrThreadHandle(dstPid, isThread, targetPid, targetTid, desiredAccess, outHandle);
+        if (st == 0u && (options & 0x00000001u /*DUPLICATE_CLOSE_SOURCE*/) != 0u) {
+            (void)closeProcessOrThreadHandle(srcPid, srcHandle);
+        }
+        return st;
+    }
+
     uint32_t closeProcessOrThreadHandle(uint32_t callerPid, uint64_t handle) noexcept {
         uint64_t tag = handle & 0xFF000000ULL;
         if (tag != micant::abi::MICA_PROC_HANDLE_TAG && tag != micant::abi::MICA_THREAD_HANDLE_TAG) {

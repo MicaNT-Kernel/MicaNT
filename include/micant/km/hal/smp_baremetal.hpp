@@ -195,6 +195,7 @@ struct alignas(64) SmpThreadSlot {
     uint8_t           pipBoostActive{0};
     int8_t            pipSavedPriority{0};
     volatile uint32_t suspendCount{0};
+    volatile uint32_t forceTerminate{0};
     uint32_t          idealCoreIdx{0xFFFFFFFFu};
     uint64_t          affinityMask{0xFULL};
 };
@@ -1455,6 +1456,7 @@ public:
             ? (1ULL << preferredCoreIdx)
             : ((1ULL << m_madtCoreCount) - 1ULL);
         th.suspendCount = createSuspended ? 1u : 0u;
+        __atomic_store_n(&th.forceTerminate, 0u, __ATOMIC_RELEASE);
 
         outThreadHandle = SMP_THREAD_HANDLE_TAG | static_cast<uint64_t>(slotIdx);
         outThreadId = tid;
@@ -1810,7 +1812,26 @@ public:
         th.cr3Phys = 0;
     }
 
+    void requestTerminateAllThreadsForProcess(uint32_t ownerPid) noexcept {
+        for (size_t i = 1; i < MAX_SMP_THREADS; ++i) {
+            if (m_threads[i].ownerPid == ownerPid) {
+                __atomic_store_n(&m_threads[i].forceTerminate, 1u, __ATOMIC_RELEASE);
+                __atomic_store_n(&m_threads[i].suspendCount, 0u, __ATOMIC_RELEASE);
+                uint32_t st = __atomic_load_n(&m_threads[i].state, __ATOMIC_ACQUIRE);
+                if (st == static_cast<uint32_t>(SmpThreadState::ReadyQueued) ||
+                    st == static_cast<uint32_t>(SmpThreadState::Suspended)) {
+                    __atomic_compare_exchange_n(
+                        &m_threads[i].state, &st,
+                        static_cast<uint32_t>(SmpThreadState::Terminated),
+                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
+                    );
+                }
+            }
+        }
+    }
+
     void waitAllThreadsForProcess(uint32_t ownerPid) noexcept {
+        requestTerminateAllThreadsForProcess(ownerPid);
         for (size_t i = 1; i < MAX_SMP_THREADS; ++i) {
             if (m_threads[i].ownerPid == ownerPid) {
                 uint32_t st = __atomic_load_n(&m_threads[i].state, __ATOMIC_ACQUIRE);
@@ -1819,9 +1840,10 @@ public:
                     st == static_cast<uint32_t>(SmpThreadState::ReadyQueued)) {
                     waitForThreadHandle(SMP_THREAD_HANDLE_TAG | i);
                 }
-                // Parent CR3 destroyProcessPml4() reclaims all PML4[1] pages right after this call
+                // Parent CR3 destroyProcessPml4() reclaims all PML4[1..255] pages right after this call
                 m_threads[i].pagesMapped = 0;
                 m_threads[i].cr3Phys = 0;
+                __atomic_store_n(&m_threads[i].forceTerminate, 0u, __ATOMIC_RELEASE);
                 __atomic_store_n(&m_threads[i].state, static_cast<uint32_t>(SmpThreadState::Free), __ATOMIC_RELEASE);
                 m_threads[i].ownerPid = 0;
             }

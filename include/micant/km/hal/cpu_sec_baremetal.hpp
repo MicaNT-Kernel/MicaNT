@@ -431,8 +431,20 @@ public:
         __atomic_store_n(&g_kvaTrampolineState.hasMdClear,  m_hasMdClear ? 1u : 0u,  __ATOMIC_RELEASE);
         __atomic_store_n(&g_kvaTrampolineState.active,      1u,                      __ATOMIC_RELEASE);
 
+        micant::km::mm_baremetal::BareMetalPaging::s_onUserPml4Installed = &syncUserPml4EntryToShadow;
         m_kptiActive = true;
         return true;
+    }
+
+    static void syncUserPml4EntryToShadow(uint64_t kernelCr3Phys, size_t pml4Idx, uint64_t entryVal) noexcept {
+        if (pml4Idx < 1u || pml4Idx >= 256u || kernelCr3Phys == 0ULL) return;
+        uint64_t kPhys = kernelCr3Phys & micant::km::mm_baremetal::PTE_PHYS_MASK;
+        for (size_t i = 0; i < KPTI_MAX_PROCESS_SLOTS; ++i) {
+            if (__atomic_load_n(&g_kvaTrampolineState.bindings[i].kernelCr3Phys, __ATOMIC_ACQUIRE) == kPhys) {
+                s_kptiUserPml4[i][pml4Idx] = entryVal;
+                return;
+            }
+        }
     }
 
     /**
@@ -451,7 +463,9 @@ public:
                         micant::km::mm_baremetal::PTE_WRITABLE |
                         micant::km::mm_baremetal::PTE_USER)
                      : m_shadowPml4Entry0;
-        uPml4[1]   = kPml4[1];
+        for (size_t p4 = 1; p4 < 256; ++p4) {
+            uPml4[p4] = kPml4[p4];
+        }
         uPml4[496] = m_shadowPml4Entry496; // Minimal .kvacode/.kvadata + IDT/GDT/TSS/KPCR/stacks ONLY!
 
         uint64_t userCr3Phys = vaToPhys(kernelCr3Phys, uPml4) & micant::km::mm_baremetal::PTE_PHYS_MASK;
@@ -469,7 +483,9 @@ public:
         __atomic_store_n(&g_kvaTrampolineState.bindings[slotIdx].userCr3Phys,   0ULL, __ATOMIC_RELEASE);
         __atomic_store_n(&g_kvaTrampolineState.bindings[slotIdx].userPml4Va,    0ULL, __ATOMIC_RELEASE);
         s_kptiUserPml4[slotIdx][0] = m_shadowPml4Entry0;
-        s_kptiUserPml4[slotIdx][1] = 0ULL;
+        for (size_t p4 = 1; p4 < 256; ++p4) {
+            s_kptiUserPml4[slotIdx][p4] = 0ULL;
+        }
     }
 
     uint64_t resolveUserCr3ForKernelCr3(uint64_t kernelCr3Phys) noexcept {
@@ -480,7 +496,9 @@ public:
                 uint64_t uPhys = __atomic_load_n(&g_kvaTrampolineState.bindings[i].userCr3Phys, __ATOMIC_ACQUIRE);
                 if (uPhys != 0) {
                     const auto* kPml4 = reinterpret_cast<const uint64_t*>(kPhys);
-                    s_kptiUserPml4[i][1] = kPml4[1];
+                    for (size_t p4 = 1; p4 < 256; ++p4) {
+                        if (kPml4[p4] != 0ULL) s_kptiUserPml4[i][p4] = kPml4[p4];
+                    }
                     return m_pcideActive ? (uPhys | 2ULL) : uPhys;
                 }
             }

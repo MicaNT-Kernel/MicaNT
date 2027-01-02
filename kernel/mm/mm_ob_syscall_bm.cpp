@@ -544,19 +544,44 @@ uint64_t KiDispatchMmObSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint6
         if (st == 0 && arg2 != 0 && !micant::km::smap::copyToUser(arg2, &curState, sizeof(curState))) return 0xC0000005ULL;
         return st;
     }
-    if (ssn == 0x3C) { // NtDuplicateObject (Same-Process & Cross-Process Handle Duplication + Access Narrowing)
+    if (ssn == 0x3C) { // NtDuplicateObject (Same-Process & Cross-Process Handle Duplication + Pseudo-Handles + Access Narrowing)
         micant::abi::MicaDuplicateObjectReq req{};
         if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
         auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
-        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
-        uint32_t srcPid = (req.sourceProcessHandle == ~0ULL || req.sourceProcessHandle == 0)
-            ? callerPid : static_cast<uint32_t>(req.sourceProcessHandle);
-        uint32_t dstPid = (req.targetProcessHandle == ~0ULL || req.targetProcessHandle == 0)
-            ? callerPid : static_cast<uint32_t>(req.targetProcessHandle);
+        auto* curProc = mp.getCurrentProcess();
+        uint32_t callerPid = curProc ? curProc->pid : 4u;
+        uint32_t srcPid = (req.sourceProcessHandle == ~0ULL || req.sourceProcessHandle == 0 || req.sourceProcessHandle == 0xFFFFFFFFULL)
+            ? callerPid : static_cast<uint32_t>(req.sourceProcessHandle & 0x00FFFFFFULL);
+        uint32_t dstPid = (req.targetProcessHandle == ~0ULL || req.targetProcessHandle == 0 || req.targetProcessHandle == 0xFFFFFFFFULL)
+            ? callerPid : static_cast<uint32_t>(req.targetProcessHandle & 0x00FFFFFFULL);
         uint64_t outH = 0;
-        uint32_t st = micant::km::ob_sync::BareMetalDispatcherManager::get().duplicateObject(
-            callerPid, srcPid, req.sourceHandle, dstPid, req.desiredAccess, req.handleAttributes, req.options, outH
-        );
+        uint32_t st = 0;
+        if (req.sourceHandle == ~1ULL || req.sourceHandle == 0xFFFFFFFEULL ||
+            req.sourceHandle == ~0ULL || req.sourceHandle == 0xFFFFFFFFULL) {
+            bool isThread = (req.sourceHandle == ~1ULL || req.sourceHandle == 0xFFFFFFFEULL);
+            uint32_t tid = curProc ? curProc->tid : (srcPid + 100u);
+            uint32_t acc = req.desiredAccess ? req.desiredAccess : 0x001FFFFFu;
+            st = micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::get().openProcessOrThreadHandle(
+                dstPid, isThread, srcPid, tid, acc, outH
+            );
+        } else if ((req.sourceHandle & 0xFF000000ULL) == micant::abi::MICA_THREAD_HANDLE_TAG ||
+                   (req.sourceHandle & 0xFF000000ULL) == micant::abi::MICA_PROC_HANDLE_TAG) {
+            st = micant::km::dbg_etw_baremetal::BareMetalDbgEtwEngine::get().duplicateProcessOrThreadHandle(
+                srcPid, req.sourceHandle, dstPid, req.desiredAccess, req.options, outH
+            );
+        } else if (req.sourceHandle == 0x10ULL || req.sourceHandle == 0x14ULL ||
+                   req.sourceHandle == 0x18ULL || req.sourceHandle == 0x1CULL) {
+            outH = req.sourceHandle;
+            st = 0;
+        } else if (micant::km::ipc_baremetal::BareMetalPipeManager::isPipeHandle(req.sourceHandle)) {
+            st = micant::km::ipc_baremetal::BareMetalPipeManager::get().duplicateHandle(
+                srcPid, req.sourceHandle, dstPid, req.handleAttributes, req.options, outH
+            );
+        } else {
+            st = micant::km::ob_sync::BareMetalDispatcherManager::get().duplicateObject(
+                callerPid, srcPid, req.sourceHandle, dstPid, req.desiredAccess, req.handleAttributes, req.options, outH
+            );
+        }
         if (st == 0) {
             req.outTargetHandle = outH;
             if (!micant::km::smap::copyToUser(arg1, &req, sizeof(req))) {
@@ -870,7 +895,20 @@ uint64_t KiDispatchMmObSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint6
         if (!micant::km::smap::copyFromUser(&req, arg1, sizeof(req))) return 0xC0000005ULL;
         req.pipeName[sizeof(req.pipeName) - 1] = '\0';
         auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
-        uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
+        auto* curP = mp.getCurrentProcess();
+        uint32_t callerPid = curP ? curP->pid : 4u;
+        uint64_t callerCr3 = curP ? curP->cr3Phys : HalpReadCr3Raw();
+        if (req.fsctlCode == micant::abi::MICA_FSCTL_PIPE_LISTEN && (req.flags & 1u) != 0u && req.inBufVa != 0ULL) {
+            micant::abi::MicaOverlapped ov{};
+            if (!micant::km::smap::copyFromUser(&ov, req.inBufVa, sizeof(ov))) return 0xC0000005ULL;
+            ov.internal     = micant::abi::MICA_STATUS_PENDING;
+            ov.internalHigh = 0ULL;
+            if (!micant::km::smap::copyToUser(req.inBufVa, &ov, sizeof(ov))) return 0xC0000005ULL;
+            uint32_t cst = micant::km::ipc_baremetal::BareMetalPipeManager::get().startOverlappedConnect(
+                callerPid, callerCr3, req.handle, req.inBufVa, ov.hEvent
+            );
+            return cst;
+        }
         uint8_t peekBuf[512]{};
         if (req.outBufLen > sizeof(peekBuf)) req.outBufLen = sizeof(peekBuf);
         uint64_t res = micant::km::ipc_baremetal::BareMetalPipeManager::get().fsControlPipe(
@@ -1218,8 +1256,10 @@ uint64_t KiDispatchMmObSyscall(uint64_t ssn, uint64_t arg1, uint64_t arg2, uint6
                 ov.internal     = st;
                 ov.internalHigh = xfer;
                 micant::km::smap::copyToUser(req.overlappedVa, &ov, sizeof(ov));
-                iocp.completeImmediateOverlapped(callerPid, req.fileHandle, req.overlappedVa, ov.hEvent, st, xfer);
-                HalpSignalOverlappedEvent(callerPid, ov.hEvent);
+                if (st == 0u || st == micant::abi::MICA_STATUS_MORE_DATA) {
+                    iocp.completeImmediateOverlapped(callerPid, req.fileHandle, req.overlappedVa, ov.hEvent, st, xfer);
+                    HalpSignalOverlappedEvent(callerPid, ov.hEvent);
+                }
                 mp.wakeWaitersForIpc();
                 req.outBytesTransferred = xfer;
                 req.outStatus           = st;

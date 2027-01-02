@@ -1376,8 +1376,21 @@ extern "C" uint64_t KiSystemCall64Dispatcher(uint64_t ssn, uint64_t arg1, uint64
                 auto& mp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
                 uint32_t callerPid = mp.getCurrentProcess() ? mp.getCurrentProcess()->pid : 4u;
                 uint64_t pipeH = 0;
-                uint32_t pst = micant::km::ipc_baremetal::BareMetalPipeManager::get().openNamedPipeClient(callerPid, asciiPath, pipeH);
+                micant::km::ipc_baremetal::BareMetalPipeManager::PendingConnectCompletion pendingConn{};
+                uint32_t pst = micant::km::ipc_baremetal::BareMetalPipeManager::get().openNamedPipeClient(
+                    callerPid, asciiPath, pipeH, &pendingConn
+                );
                 if (pst == 0 && pipeH != 0) {
+                    if (pendingConn.valid) {
+                        HalpWriteOverlappedCompletion(
+                            pendingConn.ownerCr3, pendingConn.overlappedVa, 0u, 0u, nullptr, 0ULL, 0u
+                        );
+                        micant::km::io_baremetal::BareMetalIoCompletionManager::get().completeImmediateOverlapped(
+                            pendingConn.ownerPid, pendingConn.pipeHandle, pendingConn.overlappedVa,
+                            pendingConn.hEvent, 0u, 0u
+                        );
+                        HalpSignalOverlappedEvent(pendingConn.ownerPid, pendingConn.hEvent);
+                    }
                     mp.wakeWaitersForIpc();
                     UartSerial::print("  -> NtCreateFile (NPFS Named Pipe): Connected '");
                     UartSerial::print(asciiPath);
@@ -5232,6 +5245,13 @@ uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFrame64* fr
             }
             HalpMaybeDeliverDeferredApc(frame);
             return 0;
+        }
+
+        if (auto* curApCheck = mp.getCurrentProcess();
+            curApCheck && __atomic_load_n(&curApCheck->apExitRequested, __ATOMIC_ACQUIRE) != 0u) {
+            ssn  = 0x01ULL;
+            arg1 = ~0ULL;
+            arg2 = __atomic_load_n(&curApCheck->apExitCode, __ATOMIC_ACQUIRE);
         }
 
         if (ssn == 0x01) { // NtTerminateProcess in Multi-Process CR3 Mode

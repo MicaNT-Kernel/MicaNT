@@ -48,6 +48,15 @@ public:
     static constexpr size_t MAX_PROC_TABLES  = 64;
     static constexpr size_t HANDLES_PER_PROC = 24;
 
+    struct PendingConnectCompletion {
+        bool     valid{false};
+        uint32_t ownerPid{0};
+        uint64_t ownerCr3{0};
+        uint64_t pipeHandle{0};
+        uint64_t overlappedVa{0};
+        uint64_t hEvent{0};
+    };
+
 private:
     enum class PipeState : uint8_t {
         Free         = 0,
@@ -109,6 +118,7 @@ private:
         uint32_t      serverRefCount{0}; // For anonymous: read-end refcount; for named: server-end refcount
         uint32_t      clientRefCount{0}; // For anonymous: write-end refcount; for named: client-end refcount
         uint32_t      disconnectGen{0};  // Incremented on DisconnectNamedPipe to invalidate stale client handles
+        PendingConnectCompletion pendingConnect{};
         PipeStreamBuf s2c{};             // Server -> Client (unused for anonymous)
         PipeStreamBuf c2s{};             // Client -> Server (primary stream for anonymous: writer -> reader)
     };
@@ -361,8 +371,14 @@ public:
         return micant::abi::MICA_STATUS_SUCCESS;
     }
 
-    uint32_t openNamedPipeClient(uint32_t callerPid, const char* rawPath, uint64_t& outClientH) noexcept {
+    uint32_t openNamedPipeClient(
+        uint32_t callerPid,
+        const char* rawPath,
+        uint64_t& outClientH,
+        PendingConnectCompletion* outPendingConn = nullptr
+    ) noexcept {
         outClientH = 0;
+        if (outPendingConn) *outPendingConn = PendingConnectCompletion{};
         char norm[64]{};
         normalizePipeName(norm, sizeof(norm), rawPath);
         if (norm[0] == '\0') return micant::abi::MICA_STATUS_OBJECT_NAME_NOT_FOUND;
@@ -399,9 +415,50 @@ public:
             return micant::abi::MICA_STATUS_INSUFFICIENT_RESOURCES;
         }
         m_pipes[listeningIdx].state = PipeState::Connected;
+        if (m_pipes[listeningIdx].pendingConnect.valid) {
+            if (outPendingConn) *outPendingConn = m_pipes[listeningIdx].pendingConnect;
+            m_pipes[listeningIdx].pendingConnect = PendingConnectCompletion{};
+        }
         unlockIrqRestore(flags);
         outClientH = h;
         return micant::abi::MICA_STATUS_SUCCESS;
+    }
+
+    uint32_t startOverlappedConnect(
+        uint32_t callerPid,
+        uint64_t callerCr3,
+        uint64_t handle,
+        uint64_t overlappedVa,
+        uint64_t hEvent
+    ) noexcept {
+        uint64_t flags = lockIrqSave();
+        auto* e = resolveLocked(callerPid, handle);
+        if (!e) {
+            unlockIrqRestore(flags);
+            return micant::abi::MICA_STATUS_INVALID_HANDLE;
+        }
+        auto& p = m_pipes[e->pipeIdx];
+        if (p.isAnonymous || !e->isServerSide) {
+            unlockIrqRestore(flags);
+            return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+        }
+        if (p.state == PipeState::Connected) {
+            unlockIrqRestore(flags);
+            return micant::abi::MICA_STATUS_PIPE_CONNECTED;
+        }
+        if (p.state == PipeState::Disconnected) {
+            p.s2c.clear();
+            p.c2s.clear();
+            p.state = PipeState::Listening;
+        }
+        p.pendingConnect.valid        = true;
+        p.pendingConnect.ownerPid     = callerPid;
+        p.pendingConnect.ownerCr3     = callerCr3;
+        p.pendingConnect.pipeHandle   = handle;
+        p.pendingConnect.overlappedVa = overlappedVa;
+        p.pendingConnect.hEvent       = hEvent;
+        unlockIrqRestore(flags);
+        return micant::abi::MICA_STATUS_PENDING;
     }
 
     /**
@@ -610,6 +667,35 @@ public:
 
         unlockIrqRestore(flags);
         return micant::abi::MICA_STATUS_INVALID_PARAMETER;
+    }
+
+    uint32_t duplicateHandle(
+        uint32_t srcPid, uint64_t srcHandle, uint32_t dstPid,
+        uint32_t handleAttributes, uint32_t options, uint64_t& outHandle
+    ) noexcept {
+        outHandle = 0;
+        uint64_t flags = lockIrqSave();
+        auto* se = resolveLocked(srcPid, srcHandle);
+        if (!se) { unlockIrqRestore(flags); return micant::abi::MICA_STATUS_INVALID_HANDLE; }
+        uint32_t pipeIdx = se->pipeIdx;
+        bool isSrv = se->isServerSide;
+        uint32_t attrs = handleAttributes;
+        int dIdx = getOrCreateTableLocked(dstPid);
+        if (dIdx < 0) { unlockIrqRestore(flags); return micant::abi::MICA_STATUS_INSUFFICIENT_RESOURCES; }
+        uint64_t h = allocHandleLocked(dIdx, pipeIdx, isSrv, attrs, -1);
+        if (h == 0) { unlockIrqRestore(flags); return micant::abi::MICA_STATUS_INSUFFICIENT_RESOURCES; }
+        if ((options & 0x00000001u /*DUPLICATE_CLOSE_SOURCE*/) != 0u) {
+            if (auto* se2 = resolveLocked(srcPid, srcHandle)) {
+                *se2 = PipeHandleEntry{};
+                if (m_activeHandles > 0) m_activeHandles--;
+                auto& p = m_pipes[pipeIdx];
+                if (isSrv && p.serverRefCount > 0) p.serverRefCount--;
+                if (!isSrv && p.clientRefCount > 0) p.clientRefCount--;
+            }
+        }
+        outHandle = h;
+        unlockIrqRestore(flags);
+        return micant::abi::MICA_STATUS_SUCCESS;
     }
 
     uint32_t setHandleInfo(uint32_t callerPid, uint64_t handle, uint32_t mask, uint32_t flagsVal) noexcept {

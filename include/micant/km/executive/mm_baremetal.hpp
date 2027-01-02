@@ -1173,6 +1173,8 @@ public:
 
 class BareMetalPaging {
 public:
+    static inline void (*s_onUserPml4Installed)(uint64_t cr3Phys, size_t pml4Idx, uint64_t entryVal) noexcept = nullptr;
+
     /**
      * @brief Map a virtual page to a physical page in the active or specified PML4.
      * Automatically allocates intermediate PDPT, PD, and PT tables if not present.
@@ -1216,8 +1218,14 @@ public:
             uint64_t newPdpt = BareMetalPfnAllocator::get().allocatePage();
             if (!newPdpt) return false;
             pml4[pml4Idx] = newPdpt | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+            if (pml4Idx >= 1u && pml4Idx < 256u && s_onUserPml4Installed) {
+                s_onUserPml4Installed(cr3Phys & PTE_PHYS_MASK, static_cast<size_t>(pml4Idx), pml4[pml4Idx]);
+            }
         } else {
             pml4[pml4Idx] |= (PTE_WRITABLE | PTE_USER); // Ensure user-accessible
+            if (pml4Idx >= 1u && pml4Idx < 256u && s_onUserPml4Installed) {
+                s_onUserPml4Installed(cr3Phys & PTE_PHYS_MASK, static_cast<size_t>(pml4Idx), pml4[pml4Idx]);
+            }
         }
 
         uint64_t pdptPhys = pml4[pml4Idx] & PTE_PHYS_MASK;
@@ -1402,8 +1410,14 @@ public:
             uint64_t newPdpt = BareMetalPfnAllocator::get().allocatePage();
             if (!newPdpt) return false;
             pml4[pml4Idx] = newPdpt | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+            if (pml4Idx >= 1u && pml4Idx < 256u && s_onUserPml4Installed) {
+                s_onUserPml4Installed(cr3Phys & PTE_PHYS_MASK, static_cast<size_t>(pml4Idx), pml4[pml4Idx]);
+            }
         } else {
             pml4[pml4Idx] |= (PTE_WRITABLE | PTE_USER);
+            if (pml4Idx >= 1u && pml4Idx < 256u && s_onUserPml4Installed) {
+                s_onUserPml4Installed(cr3Phys & PTE_PHYS_MASK, static_cast<size_t>(pml4Idx), pml4[pml4Idx]);
+            }
         }
 
         auto* pdpt = reinterpret_cast<uint64_t*>(pml4[pml4Idx] & PTE_PHYS_MASK);
@@ -1519,8 +1533,14 @@ public:
             uint64_t newPdpt = BareMetalPfnAllocator::get().allocatePage();
             if (!newPdpt) return false;
             pml4[pml4Idx] = newPdpt | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+            if (pml4Idx >= 1u && pml4Idx < 256u && s_onUserPml4Installed) {
+                s_onUserPml4Installed(cr3Phys & PTE_PHYS_MASK, static_cast<size_t>(pml4Idx), pml4[pml4Idx]);
+            }
         } else {
             pml4[pml4Idx] |= (PTE_WRITABLE | PTE_USER);
+            if (pml4Idx >= 1u && pml4Idx < 256u && s_onUserPml4Installed) {
+                s_onUserPml4Installed(cr3Phys & PTE_PHYS_MASK, static_cast<size_t>(pml4Idx), pml4[pml4Idx]);
+            }
         }
         auto* pdpt = reinterpret_cast<uint64_t*>(pml4[pml4Idx] & PTE_PHYS_MASK);
         if (pdpt[pdptIdx] & PTE_PRESENT) return false; // PDPT slot already occupied
@@ -1628,6 +1648,9 @@ public:
             uint64_t newPdpt = BareMetalPfnAllocator::get().allocatePage();
             if (!newPdpt) return false;
             pml4[pml4Idx] = newPdpt | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+            if (pml4Idx >= 1u && pml4Idx < 256u && s_onUserPml4Installed) {
+                s_onUserPml4Installed(cr3Phys & PTE_PHYS_MASK, static_cast<size_t>(pml4Idx), pml4[pml4Idx]);
+            }
         }
         auto* pdpt = reinterpret_cast<uint64_t*>(pml4[pml4Idx] & PTE_PHYS_MASK);
         if (!(pdpt[pdptIdx] & PTE_PRESENT)) {
@@ -1822,13 +1845,15 @@ public:
         for (size_t i = 0; i < 512; ++i) {
             dstPml4[i] = srcPml4[i];
         }
-        // Clear PML4[1] (0x00000080'00000000 .. 0x000000FF'FFFFFFFF) for isolated per-process user space
-        dstPml4[1] = 0;
+        // Clear full canonical 128 TiB Ring-3 user space PML4[1..255] (0x00000080'00000000 .. 0x00007FFF'FFFFFFFF)
+        for (size_t p4 = 1; p4 < 256; ++p4) {
+            dstPml4[p4] = 0ULL;
+        }
         return newCr3Phys;
     }
 
     /**
-     * @brief Reclaim ALL private user pages (leaf PFNs + PT/PD/PDPT under PML4[1]) and the PML4 frame itself.
+     * @brief Reclaim ALL private user pages (leaf PFNs + PT/PD/PDPT under PML4[1..255]) and the PML4 frame itself.
      *        MUST be called AFTER switching hardware CR3 away from procCr3!
      * @return Total number of 4KB PFN pages freed back to BareMetalPfnAllocator.
      */
@@ -1837,8 +1862,9 @@ public:
         auto& pfn = BareMetalPfnAllocator::get();
         size_t reclaimed = 0;
         auto* pml4 = reinterpret_cast<uint64_t*>(procCr3 & PTE_PHYS_MASK);
-        if (pml4[1] & PTE_PRESENT) {
-            uint64_t pdptPhys = pml4[1] & PTE_PHYS_MASK;
+        for (size_t p4 = 1; p4 < 256; ++p4) {
+            if (!(pml4[p4] & PTE_PRESENT)) continue;
+            uint64_t pdptPhys = pml4[p4] & PTE_PHYS_MASK;
             auto* pdpt = reinterpret_cast<uint64_t*>(pdptPhys);
             for (size_t i = 0; i < 512; ++i) {
                 if (!(pdpt[i] & PTE_PRESENT)) continue;
@@ -1866,7 +1892,7 @@ public:
                     for (size_t k = 0; k < 512; ++k) {
                         uint64_t entry = pt[k];
                         if (entry != 0) {
-                            uint64_t pageVa = (1ULL << 39) | (static_cast<uint64_t>(i) << 30) |
+                            uint64_t pageVa = (static_cast<uint64_t>(p4) << 39) | (static_cast<uint64_t>(i) << 30) |
                                               (static_cast<uint64_t>(j) << 21) | (static_cast<uint64_t>(k) << 12);
                             pt[k] = 0;
                             if ((entry & PTE_PRESENT) == 0 && (entry & PTE_TRANSITION) != 0) {
@@ -1905,7 +1931,7 @@ public:
                 pfn.freePage(pdPhys);
                 reclaimed++;
             }
-            pml4[1] = 0;
+            pml4[p4] = 0;
             pfn.freePage(pdptPhys);
             reclaimed++;
         }

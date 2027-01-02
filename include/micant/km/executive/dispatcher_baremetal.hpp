@@ -1907,7 +1907,8 @@ public:
         uint32_t count,
         bool waitAll,
         uint32_t& outStatus,
-        uint32_t waiterTid = 0
+        uint32_t waiterTid = 0,
+        bool allowPipDonate = true
     ) noexcept {
         outStatus = micant::abi::MICA_STATUS_TIMEOUT;
         if (!objIndices || count == 0) return false;
@@ -1928,14 +1929,16 @@ public:
                     return true;
                 }
                 // Milestone 141: Live Priority Inheritance Protocol (PIP) on contended Mutant!
-                if (obj.type == micant::abi::MicaDispatcherType::Mutant &&
+                // Never invoke m_pipDonateFn when called from inside scheduler MCS lock (allowPipDonate=false)!
+                if (allowPipDonate &&
+                    obj.type == micant::abi::MicaDispatcherType::Mutant &&
                     obj.signalState <= 0 && obj.ownerPid != 0u && obj.ownerTid != effTid && pipOwnerPid == 0u) {
                     pipOwnerPid    = obj.ownerPid;
                     pipOwnerTid    = obj.ownerTid;
                     obj.pipDonated = true;
                 }
             }
-            PipDonateFn donateFn = m_pipDonateFn;
+            PipDonateFn donateFn = allowPipDonate ? m_pipDonateFn : nullptr;
             unlockIrqRestore(flags);
             if (pipOwnerPid != 0u && donateFn) {
                 donateFn(pipOwnerPid, pipOwnerTid, waiterPid, effTid);
@@ -2018,6 +2021,7 @@ public:
                 obj.ownerTid    = 0;
                 obj.signalState = 1;
                 obj.abandoned   = true;
+                obj.pipDonated  = false;
                 m_totalAbandoned++;
                 if (outAbandonedObjIds && abandonedCount < maxAbandoned) {
                     outAbandonedObjIds[abandonedCount] = static_cast<uint32_t>(i);
@@ -2050,6 +2054,7 @@ public:
                 obj.ownerTid    = 0;
                 obj.signalState = 1;
                 obj.abandoned   = true;
+                obj.pipDonated  = false;
                 m_totalAbandoned++;
                 if (outAbandonedObjIds && abandonedCount < maxAbandoned) {
                     outAbandonedObjIds[abandonedCount] = static_cast<uint32_t>(i);

@@ -364,3 +364,27 @@ EXPORTS
     SetWaitableTimerEx = kernel32.SetWaitableTimerEx
     TerminateThread = kernel32.TerminateThread
     UpdateProcThreadAttribute = kernel32.UpdateProcThreadAttribute
+
+    ; --- Milestone 149: Go Runtime, Ninja & MinGW Shared C++23 Forwarders (22) ---
+    AddVectoredContinueHandler = kernel32.AddVectoredContinueHandler
+    CreateNamedPipeA = kernel32.CreateNamedPipeA
+    CreateWaitableTimerA = kernel32.CreateWaitableTimerA
+    FindFirstFileExA = kernel32.FindFirstFileExA
+    FindNextFileA = kernel32.FindNextFileA
+    GetDynamicTimeZoneInformation = kernel32.GetDynamicTimeZoneInformation
+    GetFileAttributesExA = kernel32.GetFileAttributesExA
+    GetGeoInfoW = kernel32.GetGeoInfoW
+    GetProcessId = kernel32.GetProcessId
+    GetQueuedCompletionStatusEx = kernel32.GetQueuedCompletionStatusEx
+    GetSystemTimeAdjustment = kernel32.GetSystemTimeAdjustment
+    GetUserGeoID = kernel32.GetUserGeoID
+    OpenSemaphoreA = kernel32.OpenSemaphoreA
+    RaiseFailFastException = kernel32.RaiseFailFastException
+    RemoveVectoredContinueHandler = kernel32.RemoveVectoredContinueHandler
+    SetProcessPriorityBoost = kernel32.SetProcessPriorityBoost
+    SetSystemTime = kernel32.SetSystemTime
+    VerSetConditionMask = kernel32.VerSetConditionMask
+    VerifyVersionInfoA = kernel32.VerifyVersionInfoA
+    WerGetFlags = kernel32.WerGetFlags
+    WerSetFlags = kernel32.WerSetFlags
+    WriteConsoleOutputA = kernel32.WriteConsoleOutputA

@@ -249,6 +249,8 @@ __declspec(dllimport) uint64_t NtQueryPerformanceCounter(uint64_t* performanceCo
 __declspec(dllimport) uint64_t NtQueryHalSecurityInfo(void* infoBuf, uint32_t infoLen) noexcept;
 __declspec(dllimport) void*    RtlAddVectoredExceptionHandler(uint32_t first, void* handler) noexcept;
 __declspec(dllimport) uint32_t RtlRemoveVectoredExceptionHandler(void* handle) noexcept;
+__declspec(dllimport) void*    RtlAddVectoredContinueHandler(uint32_t first, void* handler) noexcept;
+__declspec(dllimport) uint32_t RtlRemoveVectoredContinueHandler(void* handle) noexcept;
 __declspec(dllimport) uint64_t NtCreateEvent(
     void** eventHandle, uint32_t desiredAccess, ObjectAttributes* objectAttributes, uint32_t eventType, uint32_t initialState
 ) noexcept;
@@ -1322,6 +1324,7 @@ __declspec(dllexport) void* CreateFileW(
         };
         if (eqCi(dev, L"CONOUT$")) { K32SetLastErrorRaw(0u); return reinterpret_cast<void*>(0x14ULL); }
         if (eqCi(dev, L"CONIN$"))  { K32SetLastErrorRaw(0u); return reinterpret_cast<void*>(0x10ULL); }
+        if (eqCi(dev, L"NUL"))     { K32SetLastErrorRaw(0u); return reinterpret_cast<void*>(0x1CULL); }
         if (eqCi(dev, L"CON")) {
             K32SetLastErrorRaw(0u);
             return reinterpret_cast<void*>((dwDesiredAccess & 0x40000000u) ? 0x14ULL : 0x10ULL);
@@ -1383,6 +1386,11 @@ __declspec(dllexport) int32_t ReadFile(
     void* lpOverlapped
 ) noexcept {
     if (!lpBuffer) { K32SetLastErrorRaw(87u); return 0; }
+    if (reinterpret_cast<uint64_t>(hFile) == 0x1CULL) {
+        if (lpNumberOfBytesRead) *lpNumberOfBytesRead = 0u;
+        K32SetLastErrorRaw(0u);
+        return 1;
+    }
     if (lpOverlapped != nullptr) {
         micant::abi::MicaAsyncIoReq req{};
         req.fileHandle   = reinterpret_cast<uint64_t>(hFile);
@@ -1435,6 +1443,11 @@ __declspec(dllexport) int32_t WriteFile(
     void* lpOverlapped
 ) noexcept {
     if (!lpBuffer) { K32SetLastErrorRaw(87u); return 0; }
+    if (reinterpret_cast<uint64_t>(hFile) == 0x1CULL) {
+        if (lpNumberOfBytesWritten) *lpNumberOfBytesWritten = nNumberOfBytesToWrite;
+        K32SetLastErrorRaw(0u);
+        return 1;
+    }
     if (lpOverlapped != nullptr) {
         micant::abi::MicaAsyncIoReq req{};
         req.fileHandle   = reinterpret_cast<uint64_t>(hFile);
@@ -1471,6 +1484,7 @@ __declspec(dllexport) int32_t WriteFile(
 
 __declspec(dllexport) int32_t CloseHandle(void* hObject) noexcept {
     uint64_t hv = reinterpret_cast<uint64_t>(hObject);
+    if (hv == 0x1CULL) { K32SetLastErrorRaw(0u); return 1; }
     if (hv == 0x14ULL || hv == 0x18ULL) K32FlushConsoleLineBuf(hObject);
     if (K32TryCloseToolhelpSnapshot(hObject)) {
         K32SetLastErrorRaw(0u);
@@ -2607,11 +2621,19 @@ __declspec(dllexport) void* CreateNamedPipeW(
     return reinterpret_cast<void*>(req.outServerOrReadHandle);
 }
 
-__declspec(dllexport) int32_t ConnectNamedPipe(void* hNamedPipe, void* /*lpOverlapped*/) noexcept {
+__declspec(dllexport) int32_t ConnectNamedPipe(void* hNamedPipe, void* lpOverlapped) noexcept {
     micant::abi::MicaPipeFsctlReq req{};
     req.handle    = reinterpret_cast<uint64_t>(hNamedPipe);
     req.fsctlCode = micant::abi::MICA_FSCTL_PIPE_LISTEN;
+    if (lpOverlapped != nullptr) {
+        req.flags   = 1u; // Overlapped async ConnectNamedPipe (returns ERROR_IO_PENDING, posts IOCP on client connect)
+        req.inBufVa = reinterpret_cast<uint64_t>(lpOverlapped);
+    }
     uint64_t st = NtFsControlFile(&req);
+    if (static_cast<uint32_t>(st) == micant::abi::MICA_STATUS_PENDING) {
+        K32SetLastErrorRaw(997u); // ERROR_IO_PENDING
+        return 0;
+    }
     if (!NtSucceeded(st)) {
         K32SetLastErrorRaw(K32NtStatusToWin32(st));
         return 0;
@@ -11180,8 +11202,8 @@ __declspec(dllexport) uint32_t GetFileType(void* hFile) noexcept {
         return 0u; // FILE_TYPE_UNKNOWN
     }
     K32SetLastErrorRaw(0u);
-    // Console standard handles (0x10 stdin, 0x14 stdout, 0x18 stderr)
-    if (hv == 0x10ULL || hv == 0x14ULL || hv == 0x18ULL ||
+    // Console standard handles (0x10 stdin, 0x14 stdout, 0x18 stderr) + NUL device (0x1C)
+    if (hv == 0x10ULL || hv == 0x14ULL || hv == 0x18ULL || hv == 0x1CULL ||
         hv == 1ULL || hv == 2ULL || hv == 3ULL ||
         hv == 0xFFFFFFF6ULL || hv == 0xFFFFFFF5ULL || hv == 0xFFFFFFF4ULL ||
         hv == 0xFFFFFFFFFFFFFFF6ULL || hv == 0xFFFFFFFFFFFFFFF5ULL || hv == 0xFFFFFFFFFFFFFFF4ULL) {
@@ -12462,6 +12484,408 @@ __declspec(dllexport) uint32_t PssFreeSnapshot(void* /*ProcessHandle*/, void* Sn
     obj->magic = 0u;
     (void)HeapFree(GetProcessHeap(), 0u, obj);
     return 0u;
+}
+
+// ============================================================================
+// Milestone 149: Track 1 Retail Go Runtime (gofmt/go/gh), Ninja Build System &
+//                MinGW POSIX Shared C++23 Runtime Win32 Exports (22 Exports, 0 Syscalls!)
+// ============================================================================
+
+static volatile uint32_t s_k32WerFlags             = 0u;
+static volatile int32_t  s_k32ProcPriorityBoostDis = 0;
+
+__declspec(dllexport) int32_t WerSetFlags(uint32_t dwFlags) noexcept {
+    __atomic_store_n(&s_k32WerFlags, dwFlags, __ATOMIC_RELEASE);
+    return 0; // S_OK
+}
+
+__declspec(dllexport) int32_t WerGetFlags(void* /*hProcess*/, uint32_t* pdwFlags) noexcept {
+    if (!pdwFlags) return static_cast<int32_t>(0x80070057u); // E_INVALIDARG
+    *pdwFlags = __atomic_load_n(&s_k32WerFlags, __ATOMIC_ACQUIRE);
+    return 0; // S_OK
+}
+
+__declspec(dllexport) int32_t SetProcessPriorityBoost(void* hProcess, int32_t bDisablePriorityBoost) noexcept {
+    if (!hProcess) { K32SetLastErrorRaw(6u); return 0; }
+    __atomic_store_n(&s_k32ProcPriorityBoostDis, bDisablePriorityBoost ? 1 : 0, __ATOMIC_RELEASE);
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) void RaiseFailFastException(void* pExceptionRecord, void* /*pContextRecord*/, uint32_t /*dwFlags*/) noexcept {
+    uint32_t code = 0xC0000409u; // STATUS_STACK_BUFFER_OVERRUN
+    if (pExceptionRecord) {
+        code = *reinterpret_cast<const uint32_t*>(pExceptionRecord);
+    }
+    TerminateProcess(GetCurrentProcess(), code);
+    ExitProcess(code);
+}
+
+struct K32OverlappedEntry {
+    uint64_t                    lpCompletionKey;
+    micant::abi::MicaOverlapped* lpOverlapped;
+    uint64_t                    Internal;
+    uint32_t                    dwNumberOfBytesTransferred;
+    uint32_t                    _pad;
+};
+static_assert(sizeof(K32OverlappedEntry) == 32);
+
+__declspec(dllexport) int32_t GetQueuedCompletionStatusEx(
+    void* CompletionPort,
+    K32OverlappedEntry* lpCompletionPortEntries,
+    uint32_t ulCount,
+    uint32_t* ulNumEntriesRemoved,
+    uint32_t dwMilliseconds,
+    int32_t /*fAlertable*/
+) noexcept {
+    if (!CompletionPort || !lpCompletionPortEntries || ulCount == 0u || !ulNumEntriesRemoved) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    *ulNumEntriesRemoved = 0u;
+    uint32_t xfer = 0u;
+    uint64_t key  = 0ULL;
+    micant::abi::MicaOverlapped* ov = nullptr;
+    if (!GetQueuedCompletionStatus(CompletionPort, &xfer, &key, &ov, dwMilliseconds)) {
+        return 0;
+    }
+    lpCompletionPortEntries[0] = K32OverlappedEntry{ key, ov, 0ULL, xfer, 0u };
+    uint32_t removed = 1u;
+    while (removed < ulCount) {
+        xfer = 0u; key = 0ULL; ov = nullptr;
+        if (!GetQueuedCompletionStatus(CompletionPort, &xfer, &key, &ov, 0u)) break;
+        lpCompletionPortEntries[removed++] = K32OverlappedEntry{ key, ov, 0ULL, xfer, 0u };
+    }
+    *ulNumEntriesRemoved = removed;
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) void* CreateWaitableTimerA(
+    void* lpTimerAttributes,
+    int32_t bManualReset,
+    const char* lpTimerName
+) noexcept {
+    if (!lpTimerName) return CreateWaitableTimerW(lpTimerAttributes, bManualReset, nullptr);
+    wchar_t wname[128]{};
+    size_t i = 0u;
+    while (lpTimerName[i] && i + 1u < 128u) { wname[i] = static_cast<wchar_t>(static_cast<uint8_t>(lpTimerName[i])); ++i; }
+    wname[i] = L'\0';
+    return CreateWaitableTimerW(lpTimerAttributes, bManualReset, wname);
+}
+
+__declspec(dllexport) void* AddVectoredContinueHandler(uint32_t First, void* Handler) noexcept {
+    return RtlAddVectoredContinueHandler(First, Handler);
+}
+
+__declspec(dllexport) uint32_t RemoveVectoredContinueHandler(void* Handle) noexcept {
+    return RtlRemoveVectoredContinueHandler(Handle);
+}
+
+__declspec(dllexport) int32_t GetSystemTimeAdjustment(
+    uint32_t* lpTimeAdjustment,
+    uint32_t* lpTimeIncrement,
+    int32_t* lpTimeAdjustmentDisabled
+) noexcept {
+    if (!lpTimeAdjustment || !lpTimeIncrement || !lpTimeAdjustmentDisabled) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    *lpTimeAdjustment         = 156250u; // 15.625 ms in 100ns intervals
+    *lpTimeIncrement          = 156250u;
+    *lpTimeAdjustmentDisabled = 1;       // Periodic clock adjustment disabled
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t SetSystemTime(const K32SystemTime* lpSystemTime) noexcept {
+    if (!lpSystemTime || lpSystemTime->wMonth < 1u || lpSystemTime->wMonth > 12u ||
+        lpSystemTime->wDay < 1u || lpSystemTime->wDay > 31u) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+struct K32DynamicTimeZoneInformation {
+    int32_t       Bias;
+    wchar_t       StandardName[32];
+    K32SystemTime StandardDate;
+    int32_t       StandardBias;
+    wchar_t       DaylightName[32];
+    K32SystemTime DaylightDate;
+    int32_t       DaylightBias;
+    wchar_t       TimeZoneKeyName[128];
+    uint8_t       DynamicDaylightTimeDisabled;
+    uint8_t       _pad[3];
+};
+static_assert(sizeof(K32DynamicTimeZoneInformation) == 432);
+
+__declspec(dllexport) uint32_t GetDynamicTimeZoneInformation(K32DynamicTimeZoneInformation* lpInfo) noexcept {
+    if (!lpInfo) { K32SetLastErrorRaw(87u); return 0xFFFFFFFFu; }
+    auto* raw = reinterpret_cast<uint8_t*>(lpInfo);
+    for (size_t i = 0u; i < sizeof(*lpInfo); ++i) raw[i] = 0u;
+    K32TimeZoneInformation tzi{};
+    uint32_t rc = GetTimeZoneInformation(&tzi);
+    lpInfo->Bias         = tzi.Bias;
+    lpInfo->StandardDate = tzi.StandardDate;
+    lpInfo->StandardBias = tzi.StandardBias;
+    lpInfo->DaylightDate = tzi.DaylightDate;
+    lpInfo->DaylightBias = tzi.DaylightBias;
+    for (size_t i = 0u; i < 32u; ++i) {
+        lpInfo->StandardName[i] = tzi.StandardName[i];
+        lpInfo->DaylightName[i] = tzi.DaylightName[i];
+    }
+    lpInfo->TimeZoneKeyName[0] = L'U'; lpInfo->TimeZoneKeyName[1] = L'T'; lpInfo->TimeZoneKeyName[2] = L'C'; lpInfo->TimeZoneKeyName[3] = L'\0';
+    lpInfo->DynamicDaylightTimeDisabled = 1u;
+    K32SetLastErrorRaw(0u);
+    return rc;
+}
+
+__declspec(dllexport) int32_t GetUserGeoID(int32_t GeoClass) noexcept {
+    K32SetLastErrorRaw(0u);
+    if (GeoClass == 16 /*GEOCLASS_NATION*/) return 244; // GEOID_US
+    if (GeoClass == 14 /*GEOCLASS_REGION*/) return 10028789; // Northern America
+    return -1; // GEOID_NOT_AVAILABLE
+}
+
+__declspec(dllexport) int32_t GetGeoInfoW(
+    int32_t /*Location*/,
+    uint32_t GeoType,
+    wchar_t* lpGeoData,
+    int32_t cchData,
+    uint16_t /*LangId*/
+) noexcept {
+    const wchar_t* val = L"US";
+    if (GeoType == 5u /*GEO_ISO3*/)              val = L"USA";
+    else if (GeoType == 8u /*GEO_FRIENDLYNAME*/) val = L"United States";
+    else if (GeoType == 9u /*GEO_OFFICIALNAME*/) val = L"United States of America";
+    else if (GeoType == 11u /*GEO_ISO_UN_NUMBER*/) val = L"840";
+    int32_t len = 0;
+    while (val[len] != L'\0') ++len;
+    int32_t need = len + 1;
+    if (cchData == 0) { K32SetLastErrorRaw(0u); return need; }
+    if (!lpGeoData || cchData < need) { K32SetLastErrorRaw(122u); return 0; }
+    for (int32_t i = 0; i <= len; ++i) lpGeoData[i] = val[i];
+    K32SetLastErrorRaw(0u);
+    return need;
+}
+
+__declspec(dllexport) void* CreateNamedPipeA(
+    const char* lpName,
+    uint32_t dwOpenMode,
+    uint32_t dwPipeMode,
+    uint32_t nMaxInstances,
+    uint32_t nOutBufferSize,
+    uint32_t nInBufferSize,
+    uint32_t nDefaultTimeOut,
+    void* lpSecurityAttributes
+) noexcept {
+    if (!lpName) { K32SetLastErrorRaw(87u); return reinterpret_cast<void*>(-1); }
+    wchar_t wname[260]{};
+    size_t i = 0u;
+    while (lpName[i] && i + 1u < 260u) { wname[i] = static_cast<wchar_t>(static_cast<uint8_t>(lpName[i])); ++i; }
+    wname[i] = L'\0';
+    return CreateNamedPipeW(wname, dwOpenMode, dwPipeMode, nMaxInstances, nOutBufferSize, nInBufferSize, nDefaultTimeOut, lpSecurityAttributes);
+}
+
+struct Win32FindDataA {
+    uint32_t    dwFileAttributes;
+    K32FileTime ftCreationTime;
+    K32FileTime ftLastAccessTime;
+    K32FileTime ftLastWriteTime;
+    uint32_t    nFileSizeHigh;
+    uint32_t    nFileSizeLow;
+    uint32_t    dwReserved0;
+    uint32_t    dwReserved1;
+    char        cFileName[260];
+    char        cAlternateFileName[14];
+    uint8_t     _pad[2];
+};
+static_assert(sizeof(Win32FindDataA) == 320);
+
+static void K32ConvertFindDataWToA(const Win32FindDataW& src, Win32FindDataA& dst) noexcept {
+    dst.dwFileAttributes = src.dwFileAttributes;
+    dst.ftCreationTime   = src.ftCreationTime;
+    dst.ftLastAccessTime = src.ftLastAccessTime;
+    dst.ftLastWriteTime  = src.ftLastWriteTime;
+    dst.nFileSizeHigh    = src.nFileSizeHigh;
+    dst.nFileSizeLow     = src.nFileSizeLow;
+    dst.dwReserved0      = src.dwReserved0;
+    dst.dwReserved1      = src.dwReserved1;
+    size_t i = 0u;
+    while (i + 1u < 260u && src.cFileName[i] != L'\0') {
+        dst.cFileName[i] = static_cast<char>(src.cFileName[i] & 0x7Fu);
+        ++i;
+    }
+    dst.cFileName[i] = '\0';
+    size_t j = 0u;
+    while (j + 1u < 14u && src.cAlternateFileName[j] != L'\0') {
+        dst.cAlternateFileName[j] = static_cast<char>(src.cAlternateFileName[j] & 0x7Fu);
+        ++j;
+    }
+    dst.cAlternateFileName[j] = '\0';
+}
+
+__declspec(dllexport) void* FindFirstFileExA(
+    const char* lpFileName,
+    uint32_t fInfoLevelId,
+    void* lpFindFileData,
+    uint32_t fSearchOp,
+    void* lpSearchFilter,
+    uint32_t dwAdditionalFlags
+) noexcept {
+    if (!lpFileName || !lpFindFileData) { K32SetLastErrorRaw(87u); return reinterpret_cast<void*>(-1); }
+    wchar_t wpath[260]{};
+    size_t i = 0u;
+    while (lpFileName[i] && i + 1u < 260u) { wpath[i] = static_cast<wchar_t>(static_cast<uint8_t>(lpFileName[i])); ++i; }
+    wpath[i] = L'\0';
+    Win32FindDataW wfd{};
+    void* h = FindFirstFileExW(wpath, fInfoLevelId, &wfd, fSearchOp, lpSearchFilter, dwAdditionalFlags);
+    if (h != reinterpret_cast<void*>(-1)) {
+        K32ConvertFindDataWToA(wfd, *static_cast<Win32FindDataA*>(lpFindFileData));
+    }
+    return h;
+}
+
+__declspec(dllexport) int32_t FindNextFileA(void* hFindFile, void* lpFindFileData) noexcept {
+    if (!lpFindFileData) { K32SetLastErrorRaw(87u); return 0; }
+    Win32FindDataW wfd{};
+    if (!FindNextFileW(hFindFile, &wfd)) return 0;
+    K32ConvertFindDataWToA(wfd, *static_cast<Win32FindDataA*>(lpFindFileData));
+    return 1;
+}
+
+__declspec(dllexport) int32_t GetFileAttributesExA(
+    const char* lpFileName,
+    uint32_t fInfoLevelId,
+    void* lpFileInformation
+) noexcept {
+    if (!lpFileName || !lpFileInformation) { K32SetLastErrorRaw(87u); return 0; }
+    wchar_t wpath[260]{};
+    size_t i = 0u;
+    while (lpFileName[i] && i + 1u < 260u) { wpath[i] = static_cast<wchar_t>(static_cast<uint8_t>(lpFileName[i])); ++i; }
+    wpath[i] = L'\0';
+    return GetFileAttributesExW(wpath, fInfoLevelId, lpFileInformation);
+}
+
+__declspec(dllexport) uint32_t GetProcessId(void* Process) noexcept {
+    if (!Process) { K32SetLastErrorRaw(6u); return 0u; }
+    uint64_t hv = reinterpret_cast<uint64_t>(Process);
+    if (hv == ~0ULL || hv == 0xFFFFFFFFULL) {
+        K32SetLastErrorRaw(0u);
+        return GetCurrentProcessId();
+    }
+    K32SetLastErrorRaw(0u);
+    return static_cast<uint32_t>(hv & 0x00FFFFFFULL);
+}
+
+__declspec(dllexport) void* OpenSemaphoreA(
+    uint32_t dwDesiredAccess,
+    int32_t bInheritHandle,
+    const char* lpName
+) noexcept {
+    if (!lpName || lpName[0] == '\0') { K32SetLastErrorRaw(87u); return nullptr; }
+    wchar_t wname[128]{};
+    size_t i = 0u;
+    while (lpName[i] && i + 1u < 128u) { wname[i] = static_cast<wchar_t>(static_cast<uint8_t>(lpName[i])); ++i; }
+    wname[i] = L'\0';
+    return OpenSemaphoreW(dwDesiredAccess, bInheritHandle, wname);
+}
+
+__declspec(dllexport) uint64_t VerSetConditionMask(uint64_t ConditionMask, uint32_t TypeMask, uint8_t Condition) noexcept {
+    if (TypeMask == 0u) return ConditionMask;
+    uint8_t cond = Condition & 0x07u;
+    uint64_t mask = ConditionMask;
+    for (uint32_t bit = 0u; bit < 8u; ++bit) {
+        if ((TypeMask & (1u << bit)) != 0u) {
+            uint32_t shift = bit * 3u;
+            mask &= ~(7ULL << shift);
+            mask |= (static_cast<uint64_t>(cond) << shift);
+        }
+    }
+    return mask;
+}
+
+struct K32OsVersionInfoExA {
+    uint32_t dwOSVersionInfoSize;
+    uint32_t dwMajorVersion;
+    uint32_t dwMinorVersion;
+    uint32_t dwBuildNumber;
+    uint32_t dwPlatformId;
+    char     szCSDVersion[128];
+    uint16_t wServicePackMajor;
+    uint16_t wServicePackMinor;
+    uint16_t wSuiteMask;
+    uint8_t  wProductType;
+    uint8_t  wReserved;
+};
+static_assert(sizeof(K32OsVersionInfoExA) == 156);
+
+static bool K32VerCmp(uint32_t actual, uint32_t req, uint8_t cond) noexcept {
+    switch (cond) {
+        case 1u: return actual == req; // VER_EQUAL
+        case 2u: return actual >  req; // VER_GREATER
+        case 3u: return actual >= req; // VER_GREATER_EQUAL
+        case 4u: return actual <  req; // VER_LESS
+        case 5u: return actual <= req; // VER_LESS_EQUAL
+        default: return actual >= req;
+    }
+}
+
+__declspec(dllexport) int32_t VerifyVersionInfoA(
+    const K32OsVersionInfoExA* lpVersionInformation,
+    uint32_t dwTypeMask,
+    uint64_t dwlConditionMask
+) noexcept {
+    if (!lpVersionInformation || lpVersionInformation->dwOSVersionInfoSize < 148u) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    // MicaNT reports canonical Windows 10.0 Build 26100 (Workstation, SP 0.0)
+    constexpr uint32_t kMaj = 10u, kMin = 0u, kBuild = 26100u, kPlat = 2u;
+    bool pass = true;
+    if ((dwTypeMask & 0x02u /*VER_MAJORVERSION*/) != 0u) {
+        uint8_t c = static_cast<uint8_t>((dwlConditionMask >> 3u) & 7u);
+        if (!K32VerCmp(kMaj, lpVersionInformation->dwMajorVersion, c)) pass = false;
+    }
+    if (pass && (dwTypeMask & 0x01u /*VER_MINORVERSION*/) != 0u &&
+        lpVersionInformation->dwMajorVersion == kMaj) {
+        uint8_t c = static_cast<uint8_t>(dwlConditionMask & 7u);
+        if (!K32VerCmp(kMin, lpVersionInformation->dwMinorVersion, c)) pass = false;
+    }
+    if (pass && (dwTypeMask & 0x04u /*VER_BUILDNUMBER*/) != 0u &&
+        lpVersionInformation->dwMajorVersion == kMaj && lpVersionInformation->dwMinorVersion == kMin) {
+        uint8_t c = static_cast<uint8_t>((dwlConditionMask >> 6u) & 7u);
+        if (!K32VerCmp(kBuild, lpVersionInformation->dwBuildNumber, c)) pass = false;
+    }
+    if (pass && (dwTypeMask & 0x08u /*VER_PLATFORMID*/) != 0u) {
+        uint8_t c = static_cast<uint8_t>((dwlConditionMask >> 9u) & 7u);
+        if (!K32VerCmp(kPlat, lpVersionInformation->dwPlatformId, c)) pass = false;
+    }
+    if (!pass) {
+        K32SetLastErrorRaw(1150u); // ERROR_OLD_WIN_VERSION
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t WriteConsoleOutputA(
+    void* hConsoleOutput,
+    const void* lpBuffer,
+    Win32Coord dwBufferSize,
+    Win32Coord /*dwBufferCoord*/,
+    Win32SmallRect* lpWriteRegion
+) noexcept {
+    if (!K32IsStdOutputHandle(hConsoleOutput)) { K32SetLastErrorRaw(6u); return 0; }
+    if (!lpBuffer || !lpWriteRegion || dwBufferSize.X <= 0 || dwBufferSize.Y <= 0) {
+        K32SetLastErrorRaw(87u);
+        return 0;
+    }
+    K32SetLastErrorRaw(0u);
+    return 1;
 }
 
 } // extern "C"

@@ -102,6 +102,15 @@ __declspec(dllimport) int32_t  CreateProcessW(
 ) noexcept;
 __declspec(dllimport) uint32_t WaitForSingleObject(void* hHandle, uint32_t dwMilliseconds) noexcept;
 __declspec(dllimport) int32_t  GetExitCodeProcess(void* hProcess, uint32_t* lpExitCode) noexcept;
+// Milestone 149 additional kernel32.dll + ntdll.dll IAT imports (0 direct syscalls!)
+__declspec(dllimport) int32_t  GetFileInformationByHandle(void* hFile, void* lpFileInformation) noexcept;
+__declspec(dllimport) uint32_t GetFullPathNameA(const char* lpFileName, uint32_t nBufLen, char* lpBuf, char** lpFilePart) noexcept;
+__declspec(dllimport) uint32_t GetFullPathNameW(const wchar_t* lpFileName, uint32_t nBufLen, wchar_t* lpBuf, wchar_t** lpFilePart) noexcept;
+__declspec(dllimport) void*    FindFirstFileW(const wchar_t* lpFileName, void* lpFindFileData) noexcept;
+__declspec(dllimport) int32_t  FindNextFileW(void* hFindFile, void* lpFindFileData) noexcept;
+__declspec(dllimport) int32_t  FindClose(void* hFindFile) noexcept;
+__declspec(dllimport) int32_t  SetFileTime(void* hFile, const void* lpCreationTime, const void* lpLastAccessTime, const void* lpLastWriteTime) noexcept;
+__declspec(dllimport) uint32_t MicaNtCSpecificHandler(void* excRec, void* establisherFrame, void* ctxRec, void* dispCtx) noexcept;
 
 bool DllMain(void*, unsigned long, void*) noexcept {
     return true;
@@ -3842,6 +3851,311 @@ __declspec(dllexport) double erf(double x) noexcept {
 
 __declspec(dllexport) double erfc(double x) noexcept {
     return 1.0 - erf(x);
+}
+
+// ============================================================================
+// Milestone 149: Retail NASM, MinGW libstdc++-6 / libwinpthread-1 & Ninja UCRT
+//                Exports (20 Freestanding Exports, 0 Direct Syscalls!)
+// ============================================================================
+
+struct UcrtByHandleFileInfo {
+    uint32_t dwFileAttributes;
+    uint32_t ftCreationTimeLow, ftCreationTimeHigh;
+    uint32_t ftLastAccessTimeLow, ftLastAccessTimeHigh;
+    uint32_t ftLastWriteTimeLow, ftLastWriteTimeHigh;
+    uint32_t dwVolumeSerialNumber;
+    uint32_t nFileSizeHigh;
+    uint32_t nFileSizeLow;
+    uint32_t nNumberOfLinks;
+    uint32_t nFileIndexHigh;
+    uint32_t nFileIndexLow;
+};
+static_assert(sizeof(UcrtByHandleFileInfo) == 52);
+
+struct UcrtWin32FindDataW {
+    uint32_t dwFileAttributes;
+    uint32_t ftCreationLow, ftCreationHigh;
+    uint32_t ftAccessLow,   ftAccessHigh;
+    uint32_t ftWriteLow,    ftWriteHigh;
+    uint32_t nFileSizeHigh;
+    uint32_t nFileSizeLow;
+    uint32_t dwReserved0;
+    uint32_t dwReserved1;
+    wchar_t  cFileName[260];
+    wchar_t  cAlternateFileName[14];
+};
+static_assert(sizeof(UcrtWin32FindDataW) == 592);
+
+struct UcrtWFindData64i32 {
+    uint32_t attrib;
+    uint32_t _pad0;
+    int64_t  time_create;
+    int64_t  time_access;
+    int64_t  time_write;
+    uint32_t size;
+    wchar_t  name[260];
+    uint16_t _pad1[2];
+};
+static_assert(sizeof(UcrtWFindData64i32) == 560);
+
+struct UcrtUtimbuf64 {
+    int64_t actime;
+    int64_t modtime;
+};
+
+__declspec(dllexport) int _fstat64(int fd, UcrtStat64* buf) noexcept {
+    if (!buf) { *_errno() = UCRT_EINVAL; return -1; }
+    void* h = ucrtFdToHandle(fd);
+    if (!h || h == reinterpret_cast<void*>(-1)) { *_errno() = UCRT_EBADF; return -1; }
+    memset(buf, 0, sizeof(*buf));
+    uint32_t ftype = GetFileType(h);
+    if (ftype == 2u /*FILE_TYPE_CHAR*/ || ftype == 3u /*FILE_TYPE_PIPE*/) {
+        buf->st_mode  = static_cast<uint16_t>((ftype == 2u ? 0020000u : 0010000u) | 0666u);
+        buf->st_nlink = 1;
+        return 0;
+    }
+    UcrtByHandleFileInfo bhfi{};
+    if (!GetFileInformationByHandle(h, &bhfi)) { *_errno() = UCRT_EBADF; return -1; }
+    bool isDir = (bhfi.dwFileAttributes & 0x10u) != 0u;
+    bool isRo  = (bhfi.dwFileAttributes & 0x01u) != 0u;
+    buf->st_dev   = bhfi.dwVolumeSerialNumber;
+    buf->st_ino   = static_cast<uint16_t>(bhfi.nFileIndexLow & 0xFFFFu);
+    buf->st_mode  = static_cast<uint16_t>((isDir ? 0040000u : 0100000u) | 0444u | (isRo ? 0u : 0222u));
+    buf->st_nlink = static_cast<int16_t>(bhfi.nNumberOfLinks ? bhfi.nNumberOfLinks : 1u);
+    buf->st_size  = static_cast<int64_t>(static_cast<uint64_t>(bhfi.nFileSizeLow) | (static_cast<uint64_t>(bhfi.nFileSizeHigh) << 32));
+    buf->st_ctime = ucrtFileTimeToUnixSec(bhfi.ftCreationTimeLow, bhfi.ftCreationTimeHigh);
+    buf->st_atime = ucrtFileTimeToUnixSec(bhfi.ftLastAccessTimeLow, bhfi.ftLastAccessTimeHigh);
+    buf->st_mtime = ucrtFileTimeToUnixSec(bhfi.ftLastWriteTimeLow, bhfi.ftLastWriteTimeHigh);
+    return 0;
+}
+
+__declspec(dllexport) int _fstat64i32(int fd, UcrtStat64i32* buf) noexcept {
+    if (!buf) { *_errno() = UCRT_EINVAL; return -1; }
+    UcrtStat64 s64{};
+    if (_fstat64(fd, &s64) != 0) return -1;
+    buf->st_dev   = s64.st_dev;   buf->st_ino   = s64.st_ino;
+    buf->st_mode  = s64.st_mode;  buf->st_nlink = s64.st_nlink;
+    buf->st_uid   = s64.st_uid;   buf->st_gid   = s64.st_gid;
+    buf->st_rdev  = s64.st_rdev;  buf->st_size  = static_cast<int32_t>(s64.st_size);
+    buf->st_atime = s64.st_atime; buf->st_mtime = s64.st_mtime; buf->st_ctime = s64.st_ctime;
+    return 0;
+}
+
+__declspec(dllexport) char* _fullpath(char* absPath, const char* relPath, size_t maxLength) noexcept {
+    const char* src = (relPath && relPath[0] != '\0') ? relPath : ".";
+    char tmp[520]{};
+    uint32_t n = GetFullPathNameA(src, sizeof(tmp), tmp, nullptr);
+    if (n == 0u || n >= sizeof(tmp)) { *_errno() = UCRT_EINVAL; return nullptr; }
+    if (!absPath) {
+        size_t allocSz = (maxLength > static_cast<size_t>(n + 1u)) ? maxLength : static_cast<size_t>(n + 1u);
+        absPath = static_cast<char*>(malloc(allocSz));
+        if (!absPath) { *_errno() = UCRT_ENOMEM; return nullptr; }
+        memcpy(absPath, tmp, n + 1u);
+        return absPath;
+    }
+    if (maxLength <= static_cast<size_t>(n)) { *_errno() = UCRT_ERANGE; return nullptr; }
+    memcpy(absPath, tmp, n + 1u);
+    return absPath;
+}
+
+__declspec(dllexport) wchar_t* _wfullpath(wchar_t* absPath, const wchar_t* relPath, size_t maxLength) noexcept {
+    const wchar_t* src = (relPath && relPath[0] != L'\0') ? relPath : L".";
+    wchar_t tmp[520]{};
+    uint32_t n = GetFullPathNameW(src, 520u, tmp, nullptr);
+    if (n == 0u || n >= 520u) { *_errno() = UCRT_EINVAL; return nullptr; }
+    if (!absPath) {
+        size_t allocCnt = (maxLength > static_cast<size_t>(n + 1u)) ? maxLength : static_cast<size_t>(n + 1u);
+        absPath = static_cast<wchar_t*>(malloc(allocCnt * sizeof(wchar_t)));
+        if (!absPath) { *_errno() = UCRT_ENOMEM; return nullptr; }
+        for (size_t i = 0u; i <= n; ++i) absPath[i] = tmp[i];
+        return absPath;
+    }
+    if (maxLength <= static_cast<size_t>(n)) { *_errno() = UCRT_ERANGE; return nullptr; }
+    for (size_t i = 0u; i <= n; ++i) absPath[i] = tmp[i];
+    return absPath;
+}
+
+__declspec(dllexport) int remove(const char* path) noexcept {
+    if (!path || path[0] == '\0') { *_errno() = UCRT_EINVAL; return -1; }
+    if (DeleteFileA(path)) return 0;
+    if (RemoveDirectoryA(path)) return 0;
+    *_errno() = UCRT_ENOENT;
+    return -1;
+}
+
+__declspec(dllexport) uint32_t __C_specific_handler(
+    void* excRec, void* establisherFrame, void* ctxRec, void* dispCtx
+) noexcept {
+    return MicaNtCSpecificHandler(excRec, establisherFrame, ctxRec, dispCtx);
+}
+
+#if defined(__x86_64__)
+__declspec(dllexport) __attribute__((naked)) int __intrinsic_setjmp(void* /*env*/, void* /*frame*/) noexcept {
+    __asm__ __volatile__(
+        "movq %%rdx, 0x00(%%rcx)\n\t"
+        "movq %%rbx, 0x08(%%rcx)\n\t"
+        "leaq 8(%%rsp), %%rax\n\t"
+        "movq %%rax, 0x10(%%rcx)\n\t"
+        "movq %%rbp, 0x18(%%rcx)\n\t"
+        "movq %%rsi, 0x20(%%rcx)\n\t"
+        "movq %%rdi, 0x28(%%rcx)\n\t"
+        "movq %%r12, 0x30(%%rcx)\n\t"
+        "movq %%r13, 0x38(%%rcx)\n\t"
+        "movq %%r14, 0x40(%%rcx)\n\t"
+        "movq %%r15, 0x48(%%rcx)\n\t"
+        "movq (%%rsp), %%rax\n\t"
+        "movq %%rax, 0x50(%%rcx)\n\t"
+        "stmxcsr 0x58(%%rcx)\n\t"
+        "fnstcw 0x5C(%%rcx)\n\t"
+        "movups %%xmm6,  0x60(%%rcx)\n\t"
+        "movups %%xmm7,  0x70(%%rcx)\n\t"
+        "movups %%xmm8,  0x80(%%rcx)\n\t"
+        "movups %%xmm9,  0x90(%%rcx)\n\t"
+        "movups %%xmm10, 0xA0(%%rcx)\n\t"
+        "movups %%xmm11, 0xB0(%%rcx)\n\t"
+        "movups %%xmm12, 0xC0(%%rcx)\n\t"
+        "movups %%xmm13, 0xD0(%%rcx)\n\t"
+        "movups %%xmm14, 0xE0(%%rcx)\n\t"
+        "movups %%xmm15, 0xF0(%%rcx)\n\t"
+        "xorl %%eax, %%eax\n\t"
+        "ret\n\t"
+        :::
+    );
+}
+
+__declspec(dllexport) __attribute__((naked)) void longjmp(void* /*env*/, int /*val*/) noexcept {
+    __asm__ __volatile__(
+        "movq 0x08(%%rcx), %%rbx\n\t"
+        "movq 0x18(%%rcx), %%rbp\n\t"
+        "movq 0x20(%%rcx), %%rsi\n\t"
+        "movq 0x28(%%rcx), %%rdi\n\t"
+        "movq 0x30(%%rcx), %%r12\n\t"
+        "movq 0x38(%%rcx), %%r13\n\t"
+        "movq 0x40(%%rcx), %%r14\n\t"
+        "movq 0x48(%%rcx), %%r15\n\t"
+        "ldmxcsr 0x58(%%rcx)\n\t"
+        "movups 0x60(%%rcx), %%xmm6\n\t"
+        "movups 0x70(%%rcx), %%xmm7\n\t"
+        "movups 0x80(%%rcx), %%xmm8\n\t"
+        "movups 0x90(%%rcx), %%xmm9\n\t"
+        "movups 0xA0(%%rcx), %%xmm10\n\t"
+        "movups 0xB0(%%rcx), %%xmm11\n\t"
+        "movups 0xC0(%%rcx), %%xmm12\n\t"
+        "movups 0xD0(%%rcx), %%xmm13\n\t"
+        "movups 0xE0(%%rcx), %%xmm14\n\t"
+        "movups 0xF0(%%rcx), %%xmm15\n\t"
+        "movl %%edx, %%eax\n\t"
+        "testl %%eax, %%eax\n\t"
+        "jnz 1f\n\t"
+        "movl $1, %%eax\n\t"
+        "1:\n\t"
+        "movq 0x10(%%rcx), %%rsp\n\t"
+        "jmpq *0x50(%%rcx)\n\t"
+        :::
+    );
+}
+#endif
+
+static void ucrtFillWFindData(const UcrtWin32FindDataW& src, UcrtWFindData64i32& dst) noexcept {
+    memset(&dst, 0, sizeof(dst));
+    dst.attrib      = src.dwFileAttributes & 0x3Fu;
+    dst.time_create = ucrtFileTimeToUnixSec(src.ftCreationLow, src.ftCreationHigh);
+    dst.time_access = ucrtFileTimeToUnixSec(src.ftAccessLow, src.ftAccessHigh);
+    dst.time_write  = ucrtFileTimeToUnixSec(src.ftWriteLow, src.ftWriteHigh);
+    dst.size        = src.nFileSizeLow;
+    for (size_t i = 0u; i < 260u; ++i) {
+        dst.name[i] = src.cFileName[i];
+        if (src.cFileName[i] == L'\0') break;
+    }
+    dst.name[259] = L'\0';
+}
+
+__declspec(dllexport) intptr_t _wfindfirst64i32(const wchar_t* filespec, UcrtWFindData64i32* fileinfo) noexcept {
+    if (!filespec || !fileinfo) { *_errno() = UCRT_EINVAL; return -1; }
+    UcrtWin32FindDataW wfd{};
+    void* h = FindFirstFileW(filespec, &wfd);
+    if (!h || h == reinterpret_cast<void*>(-1)) { *_errno() = UCRT_ENOENT; return -1; }
+    ucrtFillWFindData(wfd, *fileinfo);
+    return reinterpret_cast<intptr_t>(h);
+}
+
+__declspec(dllexport) int _wfindnext64i32(intptr_t handle, UcrtWFindData64i32* fileinfo) noexcept {
+    if (handle == 0 || handle == -1 || !fileinfo) { *_errno() = UCRT_EINVAL; return -1; }
+    UcrtWin32FindDataW wfd{};
+    if (!FindNextFileW(reinterpret_cast<void*>(handle), &wfd)) { *_errno() = UCRT_ENOENT; return -1; }
+    ucrtFillWFindData(wfd, *fileinfo);
+    return 0;
+}
+
+__declspec(dllexport) int _findclose(intptr_t handle) noexcept {
+    if (handle == 0 || handle == -1) { *_errno() = UCRT_EINVAL; return -1; }
+    return FindClose(reinterpret_cast<void*>(handle)) ? 0 : -1;
+}
+
+__declspec(dllexport) int _get_errno(int* pValue) noexcept {
+    if (!pValue) return UCRT_EINVAL;
+    *pValue = *_errno();
+    return 0;
+}
+
+__declspec(dllexport) uint16_t getwc(void* stream) noexcept { return fgetwc(stream); }
+__declspec(dllexport) uint16_t putwc(uint16_t c, void* stream) noexcept {
+    int r = fputwc(static_cast<wchar_t>(c), stream);
+    return (r < 0) ? static_cast<uint16_t>(0xFFFFu) : c;
+}
+
+__declspec(dllexport) uint16_t wctype(const char* property) noexcept {
+    if (!property) return 0u;
+    if (strcmp(property, "upper")  == 0) return UCRT_CT_UPPER;
+    if (strcmp(property, "lower")  == 0) return UCRT_CT_LOWER;
+    if (strcmp(property, "digit")  == 0) return UCRT_CT_DIGIT;
+    if (strcmp(property, "space")  == 0) return UCRT_CT_SPACE;
+    if (strcmp(property, "punct")  == 0) return UCRT_CT_PUNCT;
+    if (strcmp(property, "cntrl")  == 0) return UCRT_CT_CONTROL;
+    if (strcmp(property, "blank")  == 0) return UCRT_CT_BLANK;
+    if (strcmp(property, "xdigit") == 0) return UCRT_CT_HEX;
+    if (strcmp(property, "alpha")  == 0) return static_cast<uint16_t>(UCRT_CT_UPPER | UCRT_CT_LOWER | UCRT_CT_ALPHA);
+    if (strcmp(property, "alnum")  == 0) return static_cast<uint16_t>(UCRT_CT_UPPER | UCRT_CT_LOWER | UCRT_CT_ALPHA | UCRT_CT_DIGIT);
+    if (strcmp(property, "graph")  == 0) return static_cast<uint16_t>(UCRT_CT_PUNCT | UCRT_CT_UPPER | UCRT_CT_LOWER | UCRT_CT_ALPHA | UCRT_CT_DIGIT);
+    if (strcmp(property, "print")  == 0) return static_cast<uint16_t>(UCRT_CT_BLANK | UCRT_CT_PUNCT | UCRT_CT_UPPER | UCRT_CT_LOWER | UCRT_CT_ALPHA | UCRT_CT_DIGIT);
+    return 0u;
+}
+
+__declspec(dllexport) int iswctype(uint16_t c, uint16_t desc) noexcept {
+    return ((ucrtComputeCtypeBits(c) & desc) != 0u) ? 1 : 0;
+}
+
+__declspec(dllexport) int strcoll(const char* a, const char* b) noexcept {
+    return strcmp(a ? a : "", b ? b : "");
+}
+
+__declspec(dllexport) size_t strxfrm(char* dst, const char* src, size_t maxCount) noexcept {
+    return _strxfrm_l(dst, src, maxCount, nullptr);
+}
+
+__declspec(dllexport) int _wutime64(const wchar_t* filename, const UcrtUtimbuf64* times) noexcept {
+    if (!filename || filename[0] == L'\0') { *_errno() = UCRT_EINVAL; return -1; }
+    void* h = CreateFileW(filename, 0x0100u /*FILE_WRITE_ATTRIBUTES*/, 3u, nullptr, 3u /*OPEN_EXISTING*/, 0x80u, nullptr);
+    if (!h || h == reinterpret_cast<void*>(-1)) { *_errno() = UCRT_ENOENT; return -1; }
+    uint64_t atFt = 0ULL, mtFt = 0ULL;
+    if (times) {
+        atFt = static_cast<uint64_t>(times->actime)  * 10000000ULL + UCRT_EPOCH_DIFF_100NS;
+        mtFt = static_cast<uint64_t>(times->modtime) * 10000000ULL + UCRT_EPOCH_DIFF_100NS;
+    } else {
+        GetSystemTimeAsFileTime(&atFt);
+        mtFt = atFt;
+    }
+    int32_t ok = SetFileTime(h, nullptr, &atFt, &mtFt);
+    (void)CloseHandle(h);
+    return ok ? 0 : -1;
+}
+
+__declspec(dllexport) int rand_s(unsigned int* randomValue) noexcept {
+    if (!randomValue) { *_errno() = UCRT_EINVAL; return UCRT_EINVAL; }
+    uint64_t mix = GetTickCount64() ^ (s_randState * 6364136223846793005ULL + 1442695040888963407ULL);
+    s_randState = mix;
+    *randomValue = static_cast<unsigned int>((mix >> 16) ^ (mix & 0xFFFFFFFFULL));
+    return 0;
 }
 
 } // extern "C"

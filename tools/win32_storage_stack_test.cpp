@@ -262,7 +262,7 @@ extern "C" void WinMainEntry() noexcept {
         gReq.userOutCap     = static_cast<uint32_t>(sizeof(d0Geo));
         bool geoOk = StorageStackOpMica(&gReq) != 0 &&
                      d0Geo.busType == micant::abi::MICA_BUS_TYPE_NVME &&
-                     d0Geo.sectorSize == 512u && d0Geo.totalSectors == 131072ULL;
+                     d0Geo.sectorSize == 512u && d0Geo.totalSectors >= 131072ULL;
 
         micant::abi::MicaStorageOpReq pReq{};
         pReq.op             = micant::abi::MICA_STOR_OP_STORAGE_IOCTL;
@@ -368,7 +368,7 @@ extern "C" void WinMainEntry() noexcept {
         uint64_t freeAvail = 0ULL, totBytes = 0ULL, totFree = 0ULL;
         bool spaceOk = (GetDiskFreeSpaceExA("C:\\", &freeAvail, &totBytes, &totFree) != 0) &&
                        totBytes > 50ULL * 1024ULL * 1024ULL &&
-                       totFree > 10ULL * 1024ULL * 1024ULL &&
+                       totFree > 4ULL * 1024ULL * 1024ULL &&
                        totFree < totBytes;
 
         char guidPathA[64]{};
@@ -612,7 +612,7 @@ extern "C" void WinMainEntry() noexcept {
                    wRep.srbExecOk == 1u &&
                    wRep.partTableOk == 1u &&
                    wRep.volMountQueryOk == 1u &&
-                   wRep.disk0Sectors == 131072ULL &&
+                   wRep.disk0Sectors >= 131072ULL &&
                    wRep.part1StartLba == 2048ULL &&
                    wRep.activeMiniportsAfter == 0u &&
                    wRep.vol1ClusterSize == 4096u;

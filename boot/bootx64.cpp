@@ -1388,8 +1388,8 @@ static void bootTryScanNtfsHiberOnHandle144(
     out.s4NtfsPartitionFound = 1u;
     uint64_t mftStartLba = partLba + mftLcn * static_cast<uint64_t>(spc);
 
-    // Scan MFT records 16..512 in 8-record (8 KiB) bursts
-    for (uint32_t recBase = 16u; recBase < 512u; recBase += 8u) {
+    // Scan MFT records 16..1024 in 8-record (8 KiB) bursts (supports large multi-app volumes!)
+    for (uint32_t recBase = 16u; recBase < 1024u; recBase += 8u) {
         uint64_t chunkLba = mftStartLba + static_cast<uint64_t>(recBase) * 2ULL;
         if (bio->readBlocks(bio, bio->media->mediaId, chunkLba, sizeof(s_bootMftChunk144), s_bootMftChunk144) != uefi::EFI_SUCCESS) {
             break;

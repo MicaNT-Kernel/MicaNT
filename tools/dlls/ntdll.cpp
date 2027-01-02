@@ -1786,6 +1786,14 @@ struct RtlOsVersionInfoW {
     uint16_t szCSDVersion[128];
 };
 
+__declspec(dllexport) void* RtlGetCurrentPeb() noexcept {
+    uint64_t peb = 0ULL;
+#if defined(__x86_64__)
+    __asm__ __volatile__("movq %%gs:0x60, %0" : "=r"(peb));
+#endif
+    return reinterpret_cast<void*>(peb);
+}
+
 __declspec(dllexport) uint64_t RtlGetVersion(void* lpVersionInformation) noexcept {
     if (!lpVersionInformation) return 0xC000000DULL; // STATUS_INVALID_PARAMETER
     auto* vi = static_cast<RtlOsVersionInfoW*>(lpVersionInformation);
@@ -3259,6 +3267,40 @@ __declspec(dllexport) uint32_t RtlRemoveVectoredExceptionHandler(void* handle) n
     if (!s_vehHandlers[slot]) return 0;
     s_vehHandlers[slot] = nullptr;
     // Keep KiUserExceptionDispatcher permanently armed for PE32+ .pdata SEH frames!
+    return 1;
+}
+
+static VectoredHandlerFn s_vchHandlers[MAX_VEH_HANDLERS]{};
+
+__declspec(dllexport) void* RtlAddVectoredContinueHandler(uint32_t first, void* handler) noexcept {
+    if (!handler) return nullptr;
+    auto fn = reinterpret_cast<VectoredHandlerFn>(handler);
+    size_t slot = MAX_VEH_HANDLERS;
+    if (first != 0) {
+        for (size_t i = 0; i < MAX_VEH_HANDLERS; ++i) {
+            if (!s_vchHandlers[i]) { slot = i; break; }
+        }
+        if (slot < MAX_VEH_HANDLERS && slot > 0) {
+            for (size_t k = slot; k > 0; --k) s_vchHandlers[k] = s_vchHandlers[k - 1];
+            slot = 0;
+        }
+    } else {
+        for (size_t i = 0; i < MAX_VEH_HANDLERS; ++i) {
+            if (!s_vchHandlers[i]) { slot = i; break; }
+        }
+    }
+    if (slot >= MAX_VEH_HANDLERS) return nullptr;
+    s_vchHandlers[slot] = fn;
+    NtSyscall3(0x44, reinterpret_cast<uint64_t>(&KiUserExceptionDispatcher), 0, 0);
+    return reinterpret_cast<void*>(0x100ULL + slot + 1ULL);
+}
+
+__declspec(dllexport) uint32_t RtlRemoveVectoredContinueHandler(void* handle) noexcept {
+    uint64_t raw = reinterpret_cast<uint64_t>(handle);
+    if (raw <= 0x100ULL || raw > 0x100ULL + MAX_VEH_HANDLERS) return 0;
+    size_t slot = static_cast<size_t>(raw - 0x101ULL);
+    if (!s_vchHandlers[slot]) return 0;
+    s_vchHandlers[slot] = nullptr;
     return 1;
 }
 

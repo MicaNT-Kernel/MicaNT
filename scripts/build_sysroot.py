@@ -708,8 +708,11 @@ def main():
                 cmd.append(f"-Wl,--out-implib,{winmm_implib}")
             elif name == "ucrtbase.dll":
                 k32_implib = repo_root / "build" / "libkernel32.a"
+                ntdll_implib = repo_root / "build" / "libntdll.a"
                 if k32_implib.exists():
                     cmd.append(str(k32_implib))
+                if ntdll_implib.exists():
+                    cmd.append(str(ntdll_implib))
                 ucrt_implib = repo_root / "build" / "libucrtbase.a"
                 cmd.append(f"-Wl,--out-implib,{ucrt_implib}")
             elif name == "msvcrt.dll":
@@ -5296,6 +5299,23 @@ def main():
         ]
         run_command(cmd_m148_compat, "win32_compat148_test.exe")
         print(f"      {GREEN}Compiled win32_compat148_test.exe ({m148_compat_out.stat().st_size:,} bytes, dynamic 3-DLL IAT — Track 1 Retail CPython 3.14.11 Parity){RESET}")
+
+    # Milestone 149: Track 1 Wave 5 Retail NASM + MinGW C++23 Ninja + Google Go Runtime Parity Suite!
+    m149_compat_src = repo_root / "tools" / "win32_compat149_test.cpp"
+    if kernel32_implib.exists() and ucrt_implib.exists() and m149_compat_src.exists():
+        m149_compat_out = system32 / "win32_compat149_test.exe"
+        cmd_m149_compat = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-nostdlib", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup",
+            "-Wl,--dynamicbase", "-Wl,--stack,1048576",
+            str(m149_compat_src),
+            str(kernel32_implib), str(ucrt_implib),
+            "-o", str(m149_compat_out)
+        ]
+        run_command(cmd_m149_compat, "win32_compat149_test.exe")
+        print(f"      {GREEN}Compiled win32_compat149_test.exe ({m149_compat_out.stat().st_size:,} bytes, dynamic 2-DLL IAT — Track 1 Retail NASM/Ninja/Go Runtime Parity){RESET}")
 
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():

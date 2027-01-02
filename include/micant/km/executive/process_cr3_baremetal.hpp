@@ -155,6 +155,8 @@ struct Cr3ProcessSlot {
     uint32_t     parentPid{0};
     uint32_t     sessionId{0};
     uint32_t     exitCode{NT_STILL_ACTIVE};
+    volatile uint32_t apExitRequested{0};
+    volatile uint32_t apExitCode{0};
     uint32_t     waitTargetPid{0};
     uint32_t     waitObjCount{0};
     bool         waitAll{false};
@@ -3101,7 +3103,9 @@ public:
 
             if (slot.waitKind == Cr3WaitKind::DispatcherObjects && slot.waitObjCount > 0) {
                 uint32_t status = micant::abi::MICA_STATUS_TIMEOUT;
-                if (disp.trySatisfyWait(slot.pid, slot.waitObjIndices, slot.waitObjCount, slot.waitAll, status, slot.tid)) {
+                // NOTE: allowPipDonate=false because we hold the per-core MCS m_schedLock here;
+                // calling m_pipDonateFn would re-acquire lockSchedIrqSave() and self-deadlock on CPU 0!
+                if (disp.trySatisfyWait(slot.pid, slot.waitObjIndices, slot.waitObjCount, slot.waitAll, status, slot.tid, false)) {
                     disp.unpinWaitObjects(slot.waitObjIndices, slot.waitObjCount);
                     slot.trapFrame.rax  = status;
                     slot.waitKind       = Cr3WaitKind::None;
