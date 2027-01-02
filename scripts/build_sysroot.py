@@ -5317,6 +5317,23 @@ def main():
         run_command(cmd_m149_compat, "win32_compat149_test.exe")
         print(f"      {GREEN}Compiled win32_compat149_test.exe ({m149_compat_out.stat().st_size:,} bytes, dynamic 2-DLL IAT — Track 1 Retail NASM/Ninja/Go Runtime Parity){RESET}")
 
+    # Milestone 150: Track 1 Wave 6 Retail GNU Toolchain (Make/as/ld/objdump) & Mixed WaitForMultipleObjects Parity Suite!
+    m150_compat_src = repo_root / "tools" / "win32_compat150_test.cpp"
+    if kernel32_implib.exists() and ucrt_implib.exists() and advapi32_implib.exists() and user32_implib.exists() and m150_compat_src.exists():
+        m150_compat_out = system32 / "win32_compat150_test.exe"
+        cmd_m150_compat = [
+            cxx, "-target", "x86_64-w64-mingw32", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+            "-fno-stack-protector", "-mno-stack-arg-probe", "-O2",
+            f"-I{include_dir}", "-nostdlib", "-Wl,--subsystem,console", "-Wl,-e,mainCRTStartup",
+            "-Wl,--dynamicbase", "-Wl,--stack,1048576",
+            str(m150_compat_src),
+            str(kernel32_implib), str(ucrt_implib), str(advapi32_implib), str(user32_implib),
+            "-o", str(m150_compat_out)
+        ]
+        run_command(cmd_m150_compat, "win32_compat150_test.exe")
+        print(f"      {GREEN}Compiled win32_compat150_test.exe ({m150_compat_out.stat().st_size:,} bytes, dynamic 4-DLL IAT — Track 1 Retail GNU Toolchain & Self-Host Parity){RESET}")
+
     cmd_exe = system32 / "cmd.exe"
     if cmd_exe.exists():
         shutil.copy2(cmd_exe, micant_efi_dir / "app.exe")

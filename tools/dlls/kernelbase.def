@@ -388,3 +388,11 @@ EXPORTS
     WerGetFlags = kernel32.WerGetFlags
     WerSetFlags = kernel32.WerSetFlags
     WriteConsoleOutputA = kernel32.WriteConsoleOutputA
+
+    ; --- Milestone 150: GNU Binutils & GNU Make Forwarders (6) ---
+    CreateMutexA = kernel32.CreateMutexA
+    EnumResourceLanguagesA = kernel32.EnumResourceLanguagesA
+    EnumSystemLocalesA = kernel32.EnumSystemLocalesA
+    GetFinalPathNameByHandleA = kernel32.GetFinalPathNameByHandleA
+    GetStartupInfoA = kernel32.GetStartupInfoA
+    GetThreadLocale = kernel32.GetThreadLocale

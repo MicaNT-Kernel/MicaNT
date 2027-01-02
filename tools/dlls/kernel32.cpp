@@ -1719,6 +1719,76 @@ __declspec(dllexport) int32_t CopyFileA(
 
 static constexpr uint64_t K32_SINGLE_FIND_HANDLE = 0x5F000001ULL;
 
+struct K32FindPatternSlot {
+    void*   hDir;
+    wchar_t pattern[128];
+};
+static K32FindPatternSlot s_k32FindPatterns[16]{};
+
+static inline wchar_t K32FoldLowerW(wchar_t c) noexcept {
+    return (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + (L'a' - L'A')) : c;
+}
+
+static bool K32WildcardMatchW(const wchar_t* pat, const wchar_t* str) noexcept {
+    if (!pat || pat[0] == L'\0') return true;
+    // Win32 DOS convention: "*" and "*.*" match every filename (even without a dot)
+    if ((pat[0] == L'*' && pat[1] == L'\0') ||
+        (pat[0] == L'*' && pat[1] == L'.' && pat[2] == L'*' && pat[3] == L'\0')) {
+        return true;
+    }
+    const wchar_t* p = pat;
+    const wchar_t* s = str;
+    const wchar_t* starP = nullptr;
+    const wchar_t* starS = nullptr;
+    while (*s) {
+        if (*p == L'*') {
+            starP = p++;
+            starS = s;
+        } else if (*p == L'?' || K32FoldLowerW(*p) == K32FoldLowerW(*s)) {
+            ++p;
+            ++s;
+        } else if (starP) {
+            p = starP + 1;
+            s = ++starS;
+        } else {
+            return false;
+        }
+    }
+    while (*p == L'*') ++p;
+    // Win32 convention: trailing ".*" matches filename with no extension too
+    if (p[0] == L'.' && p[1] == L'*' && p[2] == L'\0') return true;
+    return *p == L'\0';
+}
+
+static void K32RegisterFindPattern(void* hDir, const wchar_t* pat) noexcept {
+    if (!hDir || !pat || pat[0] == L'\0') return;
+    for (size_t i = 0u; i < 16u; ++i) {
+        if (s_k32FindPatterns[i].hDir == nullptr || s_k32FindPatterns[i].hDir == hDir) {
+            s_k32FindPatterns[i].hDir = hDir;
+            size_t k = 0u;
+            while (pat[k] && k + 1u < 128u) { s_k32FindPatterns[i].pattern[k] = pat[k]; ++k; }
+            s_k32FindPatterns[i].pattern[k] = L'\0';
+            return;
+        }
+    }
+}
+
+static const wchar_t* K32LookupFindPattern(void* hDir) noexcept {
+    for (size_t i = 0u; i < 16u; ++i) {
+        if (s_k32FindPatterns[i].hDir == hDir) return s_k32FindPatterns[i].pattern;
+    }
+    return nullptr;
+}
+
+static void K32UnregisterFindPattern(void* hDir) noexcept {
+    for (size_t i = 0u; i < 16u; ++i) {
+        if (s_k32FindPatterns[i].hDir == hDir) {
+            s_k32FindPatterns[i].hDir = nullptr;
+            s_k32FindPatterns[i].pattern[0] = L'\0';
+        }
+    }
+}
+
 static inline K32FileTime K32U64ToFileTime(uint64_t ft) noexcept {
     return K32FileTime{static_cast<uint32_t>(ft & 0xFFFFFFFFULL), static_cast<uint32_t>(ft >> 32)};
 }
@@ -1753,16 +1823,21 @@ __declspec(dllexport) int32_t FindNextFileW(void* hFindFile, Win32FindDataW* lpF
         K32SetLastErrorRaw(18u); // ERROR_NO_MORE_FILES
         return 0;
     }
-    NtDirEntryInfo info{};
-    IoStatusBlock iosb{0, 0};
-    uint64_t st = NtQueryDirectoryFile(hFindFile, &iosb, &info, sizeof(info));
-    if (!NtSucceeded(st)) {
-        K32SetLastErrorRaw(K32NtStatusToWin32(st)); // 0x80000006 -> ERROR_NO_MORE_FILES (18)
-        return 0;
+    const wchar_t* pat = K32LookupFindPattern(hFindFile);
+    while (true) {
+        NtDirEntryInfo info{};
+        IoStatusBlock iosb{0, 0};
+        uint64_t st = NtQueryDirectoryFile(hFindFile, &iosb, &info, sizeof(info));
+        if (!NtSucceeded(st)) {
+            K32SetLastErrorRaw(K32NtStatusToWin32(st)); // 0x80000006 -> ERROR_NO_MORE_FILES (18)
+            return 0;
+        }
+        populateFindData(lpFindFileData, info);
+        if (!pat || K32WildcardMatchW(pat, lpFindFileData->cFileName)) {
+            K32SetLastErrorRaw(0u);
+            return 1;
+        }
     }
-    populateFindData(lpFindFileData, info);
-    K32SetLastErrorRaw(0u);
-    return 1;
 }
 
 __declspec(dllexport) void* FindFirstFileW(const wchar_t* lpFileName, Win32FindDataW* lpFindFileData) noexcept {
@@ -1822,25 +1897,25 @@ __declspec(dllexport) void* FindFirstFileW(const wchar_t* lpFileName, Win32FindD
         return reinterpret_cast<void*>(K32_SINGLE_FIND_HANDLE);
     }
 
-    // Strip trailing wildcard ("\*", "\*.*", or "*") to resolve parent NTFS/Ext4 directory path
-    wchar_t dirBuf[260]{};
+    // Split wildcard path at last backslash into parent directory + glob pattern ("C:\README.*" -> "C:\" + "README.*")
+    wchar_t normBuf[260]{};
     size_t len = 0u;
+    size_t lastSlash = static_cast<size_t>(-1);
     while (scan[len] && len + 1u < 260u) {
-        dirBuf[len] = (scan[len] == L'/') ? L'\\' : scan[len];
+        normBuf[len] = (scan[len] == L'/') ? L'\\' : scan[len];
+        if (normBuf[len] == L'\\') lastSlash = len;
         ++len;
     }
-    dirBuf[len] = L'\0';
+    normBuf[len] = L'\0';
 
-    while (len > 0u && (dirBuf[len - 1u] == L'*' || dirBuf[len - 1u] == L'.' || dirBuf[len - 1u] == L'?')) {
-        dirBuf[--len] = L'\0';
-    }
-    if (len > 1u && dirBuf[len - 1u] == L'\\') {
-        // Keep root "\" or "C:\" / "E:\" intact
-        if (!(len == 3u && dirBuf[1] == L':')) {
-            dirBuf[--len] = L'\0';
-        }
-    }
-    if (len == 0u) {
+    wchar_t dirBuf[260]{};
+    const wchar_t* patPtr = normBuf;
+    if (lastSlash != static_cast<size_t>(-1)) {
+        size_t dirLen = (lastSlash == 0u || (lastSlash == 2u && normBuf[1] == L':')) ? (lastSlash + 1u) : lastSlash;
+        for (size_t i = 0u; i < dirLen; ++i) dirBuf[i] = normBuf[i];
+        dirBuf[dirLen] = L'\0';
+        patPtr = normBuf + lastSlash + 1u;
+    } else {
         dirBuf[0] = L'\\';
         dirBuf[1] = L'\0';
     }
@@ -1849,9 +1924,11 @@ __declspec(dllexport) void* FindFirstFileW(const wchar_t* lpFileName, Win32FindD
     if (hDir == reinterpret_cast<void*>(-1) || hDir == nullptr) {
         return reinterpret_cast<void*>(-1);
     }
+    K32RegisterFindPattern(hDir, patPtr);
     if (!FindNextFileW(hDir, lpFindFileData)) {
+        K32UnregisterFindPattern(hDir);
         CloseHandle(hDir);
-        K32SetLastErrorRaw(2u); // ERROR_FILE_NOT_FOUND (empty directory)
+        K32SetLastErrorRaw(2u); // ERROR_FILE_NOT_FOUND
         return reinterpret_cast<void*>(-1);
     }
     K32SetLastErrorRaw(0u);
@@ -1866,6 +1943,7 @@ __declspec(dllexport) int32_t FindClose(void* hFindFile) noexcept {
         K32SetLastErrorRaw(0u);
         return 1;
     }
+    K32UnregisterFindPattern(hFindFile);
     return CloseHandle(hFindFile);
 }
 
@@ -12886,6 +12964,79 @@ __declspec(dllexport) int32_t WriteConsoleOutputA(
     }
     K32SetLastErrorRaw(0u);
     return 1;
+}
+
+// ============================================================================
+// Milestone 150: Retail GNU Binutils (as/ld/objdump) & GNU Make Win32 Exports
+//                (6 Freestanding Exports, 0 Direct Syscalls!)
+// ============================================================================
+
+__declspec(dllexport) void* CreateMutexA(
+    void* lpMutexAttributes,
+    int32_t bInitialOwner,
+    const char* lpName
+) noexcept {
+    if (!lpName) return CreateMutexW(lpMutexAttributes, bInitialOwner, nullptr);
+    wchar_t wname[128]{};
+    size_t i = 0u;
+    while (lpName[i] && i + 1u < 128u) {
+        wname[i] = static_cast<wchar_t>(static_cast<uint8_t>(lpName[i]));
+        ++i;
+    }
+    wname[i] = L'\0';
+    return CreateMutexW(lpMutexAttributes, bInitialOwner, wname);
+}
+
+__declspec(dllexport) void GetStartupInfoA(K32StartupInfoW* lpStartupInfo) noexcept {
+    GetStartupInfoW(lpStartupInfo);
+}
+
+__declspec(dllexport) uint32_t GetFinalPathNameByHandleA(
+    void* hFile,
+    char* lpszFilePath,
+    uint32_t cchFilePath,
+    uint32_t dwFlags
+) noexcept {
+    wchar_t wbuf[520]{};
+    uint32_t n = GetFinalPathNameByHandleW(hFile, wbuf, 520u, dwFlags);
+    if (n == 0u) return 0u;
+    if (!lpszFilePath || cchFilePath <= n) {
+        K32SetLastErrorRaw(122u); // ERROR_INSUFFICIENT_BUFFER
+        return n + 1u;
+    }
+    for (uint32_t i = 0u; i < n; ++i) {
+        lpszFilePath[i] = static_cast<char>(wbuf[i] & 0x7Fu);
+    }
+    lpszFilePath[n] = '\0';
+    K32SetLastErrorRaw(0u);
+    return n;
+}
+
+__declspec(dllexport) uint32_t GetThreadLocale() noexcept {
+    K32SetLastErrorRaw(0u);
+    return 0x0409u; // en-US
+}
+
+__declspec(dllexport) int32_t EnumSystemLocalesA(
+    int32_t (*lpLocaleEnumProc)(char*),
+    uint32_t /*dwFlags*/
+) noexcept {
+    if (!lpLocaleEnumProc) { K32SetLastErrorRaw(87u); return 0; }
+    char loc[16] = "00000409";
+    (void)lpLocaleEnumProc(loc);
+    K32SetLastErrorRaw(0u);
+    return 1;
+}
+
+__declspec(dllexport) int32_t EnumResourceLanguagesA(
+    void* /*hModule*/,
+    const char* /*lpType*/,
+    const char* /*lpName*/,
+    void* /*lpEnumFunc*/,
+    intptr_t /*lParam*/
+) noexcept {
+    K32SetLastErrorRaw(1813u); // ERROR_RESOURCE_TYPE_NOT_FOUND
+    return 0;
 }
 
 } // extern "C"

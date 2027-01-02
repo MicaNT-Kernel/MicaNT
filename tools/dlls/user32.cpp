@@ -23,6 +23,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <cstdarg>
 #include "micant/shared/abi/win32k_dwm.hpp"
 
 extern "C" {
@@ -974,6 +975,109 @@ __declspec(dllexport) int32_t LoadStringW(
         lpBuffer[0] = L'\0';
     }
     return 0;
+}
+
+// ============================================================================
+// Milestone 150: Authentic Win32 wsprintfA (Clean-Room, 0 Direct Syscalls!)
+// ============================================================================
+
+__declspec(dllexport) int wsprintfA(char* lpOut, const char* lpFmt, ...) noexcept {
+    if (!lpOut || !lpFmt) return 0;
+    constexpr size_t kMaxOut = 1024u;
+    size_t outPos = 0u;
+    auto emit = [&](char ch) noexcept {
+        if (outPos + 1u < kMaxOut) lpOut[outPos++] = ch;
+    };
+
+    va_list ap;
+    va_start(ap, lpFmt);
+    const char* f = lpFmt;
+    while (*f && outPos + 1u < kMaxOut) {
+        if (*f != '%') { emit(*f++); continue; }
+        ++f;
+        if (*f == '%') { emit('%'); ++f; continue; }
+
+        bool leftAlign = false, zeroPad = false, plusSign = false;
+        while (*f == '-' || *f == '0' || *f == '+' || *f == ' ') {
+            if (*f == '-') leftAlign = true;
+            else if (*f == '0') zeroPad = true;
+            else if (*f == '+') plusSign = true;
+            ++f;
+        }
+        size_t width = 0u;
+        while (*f >= '0' && *f <= '9') { width = width * 10u + static_cast<size_t>(*f - '0'); ++f; }
+        bool hasPrec = false;
+        size_t prec = 0u;
+        if (*f == '.') {
+            hasPrec = true; ++f;
+            while (*f >= '0' && *f <= '9') { prec = prec * 10u + static_cast<size_t>(*f - '0'); ++f; }
+        }
+        int lenMod = 0;
+        if (f[0] == 'l' && f[1] == 'l') { lenMod = 2; f += 2; }
+        else if (f[0] == 'I' && f[1] == '6' && f[2] == '4') { lenMod = 2; f += 3; }
+        else if (f[0] == 'l') { lenMod = 1; ++f; }
+        else if (f[0] == 'h') { lenMod = -1; ++f; }
+
+        char spec = *f++;
+        if (spec == '\0') break;
+
+        if (spec == 'c' || spec == 'C') {
+            char ch = static_cast<char>(va_arg(ap, int));
+            if (!leftAlign) { for (size_t i = 1u; i < width; ++i) emit(' '); }
+            emit(ch);
+            if (leftAlign) { for (size_t i = 1u; i < width; ++i) emit(' '); }
+        } else if (spec == 's' || spec == 'S') {
+            if ((spec == 'S' && lenMod != -1) || (spec == 's' && lenMod == 1)) {
+                const wchar_t* ws = va_arg(ap, const wchar_t*);
+                if (!ws) ws = L"(null)";
+                size_t n = 0u;
+                while (ws[n] && (!hasPrec || n < prec)) ++n;
+                if (!leftAlign) { for (size_t i = n; i < width; ++i) emit(' '); }
+                for (size_t i = 0u; i < n; ++i) emit(static_cast<char>(ws[i] & 0x7Fu));
+                if (leftAlign) { for (size_t i = n; i < width; ++i) emit(' '); }
+            } else {
+                const char* s = va_arg(ap, const char*);
+                if (!s) s = "(null)";
+                size_t n = 0u;
+                while (s[n] && (!hasPrec || n < prec)) ++n;
+                if (!leftAlign) { for (size_t i = n; i < width; ++i) emit(' '); }
+                for (size_t i = 0u; i < n; ++i) emit(s[i]);
+                if (leftAlign) { for (size_t i = n; i < width; ++i) emit(' '); }
+            }
+        } else if (spec == 'd' || spec == 'i' || spec == 'u' || spec == 'x' || spec == 'X' || spec == 'p') {
+            bool isSigned = (spec == 'd' || spec == 'i');
+            uint64_t uval = 0ULL;
+            bool neg = false;
+            if (spec == 'p') {
+                uval = reinterpret_cast<uintptr_t>(va_arg(ap, void*));
+            } else if (isSigned) {
+                int64_t sv = (lenMod == 2) ? va_arg(ap, int64_t) : static_cast<int64_t>(va_arg(ap, int));
+                if (sv < 0) { neg = true; uval = static_cast<uint64_t>(-(sv + 1)) + 1ULL; }
+                else uval = static_cast<uint64_t>(sv);
+            } else {
+                uval = (lenMod == 2) ? va_arg(ap, uint64_t) : static_cast<uint64_t>(va_arg(ap, unsigned int));
+            }
+            const char* digits = (spec == 'X') ? "0123456789ABCDEF" : "0123456789abcdef";
+            uint64_t base = (spec == 'x' || spec == 'X' || spec == 'p') ? 16ULL : 10ULL;
+            char tmp[32]{};
+            size_t len = 0u;
+            if (uval == 0ULL) tmp[len++] = '0';
+            else {
+                while (uval > 0ULL && len < 31u) { tmp[len++] = digits[uval % base]; uval /= base; }
+            }
+            char signCh = neg ? '-' : (plusSign && isSigned ? '+' : '\0');
+            size_t total = len + (signCh ? 1u : 0u);
+            char padCh = (zeroPad && !leftAlign) ? '0' : ' ';
+            if (signCh && padCh == '0') emit(signCh);
+            if (!leftAlign) { for (size_t i = total; i < width; ++i) emit(padCh); }
+            if (signCh && padCh != '0') emit(signCh);
+            while (len > 0u) emit(tmp[--len]);
+            if (leftAlign) { for (size_t i = total; i < width; ++i) emit(' '); }
+        }
+    }
+    va_end(ap);
+    lpOut[outPos] = '\0';
+    return static_cast<int>(outPos);
 }
 
 } // extern "C"

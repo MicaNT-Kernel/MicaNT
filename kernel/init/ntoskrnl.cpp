@@ -5598,10 +5598,12 @@ uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFrame64* fr
                 frame->rax = joined ? 0ULL : 0xFFFFFFFFULL;
                 return 0;
             }
+            uint32_t targetPidWait = static_cast<uint32_t>(
+                ((arg1 & 0xFF000000ULL) == 0x48000000ULL) ? (arg1 & 0x00FFFFFFULL) : arg1);
             uint32_t callerPid = 0, switchedPid = 0;
             uint64_t nextCr3 = 0;
             if (mp.onWaitForProcessSyscall(
-                    frame, static_cast<uint32_t>(arg1), callerPid, switchedPid, nextCr3, fxBuf,
+                    frame, targetPidWait, callerPid, switchedPid, nextCr3, fxBuf,
                     &HalpQueryMonotonicMs, &KiDispatchReadyProcessesToIdleAps, arg2)) {
                 UartSerial::print("[Ps] NtWaitForSingleObject (0x04): PID=");
                 UartSerial::printDec(callerPid);
@@ -5639,13 +5641,29 @@ uint64_t KiSystemCall64TrapHandlerImpl(micant::km::ps_baremetal::TrapFrame64* fr
             }
             uint32_t callerPid = 0, switchedPid = 0;
             uint64_t nextCr3 = 0;
-            bool switched = mp.onWaitForDispatcherSyscall(
-                frame, req.handles, req.count,
-                (req.waitType == micant::abi::MICA_WAIT_ALL),
-                req.timeoutMs, &HalpQueryMonotonicMs,
-                callerPid, switchedPid, nextCr3, fxBuf, &HalpHasActiveSmpPeers, alertable, &HalpHasPendingApc,
-                &KiDispatchReadyProcessesToIdleAps
-            );
+            auto& disp5D = micant::km::ob_sync::BareMetalDispatcherManager::get();
+            bool allObHandles = true;
+            for (uint32_t i = 0; i < req.count; ++i) {
+                if (!disp5D.isObHandle(req.handles[i])) {
+                    allObHandles = false;
+                    break;
+                }
+            }
+            bool switched = allObHandles
+                ? mp.onWaitForDispatcherSyscall(
+                    frame, req.handles, req.count,
+                    (req.waitType == micant::abi::MICA_WAIT_ALL),
+                    req.timeoutMs, &HalpQueryMonotonicMs,
+                    callerPid, switchedPid, nextCr3, fxBuf, &HalpHasActiveSmpPeers, alertable, &HalpHasPendingApc,
+                    &KiDispatchReadyProcessesToIdleAps
+                  )
+                : mp.onWaitForMixedMultipleSyscall(
+                    frame, req.handles, req.count,
+                    (req.waitType == micant::abi::MICA_WAIT_ALL),
+                    req.timeoutMs, &HalpQueryMonotonicMs,
+                    callerPid, switchedPid, nextCr3, fxBuf, &HalpHasActiveSmpPeers, alertable, &HalpHasPendingApc,
+                    &KiDispatchReadyProcessesToIdleAps
+                  );
             if (switched) {
                 UartSerial::print("[Ke] NtWaitForMultipleObjects (0x5D): PID=");
                 UartSerial::printDec(callerPid);
@@ -9993,6 +10011,11 @@ extern "C" micant::NtStatus KiSystemStartup(
                 }
             };
             micant::km::ob_sync::BareMetalDispatcherManager::get().setPipCallbacks(pipDonate, pipRestore);
+            micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().setThreadSignaledCallback(
+                [](uint64_t hThread) noexcept -> bool {
+                    return micant::km::smp_baremetal::BareMetalSmpEngine::get().isThreadHandleSignaled(hThread);
+                }
+            );
             uint64_t mcsAcq = 0ULL, mcsCont = 0ULL;
             micant::km::ps_baremetal::BareMetalCr3ProcessManager::get().getMcsSchedStats(mcsAcq, mcsCont);
             UartSerial::print("[SCHEDHP-141] LiveMcsSchedLock=1(Acq=");

@@ -2533,4 +2533,23 @@ __declspec(dllexport) int32_t RegLoadKeyW(
     return 1314; // ERROR_PRIVILEGE_NOT_HELD
 }
 
+// ============================================================================
+// Milestone 150: Retail GNU Make Security Descriptor Initialization
+// ============================================================================
+
+__declspec(dllexport) int32_t InitializeSecurityDescriptor(
+    void* pSecurityDescriptor,
+    uint32_t dwRevision
+) noexcept {
+    if (!pSecurityDescriptor || dwRevision != 1u) {
+        AdvSetLastError(WIN_ERROR_INVALID_PARAM);
+        return 0;
+    }
+    auto* raw = static_cast<uint8_t*>(pSecurityDescriptor);
+    for (size_t i = 0u; i < 40u; ++i) raw[i] = 0u; // sizeof(SECURITY_DESCRIPTOR) on x64 = 40
+    raw[0] = 1u; // SECURITY_DESCRIPTOR_REVISION
+    AdvSetLastError(WIN_ERROR_SUCCESS);
+    return 1;
+}
+
 } // extern "C"

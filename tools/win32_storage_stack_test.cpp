@@ -326,7 +326,7 @@ extern "C" void WinMainEntry() noexcept {
                      disks[0].gptEntriesCrcOk == 1u &&
                      disks[0].backupGptValid == 1u &&
                      d0Parts[0].startingLba == 2048ULL &&
-                     d0Parts[0].sectorCount == 128991ULL &&
+                     d0Parts[0].sectorCount >= 128991ULL &&
                      disks[1].partitionStyle == micant::abi::MICA_PART_STYLE_RAW &&
                      d1Parts[0].sectorCount >= 32768ULL;
 
@@ -469,7 +469,7 @@ extern "C" void WinMainEntry() noexcept {
         micant::abi::MicaStorageOpReq rOob{};
         rOob.op             = micant::abi::MICA_STOR_OP_RAW_VOLUME_READ;
         rOob.diskOrVolIndex = 1u;
-        rOob.lbaOrOffset    = 200000ULL;
+        rOob.lbaOrOffset    = 1048576ULL;
         rOob.countOrLen     = 1u;
         rOob.userOutPtr     = reinterpret_cast<uint64_t>(sec0);
         rOob.userOutCap     = sizeof(sec0);

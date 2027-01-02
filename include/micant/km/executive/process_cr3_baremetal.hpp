@@ -143,7 +143,8 @@ enum class Cr3WaitKind : uint8_t {
     IpcEvent          = 3,
     DelayExecution    = 4,
     DebugSuspended    = 5,
-    UserSuspended     = 6
+    UserSuspended     = 6,
+    MixedMultiple     = 7
 };
 
 struct Cr3ProcessSlot {
@@ -164,6 +165,10 @@ struct Cr3ProcessSlot {
     bool         apcPendingReturn{false};
     uint64_t     waitDeadlineMs{~0ULL};
     uint32_t     waitObjIndices[micant::abi::MICA_MAX_WAIT_OBJECTS]{};
+    uint8_t      waitMixedKind[micant::abi::MICA_MAX_WAIT_OBJECTS]{};   // 0=Ob, 1=Process, 2=Thread
+    uint64_t     waitMixedTarget[micant::abi::MICA_MAX_WAIT_OBJECTS]{}; // objIdx | pid | hThread
+    uint32_t     waitMixedObCount{0};
+    uint32_t     waitMixedObIndices[micant::abi::MICA_MAX_WAIT_OBJECTS]{};
     int8_t       basePriority{micant::abi::MICA_NT_PRIORITY_NORMAL};
     int8_t       dynamicPriority{micant::abi::MICA_NT_PRIORITY_NORMAL};
     uint32_t     priorityClass{micant::abi::MICA_NORMAL_PRIORITY_CLASS};
@@ -322,6 +327,7 @@ private:
     static constexpr size_t MAX_EXIT_HISTORY = 64;
     ExitHistoryEntry m_exitHistory[MAX_EXIT_HISTORY]{};
     size_t           m_exitHistoryHead{0};
+    bool (*m_isThreadSignaledFn)(uint64_t) noexcept {nullptr};
 
     uint64_t lockSchedIrqSave() const noexcept {
         uint64_t flags = 0;
@@ -3086,6 +3092,103 @@ public:
         return true;
     }
 
+    void setThreadSignaledCallback(bool (*fn)(uint64_t) noexcept) noexcept {
+        m_isThreadSignaledFn = fn;
+    }
+
+    bool isProcessKnownLocked(uint32_t pid) const noexcept {
+        if (pid == 0u) return false;
+        if (findSlotByPid(pid) >= 0) return true;
+        for (size_t i = 0; i < MAX_EXIT_HISTORY; ++i) {
+            if (m_exitHistory[i].pid == pid) return true;
+        }
+        return false;
+    }
+
+    bool isProcessExitedLocked(uint32_t pid) const noexcept {
+        if (pid == 0u) return true;
+        int idx = findSlotByPid(pid);
+        if (idx >= 0) return m_procs[idx].state == Cr3ProcState::Terminated;
+        for (size_t i = 0; i < MAX_EXIT_HISTORY; ++i) {
+            if (m_exitHistory[i].pid == pid) return true;
+        }
+        return true;
+    }
+
+    bool isProcessKnown(uint32_t pid) const noexcept {
+        uint64_t f = lockSchedIrqSave();
+        bool r = isProcessKnownLocked(pid);
+        unlockSchedIrqRestore(f);
+        return r;
+    }
+
+    bool isProcessExited(uint32_t pid) const noexcept {
+        uint64_t f = lockSchedIrqSave();
+        bool r = isProcessExitedLocked(pid);
+        unlockSchedIrqRestore(f);
+        return r;
+    }
+
+    bool trySatisfyMixedWaitLocked(
+        uint32_t waiterPid,
+        uint32_t waiterTid,
+        const uint8_t* kinds,
+        const uint64_t* targets,
+        uint32_t count,
+        bool waitAll,
+        uint32_t& outStatus,
+        bool allowPipDonate
+    ) noexcept {
+        outStatus = micant::abi::MICA_STATUS_TIMEOUT;
+        auto& disp = micant::km::ob_sync::BareMetalDispatcherManager::get();
+        if (!waitAll) {
+            for (uint32_t i = 0; i < count; ++i) {
+                if (kinds[i] == 0u) {
+                    uint32_t obIdx = static_cast<uint32_t>(targets[i]);
+                    uint32_t st = micant::abi::MICA_STATUS_TIMEOUT;
+                    if (disp.trySatisfyWait(waiterPid, &obIdx, 1u, false, st, waiterTid, allowPipDonate)) {
+                        outStatus = (st == micant::abi::MICA_STATUS_ABANDONED_WAIT_0)
+                            ? (micant::abi::MICA_STATUS_ABANDONED_WAIT_0 + i)
+                            : (micant::abi::MICA_STATUS_WAIT_0 + i);
+                        return true;
+                    }
+                } else if (kinds[i] == 1u) {
+                    if (isProcessExitedLocked(static_cast<uint32_t>(targets[i]))) {
+                        outStatus = micant::abi::MICA_STATUS_WAIT_0 + i;
+                        return true;
+                    }
+                } else if (kinds[i] == 2u) {
+                    if (m_isThreadSignaledFn && m_isThreadSignaledFn(targets[i])) {
+                        outStatus = micant::abi::MICA_STATUS_WAIT_0 + i;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        uint32_t obArr[micant::abi::MICA_MAX_WAIT_OBJECTS]{};
+        uint32_t obCnt = 0u;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (kinds[i] == 0u) {
+                obArr[obCnt++] = static_cast<uint32_t>(targets[i]);
+            } else if (kinds[i] == 1u) {
+                if (!isProcessExitedLocked(static_cast<uint32_t>(targets[i]))) return false;
+            } else if (kinds[i] == 2u) {
+                if (!m_isThreadSignaledFn || !m_isThreadSignaledFn(targets[i])) return false;
+            }
+        }
+        if (obCnt == 0u) {
+            outStatus = micant::abi::MICA_STATUS_WAIT_0;
+            return true;
+        }
+        uint32_t st = micant::abi::MICA_STATUS_TIMEOUT;
+        if (disp.trySatisfyWait(waiterPid, obArr, obCnt, true, st, waiterTid, allowPipDonate)) {
+            outStatus = st;
+            return true;
+        }
+        return false;
+    }
+
     /**
      * @brief Poll hardware Waitable Timers & wake any Waiting processes whose Dispatcher Objects
      *        are now signaled/abandoned or whose millisecond wait timeout expired.
@@ -3139,6 +3242,40 @@ public:
                     m_totalWaitWakeups++;
                     woken++;
                 }
+            } else if (slot.waitKind == Cr3WaitKind::MixedMultiple && slot.waitObjCount > 0) {
+                uint32_t status = micant::abi::MICA_STATUS_TIMEOUT;
+                if (trySatisfyMixedWaitLocked(slot.pid, slot.tid, slot.waitMixedKind, slot.waitMixedTarget,
+                                              slot.waitObjCount, slot.waitAll, status, false)) {
+                    if (slot.waitMixedObCount > 0u) {
+                        disp.unpinWaitObjects(slot.waitMixedObIndices, slot.waitMixedObCount);
+                    }
+                    slot.trapFrame.rax    = status;
+                    slot.waitKind         = Cr3WaitKind::None;
+                    slot.waitObjCount     = 0;
+                    slot.waitMixedObCount = 0;
+                    slot.waitAll          = false;
+                    slot.waitAlertable    = false;
+                    slot.waitDeadlineMs   = ~0ULL;
+                    markSlotReadyLocked(slot);
+                    disp.noteWaitWakeup();
+                    m_totalWaitWakeups++;
+                    woken++;
+                } else if (slot.waitDeadlineMs != ~0ULL && nowMs >= slot.waitDeadlineMs) {
+                    if (slot.waitMixedObCount > 0u) {
+                        disp.unpinWaitObjects(slot.waitMixedObIndices, slot.waitMixedObCount);
+                    }
+                    slot.trapFrame.rax    = micant::abi::MICA_STATUS_TIMEOUT;
+                    slot.waitKind         = Cr3WaitKind::None;
+                    slot.waitObjCount     = 0;
+                    slot.waitMixedObCount = 0;
+                    slot.waitAll          = false;
+                    slot.waitAlertable    = false;
+                    slot.waitDeadlineMs   = ~0ULL;
+                    markSlotReadyLocked(slot);
+                    disp.noteTimeout();
+                    m_totalWaitWakeups++;
+                    woken++;
+                }
             } else if (slot.waitKind == Cr3WaitKind::ProcessExit &&
                        slot.waitDeadlineMs != ~0ULL && nowMs >= slot.waitDeadlineMs) {
                 slot.trapFrame.rax  = micant::abi::MICA_STATUS_TIMEOUT;
@@ -3186,10 +3323,13 @@ public:
             if (slot.state == Cr3ProcState::Waiting && slot.waitAlertable) {
                 if (slot.waitKind == Cr3WaitKind::DispatcherObjects && slot.waitObjCount > 0) {
                     disp.unpinWaitObjects(slot.waitObjIndices, slot.waitObjCount);
+                } else if (slot.waitKind == Cr3WaitKind::MixedMultiple && slot.waitMixedObCount > 0) {
+                    disp.unpinWaitObjects(slot.waitMixedObIndices, slot.waitMixedObCount);
                 }
                 slot.trapFrame.rax    = micant::abi::MICA_STATUS_USER_APC;
                 slot.waitKind         = Cr3WaitKind::None;
                 slot.waitObjCount     = 0;
+                slot.waitMixedObCount = 0;
                 slot.waitAll          = false;
                 slot.waitAlertable    = false;
                 slot.waitTargetPid    = 0;
@@ -3415,6 +3555,273 @@ public:
         unlockSchedIrqRestore(f);
         writeCr3(cr3);
         writeGsBase(teb, fsB);
+        return false;
+    }
+
+    /**
+     * @brief Authentic NT KeWaitForMultipleObjects supporting ANY combination of
+     *        Ob Dispatcher Objects, Child Process handles (raw PID or 0x48xxxxxx),
+     *        and SMP Worker Thread handles (0x42xxxxxx) with WaitAny/WaitAll & CR3 switching!
+     */
+    bool onWaitForMixedMultipleSyscall(
+        TrapFrame64* frame,
+        const uint64_t* handles,
+        uint32_t count,
+        bool waitAll,
+        uint64_t timeoutMs,
+        uint64_t (*nowMsFn)(),
+        uint32_t& outCallerPid,
+        uint32_t& outSwitchedPid,
+        uint64_t& outNextCr3,
+        uint8_t* fxBuf = nullptr,
+        bool (*hasActivePeersFn)(uint32_t) = nullptr,
+        bool alertable = false,
+        bool (*hasPendingApcFn)(uint32_t) = nullptr,
+        void (*dispatchApsFn)() = nullptr
+    ) noexcept {
+        outCallerPid = outSwitchedPid = 0;
+        outNextCr3 = 0;
+        if (!isActive() || !frame || !handles || count == 0u || count > micant::abi::MICA_MAX_WAIT_OBJECTS) {
+            if (frame) frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+            return false;
+        }
+
+        auto& cur = m_procs[m_currentIdx];
+        outCallerPid = cur.pid;
+        auto& disp = micant::km::ob_sync::BareMetalDispatcherManager::get();
+
+        uint8_t  kinds[micant::abi::MICA_MAX_WAIT_OBJECTS]{};
+        uint64_t targets[micant::abi::MICA_MAX_WAIT_OBJECTS]{};
+        uint64_t obHandles[micant::abi::MICA_MAX_WAIT_OBJECTS]{};
+        uint32_t obMapPos[micant::abi::MICA_MAX_WAIT_OBJECTS]{};
+        uint32_t obCount = 0u;
+        uint32_t firstLiveChildPid = 0u;
+
+        for (uint32_t i = 0u; i < count; ++i) {
+            uint64_t h = handles[i];
+            if (waitAll) {
+                for (uint32_t j = 0u; j < i; ++j) {
+                    if (handles[j] == h) {
+                        frame->rax = micant::abi::MICA_STATUS_INVALID_PARAMETER;
+                        return false;
+                    }
+                }
+            }
+            if (disp.isObHandle(h)) {
+                kinds[i] = 0u;
+                obHandles[obCount] = h;
+                obMapPos[obCount]  = i;
+                obCount++;
+            } else if ((h & 0xFF000000ULL) == 0x40000000ULL) {
+                kinds[i]   = 2u;
+                targets[i] = h;
+            } else if ((h & 0xFF000000ULL) == 0x48000000ULL) {
+                uint32_t pid = static_cast<uint32_t>(h & 0x00FFFFFFULL);
+                if (!isProcessKnown(pid)) {
+                    frame->rax = micant::abi::MICA_STATUS_INVALID_HANDLE;
+                    return false;
+                }
+                kinds[i]   = 1u;
+                targets[i] = pid;
+                if (firstLiveChildPid == 0u && !isProcessExited(pid)) firstLiveChildPid = pid;
+            } else if (h >= 1000ULL && h <= 0x00FFFFFFULL && isProcessKnown(static_cast<uint32_t>(h))) {
+                uint32_t pid = static_cast<uint32_t>(h);
+                kinds[i]   = 1u;
+                targets[i] = pid;
+                if (firstLiveChildPid == 0u && !isProcessExited(pid)) firstLiveChildPid = pid;
+            } else {
+                frame->rax = micant::abi::MICA_STATUS_INVALID_HANDLE;
+                return false;
+            }
+        }
+
+        uint32_t obIndices[micant::abi::MICA_MAX_WAIT_OBJECTS]{};
+        if (obCount > 0u) {
+            uint32_t pinSt = disp.resolveAndPinWaitObjects(cur.pid, obHandles, obCount, waitAll, obIndices);
+            if (pinSt != micant::abi::MICA_STATUS_SUCCESS) {
+                frame->rax = pinSt;
+                return false;
+            }
+            for (uint32_t k = 0u; k < obCount; ++k) {
+                targets[obMapPos[k]] = obIndices[k];
+            }
+        }
+
+        uint64_t nowMs = nowMsFn ? nowMsFn() : 0ULL;
+        wakeWaitersForDispatcherObjects(nowMs);
+
+        if (alertable && hasPendingApcFn && hasPendingApcFn(cur.tid)) {
+            if (obCount > 0u) disp.unpinWaitObjects(obIndices, obCount);
+            frame->rax = micant::abi::MICA_STATUS_USER_APC;
+            return false;
+        }
+
+        uint32_t waitStatus = micant::abi::MICA_STATUS_TIMEOUT;
+        {
+            uint64_t f = lockSchedIrqSave();
+            bool sat = trySatisfyMixedWaitLocked(cur.pid, cur.tid, kinds, targets, count, waitAll, waitStatus, false);
+            unlockSchedIrqRestore(f);
+            if (sat) {
+                if (obCount > 0u) disp.unpinWaitObjects(obIndices, obCount);
+                frame->rax = waitStatus;
+                return false;
+            }
+        }
+
+        if (timeoutMs == 0ULL) {
+            if (obCount > 0u) disp.unpinWaitObjects(obIndices, obCount);
+            disp.noteTimeout();
+            frame->rax = micant::abi::MICA_STATUS_TIMEOUT;
+            return false;
+        }
+
+        uint64_t deadlineMs = (timeoutMs == 0xFFFFFFFFULL || timeoutMs == ~0ULL) ? ~0ULL : (nowMs + timeoutMs);
+
+        uint64_t f = lockSchedIrqSave();
+        int prefIdx = (firstLiveChildPid != 0u) ? findSlotByPid(firstLiveChildPid) : -1;
+        int nextIdx = (prefIdx >= 0 && isSlotBspEligibleLocked(m_procs[prefIdx]))
+            ? prefIdx
+            : findNextReadySlotForBspLocked(m_currentIdx);
+        if (nextIdx >= 0 && static_cast<size_t>(nextIdx) != m_currentIdx) {
+            cur.trapFrame = *frame;
+            if (fxBuf) {
+                std::memcpy(cur.fxState, fxBuf, 512);
+                cur.fxValid = true;
+            } else {
+                saveFxState(cur);
+            }
+            cur.state            = Cr3ProcState::Waiting;
+            cur.runningOnCore    = INVALID_CORE_SLOT;
+            cur.waitKind         = Cr3WaitKind::MixedMultiple;
+            cur.waitTargetPid    = firstLiveChildPid;
+            cur.waitObjCount     = count;
+            cur.waitMixedObCount = obCount;
+            cur.waitAll          = waitAll;
+            cur.waitAlertable    = alertable;
+            cur.waitDeadlineMs   = deadlineMs;
+            for (uint32_t i = 0u; i < count; ++i) {
+                cur.waitMixedKind[i]   = kinds[i];
+                cur.waitMixedTarget[i] = targets[i];
+            }
+            for (uint32_t k = 0u; k < obCount; ++k) cur.waitMixedObIndices[k] = obIndices[k];
+            cur.waitCount++;
+            m_totalBlockingWaits++;
+            disp.noteWaitBlock();
+
+            auto& nxt = m_procs[nextIdx];
+            m_currentIdx = static_cast<size_t>(nextIdx);
+            nxt.state = Cr3ProcState::Running;
+            nxt.runningOnCore = 0;
+            nxt.lastCoreIdx = 0;
+            outSwitchedPid = nxt.pid;
+            outNextCr3 = nxt.cr3Phys;
+
+            *frame = nxt.trapFrame;
+            if (fxBuf && nxt.fxValid) std::memcpy(fxBuf, nxt.fxState, 512);
+            bool needDirectFx = (fxBuf == nullptr);
+            uint64_t nextCr3 = nxt.cr3Phys;
+            uint64_t nextTeb = nxt.tebVa;
+            uint64_t nextFs  = nxt.isWow64 ? static_cast<uint64_t>(nxt.wow64Teb32Va) : 0ULL;
+            mm_baremetal::BareMetalVadTable::setActiveTable(&nxt.vadTable);
+            unlockSchedIrqRestore(f);
+
+            if (needDirectFx) restoreFxState(m_procs[nextIdx]);
+            writeCr3(nextCr3);
+            writeGsBase(nextTeb, nextFs);
+            return true;
+        }
+        bool apActive = hasAnyApProcessActiveOrReadyLocked() || hasAnyTimedWaiterLocked();
+        unlockSchedIrqRestore(f);
+
+        bool hasPeers = (hasActivePeersFn ? hasActivePeersFn(cur.pid) : false) || apActive;
+        if (nowMsFn && (deadlineMs != ~0ULL || disp.hasAnyArmedTimer() || hasPeers || firstLiveChildPid != 0u)) {
+            disp.noteWaitBlock();
+            cur.waitCount++;
+            m_totalBlockingWaits++;
+            while (true) {
+                if (dispatchApsFn) dispatchApsFn();
+                uint64_t t = nowMsFn();
+                wakeWaitersForDispatcherObjects(t);
+                if (alertable && hasPendingApcFn && hasPendingApcFn(cur.tid)) {
+                    if (obCount > 0u) disp.unpinWaitObjects(obIndices, obCount);
+                    disp.noteWaitWakeup();
+                    m_totalWaitWakeups++;
+                    frame->rax = micant::abi::MICA_STATUS_USER_APC;
+                    return false;
+                }
+                f = lockSchedIrqSave();
+                bool sat = trySatisfyMixedWaitLocked(cur.pid, cur.tid, kinds, targets, count, waitAll, waitStatus, false);
+                unlockSchedIrqRestore(f);
+                if (sat) {
+                    if (obCount > 0u) disp.unpinWaitObjects(obIndices, obCount);
+                    disp.noteWaitWakeup();
+                    m_totalWaitWakeups++;
+                    frame->rax = waitStatus;
+                    return false;
+                }
+                if (deadlineMs != ~0ULL && t >= deadlineMs) {
+                    if (obCount > 0u) disp.unpinWaitObjects(obIndices, obCount);
+                    disp.noteTimeout();
+                    frame->rax = micant::abi::MICA_STATUS_TIMEOUT;
+                    return false;
+                }
+                f = lockSchedIrqSave();
+                int wokenIdx = findNextReadySlotForBspLocked(m_currentIdx);
+                if (wokenIdx >= 0 && static_cast<size_t>(wokenIdx) != m_currentIdx) {
+                    cur.trapFrame = *frame;
+                    if (fxBuf) {
+                        std::memcpy(cur.fxState, fxBuf, 512);
+                        cur.fxValid = true;
+                    } else {
+                        saveFxState(cur);
+                    }
+                    cur.state            = Cr3ProcState::Waiting;
+                    cur.runningOnCore    = INVALID_CORE_SLOT;
+                    cur.waitKind         = Cr3WaitKind::MixedMultiple;
+                    cur.waitTargetPid    = firstLiveChildPid;
+                    cur.waitObjCount     = count;
+                    cur.waitMixedObCount = obCount;
+                    cur.waitAll          = waitAll;
+                    cur.waitAlertable    = alertable;
+                    cur.waitDeadlineMs   = deadlineMs;
+                    for (uint32_t i = 0u; i < count; ++i) {
+                        cur.waitMixedKind[i]   = kinds[i];
+                        cur.waitMixedTarget[i] = targets[i];
+                    }
+                    for (uint32_t k = 0u; k < obCount; ++k) cur.waitMixedObIndices[k] = obIndices[k];
+
+                    auto& nxt = m_procs[wokenIdx];
+                    m_currentIdx = static_cast<size_t>(wokenIdx);
+                    nxt.state = Cr3ProcState::Running;
+                    nxt.runningOnCore = 0;
+                    nxt.lastCoreIdx = 0;
+                    outSwitchedPid = nxt.pid;
+                    outNextCr3 = nxt.cr3Phys;
+
+                    *frame = nxt.trapFrame;
+                    if (fxBuf && nxt.fxValid) std::memcpy(fxBuf, nxt.fxState, 512);
+                    bool needDirectFx = (fxBuf == nullptr);
+                    uint64_t nextCr3 = nxt.cr3Phys;
+                    uint64_t nextTeb = nxt.tebVa;
+                    uint64_t nextFs  = nxt.isWow64 ? static_cast<uint64_t>(nxt.wow64Teb32Va) : 0ULL;
+                    mm_baremetal::BareMetalVadTable::setActiveTable(&nxt.vadTable);
+                    unlockSchedIrqRestore(f);
+
+                    if (needDirectFx) restoreFxState(m_procs[wokenIdx]);
+                    writeCr3(nextCr3);
+                    writeGsBase(nextTeb, nextFs);
+                    return true;
+                }
+                unlockSchedIrqRestore(f);
+#if defined(__x86_64__)
+                __asm__ __volatile__("pause" ::: "memory");
+#endif
+            }
+        }
+
+        if (obCount > 0u) disp.unpinWaitObjects(obIndices, obCount);
+        disp.noteTimeout();
+        frame->rax = micant::abi::MICA_STATUS_TIMEOUT;
         return false;
     }
 
@@ -3914,6 +4321,25 @@ public:
                 m_procs[i].waitDeadlineMs = ~0ULL;
                 markSlotReadyLocked(m_procs[i]);
                 m_totalWaitWakeups++;
+            } else if (m_procs[i].inUse && m_procs[i].state == Cr3ProcState::Waiting &&
+                       m_procs[i].waitKind == Cr3WaitKind::MixedMultiple && m_procs[i].waitObjCount > 0) {
+                uint32_t mStatus = micant::abi::MICA_STATUS_TIMEOUT;
+                if (trySatisfyMixedWaitLocked(m_procs[i].pid, m_procs[i].tid,
+                                              m_procs[i].waitMixedKind, m_procs[i].waitMixedTarget,
+                                              m_procs[i].waitObjCount, m_procs[i].waitAll, mStatus, false)) {
+                    if (m_procs[i].waitMixedObCount > 0u) {
+                        micant::km::ob_sync::BareMetalDispatcherManager::get().unpinWaitObjects(
+                            m_procs[i].waitMixedObIndices, m_procs[i].waitMixedObCount);
+                    }
+                    m_procs[i].trapFrame.rax    = mStatus;
+                    m_procs[i].waitKind         = Cr3WaitKind::None;
+                    m_procs[i].waitObjCount     = 0;
+                    m_procs[i].waitMixedObCount = 0;
+                    m_procs[i].waitTargetPid    = 0;
+                    m_procs[i].waitDeadlineMs   = ~0ULL;
+                    markSlotReadyLocked(m_procs[i]);
+                    m_totalWaitWakeups++;
+                }
             }
         }
         recomputeReadySummaryLocked();
@@ -3978,7 +4404,7 @@ public:
         micant::km::pnp_po_flt::BareMetalPowerManager::get().releaseProcessExecutionState(cur.pid);
         micant::km::cm_baremetal::BareMetalConfigManager::get().releaseProcessResources(cur.pid);
 
-        // Wake any parent process blocked in NtWaitForSingleObject(cur.pid)
+        // Wake any parent process blocked in NtWaitForSingleObject(cur.pid) or MixedMultiple
         for (size_t i = 0; i < MAX_PROCS; ++i) {
             if (m_procs[i].inUse &&
                 m_procs[i].state == Cr3ProcState::Waiting &&
@@ -3990,6 +4416,27 @@ public:
                 markSlotReadyLocked(m_procs[i]);
                 outWokenPid = m_procs[i].pid;
                 m_totalWaitWakeups++;
+            } else if (m_procs[i].inUse &&
+                       m_procs[i].state == Cr3ProcState::Waiting &&
+                       m_procs[i].waitKind == Cr3WaitKind::MixedMultiple && m_procs[i].waitObjCount > 0) {
+                uint32_t mStatus = micant::abi::MICA_STATUS_TIMEOUT;
+                if (trySatisfyMixedWaitLocked(m_procs[i].pid, m_procs[i].tid,
+                                              m_procs[i].waitMixedKind, m_procs[i].waitMixedTarget,
+                                              m_procs[i].waitObjCount, m_procs[i].waitAll, mStatus, false)) {
+                    if (m_procs[i].waitMixedObCount > 0u) {
+                        micant::km::ob_sync::BareMetalDispatcherManager::get().unpinWaitObjects(
+                            m_procs[i].waitMixedObIndices, m_procs[i].waitMixedObCount);
+                    }
+                    m_procs[i].trapFrame.rax    = mStatus;
+                    m_procs[i].waitKind         = Cr3WaitKind::None;
+                    m_procs[i].waitObjCount     = 0;
+                    m_procs[i].waitMixedObCount = 0;
+                    m_procs[i].waitTargetPid    = 0;
+                    m_procs[i].waitDeadlineMs   = ~0ULL;
+                    markSlotReadyLocked(m_procs[i]);
+                    outWokenPid = m_procs[i].pid;
+                    m_totalWaitWakeups++;
+                }
             }
         }
 

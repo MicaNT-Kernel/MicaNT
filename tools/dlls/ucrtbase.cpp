@@ -110,6 +110,7 @@ __declspec(dllimport) void*    FindFirstFileW(const wchar_t* lpFileName, void* l
 __declspec(dllimport) int32_t  FindNextFileW(void* hFindFile, void* lpFindFileData) noexcept;
 __declspec(dllimport) int32_t  FindClose(void* hFindFile) noexcept;
 __declspec(dllimport) int32_t  SetFileTime(void* hFile, const void* lpCreationTime, const void* lpLastAccessTime, const void* lpLastWriteTime) noexcept;
+__declspec(dllimport) int32_t  CreatePipe(void** hReadPipe, void** hWritePipe, void* lpPipeAttributes, uint32_t nSize) noexcept;
 __declspec(dllimport) uint32_t MicaNtCSpecificHandler(void* excRec, void* establisherFrame, void* ctxRec, void* dispCtx) noexcept;
 
 bool DllMain(void*, unsigned long, void*) noexcept {
@@ -1011,6 +1012,14 @@ __declspec(dllexport) size_t fread(void* ptr, size_t size, size_t nmemb, void* s
     auto* dst = static_cast<uint8_t*>(ptr);
     size_t done = 0u;
 
+    ucrtFileLockAcquire();
+    if (f->ungetChar >= 0 && done < total) {
+        dst[done++] = static_cast<uint8_t>(f->ungetChar);
+        f->ungetChar = -1;
+        f->flags &= ~FFLAG_EOF;
+    }
+    ucrtFileLockRelease();
+
     while (done < total) {
         if ((f->flags & FFLAG_RBUF) != 0u && f->bufPos < f->bufLen) {
             size_t avail = f->bufLen - f->bufPos;
@@ -1060,6 +1069,10 @@ __declspec(dllexport) int fseek(void* stream, long offset, int origin) noexcept 
         if (ucrtFlushInternal(f) != 0) return -1;
     }
     int64_t adjOffset = static_cast<int64_t>(offset);
+    if (f->ungetChar >= 0) {
+        if (origin == 1 /*SEEK_CUR*/) adjOffset -= 1;
+        f->ungetChar = -1;
+    }
     if ((f->flags & FFLAG_RBUF) != 0u) {
         if (origin == 1 /*SEEK_CUR*/ && f->bufLen > f->bufPos) {
             adjOffset -= static_cast<int64_t>(f->bufLen - f->bufPos);
@@ -1092,6 +1105,7 @@ __declspec(dllexport) long ftell(void* stream) noexcept {
     if ((f->flags & FFLAG_RBUF) != 0u && f->bufLen > f->bufPos) {
         curPos -= static_cast<int64_t>(f->bufLen - f->bufPos);
     }
+    if (f->ungetChar >= 0 && curPos > 0) curPos -= 1;
     return static_cast<long>(curPos);
 }
 
@@ -4156,6 +4170,379 @@ __declspec(dllexport) int rand_s(unsigned int* randomValue) noexcept {
     s_randState = mix;
     *randomValue = static_cast<unsigned int>((mix >> 16) ^ (mix & 0xFFFFFFFFULL));
     return 0;
+}
+
+// ============================================================================
+// Milestone 150: Retail GNU Binutils (as/ld/objdump) + GNU Make UCRT Exports
+//                (14 Freestanding Exports, 0 Direct Syscalls!)
+// ============================================================================
+
+struct UcrtFindData64i32 {
+    uint32_t attrib;
+    uint32_t _pad0;
+    int64_t  time_create;
+    int64_t  time_access;
+    int64_t  time_write;
+    uint32_t size;
+    char     name[260];
+};
+static_assert(sizeof(UcrtFindData64i32) == 296);
+
+static void ucrtAsciiToWideBuf(const char* src, wchar_t* dst, size_t cap) noexcept {
+    if (!dst || cap == 0u) return;
+    size_t i = 0u;
+    if (src) {
+        while (src[i] && i + 1u < cap) {
+            dst[i] = static_cast<wchar_t>(static_cast<unsigned char>(src[i]));
+            ++i;
+        }
+    }
+    dst[i] = L'\0';
+}
+
+__declspec(dllexport) int _access(const char* path, int mode) noexcept {
+    if (!path) { *_errno() = UCRT_EINVAL; return -1; }
+    wchar_t wpath[260]{};
+    ucrtAsciiToWideBuf(path, wpath, 260u);
+    return _waccess(wpath, mode);
+}
+
+__declspec(dllexport) int _chmod(const char* filename, int pmode) noexcept {
+    if (!filename) { *_errno() = UCRT_EINVAL; return -1; }
+    wchar_t wpath[260]{};
+    ucrtAsciiToWideBuf(filename, wpath, 260u);
+    return _wchmod(wpath, pmode);
+}
+
+__declspec(dllexport) int _stat64(const char* path, UcrtStat64* buf) noexcept {
+    if (!path || !buf) { *_errno() = UCRT_EINVAL; return -1; }
+    wchar_t wpath[260]{};
+    ucrtAsciiToWideBuf(path, wpath, 260u);
+    return _wstat64(wpath, buf);
+}
+
+static void ucrtNarrowFindData(const UcrtWFindData64i32& src, UcrtFindData64i32& dst) noexcept {
+    dst.attrib      = src.attrib;
+    dst._pad0       = 0u;
+    dst.time_create = src.time_create;
+    dst.time_access = src.time_access;
+    dst.time_write  = src.time_write;
+    dst.size        = src.size;
+    size_t i = 0u;
+    while (i + 1u < 260u && src.name[i] != L'\0') {
+        dst.name[i] = static_cast<char>(src.name[i] & 0x7Fu);
+        ++i;
+    }
+    dst.name[i] = '\0';
+}
+
+__declspec(dllexport) intptr_t _findfirst64i32(const char* filespec, UcrtFindData64i32* fileinfo) noexcept {
+    if (!filespec || !fileinfo) { *_errno() = UCRT_EINVAL; return -1; }
+    wchar_t wspec[260]{};
+    ucrtAsciiToWideBuf(filespec, wspec, 260u);
+    UcrtWFindData64i32 wfi{};
+    intptr_t h = _wfindfirst64i32(wspec, &wfi);
+    if (h == -1) return -1;
+    ucrtNarrowFindData(wfi, *fileinfo);
+    return h;
+}
+
+__declspec(dllexport) int _findnext64i32(intptr_t handle, UcrtFindData64i32* fileinfo) noexcept {
+    if (!fileinfo) { *_errno() = UCRT_EINVAL; return -1; }
+    UcrtWFindData64i32 wfi{};
+    if (_wfindnext64i32(handle, &wfi) != 0) return -1;
+    ucrtNarrowFindData(wfi, *fileinfo);
+    return 0;
+}
+
+__declspec(dllexport) int _pipe(int* pfds, unsigned int psize, int /*textmode*/) noexcept {
+    if (!pfds) { *_errno() = UCRT_EINVAL; return -1; }
+    void* hRead = nullptr;
+    void* hWrite = nullptr;
+    if (!CreatePipe(&hRead, &hWrite, nullptr, psize ? psize : 4096u)) {
+        *_errno() = UCRT_ENOMEM;
+        return -1;
+    }
+    int fdR = ucrtAllocFdForHandle(hRead, FFLAG_READ);
+    int fdW = ucrtAllocFdForHandle(hWrite, FFLAG_WRITE);
+    if (fdR < 0 || fdW < 0) {
+        if (fdR >= 0) ucrtReleaseFdSlotOnly(fdR);
+        if (fdW >= 0) ucrtReleaseFdSlotOnly(fdW);
+        (void)CloseHandle(hRead);
+        (void)CloseHandle(hWrite);
+        *_errno() = UCRT_ENOMEM;
+        return -1;
+    }
+    pfds[0] = fdR;
+    pfds[1] = fdW;
+    return 0;
+}
+
+static volatile uint32_t s_tmpfileSeq = 0u;
+
+__declspec(dllexport) void* tmpfile() noexcept {
+    uint32_t seq = __atomic_add_fetch(&s_tmpfileSeq, 1u, __ATOMIC_ACQ_REL);
+    uint32_t pid = GetCurrentProcessId();
+    char path[128]{};
+    snprintf(path, sizeof(path), "C:\\_micatmp_%u_%u.tmp", pid, seq);
+    return fopen(path, "w+b");
+}
+
+__declspec(dllexport) int islower(int c) noexcept {
+    return (c >= 'a' && c <= 'z') ? 1 : 0;
+}
+
+__declspec(dllexport) int isprint(int c) noexcept {
+    return (c >= 0x20 && c <= 0x7E) ? 1 : 0;
+}
+
+__declspec(dllexport) int _stricoll(const char* a, const char* b) noexcept {
+    return _stricmp(a ? a : "", b ? b : "");
+}
+
+static char* s_strtokState = nullptr;
+
+__declspec(dllexport) char* strtok(char* str, const char* delim) noexcept {
+    if (!delim) return nullptr;
+    char* cur = str ? str : s_strtokState;
+    if (!cur) return nullptr;
+    while (*cur && strchr(delim, *cur) != nullptr) ++cur;
+    if (*cur == '\0') {
+        s_strtokState = nullptr;
+        return nullptr;
+    }
+    char* tokStart = cur;
+    while (*cur && strchr(delim, *cur) == nullptr) ++cur;
+    if (*cur != '\0') {
+        *cur = '\0';
+        s_strtokState = cur + 1;
+    } else {
+        s_strtokState = nullptr;
+    }
+    return tokStart;
+}
+
+__declspec(dllexport) int32_t _time32(int32_t* destTime) noexcept {
+    int32_t t = static_cast<int32_t>(_time64(nullptr));
+    if (destTime) *destTime = t;
+    return t;
+}
+
+static char s_ctimeBuf[32]{};
+
+__declspec(dllexport) char* _ctime64(const int64_t* sourceTime) noexcept {
+    if (!sourceTime || *sourceTime < 0) { *_errno() = UCRT_EINVAL; return nullptr; }
+    static constexpr const char* kWday[7] = {"Sun","Mon","Tue","Wed","Thu","Fri","Sat"};
+    static constexpr const char* kMon[12] = {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+    UcrtTm tm{};
+    if (_gmtime64_s(&tm, sourceTime) != 0) return nullptr;
+    int wd = (tm.tm_wday >= 0 && tm.tm_wday < 7) ? tm.tm_wday : 0;
+    int mo = (tm.tm_mon >= 0 && tm.tm_mon < 12) ? tm.tm_mon : 0;
+    snprintf(s_ctimeBuf, sizeof(s_ctimeBuf), "%s %s %2d %02d:%02d:%02d %04d\n",
+             kWday[wd], kMon[mo], tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, tm.tm_year + 1900);
+    return s_ctimeBuf;
+}
+
+static inline bool ucrtIsScanSpace(char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+static inline int ucrtHexVal(char c) noexcept {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+__declspec(dllexport) int __stdio_common_vsscanf(
+    uint64_t /*options*/,
+    const char* buffer,
+    size_t bufferCount,
+    const char* format,
+    void* /*locale*/,
+    va_list argList
+) noexcept {
+    if (!buffer || !format) return -1;
+    size_t maxLen = (bufferCount == static_cast<size_t>(-1)) ? strlen(buffer) : strnlen(buffer, bufferCount);
+    size_t pos = 0u;
+    int assigned = 0;
+    const char* f = format;
+
+    while (*f) {
+        if (ucrtIsScanSpace(*f)) {
+            while (ucrtIsScanSpace(*f)) ++f;
+            while (pos < maxLen && ucrtIsScanSpace(buffer[pos])) ++pos;
+            continue;
+        }
+        if (*f != '%') {
+            if (pos >= maxLen || buffer[pos] != *f) break;
+            ++pos; ++f;
+            continue;
+        }
+        ++f;
+        if (*f == '%') {
+            if (pos >= maxLen || buffer[pos] != '%') break;
+            ++pos; ++f;
+            continue;
+        }
+        bool suppress = false;
+        if (*f == '*') { suppress = true; ++f; }
+        size_t width = 0u;
+        while (*f >= '0' && *f <= '9') {
+            width = width * 10u + static_cast<size_t>(*f - '0');
+            ++f;
+        }
+        int lenMod = 0; // -2=hh, -1=h, 0=default, 1=l, 2=ll/I64/z/j/t
+        if (f[0] == 'h' && f[1] == 'h') { lenMod = -2; f += 2; }
+        else if (f[0] == 'h') { lenMod = -1; ++f; }
+        else if (f[0] == 'l' && f[1] == 'l') { lenMod = 2; f += 2; }
+        else if (f[0] == 'l') { lenMod = 1; ++f; }
+        else if (f[0] == 'z' || f[0] == 'j' || f[0] == 't') { lenMod = 2; ++f; }
+        else if (f[0] == 'I' && f[1] == '6' && f[2] == '4') { lenMod = 2; f += 3; }
+        else if (f[0] == 'I' && f[1] == '3' && f[2] == '2') { lenMod = 0; f += 3; }
+
+        char spec = *f++;
+        if (spec == '\0') break;
+
+        if (spec == 'n') {
+            if (!suppress) {
+                if (lenMod == 2) *va_arg(argList, int64_t*) = static_cast<int64_t>(pos);
+                else if (lenMod == -1) *va_arg(argList, short*) = static_cast<short>(pos);
+                else *va_arg(argList, int*) = static_cast<int>(pos);
+            }
+            continue;
+        }
+
+        if (spec == 'c') {
+            size_t cnt = width ? width : 1u;
+            if (pos + cnt > maxLen) { if (assigned == 0) return -1; break; }
+            char* dst = suppress ? nullptr : va_arg(argList, char*);
+            for (size_t i = 0u; i < cnt; ++i) {
+                if (dst) dst[i] = buffer[pos];
+                ++pos;
+            }
+            if (!suppress) ++assigned;
+            continue;
+        }
+
+        if (spec == '[') {
+            bool invert = false;
+            if (*f == '^') { invert = true; ++f; }
+            bool setMap[256]{};
+            bool first = true;
+            while (*f && (*f != ']' || first)) {
+                first = false;
+                if (f[1] == '-' && f[2] && f[2] != ']') {
+                    unsigned char lo = static_cast<unsigned char>(f[0]);
+                    unsigned char hi = static_cast<unsigned char>(f[2]);
+                    for (unsigned int c = lo; c <= hi; ++c) setMap[c] = true;
+                    f += 3;
+                } else {
+                    setMap[static_cast<unsigned char>(*f++)] = true;
+                }
+            }
+            if (*f == ']') ++f;
+            if (pos >= maxLen) { if (assigned == 0) return -1; break; }
+            size_t lim = width ? width : (maxLen - pos);
+            char* dst = suppress ? nullptr : va_arg(argList, char*);
+            size_t got = 0u;
+            while (pos < maxLen && got < lim) {
+                bool inSet = setMap[static_cast<unsigned char>(buffer[pos])];
+                if (invert) inSet = !inSet;
+                if (!inSet) break;
+                if (dst) dst[got] = buffer[pos];
+                ++got; ++pos;
+            }
+            if (got == 0u) break;
+            if (dst) dst[got] = '\0';
+            if (!suppress) ++assigned;
+            continue;
+        }
+
+        while (pos < maxLen && ucrtIsScanSpace(buffer[pos])) ++pos;
+        if (pos >= maxLen) { if (assigned == 0) return -1; break; }
+
+        if (spec == 's') {
+            size_t lim = width ? width : (maxLen - pos);
+            char* dst = suppress ? nullptr : va_arg(argList, char*);
+            size_t got = 0u;
+            while (pos < maxLen && got < lim && !ucrtIsScanSpace(buffer[pos])) {
+                if (dst) dst[got] = buffer[pos];
+                ++got; ++pos;
+            }
+            if (got == 0u) break;
+            if (dst) dst[got] = '\0';
+            if (!suppress) ++assigned;
+            continue;
+        }
+
+        if (spec == 'd' || spec == 'i' || spec == 'u' || spec == 'o' || spec == 'x' || spec == 'X' || spec == 'p') {
+            size_t lim = width ? width : (maxLen - pos);
+            size_t rem = lim;
+            bool neg = false;
+            size_t startPos = pos;
+            if (rem > 0u && pos < maxLen && (buffer[pos] == '+' || buffer[pos] == '-')) {
+                neg = (buffer[pos] == '-');
+                ++pos; --rem;
+            }
+            int base = 10;
+            if (spec == 'o') base = 8;
+            else if (spec == 'x' || spec == 'X' || spec == 'p') base = 16;
+            else if (spec == 'i') base = 0;
+
+            if ((base == 0 || base == 16) && rem >= 2u && pos + 1u < maxLen &&
+                buffer[pos] == '0' && (buffer[pos + 1u] == 'x' || buffer[pos + 1u] == 'X')) {
+                base = 16; pos += 2u; rem -= 2u;
+            } else if (base == 0 && rem >= 1u && pos < maxLen && buffer[pos] == '0') {
+                base = 8;
+            } else if (base == 0) {
+                base = 10;
+            }
+            uint64_t val = 0ULL;
+            size_t digits = 0u;
+            while (rem > 0u && pos < maxLen) {
+                int dv = ucrtHexVal(buffer[pos]);
+                if (dv < 0 || dv >= base) break;
+                val = val * static_cast<uint64_t>(base) + static_cast<uint64_t>(dv);
+                ++pos; --rem; ++digits;
+            }
+            if (digits == 0u) { pos = startPos; break; }
+            if (neg) val = static_cast<uint64_t>(-static_cast<int64_t>(val));
+            if (!suppress) {
+                if (spec == 'p') *va_arg(argList, void**) = reinterpret_cast<void*>(static_cast<uintptr_t>(val));
+                else if (lenMod == 2) *va_arg(argList, uint64_t*) = val;
+                else if (lenMod == -1) *va_arg(argList, uint16_t*) = static_cast<uint16_t>(val);
+                else if (lenMod == -2) *va_arg(argList, uint8_t*) = static_cast<uint8_t>(val);
+                else *va_arg(argList, uint32_t*) = static_cast<uint32_t>(val);
+                ++assigned;
+            }
+            continue;
+        }
+
+        if (spec == 'f' || spec == 'F' || spec == 'e' || spec == 'E' || spec == 'g' || spec == 'G') {
+            char tmp[64]{};
+            size_t lim = width ? width : 63u;
+            if (lim > 63u) lim = 63u;
+            size_t k = 0u;
+            while (k < lim && pos + k < maxLen && !ucrtIsScanSpace(buffer[pos + k])) {
+                tmp[k] = buffer[pos + k];
+                ++k;
+            }
+            tmp[k] = '\0';
+            char* ep = nullptr;
+            double dv = strtod(tmp, &ep);
+            if (!ep || ep == tmp) break;
+            pos += static_cast<size_t>(ep - tmp);
+            if (!suppress) {
+                if (lenMod >= 1) *va_arg(argList, double*) = dv;
+                else *va_arg(argList, float*) = static_cast<float>(dv);
+                ++assigned;
+            }
+            continue;
+        }
+        break;
+    }
+    return assigned;
 }
 
 } // extern "C"

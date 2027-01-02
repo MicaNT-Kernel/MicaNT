@@ -3839,10 +3839,6 @@ static uint64_t KiApSyscallDispatchImpl(
         bool alertable = (ssn == 0x04) ? (arg3 != 0ULL) : (arg2 != 0ULL);
         uint64_t timeoutMs = arg2;
         if (ssn == 0x04) {
-            if (!disp.isObHandle(arg1)) {
-                frame->rax = micant::abi::MICA_STATUS_INVALID_HANDLE;
-                return 0;
-            }
             handles[0] = arg1;
         } else {
             micant::abi::MicaWaitMultipleReq req{};
@@ -3859,9 +3855,123 @@ static uint64_t KiApSyscallDispatchImpl(
             timeoutMs = req.timeoutMs;
             for (uint32_t i = 0; i < count; ++i) handles[i] = req.handles[i];
         }
+        bool allObAp = true;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!disp.isObHandle(handles[i])) { allObAp = false; break; }
+        }
+        if (!allObAp && isCr3Proc) {
+            // Mixed/Process/Thread WaitForMultipleObjects on AP CR3 process -> bounce cleanly to BSP!
+            return bounceCr3ProcToBsp();
+        }
         if (alertable && HalpHasPendingApc(apTid)) {
             frame->rax = micant::abi::MICA_STATUS_USER_APC;
             HalpTryDeliverUserApcAp(frame, th, ownerProc, apTid);
+            return 0;
+        }
+        if (!allObAp) {
+            // Milestone 150: Symmetric AP Ring-3 worker thread Mixed Wait (Ob + Process + Thread handles)!
+            auto& mpAp = micant::km::ps_baremetal::BareMetalCr3ProcessManager::get();
+            uint8_t  mKinds[micant::abi::MICA_MAX_WAIT_OBJECTS]{};
+            uint64_t mTargets[micant::abi::MICA_MAX_WAIT_OBJECTS]{};
+            uint64_t mObHandles[micant::abi::MICA_MAX_WAIT_OBJECTS]{};
+            uint32_t mObMapPos[micant::abi::MICA_MAX_WAIT_OBJECTS]{};
+            uint32_t mObCount = 0u;
+            for (uint32_t i = 0u; i < count; ++i) {
+                uint64_t h = handles[i];
+                if (disp.isObHandle(h)) {
+                    mKinds[i] = 0u;
+                    mObHandles[mObCount] = h;
+                    mObMapPos[mObCount]  = i;
+                    mObCount++;
+                } else if ((h & 0xFF000000ULL) == micant::km::smp_baremetal::SMP_THREAD_HANDLE_TAG) {
+                    mKinds[i] = 2u; mTargets[i] = h;
+                } else if ((h & 0xFF000000ULL) == 0x48000000ULL && mpAp.isProcessKnown(static_cast<uint32_t>(h & 0x00FFFFFFULL))) {
+                    mKinds[i] = 1u; mTargets[i] = (h & 0x00FFFFFFULL);
+                } else if (h >= 1000ULL && h <= 0x00FFFFFFULL && mpAp.isProcessKnown(static_cast<uint32_t>(h))) {
+                    mKinds[i] = 1u; mTargets[i] = h;
+                } else {
+                    frame->rax = micant::abi::MICA_STATUS_INVALID_HANDLE;
+                    return 0;
+                }
+            }
+            uint32_t mObIdx[micant::abi::MICA_MAX_WAIT_OBJECTS]{};
+            if (mObCount > 0u) {
+                uint32_t pSt = disp.resolveAndPinWaitObjects(apPid, mObHandles, mObCount, waitAll, mObIdx);
+                if (pSt != 0u) { frame->rax = pSt; return 0; }
+                for (uint32_t k = 0u; k < mObCount; ++k) mTargets[mObMapPos[k]] = mObIdx[k];
+            }
+            auto tryEvalMixedAp = [&](uint32_t& outSt) noexcept -> bool {
+                if (!waitAll) {
+                    for (uint32_t i = 0u; i < count; ++i) {
+                        if (mKinds[i] == 0u) {
+                            uint32_t oi = static_cast<uint32_t>(mTargets[i]);
+                            uint32_t st = micant::abi::MICA_STATUS_TIMEOUT;
+                            if (disp.trySatisfyWait(apPid, &oi, 1u, false, st, apTid)) {
+                                outSt = (st == micant::abi::MICA_STATUS_ABANDONED_WAIT_0)
+                                    ? (micant::abi::MICA_STATUS_ABANDONED_WAIT_0 + i)
+                                    : (micant::abi::MICA_STATUS_WAIT_0 + i);
+                                return true;
+                            }
+                        } else if (mKinds[i] == 1u) {
+                            if (mpAp.isProcessExited(static_cast<uint32_t>(mTargets[i]))) {
+                                outSt = micant::abi::MICA_STATUS_WAIT_0 + i;
+                                return true;
+                            }
+                        } else if (mKinds[i] == 2u) {
+                            if (hwSmp.isThreadHandleSignaled(mTargets[i])) {
+                                outSt = micant::abi::MICA_STATUS_WAIT_0 + i;
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                }
+                for (uint32_t i = 0u; i < count; ++i) {
+                    if (mKinds[i] == 1u && !mpAp.isProcessExited(static_cast<uint32_t>(mTargets[i]))) return false;
+                    if (mKinds[i] == 2u && !hwSmp.isThreadHandleSignaled(mTargets[i])) return false;
+                }
+                if (mObCount == 0u) { outSt = micant::abi::MICA_STATUS_WAIT_0; return true; }
+                return disp.trySatisfyWait(apPid, mObIdx, mObCount, true, outSt, apTid);
+            };
+            uint64_t startMs = HalpQueryMonotonicMs();
+            uint64_t deadlineMs = (timeoutMs == 0xFFFFFFFFULL || timeoutMs == ~0ULL) ? ~0ULL : (startMs + timeoutMs);
+            uint32_t waitSt = micant::abi::MICA_STATUS_TIMEOUT;
+            bool satisfied = tryEvalMixedAp(waitSt);
+            if (!satisfied && timeoutMs > 0ULL) {
+                disp.noteWaitBlock();
+                if (mObCount > 0u) disp.enterApWait(mObIdx, mObCount);
+                bool aborted = false;
+                while (true) {
+                    if (th && __atomic_load_n(&th->forceTerminate, __ATOMIC_ACQUIRE) != 0u) { aborted = true; break; }
+                    if (alertable && HalpHasPendingApc(apTid)) {
+                        disp.noteWaitWakeup();
+                        waitSt = micant::abi::MICA_STATUS_USER_APC;
+                        satisfied = true;
+                        break;
+                    }
+                    uint64_t nowMs = HalpQueryMonotonicMs();
+                    uint32_t fired[4]{};
+                    disp.pollTimers(nowMs, fired, 4);
+                    if (tryEvalMixedAp(waitSt)) { disp.noteWaitWakeup(); satisfied = true; break; }
+                    if (deadlineMs != ~0ULL && nowMs >= deadlineMs) { disp.noteTimeout(); waitSt = micant::abi::MICA_STATUS_TIMEOUT; break; }
+#if defined(__x86_64__)
+                    __asm__ __volatile__("pause" ::: "memory");
+#endif
+                }
+                if (mObCount > 0u) disp.leaveApWait(mObIdx, mObCount);
+                if (aborted) {
+                    if (mObCount > 0u) disp.unpinWaitObjects(mObIdx, mObCount);
+                    hwSmp.completeApRing3Thread(kpcr, 0u);
+                    return 1;
+                }
+            } else if (!satisfied) {
+                disp.noteTimeout();
+            }
+            if (mObCount > 0u) disp.unpinWaitObjects(mObIdx, mObCount);
+            frame->rax = waitSt;
+            if (alertable && waitSt == micant::abi::MICA_STATUS_USER_APC) {
+                HalpTryDeliverUserApcAp(frame, th, ownerProc, apTid);
+            }
             return 0;
         }
         uint32_t objIndices[micant::abi::MICA_MAX_WAIT_OBJECTS]{};

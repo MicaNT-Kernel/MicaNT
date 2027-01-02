@@ -1647,6 +1647,18 @@ public:
         return true;
     }
 
+    // Milestone 150: Non-blocking signaled probe for mixed WaitForMultipleObjects (Process + Thread + Ob)!
+    bool isThreadHandleSignaled(uint64_t hThread) const noexcept {
+        if ((hThread & 0xFF000000ULL) == SMP_THREAD_HANDLE_TAG) {
+            size_t slotIdx = static_cast<size_t>(hThread & ~SMP_THREAD_HANDLE_TAG);
+            if (slotIdx == 0 || slotIdx >= MAX_SMP_THREADS) return true;
+            uint32_t st = __atomic_load_n(&m_threads[slotIdx].state, __ATOMIC_ACQUIRE);
+            return (st == static_cast<uint32_t>(SmpThreadState::Terminated) ||
+                    st == static_cast<uint32_t>(SmpThreadState::Free));
+        }
+        return false;
+    }
+
     // Milestone 141: Live Mutex Priority Inheritance Protocol (PIP) on AP Ring-3 Threads!
     bool queryThreadPriorityByTid(uint32_t tid, int8_t& outBase, int8_t& outDyn, bool& outPip) const noexcept {
         if (tid == 0u) return false;
